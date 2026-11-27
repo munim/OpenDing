@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::auth::crypto::{
     Argon2Config, OWASP_ARGON2_MEMORY_KIB, OWASP_ARGON2_PARALLELISM, OWASP_ARGON2_TIME_COST,
-    PAT_PREFIX, constant_time_eq, generate_pat, hash_password, now_timestamp, now_unix_secs,
-    sha256_bytes, sha256_hex, verify_password,
+    PAT_PREFIX, constant_time_eq, generate_pat, generate_session_token, hash_password,
+    now_timestamp, now_unix_secs, sha256_bytes, sha256_hex, verify_password,
 };
 use crate::auth::extractor::{
     AuthContext, SESSION_COOKIE_NAME, ScopeGuardState, require_scope_middleware,
@@ -45,7 +45,7 @@ use crate::auth::routes::{
 };
 use crate::auth::{AuthConfig, AuthState, Scope, parse_allow_signup};
 use crate::config::{ServerConfig, SignupPolicy};
-use crate::db::{PersonalAccessToken, Repository, SqliteRepository, UserRole};
+use crate::db::{PersonalAccessToken, Repository, SqliteRepository, UserRole, UserSession};
 
 const TEST_ORIGIN: &str = "http://localhost:8080";
 
@@ -1924,4 +1924,898 @@ async fn oidc_rejects_discovery_issuer_mismatch_and_jwk_alg_mismatch_with_matchi
     .await;
     assert_eq!(st_alg, StatusCode::UNAUTHORIZED);
     assert_eq!(body_alg["code"], "oidc_unknown_kid");
+}
+
+// ============================================================================
+// 8. QA Security Edge-Case Tests (JWT alg:none, OIDC Unverified Email,
+//    Expired Sessions, TOTP & Recovery Edge Cases, Passkey & PAT Guards)
+// ============================================================================
+
+#[tokio::test]
+async fn oidc_rejects_alg_none_hs256_tampered_sig_expired_wrong_aud_and_state_replay() {
+    #[derive(Clone)]
+    struct CustomTokenIdp {
+        issuer: String,
+        kid: String,
+        signing_key: SigningKey,
+        tokens: Arc<Mutex<HashMap<String, String>>>,
+    }
+
+    impl CustomTokenIdp {
+        fn jwk(&self) -> JwkKey {
+            let point = self.signing_key.verifying_key().to_encoded_point(false);
+            JwkKey {
+                kty: "EC".to_string(),
+                kid: Some(self.kid.clone()),
+                alg: Some("ES256".to_string()),
+                key_use: Some("sig".to_string()),
+                n: None,
+                e: None,
+                crv: Some("P-256".to_string()),
+                x: Some(URL_SAFE_NO_PAD.encode(point.x().unwrap())),
+                y: Some(URL_SAFE_NO_PAD.encode(point.y().unwrap())),
+            }
+        }
+
+        fn sign_es256(&self, claims: &Value) -> String {
+            let header = json!({ "alg": "ES256", "typ": "JWT", "kid": self.kid });
+            let h = URL_SAFE_NO_PAD.encode(header.to_string().as_bytes());
+            let p = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
+            let input = format!("{h}.{p}");
+            let sig: p256::ecdsa::Signature = self.signing_key.sign(input.as_bytes());
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    let idp = CustomTokenIdp {
+        issuer: issuer.clone(),
+        kid: "edge-es256-1".to_string(),
+        signing_key: SigningKey::random(&mut OsRng),
+        tokens: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    let idp_router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(|AxumState(idp): AxumState<CustomTokenIdp>| async move {
+                Json(DiscoveryDocument {
+                    issuer: idp.issuer.clone(),
+                    authorization_endpoint: format!("{}/authorize", idp.issuer),
+                    token_endpoint: format!("{}/token", idp.issuer),
+                    jwks_uri: format!("{}/jwks", idp.issuer),
+                    userinfo_endpoint: None,
+                })
+            }),
+        )
+        .route(
+            "/jwks",
+            get(|AxumState(idp): AxumState<CustomTokenIdp>| async move {
+                Json(JwksDocument {
+                    keys: vec![idp.jwk()],
+                })
+            }),
+        )
+        .route(
+            "/token",
+            post(
+                |AxumState(idp): AxumState<CustomTokenIdp>,
+                 Form(params): Form<HashMap<String, String>>| async move {
+                    let code = params.get("code").cloned().unwrap_or_default();
+                    let tok = idp.tokens.lock().unwrap().remove(&code).unwrap();
+                    (StatusCode::OK, Json(json!({ "id_token": tok })))
+                },
+            ),
+        )
+        .with_state(idp.clone());
+
+    tokio::spawn(async move {
+        axum::serve(listener, idp_router).await.unwrap();
+    });
+
+    let repo = test_repo().await;
+    let mut cfg = fast_test_auth_config(SignupPolicy::Open);
+    cfg.oidc = Some(OidcProviderConfig {
+        slug: "edge-sso".to_string(),
+        display_name: "Edge SSO".to_string(),
+        issuer_url: issuer.clone(),
+        client_id: "opending-client".to_string(),
+        client_secret: None,
+        redirect_uri: format!("{TEST_ORIGIN}/api/v1/auth/oidc/callback"),
+        scopes: vec!["openid".to_string(), "email".to_string()],
+    });
+    let app = router(AuthState::new(repo, cfg).unwrap());
+
+    let start_flow = || async {
+        let (_, hdr, _) =
+            send_json(&app, Method::GET, "/api/v1/auth/oidc/login", None, vec![]).await;
+        let q: HashMap<String, String> = Url::parse(hdr.get(LOCATION).unwrap().to_str().unwrap())
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        (q["state"].clone(), q["nonce"].clone())
+    };
+
+    // 1. JWT alg: "none" with empty signature -> 401 unsupported_jwt_alg.
+    let (state1, nonce1) = start_flow().await;
+    let alg_none_header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#.as_bytes());
+    let alg_none_payload = URL_SAFE_NO_PAD.encode(
+        json!({
+            "iss": issuer,
+            "sub": "forged-sub",
+            "aud": "opending-client",
+            "exp": now_unix_secs() + 300,
+            "nonce": nonce1,
+            "email": "attacker@example.com",
+            "email_verified": true
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    idp.tokens.lock().unwrap().insert(
+        "code-none".to_string(),
+        format!("{alg_none_header}.{alg_none_payload}."),
+    );
+    let (st_none, _, body_none) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/auth/oidc/callback?code=code-none&state={state1}"),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(st_none, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_none["code"], "unsupported_jwt_alg");
+
+    // 2. Replaying the consumed state1 -> 400 invalid_oidc_state.
+    let (st_replay, _, body_replay) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/auth/oidc/callback?code=code-none&state={state1}"),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::BAD_REQUEST);
+    assert_eq!(body_replay["code"], "invalid_oidc_state");
+
+    // 3. JWT alg: "HS256" (algorithm confusion attack) -> 401 unsupported_jwt_alg.
+    let (state2, nonce2) = start_flow().await;
+    let hs_header = URL_SAFE_NO_PAD.encode(
+        json!({ "alg": "HS256", "typ": "JWT", "kid": idp.kid })
+            .to_string()
+            .as_bytes(),
+    );
+    let hs_payload = URL_SAFE_NO_PAD.encode(
+        json!({
+            "iss": issuer,
+            "sub": "forged-hs",
+            "aud": "opending-client",
+            "exp": now_unix_secs() + 300,
+            "nonce": nonce2
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    idp.tokens.lock().unwrap().insert(
+        "code-hs256".to_string(),
+        format!(
+            "{hs_header}.{hs_payload}.{}",
+            URL_SAFE_NO_PAD.encode(b"fake-hmac-sig")
+        ),
+    );
+    let (st_hs, _, body_hs) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/auth/oidc/callback?code=code-hs256&state={state2}"),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(st_hs, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_hs["code"], "unsupported_jwt_alg");
+
+    // 4. Tampered ES256 signature -> 401 invalid_id_token_signature.
+    let (state3, nonce3) = start_flow().await;
+    let valid_tok = idp.sign_es256(&json!({
+        "iss": issuer,
+        "sub": "tamper-sub",
+        "aud": "opending-client",
+        "exp": now_unix_secs() + 300,
+        "nonce": nonce3
+    }));
+    let parts: Vec<&str> = valid_tok.split('.').collect();
+    let mut bad_sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+    bad_sig[0] ^= 0xff;
+    let tampered = format!(
+        "{}.{}.{}",
+        parts[0],
+        parts[1],
+        URL_SAFE_NO_PAD.encode(bad_sig)
+    );
+    idp.tokens
+        .lock()
+        .unwrap()
+        .insert("code-tamper".to_string(), tampered);
+    let (st_tamper, _, body_tamper) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/auth/oidc/callback?code=code-tamper&state={state3}"),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(st_tamper, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_tamper["code"], "invalid_id_token_signature");
+
+    // 5. Expired ID token (beyond 60s clock skew) -> 401 oidc_token_expired.
+    let (state4, nonce4) = start_flow().await;
+    let expired_tok = idp.sign_es256(&json!({
+        "iss": issuer,
+        "sub": "expired-sub",
+        "aud": "opending-client",
+        "exp": now_unix_secs().saturating_sub(300),
+        "nonce": nonce4
+    }));
+    idp.tokens
+        .lock()
+        .unwrap()
+        .insert("code-exp".to_string(), expired_tok);
+    let (st_exp, _, body_exp) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/auth/oidc/callback?code=code-exp&state={state4}"),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_exp["code"], "oidc_token_expired");
+
+    // 6. Wrong audience -> 401 oidc_audience_mismatch.
+    let (state5, nonce5) = start_flow().await;
+    let wrong_aud_tok = idp.sign_es256(&json!({
+        "iss": issuer,
+        "sub": "aud-sub",
+        "aud": "different-client",
+        "exp": now_unix_secs() + 300,
+        "nonce": nonce5
+    }));
+    idp.tokens
+        .lock()
+        .unwrap()
+        .insert("code-aud".to_string(), wrong_aud_tok);
+    let (st_aud, _, body_aud) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/auth/oidc/callback?code=code-aud&state={state5}"),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(st_aud, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_aud["code"], "oidc_audience_mismatch");
+}
+
+#[tokio::test]
+async fn oidc_does_not_auto_link_unverified_email_to_existing_account() {
+    // 1. SignupPolicy::Open: unverified email matching existing user must NOT auto-link (409 Conflict).
+    let (issuer1, idp1) = spawn_mock_oidc_server().await;
+    let repo1 = test_repo().await;
+    let mut cfg1 = fast_test_auth_config(SignupPolicy::Open);
+    cfg1.oidc = Some(OidcProviderConfig {
+        slug: "corp-sso".to_string(),
+        display_name: "Corp SSO".to_string(),
+        issuer_url: issuer1,
+        client_id: "opending-client".to_string(),
+        client_secret: None,
+        redirect_uri: format!("{TEST_ORIGIN}/api/v1/auth/oidc/callback"),
+        scopes: vec!["openid".to_string(), "email".to_string()],
+    });
+    let app1 = router(AuthState::new(repo1.clone(), cfg1).unwrap());
+
+    let (st, _, _) = register_user(&app1, "victim@example.com", "VictimPass!123", None).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let victim = repo1
+        .get_user_by_email("victim@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (_, hdr1, _) = send_json(&app1, Method::GET, "/api/v1/auth/oidc/login", None, vec![]).await;
+    let q1: HashMap<String, String> = Url::parse(hdr1.get(LOCATION).unwrap().to_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    idp1.codes.lock().unwrap().insert(
+        "code-unverified-open".to_string(),
+        MockAuthCode {
+            code_challenge: q1["code_challenge"].clone(),
+            nonce: q1["nonce"].clone(),
+            sub: "attacker-sub-open".to_string(),
+            email: "Victim@Example.COM".to_string(),
+            email_verified: false,
+            name: "Attacker".to_string(),
+            client_id: "opending-client".to_string(),
+        },
+    );
+    let (st_open, _, _) = send_json(
+        &app1,
+        Method::GET,
+        &format!(
+            "/api/v1/auth/oidc/callback?code=code-unverified-open&state={}",
+            q1["state"]
+        ),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(st_open, StatusCode::CONFLICT);
+    assert!(
+        repo1
+            .list_oidc_identities(victim.id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "unverified OIDC email must never auto-link to existing account"
+    );
+    assert!(
+        repo1
+            .get_oidc_identity("corp-sso", "attacker-sub-open")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. SignupPolicy::Closed: unverified email matching existing user is rejected with 403 and not linked.
+    let (issuer2, idp2) = spawn_mock_oidc_server().await;
+    let repo2 = test_repo().await;
+    let mut cfg2 = fast_test_auth_config(SignupPolicy::Closed);
+    cfg2.oidc = Some(OidcProviderConfig {
+        slug: "corp-sso".to_string(),
+        display_name: "Corp SSO".to_string(),
+        issuer_url: issuer2,
+        client_id: "opending-client".to_string(),
+        client_secret: None,
+        redirect_uri: format!("{TEST_ORIGIN}/api/v1/auth/oidc/callback"),
+        scopes: vec!["openid".to_string(), "email".to_string()],
+    });
+    let app2 = router(AuthState::new(repo2.clone(), cfg2).unwrap());
+
+    let (st2, _, _) = register_user(&app2, "victim@example.com", "VictimPass!123", None).await;
+    assert_eq!(st2, StatusCode::CREATED);
+    let victim2 = repo2
+        .get_user_by_email("victim@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (_, hdr2, _) = send_json(&app2, Method::GET, "/api/v1/auth/oidc/login", None, vec![]).await;
+    let q2: HashMap<String, String> = Url::parse(hdr2.get(LOCATION).unwrap().to_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    idp2.codes.lock().unwrap().insert(
+        "code-unverified-closed".to_string(),
+        MockAuthCode {
+            code_challenge: q2["code_challenge"].clone(),
+            nonce: q2["nonce"].clone(),
+            sub: "attacker-sub-closed".to_string(),
+            email: "victim@example.com".to_string(),
+            email_verified: false,
+            name: "Attacker".to_string(),
+            client_id: "opending-client".to_string(),
+        },
+    );
+    let (st_closed, _, body_closed) = send_json(
+        &app2,
+        Method::GET,
+        &format!(
+            "/api/v1/auth/oidc/callback?code=code-unverified-closed&state={}",
+            q2["state"]
+        ),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(st_closed, StatusCode::FORBIDDEN);
+    assert_eq!(body_closed["code"], "signup_disabled");
+    assert!(
+        repo2
+            .list_oidc_identities(victim2.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn expired_and_revoked_session_cookies_and_null_origin_are_rejected() {
+    let repo = test_repo().await;
+    let state = AuthState::new(repo.clone(), fast_test_auth_config(SignupPolicy::Open)).unwrap();
+    let app = router(state);
+
+    let (st, reg_hdr, _) =
+        register_user(&app, "sessions@example.com", "SessionPass!123", None).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (valid_cookie, _) = extract_session_cookie_from_response(&reg_hdr);
+
+    let user = repo
+        .get_user_by_email("sessions@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    let now = now_timestamp();
+
+    // Insert an expired session cookie.
+    let expired_tok = generate_session_token();
+    repo.create_session(&UserSession {
+        id: Uuid::now_v7(),
+        user_id: user.id,
+        token_hash: expired_tok.hash,
+        user_agent: None,
+        ip_address: None,
+        expires_at: Timestamp::from_millis(now.as_millis() - 1_000),
+        revoked_at: None,
+        last_used_at: Timestamp::from_millis(now.as_millis() - 5_000),
+        created_at: Timestamp::from_millis(now.as_millis() - 10_000),
+    })
+    .await
+    .unwrap();
+
+    // GET /me with expired session -> 401 session_expired.
+    let (st_exp_get, _, body_exp_get) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        None,
+        vec![(
+            COOKIE.as_str(),
+            format!("{SESSION_COOKIE_NAME}={}", expired_tok.plaintext),
+        )],
+    )
+    .await;
+    assert_eq!(st_exp_get, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_exp_get["code"], "session_expired");
+
+    // Mutating POST with expired session + valid Origin -> 401 session_expired.
+    let (st_exp_post, _, body_exp_post) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tokens",
+        Some(json!({ "name": "should-fail", "scopes": ["read"] })),
+        vec![
+            (
+                COOKIE.as_str(),
+                format!("{SESSION_COOKIE_NAME}={}", expired_tok.plaintext),
+            ),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_exp_post, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_exp_post["code"], "session_expired");
+
+    // Insert an explicitly revoked session cookie -> 401 session_revoked.
+    let revoked_tok = generate_session_token();
+    repo.create_session(&UserSession {
+        id: Uuid::now_v7(),
+        user_id: user.id,
+        token_hash: revoked_tok.hash,
+        user_agent: None,
+        ip_address: None,
+        expires_at: Timestamp::from_millis(now.as_millis() + 60_000),
+        revoked_at: Some(Timestamp::from_millis(now.as_millis() - 500)),
+        last_used_at: now,
+        created_at: Timestamp::from_millis(now.as_millis() - 10_000),
+    })
+    .await
+    .unwrap();
+    let (st_rev, _, body_rev) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        None,
+        vec![(
+            COOKIE.as_str(),
+            format!("{SESSION_COOKIE_NAME}={}", revoked_tok.plaintext),
+        )],
+    )
+    .await;
+    assert_eq!(st_rev, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_rev["code"], "session_revoked");
+
+    // Sandboxed iframe CSRF: Origin: null on valid cookie POST -> 403 csrf_origin_invalid.
+    let (st_null, _, body_null) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tokens",
+        Some(json!({ "name": "null-origin", "scopes": ["read"] })),
+        vec![
+            (
+                COOKIE.as_str(),
+                format!("{SESSION_COOKIE_NAME}={valid_cookie}"),
+            ),
+            (ORIGIN.as_str(), "null".to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_null, StatusCode::FORBIDDEN);
+    assert_eq!(body_null["code"], "csrf_origin_invalid");
+}
+
+#[tokio::test]
+async fn totp_blocks_pre_activation_recovery_wrong_login_code_and_normalized_replay() {
+    let repo = test_repo().await;
+    let state = AuthState::new(repo, fast_test_auth_config(SignupPolicy::Open)).unwrap();
+    let app = router(state);
+
+    let (st, reg_hdr, _) = register_user(&app, "totpedge@example.com", "TotpEdge!123", None).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (cookie1, _) = extract_session_cookie_from_response(&reg_hdr);
+
+    let (st_setup, _, setup_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/totp/setup",
+        None,
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie1}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_setup, StatusCode::OK);
+    let setup: TotpSetupResponse = serde_json::from_value(setup_body).unwrap();
+
+    // Recovery code MUST NOT activate TOTP before verifying possession of the TOTP secret.
+    let (st_pre_rec, _, body_pre_rec) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/totp/verify",
+        Some(json!({ "code": setup.recovery_codes[0] })),
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie1}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_pre_rec, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_pre_rec["code"], "invalid_totp_code");
+
+    // Activate TOTP with valid live code.
+    let now_s = now_unix_secs();
+    let live_code = compute_totp_code(&setup.secret, now_s, TotpAlgorithm::Sha1, 6, 30).unwrap();
+    let (st_ver, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/totp/verify",
+        Some(json!({ "code": live_code })),
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie1}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_ver, StatusCode::OK);
+
+    // Pick a 6-digit code guaranteed not to match current or adjacent (+/-1) steps.
+    let mut wrong_code = "000000".to_string();
+    for candidate in 0u32..100 {
+        let formatted = format!("{candidate:06}");
+        if verify_totp_code(
+            &setup.secret,
+            &formatted,
+            now_s,
+            TotpAlgorithm::Sha1,
+            6,
+            30,
+            1,
+        )
+        .unwrap()
+        .is_none()
+        {
+            wrong_code = formatted;
+            break;
+        }
+    }
+
+    // Wrong TOTP code during login -> 401 invalid_mfa_code.
+    let (st_wrong, _, body_wrong) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({
+            "email": "totpedge@example.com",
+            "password": "TotpEdge!123",
+            "totp_code": wrong_code
+        })),
+        vec![],
+    )
+    .await;
+    assert_eq!(st_wrong, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_wrong["code"], "invalid_mfa_code");
+
+    // Recovery code works once, and replaying in lowercase/no-hyphen normalized form fails!
+    let rec = setup.recovery_codes[0].clone();
+    let (st_rec_ok, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({
+            "email": "totpedge@example.com",
+            "password": "TotpEdge!123",
+            "recovery_code": rec
+        })),
+        vec![],
+    )
+    .await;
+    assert_eq!(st_rec_ok, StatusCode::OK);
+
+    let normalized_replay = rec.replace('-', "").to_ascii_lowercase();
+    let (st_norm_replay, _, body_norm_replay) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({
+            "email": "totpedge@example.com",
+            "password": "TotpEdge!123",
+            "recovery_code": normalized_replay
+        })),
+        vec![],
+    )
+    .await;
+    assert_eq!(st_norm_replay, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_norm_replay["code"], "invalid_mfa_code");
+}
+
+#[tokio::test]
+async fn passkey_rejects_challenge_replay_wrong_origin_and_invalid_signature() {
+    let repo = test_repo().await;
+    let state = AuthState::new(repo, fast_test_auth_config(SignupPolicy::Open)).unwrap();
+    let app = router(state);
+
+    let (st, reg_hdr, _) = register_user(&app, "pkedge@example.com", "PasskeyEdge!12", None).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (cookie, _) = extract_session_cookie_from_response(&reg_hdr);
+
+    // Register a passkey.
+    let (_, _, start_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/register/start",
+        None,
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    let start: PasskeyRegisterStartResponse = serde_json::from_value(start_body).unwrap();
+    let signing_key = SigningKey::random(&mut OsRng);
+    let client_data = json!({
+        "type": "webauthn.create",
+        "challenge": start.challenge,
+        "origin": TEST_ORIGIN
+    })
+    .to_string();
+    let att_obj = build_es256_attestation_object("localhost", b"cred-edge-001", &signing_key, 1);
+    let (st_fin, _, fin_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/register/finish",
+        Some(json!({
+            "challenge_id": start.challenge_id,
+            "label": "Edge Key",
+            "client_data_json": URL_SAFE_NO_PAD.encode(client_data.as_bytes()),
+            "attestation_object": att_obj
+        })),
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_fin, StatusCode::CREATED);
+    let registered: PasskeyRegisterFinishResponse = serde_json::from_value(fin_body).unwrap();
+
+    // 1. Complete valid login, then replay the same challenge_id -> 400 invalid_passkey_challenge.
+    let (_, _, ls1_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/login/start",
+        Some(json!({ "email": "pkedge@example.com" })),
+        vec![],
+    )
+    .await;
+    let ls1: PasskeyLoginStartResponse = serde_json::from_value(ls1_body).unwrap();
+    let cd1 = json!({
+        "type": "webauthn.get",
+        "challenge": ls1.challenge,
+        "origin": TEST_ORIGIN
+    })
+    .to_string();
+    let (ad1, sig1) = build_es256_assertion("localhost", cd1.as_bytes(), &signing_key, 2);
+    let login_payload = json!({
+        "challenge_id": ls1.challenge_id,
+        "credential_id": registered.credential_id,
+        "client_data_json": URL_SAFE_NO_PAD.encode(cd1.as_bytes()),
+        "authenticator_data": ad1,
+        "signature": sig1
+    });
+    let (st_ok, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/login/finish",
+        Some(login_payload.clone()),
+        vec![],
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+
+    let (st_replay, _, body_replay) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/login/finish",
+        Some(login_payload),
+        vec![],
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::BAD_REQUEST);
+    assert_eq!(body_replay["code"], "invalid_passkey_challenge");
+
+    // 2. Wrong origin in clientDataJSON -> 403 origin_mismatch.
+    let (_, _, ls2_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/login/start",
+        None,
+        vec![],
+    )
+    .await;
+    let ls2: PasskeyLoginStartResponse = serde_json::from_value(ls2_body).unwrap();
+    let bad_origin_cd = json!({
+        "type": "webauthn.get",
+        "challenge": ls2.challenge,
+        "origin": "https://phishing.example"
+    })
+    .to_string();
+    let (ad2, sig2) = build_es256_assertion("localhost", bad_origin_cd.as_bytes(), &signing_key, 3);
+    let (st_orig, _, body_orig) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/login/finish",
+        Some(json!({
+            "challenge_id": ls2.challenge_id,
+            "credential_id": registered.credential_id,
+            "client_data_json": URL_SAFE_NO_PAD.encode(bad_origin_cd.as_bytes()),
+            "authenticator_data": ad2,
+            "signature": sig2
+        })),
+        vec![],
+    )
+    .await;
+    assert_eq!(st_orig, StatusCode::FORBIDDEN);
+    assert_eq!(body_orig["code"], "origin_mismatch");
+
+    // 3. Assertion signed by a different key -> 401 invalid_signature.
+    let (_, _, ls3_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/login/start",
+        None,
+        vec![],
+    )
+    .await;
+    let ls3: PasskeyLoginStartResponse = serde_json::from_value(ls3_body).unwrap();
+    let cd3 = json!({
+        "type": "webauthn.get",
+        "challenge": ls3.challenge,
+        "origin": TEST_ORIGIN
+    })
+    .to_string();
+    let wrong_key = SigningKey::random(&mut OsRng);
+    let (ad3, sig3) = build_es256_assertion("localhost", cd3.as_bytes(), &wrong_key, 4);
+    let (st_sig, _, body_sig) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/login/finish",
+        Some(json!({
+            "challenge_id": ls3.challenge_id,
+            "credential_id": registered.credential_id,
+            "client_data_json": URL_SAFE_NO_PAD.encode(cd3.as_bytes()),
+            "authenticator_data": ad3,
+            "signature": sig3
+        })),
+        vec![],
+    )
+    .await;
+    assert_eq!(st_sig, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_sig["code"], "invalid_signature");
+}
+
+#[tokio::test]
+async fn pat_rejects_scope_escalation_non_admin_creation_and_past_expiry() {
+    let repo = test_repo().await;
+    let state = AuthState::new(repo, fast_test_auth_config(SignupPolicy::Open)).unwrap();
+    let app = router(state);
+
+    let (st, reg_hdr, _) = register_user(&app, "patedge@example.com", "PatEdge!1234", None).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (cookie, _) = extract_session_cookie_from_response(&reg_hdr);
+
+    // Past expires_at -> 400 invalid_expires_at.
+    let (st_past, _, body_past) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tokens",
+        Some(json!({
+            "name": "expired-on-birth",
+            "scopes": ["read"],
+            "expires_at": now_timestamp().as_millis() - 1_000
+        })),
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_past, StatusCode::BAD_REQUEST);
+    assert_eq!(body_past["code"], "invalid_expires_at");
+
+    // Read-only PAT cannot create new tokens -> 403 session_or_admin_required.
+    let (_, _, read_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tokens",
+        Some(json!({ "name": "ro", "scopes": ["read"] })),
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    let ro_pat: CreatedTokenResponse = serde_json::from_value(read_body).unwrap();
+    let (st_ro_mint, _, body_ro_mint) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tokens",
+        Some(json!({ "name": "nested", "scopes": ["read"] })),
+        vec![(AUTHORIZATION.as_str(), format!("Bearer {}", ro_pat.token))],
+    )
+    .await;
+    assert_eq!(st_ro_mint, StatusCode::FORBIDDEN);
+    assert_eq!(body_ro_mint["code"], "session_or_admin_required");
+
+    // Admin PAT without 'mcp' cannot mint an 'mcp' PAT -> 403 scope_escalation_forbidden.
+    let (_, _, admin_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tokens",
+        Some(json!({ "name": "admin-only", "scopes": ["admin"] })),
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    let admin_pat: CreatedTokenResponse = serde_json::from_value(admin_body).unwrap();
+    let (st_esc, _, body_esc) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/tokens",
+        Some(json!({ "name": "mint-mcp", "scopes": ["mcp"] })),
+        vec![(
+            AUTHORIZATION.as_str(),
+            format!("Bearer {}", admin_pat.token),
+        )],
+    )
+    .await;
+    assert_eq!(st_esc, StatusCode::FORBIDDEN);
+    assert_eq!(body_esc["code"], "scope_escalation_forbidden");
 }
