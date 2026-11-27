@@ -12,6 +12,7 @@ pub mod query;
 pub mod reducer;
 pub mod repeat;
 pub mod search;
+pub mod sync;
 pub mod tags;
 pub mod wire;
 
@@ -52,6 +53,13 @@ pub use reducer::{
 pub use search::{
     BuiltInView, CommandPaletteTab, MatchSource, SearchHit, SearchHitKind, SearchQuery,
     SearchResults, continue_search, quick_find, search,
+};
+pub use sync::{
+    CONFLICT_END_MARKER, CONFLICT_SEPARATOR_MARKER, CONFLICT_START_MARKER, DEFAULT_MAX_DRIFT_MS,
+    DEFAULT_TOMBSTONE_RETENTION_DAYS, EntityKind, FieldKey, FieldStamp, HlcClock, HlcError,
+    HlcTimestamp, MS_PER_DAY, NoteMergeResult, NoteMergeState, OpApplyResult, SyncApplyContext,
+    SyncState, TombstoneRecord, apply_remote_op, apply_remote_ops, compare_order_entries,
+    merge_notes_3way, note_hash, note_hash_hex, order_entity_uuid, plan_entity_uuid,
 };
 
 /// Bootstrap error type preserved for compatibility with M0-1 stubs.
