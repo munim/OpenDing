@@ -1,0 +1,260 @@
+<script lang="ts">
+  import type { Snippet } from 'svelte';
+  import Icon from '../../lib/icons/Icon.svelte';
+  import {
+    formatShortDate,
+    formatTimestampDate,
+    getTaskScheduledDate,
+    type TaskRowContext,
+  } from './model';
+
+  interface Props {
+    context: TaskRowContext;
+    onToggleComplete?: (taskId: string) => void;
+    onSelectTag?: (tagName: string) => void;
+    onOpenProject?: (projectId: string) => void;
+    onOpenArea?: (areaId: string) => void;
+    onDragTaskStart?: (taskId: string, event: DragEvent) => void;
+    trailing?: Snippet<[TaskRowContext]>;
+  }
+
+  let {
+    context,
+    onToggleComplete,
+    onSelectTag,
+    onOpenProject,
+    onOpenArea,
+    onDragTaskStart,
+    trailing,
+  }: Props = $props();
+
+  const task = $derived(context.task);
+  const isCompleted = $derived(task.lifecycle.status === 'completed');
+  const isCanceled = $derived(task.lifecycle.status === 'canceled');
+  const scheduledDate = $derived(getTaskScheduledDate(context.plan));
+  const stopDate = $derived.by(() => {
+    if (task.lifecycle.status === 'completed' || task.lifecycle.status === 'canceled') {
+      return formatTimestampDate(task.lifecycle.at);
+    }
+    return null;
+  });
+
+  function handleDragStart(event: DragEvent): void {
+    event.dataTransfer?.setData('text/opending-task-id', task.id);
+    event.dataTransfer?.setData('text/plain', task.id);
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+    }
+    onDragTaskStart?.(task.id, event);
+  }
+</script>
+
+<li
+  class="spine-row task-row"
+  class:completed={isCompleted}
+  class:canceled={isCanceled}
+  data-testid="engine-task-row"
+  data-task-id={task.id}
+  draggable="true"
+  ondragstart={handleDragStart}
+>
+  <div class="spine-check">
+    <button
+      type="button"
+      class="chk"
+      class:checked={isCompleted}
+      class:is-canceled={isCanceled}
+      aria-pressed={isCompleted}
+      aria-label={isCompleted ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
+      onclick={() => onToggleComplete?.(task.id)}
+    >
+      {#if isCompleted}
+        <svg
+          width="12"
+          height="12"
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m2.5 6.2 2.3 2.3 4.7-5" />
+        </svg>
+      {:else if isCanceled}
+        <svg
+          width="10"
+          height="10"
+          viewBox="0 0 10 10"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          aria-hidden="true"
+        >
+          <path d="m2.5 2.5 5 5m0-5-5 5" />
+        </svg>
+      {/if}
+    </button>
+  </div>
+
+  <div class="spine-content">
+    <div class="title-line">
+      {#if context.showStartPrefix && scheduledDate}
+        <span class="start-prefix">{formatShortDate(scheduledDate)}</span>
+      {/if}
+      {#if context.showTodayStar && context.isToday}
+        <span class="today-star" data-testid="today-star-marker" title="Planned for Today">
+          <Icon name="star" size={13} />
+        </span>
+      {/if}
+      <span class="spine-title">{task.title}</span>
+    </div>
+
+    {#if task.deadline || task.effort_minutes || task.notes || task.repeat_occurrence || context.tags.length > 0 || (context.showProjectBadge && (context.project || context.area)) || (context.showStopDate && stopDate)}
+      <div class="spine-meta">
+        {#if context.showProjectBadge && context.project}
+          <button
+            type="button"
+            class="parent-link"
+            onclick={() => context.project && onOpenProject?.(context.project.id)}
+          >
+            {context.project.title}
+          </button>
+        {:else if context.showProjectBadge && context.area}
+          <button
+            type="button"
+            class="parent-link"
+            onclick={() => context.area && onOpenArea?.(context.area.id)}
+          >
+            {context.area.name}
+          </button>
+        {/if}
+
+        {#if task.deadline}
+          <span class="spine-meta-item" class:overdue-meta={context.isOverdue}>
+            <Icon name="flag" size={12.5} />
+            <span>{task.deadline}</span>
+          </span>
+        {/if}
+
+        {#if task.effort_minutes}
+          <span class="spine-meta-item">
+            <Icon name="clock" size={12.5} />
+            <span>{task.effort_minutes}m</span>
+          </span>
+        {/if}
+
+        {#if task.repeat_occurrence}
+          <span class="spine-meta-item" title="Repeating occurrence">
+            <Icon name="repeat" size={12.5} />
+          </span>
+        {/if}
+
+        {#if task.notes.trim().length > 0}
+          <span class="spine-meta-item" title="Has notes">
+            <Icon name="notes" size={12.5} />
+          </span>
+        {/if}
+
+        {#each context.tags as tag (tag.id)}
+          <button
+            type="button"
+            class="whisper-tag"
+            onclick={() => onSelectTag?.(tag.name)}
+          >
+            #{tag.name}
+          </button>
+        {/each}
+
+        {#if context.showStopDate && stopDate}
+          <span class="spine-meta-item stop-date">
+            {isCanceled ? 'Canceled' : 'Logged'} · {formatShortDate(stopDate)}
+          </span>
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  <div class="spine-trailing">
+    {#if trailing}
+      {@render trailing(context)}
+    {/if}
+  </div>
+</li>
+
+<style>
+  .title-line {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .today-star {
+    color: var(--sun);
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    transform: translateY(1px);
+  }
+
+  .start-prefix {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--line-soft);
+    border-radius: 5px;
+    padding: 1px 6px;
+    flex: none;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .overdue-meta {
+    color: var(--danger);
+    font-weight: 560;
+  }
+
+  .parent-link {
+    padding: 0;
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 500;
+    border-radius: 4px;
+  }
+
+  .parent-link:hover {
+    color: var(--accent);
+    background: transparent;
+  }
+
+  .whisper-tag {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--muted);
+    background: var(--line-soft);
+  }
+
+  .whisper-tag:hover {
+    color: var(--ink);
+    background: var(--rail-hover);
+  }
+
+  .stop-date {
+    color: var(--muted-faint);
+  }
+
+  .chk.is-canceled {
+    border-color: var(--muted-faint);
+    color: var(--muted);
+  }
+
+  .task-row.canceled .spine-title {
+    color: var(--muted);
+    text-decoration: line-through;
+    opacity: 0.78;
+  }
+</style>
