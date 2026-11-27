@@ -274,20 +274,6 @@ function recordsToSnapshot(
   return snapshot;
 }
 
-function readAllFromStore<T>(store: IDBObjectStore): Promise<T[]> {
-  return new Promise((resolve, reject) => {
-    let request: IDBRequest<T[]>;
-    try {
-      request = store.getAll() as IDBRequest<T[]>;
-    } catch (err) {
-      reject(classifyStorageError(err));
-      return;
-    }
-    request.onsuccess = () => resolve(request.result ?? []);
-    request.onerror = () => reject(classifyStorageError(request.error));
-  });
-}
-
 export class IndexedDbStorage {
   readonly dbName: string;
   private readonly factoryOverride?: IDBFactory | null;
@@ -499,17 +485,29 @@ export class IndexedDbStorage {
         }
       };
 
-      Promise.all([
-        readAllFromStore<EntityRecord>(tx.objectStore(STORES.ENTITIES)),
-        readAllFromStore<UserTaskPlan>(tx.objectStore(STORES.USER_PLANS)),
-        readAllFromStore<OrderContextRecord>(tx.objectStore(STORES.ORDERS)),
-      ])
-        .then(([e, p, o]) => {
-          entities = e;
-          userPlans = p;
-          orders = o;
-        })
-        .catch(fail);
+      try {
+        const entitiesReq = tx.objectStore(STORES.ENTITIES).getAll() as IDBRequest<EntityRecord[]>;
+        entitiesReq.onsuccess = () => {
+          entities = entitiesReq.result ?? [];
+        };
+        entitiesReq.onerror = () => fail(entitiesReq.error);
+
+        const plansReq = tx.objectStore(STORES.USER_PLANS).getAll() as IDBRequest<UserTaskPlan[]>;
+        plansReq.onsuccess = () => {
+          userPlans = plansReq.result ?? [];
+        };
+        plansReq.onerror = () => fail(plansReq.error);
+
+        const ordersReq = tx
+          .objectStore(STORES.ORDERS)
+          .getAll() as IDBRequest<OrderContextRecord[]>;
+        ordersReq.onsuccess = () => {
+          orders = ordersReq.result ?? [];
+        };
+        ordersReq.onerror = () => fail(ordersReq.error);
+      } catch (err) {
+        fail(err);
+      }
     });
   }
 
@@ -719,11 +717,15 @@ export class IndexedDbStorage {
         }
       };
 
-      readAllFromStore<OpOutboxRecord>(tx.objectStore(STORES.OP_OUTBOX))
-        .then((res) => {
-          rows = res;
-        })
-        .catch(fail);
+      try {
+        const req = tx.objectStore(STORES.OP_OUTBOX).getAll() as IDBRequest<OpOutboxRecord[]>;
+        req.onsuccess = () => {
+          rows = req.result ?? [];
+        };
+        req.onerror = () => fail(req.error);
+      } catch (err) {
+        fail(err);
+      }
     });
   }
 

@@ -199,6 +199,119 @@ describe('WasmEngineClient + IndexedDB integration', () => {
     await client.close();
   });
 
+  it('deduplicates concurrent init() calls and clears initPromise after failure', async () => {
+    const idb = new IDBFactory();
+    const createEngineSpy = vi.fn((snapshotJson?: string | null) =>
+      realWasmRuntime.createEngine(snapshotJson),
+    );
+    const runtime: WasmRuntimeAdapter = {
+      createEngine: createEngineSpy,
+      coreVersion: () => realWasmRuntime.coreVersion(),
+    };
+
+    const client = new WasmEngineClient({
+      storage: new IndexedDbStorage({ dbName: 'opending_concurrent_init', indexedDB: idb }),
+      wasmRuntime: runtime,
+    });
+
+    const events: EngineEvent[] = [];
+    client.subscribe((evt) => events.push(evt));
+
+    await Promise.all([
+      client.init({ dbName: 'opending_concurrent_init' }),
+      client.init({ dbName: 'opending_concurrent_init' }),
+      client.init({ dbName: 'opending_concurrent_init' }),
+    ]);
+
+    expect(createEngineSpy).toHaveBeenCalledTimes(1);
+    expect(events.filter((e) => e.type === 'initialized')).toHaveLength(1);
+    await client.close();
+
+    // Failed init clears initPromise so a retry can succeed.
+    createEngineSpy.mockRejectedValueOnce(new Error('transient init error'));
+    await expect(client.init({ dbName: 'opending_concurrent_init' })).rejects.toThrow(
+      'transient init error',
+    );
+    await client.init({ dbName: 'opending_concurrent_init' });
+    expect(createEngineSpy).toHaveBeenCalledTimes(3);
+    await client.close();
+  });
+
+  it('drains in-flight mutation rollback in close() before freeing WasmEngine', async () => {
+    const idb = new IDBFactory();
+    const storage = new IndexedDbStorage({ dbName: 'opending_close_drain', indexedDB: idb });
+
+    const callOrder: string[] = [];
+    let engineFreed = false;
+
+    const trackedRuntime: WasmRuntimeAdapter = {
+      async createEngine(snapshotJson?: string | null): Promise<WasmEngineInstance> {
+        const inner = await realWasmRuntime.createEngine(snapshotJson);
+        return {
+          apply_action: (json) => inner.apply_action(json),
+          query_view: (json) => inner.query_view(json),
+          export_snapshot_json: () => inner.export_snapshot_json(),
+          import_snapshot_json: (payload) => {
+            expect(engineFreed).toBe(false);
+            callOrder.push('rollback');
+            return inner.import_snapshot_json(payload);
+          },
+          parse_quick_entry: (input, todayIso) => inner.parse_quick_entry(input, todayIso),
+          free: () => {
+            engineFreed = true;
+            callOrder.push('free');
+            inner.free?.();
+          },
+        };
+      },
+      coreVersion: () => realWasmRuntime.coreVersion(),
+    };
+
+    const client = new WasmEngineClient({
+      storage,
+      wasmRuntime: trackedRuntime,
+    });
+    await client.init({ dbName: 'opending_close_drain' });
+
+    let rejectCommit!: (err: unknown) => void;
+    vi.spyOn(storage, 'commitMutation').mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectCommit = reject;
+        }),
+    );
+
+    const inFlightDispatch = client.dispatch({
+      type: 'create_task',
+      task_id: '01936c8a-0000-7000-8000-000000008888',
+      title: 'In-flight task during close',
+      notes: '',
+      processing: 'inbox',
+      parent: null,
+      deadline: null,
+      effort_minutes: null,
+      assignee_id: null,
+      source_url: null,
+      tag_ids: [],
+    });
+
+    // Wait a microtask so dispatch enters commitMutation.
+    await Promise.resolve();
+
+    const closePromise = client.close();
+    // Engine must not be freed while commitMutation is still pending,
+    // and new calls are rejected immediately once close() starts.
+    expect(engineFreed).toBe(false);
+    await expect(client.queryView({ view: 'inbox' })).rejects.toThrow(/not been initialized/i);
+
+    rejectCommit(new StorageQuotaError('Quota exceeded during close'));
+
+    await expect(inFlightDispatch).rejects.toBeInstanceOf(StorageQuotaError);
+    await closePromise;
+
+    expect(callOrder).toEqual(['rollback', 'free']);
+  });
+
   it('selects WasmEngineClient in browser and TauriEngineClient when __TAURI_INTERNALS__ exists', () => {
     expect(isTauriRuntime()).toBe(false);
     expect(createEngineClient()).toBeInstanceOf(WasmEngineClient);

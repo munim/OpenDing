@@ -56,6 +56,8 @@ export class WasmEngineClient implements EngineClient {
   private userId = '';
   private actorType: ActorType = 'human';
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private initGeneration = 0;
   private mutationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: WasmEngineClientOptions = {}) {
@@ -63,29 +65,50 @@ export class WasmEngineClient implements EngineClient {
     this.wasmRuntime = options.wasmRuntime ?? createBrowserWasmRuntime();
   }
 
-  async init(config: EngineInitConfig = {}): Promise<void> {
+  init(config: EngineInitConfig = {}): Promise<void> {
     if (this.initialized) {
-      return;
+      return Promise.resolve();
+    }
+    if (this.initPromise) {
+      return this.initPromise;
     }
 
-    if (!this.storage) {
-      this.storage = new IndexedDbStorage({ dbName: config.dbName });
-    }
+    const generation = ++this.initGeneration;
+    const pending = (async () => {
+      if (!this.storage) {
+        this.storage = new IndexedDbStorage({ dbName: config.dbName });
+      }
 
-    await this.storage.open();
-    const persistedSnapshot = await this.storage.loadSnapshot();
+      await this.storage.open();
+      const persistedSnapshot = await this.storage.loadSnapshot();
 
-    const storedUserId = await this.storage.getMeta<string>('user_id');
-    this.userId = config.userId ?? storedUserId ?? generateUuid();
-    this.actorType = config.actorType ?? 'human';
+      const storedUserId = await this.storage.getMeta<string>('user_id');
+      this.userId = config.userId ?? storedUserId ?? generateUuid();
+      this.actorType = config.actorType ?? 'human';
 
-    if (!storedUserId || (config.userId && config.userId !== storedUserId)) {
-      await this.storage.setMeta('user_id', this.userId);
-    }
+      if (!storedUserId || (config.userId && config.userId !== storedUserId)) {
+        await this.storage.setMeta('user_id', this.userId);
+      }
 
-    this.engine = await this.wasmRuntime.createEngine(JSON.stringify(persistedSnapshot));
-    this.initialized = true;
-    this.emit({ type: 'initialized' });
+      const createdEngine = await this.wasmRuntime.createEngine(JSON.stringify(persistedSnapshot));
+      if (this.initGeneration !== generation) {
+        createdEngine.free?.();
+        return;
+      }
+
+      this.engine = createdEngine;
+      this.initialized = true;
+      this.initPromise = null;
+      this.emit({ type: 'initialized' });
+    })().catch((err) => {
+      if (this.initGeneration === generation) {
+        this.initPromise = null;
+      }
+      throw err;
+    });
+
+    this.initPromise = pending;
+    return pending;
   }
 
   getUserId(): string {
@@ -188,13 +211,22 @@ export class WasmEngineClient implements EngineClient {
   }
 
   async close(): Promise<void> {
+    this.initialized = false;
+    this.initGeneration += 1;
+    const pendingInit = this.initPromise;
+    this.initPromise = null;
+    this.listeners.clear();
+
+    if (pendingInit) {
+      await pendingInit.catch(() => undefined);
+    }
+    await this.mutationQueue.catch(() => undefined);
+
     if (this.engine?.free) {
       this.engine.free();
     }
     this.engine = null;
     this.storage?.close();
-    this.initialized = false;
-    this.listeners.clear();
   }
 
   private requireReady(): { engine: WasmEngineInstance; storage: IndexedDbStorage } {
