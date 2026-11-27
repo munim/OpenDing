@@ -1,0 +1,250 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { OrderEntry, Task } from '../../../lib/engine/client';
+import {
+  computeDropEdge,
+  computeReorderPositions,
+  desktopDnd,
+  DND_MIME_TYPE,
+  generateKeyBetween,
+  generateNKeysBetween,
+  isValidOrderKey,
+  resolveDragTaskIds,
+  resolveOrderContextForRoute,
+  sortTasksByOrderContext,
+} from '../index';
+
+function makeTask(id: string, title: string): Task {
+  return {
+    id,
+    title,
+    notes: '',
+    processing: 'processed',
+    parent: null,
+    deadline: null,
+    effort_minutes: null,
+    lifecycle: { status: 'open' },
+    logged_at: null,
+    trashed_at: null,
+    assignee_id: null,
+    created_by: 'u1',
+    updated_by: 'u1',
+    completed_by: null,
+    repeat_occurrence: null,
+    source_url: null,
+    tag_ids: [],
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
+describe('base-62 fractional OrderKey midpoint generation', () => {
+  it('generates strictly ordered valid base-62 keys for empty, head, tail, and adjacent bounds', () => {
+    const initial = generateKeyBetween(null, null);
+    expect(isValidOrderKey(initial)).toBe(true);
+    expect(initial.endsWith('0')).toBe(false);
+
+    // Prepend repeatedly (including edge cases near '1' and '01')
+    let head = '1';
+    for (let i = 0; i < 25; i += 1) {
+      const nextHead = generateKeyBetween(null, head);
+      expect(isValidOrderKey(nextHead)).toBe(true);
+      expect(nextHead.endsWith('0')).toBe(false);
+      expect(nextHead < head).toBe(true);
+      head = nextHead;
+    }
+
+    // Append repeatedly (including past 'z')
+    let tail = 'z';
+    for (let i = 0; i < 25; i += 1) {
+      const nextTail = generateKeyBetween(tail, null);
+      expect(isValidOrderKey(nextTail)).toBe(true);
+      expect(nextTail.endsWith('0')).toBe(false);
+      expect(tail < nextTail).toBe(true);
+      tail = nextTail;
+    }
+
+    // Repeated midpoints between adjacent characters ('a' and 'b', 'az' and 'b')
+    let lo = 'a';
+    const hi = 'b';
+    for (let i = 0; i < 30; i += 1) {
+      const mid = generateKeyBetween(lo, hi);
+      expect(isValidOrderKey(mid)).toBe(true);
+      expect(lo < mid && mid < hi).toBe(true);
+      lo = mid;
+    }
+
+    const afterAz = generateKeyBetween('az', 'b');
+    expect('az' < afterAz && afterAz < 'b').toBe(true);
+  });
+
+  it('generates N strictly ascending keys between bounds', () => {
+    const keys = generateNKeysBetween('F', 'V', 5);
+    expect(keys).toHaveLength(5);
+    for (let i = 0; i < keys.length; i += 1) {
+      expect(isValidOrderKey(keys[i]!)).toBe(true);
+      expect('F' < keys[i]! && keys[i]! < 'V').toBe(true);
+      if (i > 0) {
+        expect(keys[i - 1]! < keys[i]!).toBe(true);
+      }
+    }
+  });
+});
+
+describe('computeReorderPositions & sortTasksByOrderContext', () => {
+  it('computes midpoint keys for single and multi-selected batch reorders and sorts deterministically', () => {
+    const existing = new Map<string, string>([
+      ['t1', 'B'],
+      ['t2', 'K'],
+      ['t3', 'T'],
+      ['t4', 'c'],
+    ]);
+
+    // Move t4 above t2 (between B and K)
+    const singleUpdates = computeReorderPositions({
+      orderedIds: ['t1', 't2', 't3', 't4'],
+      draggedIds: ['t4'],
+      targetTaskId: 't2',
+      edge: 'above',
+      existingPositions: existing,
+    });
+    expect(singleUpdates).toHaveLength(1);
+    const posT4 = singleUpdates[0]!.position;
+    expect('B' < posT4 && posT4 < 'K').toBe(true);
+
+    // Move multi-selected [t3, t4] above t2
+    const batchUpdates = computeReorderPositions({
+      orderedIds: ['t1', 't2', 't3', 't4'],
+      draggedIds: ['t3', 't4'],
+      targetTaskId: 't2',
+      edge: 'above',
+      existingPositions: existing,
+    });
+    expect(batchUpdates.map((u) => u.taskId)).toEqual(['t3', 't4']);
+    expect('B' < batchUpdates[0]!.position).toBe(true);
+    expect(batchUpdates[0]!.position < batchUpdates[1]!.position).toBe(true);
+    expect(batchUpdates[1]!.position < 'K').toBe(true);
+
+    // Apply updates and verify sortTasksByOrderContext reflects new visual order
+    const entries: OrderEntry[] = [
+      { context: 'inbox', item_id: 't1', position: 'B', updated_at: 1 },
+      { context: 'inbox', item_id: 't2', position: 'K', updated_at: 1 },
+      { context: 'inbox', item_id: 't3', position: batchUpdates[0]!.position, updated_at: 2 },
+      { context: 'inbox', item_id: 't4', position: batchUpdates[1]!.position, updated_at: 2 },
+    ];
+    const tasks = [makeTask('t1', '1'), makeTask('t2', '2'), makeTask('t3', '3'), makeTask('t4', '4')];
+    const sorted = sortTasksByOrderContext(tasks, entries, 'inbox');
+    expect(sorted.map((t) => t.id)).toEqual(['t1', 't3', 't4', 't2']);
+  });
+});
+
+describe('desktopDnd helpers & DOM action', () => {
+  it('resolves batch drag IDs when dragging a selected task and computes drop edges', () => {
+    expect(resolveDragTaskIds('t2', ['t1', 't2', 't3'])).toEqual(['t1', 't2', 't3']);
+    expect(resolveDragTaskIds('t4', ['t1', 't2', 't3'])).toEqual(['t4']);
+    expect(resolveDragTaskIds('t1', ['t1'])).toEqual(['t1']);
+
+    expect(computeDropEdge(105, { top: 100, height: 40 })).toBe('above');
+    expect(computeDropEdge(125, { top: 100, height: 40 })).toBe('below');
+
+    expect(resolveOrderContextForRoute({ kind: 'inbox' }, 'u1')).toBe('inbox');
+    expect(resolveOrderContextForRoute({ kind: 'today' }, 'u1')).toEqual({
+      personal_today: 'u1',
+    });
+    expect(resolveOrderContextForRoute({ kind: 'project', id: 'p1' }, 'u1')).toEqual({
+      project: 'p1',
+    });
+    expect(resolveOrderContextForRoute({ kind: 'area', id: 'a1' }, 'u1')).toEqual({
+      area: 'a1',
+    });
+  });
+
+  it('shows drop-above/drop-below indicators and emits onReorderRow with evening zone and onDropHeading', () => {
+    const container = document.createElement('div');
+    container.innerHTML = `
+      <div data-drop-evening="1">
+        <ul class="spine-list">
+          <li data-testid="engine-task-row" data-task-id="t1">Task 1</li>
+          <li data-testid="engine-task-row" data-task-id="t2">Task 2</li>
+        </ul>
+      </div>
+      <div class="sec-head"><h2 class="project-heading">Milestone A</h2></div>
+    `;
+    document.body.appendChild(container);
+
+    const row1 = container.querySelector<HTMLElement>('[data-task-id="t1"]')!;
+    const row2 = container.querySelector<HTMLElement>('[data-task-id="t2"]')!;
+    const secHead = container.querySelector<HTMLElement>('.sec-head')!;
+
+    row2.getBoundingClientRect = () =>
+      ({ top: 100, bottom: 140, height: 40, left: 0, right: 300, width: 300, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+
+    const onReorderRow = vi.fn();
+    const onDropHeading = vi.fn();
+
+    const action = desktopDnd(container, {
+      getSelectedIds: () => ['t1'],
+      getProjectHeadings: () => [
+        { id: 'h1', project_id: 'p1', title: 'Milestone A', archived_at: null },
+      ],
+      onReorderRow,
+      onDropHeading,
+    });
+
+    const store: Record<string, string> = {};
+    const mockDt = {
+      setData: (type: string, val: string) => {
+        store[type] = val;
+      },
+      getData: (type: string) => store[type] ?? '',
+      effectAllowed: 'move',
+      dropEffect: 'move',
+    };
+
+    const dragStart = new Event('dragstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(dragStart, 'dataTransfer', { value: mockDt });
+    row1.dispatchEvent(dragStart);
+    expect(store[DND_MIME_TYPE]).toBe('t1');
+    expect(row1.classList.contains('dragging')).toBe(true);
+
+    // Drag over lower half of row2 -> drop-below indicator
+    const dragOver = new MouseEvent('dragover', { bubbles: true, cancelable: true, clientY: 132 });
+    Object.defineProperty(dragOver, 'dataTransfer', { value: mockDt });
+    row2.dispatchEvent(dragOver);
+    expect(row2.classList.contains('drop-below')).toBe(true);
+    expect(row2.dataset.dropEdge).toBe('below');
+
+    // Drop on row2 -> emits onReorderRow with evening targetZone
+    const dropEv = new MouseEvent('drop', { bubbles: true, cancelable: true, clientY: 132 });
+    Object.defineProperty(dropEv, 'dataTransfer', { value: mockDt });
+    row2.dispatchEvent(dropEv);
+    expect(onReorderRow).toHaveBeenCalledWith({
+      draggedIds: ['t1'],
+      targetTaskId: 't2',
+      edge: 'below',
+      orderedIds: ['t1', 't2'],
+      targetZone: 'evening',
+    });
+    expect(row2.classList.contains('drop-below')).toBe(false);
+
+    // Drag onto project heading section header
+    const start2 = new Event('dragstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(start2, 'dataTransfer', { value: mockDt });
+    row1.dispatchEvent(start2);
+
+    const overHead = new MouseEvent('dragover', { bubbles: true, cancelable: true });
+    Object.defineProperty(overHead, 'dataTransfer', { value: mockDt });
+    secHead.dispatchEvent(overHead);
+    expect(secHead.classList.contains('drop-target-active')).toBe(true);
+
+    const dropHead = new MouseEvent('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(dropHead, 'dataTransfer', { value: mockDt });
+    secHead.dispatchEvent(dropHead);
+    expect(onDropHeading).toHaveBeenCalledWith({
+      draggedIds: ['t1'],
+      headingId: 'h1',
+    });
+
+    action.destroy();
+    container.remove();
+  });
+});

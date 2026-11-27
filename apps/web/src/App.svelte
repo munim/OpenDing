@@ -71,11 +71,40 @@
     type TaskRowContext,
   } from './features/views';
   import {
+    BatchDock,
+    executeBatchComplete,
+    executeBatchDuplicate,
+    executeBatchEvening,
+    executeBatchMove,
+    executeBatchTrash,
+    executeBatchWhen,
+    selectionStore,
+  } from './features/batch-dock';
+  import {
+    CommandPalette,
+    resolveTaskRoute,
+    ShortcutsHub,
+    shouldTriggerTypeToSearch,
+    type PaletteCommandId,
+  } from './features/command-palette';
+  import {
+    buildOrderMapForContext,
+    computeReorderPositions,
+    desktopDnd,
+    getActiveDragIds,
+    prepareTaskDragTransfer,
+    resolveOrderContextForRoute,
+    sortTasksByOrderContext,
+    type HeadingDropPayload,
+    type RowReorderPayload,
+  } from './features/dnd';
+  import {
     createEngineClient,
     localTodayIso,
     type Area,
     type DomainAction,
     type EngineClient,
+    type OrderEntry,
     type PlanningBucket,
     type ProcessingState,
     type Project,
@@ -89,6 +118,7 @@
   import type { IconName } from './lib/icons/icons';
   import { createKeyboardRouter } from './lib/keyboard/router';
   import FloatingSurface from './lib/ui/FloatingSurface.svelte';
+  import { getSurfaceStackSize } from './lib/ui/surfaceStack';
   import Toast from './lib/ui/Toast.svelte';
   import { theme } from './lib/ui/theme.svelte';
   import { toast } from './lib/ui/toastStore.svelte';
@@ -143,7 +173,7 @@
 
   let drawerOpen = $state(false);
   let scrolled = $state(false);
-  let quickFindQuery = $state('');
+  let quickFindInitialQuery = $state('');
 
   let quickFindOpen = $state(false);
   let optionsOpen = $state(false);
@@ -151,17 +181,17 @@
   let scheduleOpen = $state(false);
   let tagsSurfaceOpen = $state(false);
   let tagManagerOpen = $state(false);
-  let shortcutsSurfaceOpen = $state(false);
+  let shortcutsHubOpen = $state(false);
 
-  let quickFindAnchor = $state<HTMLElement | null>(null);
   let optionsAnchor = $state<HTMLElement | null>(null);
   let nestedThemeAnchor = $state<HTMLElement | null>(null);
   let scheduleAnchor = $state<HTMLElement | null>(null);
   let tagsAnchor = $state<HTMLElement | null>(null);
-  let shortcutsAnchor = $state<HTMLElement | null>(null);
   let captureInputEl = $state<HTMLInputElement | null>(null);
   let scrollZoneEl = $state<HTMLDivElement | null>(null);
+  let workspaceSheetEl = $state<HTMLDivElement | null>(null);
   let mobileHeaderEl = $state<HTMLElement | null>(null);
+  let suppressNextFocusSelect = false;
 
   let editingTaskId = $state<string | null>(null);
   let editingTaskDraft = $state('');
@@ -184,10 +214,16 @@
   let allChecklistItems = $state<ChecklistItemEntity[]>([]);
   let allReminders = $state<ReminderEntity[]>([]);
   let allRepeatTemplates = $state<RepeatTemplateEntity[]>([]);
+  let allOrderEntries = $state<OrderEntry[]>([]);
   let taskRepeatTemplateMap = $state<Record<string, string>>({});
-  let selectedTaskId = $state<string | null>(null);
   let newTagName = $state('');
   const undoStack = new TaskUndoStack();
+  let undoVersion = $state(0);
+  const canUndo = $derived(undoVersion >= 0 && undoStack.canUndo);
+
+  function bumpUndo(): void {
+    undoVersion += 1;
+  }
   let engineCounts = $state<ViewCounts>({
     inbox: 0,
     today: 0,
@@ -326,11 +362,72 @@
     })),
   );
 
-  const viewTasks = $derived.by(() => {
-    if (!viewport.isMobile || !mobileShell.activeTag) return allTasks;
-    const tagId = mobileShell.activeTag;
-    return allTasks.filter((task) => task.tag_ids.includes(tagId));
+  const orderedTasks = $derived.by(() => {
+    const route = activeRoute;
+    if (route.kind === 'project') {
+      const projectMap = buildOrderMapForContext(allOrderEntries, { project: route.id });
+      const headingMaps: Record<string, Map<string, string>> = {};
+      for (const h of allHeadings) {
+        if (h.project_id === route.id && h.archived_at === null) {
+          headingMaps[h.id] = buildOrderMapForContext(allOrderEntries, { heading: h.id });
+        }
+      }
+      return allTasks
+        .map((task, index) => {
+          let pos: string | null = null;
+          if (task.parent && 'project' in task.parent && task.parent.project.project_id === route.id) {
+            const hid = task.parent.project.heading_id;
+            pos = hid ? (headingMaps[hid]?.get(task.id) ?? null) : (projectMap.get(task.id) ?? null);
+          }
+          return { task, index, pos };
+        })
+        .sort((a, b) => {
+          if (a.pos !== null && b.pos !== null) {
+            if (a.pos < b.pos) return -1;
+            if (a.pos > b.pos) return 1;
+            return a.index - b.index;
+          }
+          if (a.pos !== null) return -1;
+          if (b.pos !== null) return 1;
+          return a.index - b.index;
+        })
+        .map((entry) => entry.task);
+    }
+    const ctx = resolveOrderContextForRoute(route, engineUserId);
+    return sortTasksByOrderContext(allTasks, allOrderEntries, ctx);
   });
+
+  const viewTasks = $derived.by(() => {
+    if (!viewport.isMobile || !mobileShell.activeTag) return orderedTasks;
+    const tagId = mobileShell.activeTag;
+    return orderedTasks.filter((task) => task.tag_ids.includes(tagId));
+  });
+
+  const unloggedCompletedCount = $derived(
+    allTasks.filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open').length,
+  );
+
+  const primarySelectedTask = $derived.by(() => {
+    const id = selectionStore.ids[selectionStore.ids.length - 1];
+    return id ? allTasks.find((t) => t.id === id) ?? null : null;
+  });
+
+  const primarySelectedPlan = $derived(
+    primarySelectedTask ? planByTask.get(primarySelectedTask.id) : undefined,
+  );
+
+  const primarySelectedStartDate = $derived.by(() => {
+    const planning = primarySelectedPlan?.planning;
+    return typeof planning === 'object' && planning !== null && 'scheduled' in planning
+      ? planning.scheduled
+      : null;
+  });
+
+  const activeProjectHeadings = $derived(
+    activeRoute.kind === 'project'
+      ? allHeadings.filter((h) => h.project_id === activeRoute.id && h.archived_at === null)
+      : [],
+  );
 
   const mobileHeaderStats = $derived.by(() => {
     const todayTasks = viewTasks.filter((task) =>
@@ -354,6 +451,7 @@
 
   const showQuickCapture = $derived(
     !tagManagerOpen &&
+      !shortcutsHubOpen &&
       viewRouter.current.kind !== 'logbook' &&
       viewRouter.current.kind !== 'trash',
   );
@@ -380,46 +478,6 @@
       return a ? `Add a task to ${a.name}…` : 'Add a task to Area…';
     }
     return 'Add a task to Inbox…';
-  });
-
-  const quickFindItems = $derived.by(() => {
-    const q = quickFindQuery.trim().toLowerCase();
-    const builtIns: Array<{ label: string; meta: string; route: AppRoute }> = [
-      { label: 'Inbox', meta: 'List', route: { kind: 'inbox' } },
-      { label: 'Today', meta: 'List', route: { kind: 'today' } },
-      { label: 'Upcoming', meta: 'List', route: { kind: 'upcoming' } },
-      { label: 'Anytime', meta: 'List', route: { kind: 'anytime' } },
-      { label: 'Someday', meta: 'List', route: { kind: 'someday' } },
-      { label: 'Logbook', meta: 'List', route: { kind: 'logbook' } },
-      { label: 'Trash', meta: 'List', route: { kind: 'trash' } },
-      { label: 'Tomorrow', meta: 'Special', route: { kind: 'tomorrow' } },
-      { label: 'Deadlines', meta: 'Special', route: { kind: 'deadlines' } },
-      { label: 'Repeating', meta: 'Special', route: { kind: 'repeating' } },
-      { label: 'All Projects', meta: 'Special', route: { kind: 'all-projects' } },
-      { label: 'Logged Projects', meta: 'Special', route: { kind: 'logged-projects' } },
-    ];
-    const areaEntries = allAreas.map((a) => ({
-      label: a.name,
-      meta: 'Area',
-      route: { kind: 'area', id: a.id } as AppRoute,
-    }));
-    const projectEntries = allProjects
-      .filter((p) => !p.trashed_at)
-      .map((p) => ({
-        label: p.title,
-        meta: 'Project',
-        route: { kind: 'project', id: p.id } as AppRoute,
-      }));
-    const tagEntries = allTags.map((t) => ({
-      label: `#${t.name}`,
-      meta: 'Tag',
-      route: { kind: 'global-tag', tag: t.name } as AppRoute,
-    }));
-    const combined = [...builtIns, ...areaEntries, ...projectEntries, ...tagEntries];
-    if (!q) return combined.slice(0, 12);
-    return combined.filter(
-      (item) => item.label.toLowerCase().includes(q) || item.meta.toLowerCase().includes(q),
-    );
   });
 
   function cancelEditingTask(): void {
@@ -460,9 +518,16 @@
     }
   });
 
+  $effect(() => {
+    const valid = new Set(allTasks.filter((t) => t.trashed_at === null).map((t) => t.id));
+    selectionStore.prune(valid);
+  });
+
   function navigateTo(route: AppRoute): void {
     tagManagerOpen = false;
+    shortcutsHubOpen = false;
     cancelEditingTask();
+    selectionStore.clear();
     viewRouter.navigate(route);
     drawerOpen = false;
     mobileShell.closeDrawer();
@@ -496,7 +561,9 @@
     allChecklistItems = extractChecklistItems(full.checklist_items);
     allReminders = extractReminders(full.reminders);
     allRepeatTemplates = extractRepeatTemplates(full.repeat_templates);
+    allOrderEntries = full.order_entries ?? [];
     engineCounts = viewSnap.counts;
+    bumpUndo();
   }
 
   async function focusQuickCapture(): Promise<void> {
@@ -742,38 +809,35 @@
     }
   }
 
+  function getBatchContext() {
+    if (!engineClient || !engineReady) return null;
+    return {
+      client: engineClient,
+      undoStack,
+      tasks: allTasks,
+      planByTask,
+      userId: engineClient.getUserId(),
+    };
+  }
+
   async function moveTasksToTodaySlot(taskIds: string[], evening: boolean): Promise<void> {
-    if (!engineClient || !engineReady || taskIds.length === 0) return;
-    const matchedTasks = taskIds
-      .map((id) => allTasks.find((t) => t.id === id))
-      .filter((t): t is Task => t !== undefined);
-    if (matchedTasks.length === 0) return;
+    const ctx = getBatchContext();
+    const resolvedIds = taskIds.length > 0 ? taskIds : [...getActiveDragIds()];
+    if (!ctx || resolvedIds.length === 0) return;
 
     try {
-      for (const task of matchedTasks) {
-        if (task.processing === 'inbox') {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: task.id,
-            parent: task.parent,
-            processing: 'processed',
-          });
-        }
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: engineClient.getUserId(),
-          task_id: task.id,
-          planning: { scheduled: todayIso },
-          evening_intent: evening,
-          today_order: 'unchanged',
-        });
-      }
+      const result = await executeBatchEvening(ctx, resolvedIds, todayIso, evening);
+      if (result.affectedCount === 0) return;
+      bumpUndo();
       await refreshSnapshot();
       const targetLabel = evening ? 'This Evening' : 'Daytime';
-      if (matchedTasks.length === 1) {
-        toast.show(`Moved "${matchedTasks[0]!.title}" to ${targetLabel}`);
+      if (result.affectedCount === 1) {
+        const single = allTasks.find((t) => t.id === resolvedIds[0]);
+        toast.show(
+          single ? `Moved "${single.title}" to ${targetLabel}` : `Moved 1 item to ${targetLabel}`,
+        );
       } else {
-        toast.show(`Moved ${matchedTasks.length} items to ${targetLabel}`);
+        toast.show(`Moved ${result.affectedCount} items to ${targetLabel}`);
       }
     } catch (err) {
       toast.show(`Move failed: ${formatError(err)}`);
@@ -948,6 +1012,7 @@
     if (!engineClient || !engineReady || !undoStack.canUndo) return;
     try {
       const label = await undoStack.undo(engineClient);
+      bumpUndo();
       await refreshSnapshot();
       if (label) {
         toast.show(`Undid ${label}`);
@@ -1624,6 +1689,13 @@
     }
   }
 
+  function getVisibleTaskIds(): string[] {
+    const scope = workspaceSheetEl ?? document;
+    return Array.from(scope.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"]'))
+      .map((el) => el.dataset.taskId ?? '')
+      .filter(Boolean);
+  }
+
   function handleNavigateRow(direction: 'up' | 'down', currentId: string): void {
     const rows = Array.from(
       document.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"]'),
@@ -1634,23 +1706,341 @@
     const target = rows[nextIdx];
     if (!target) return;
     const nextId = target.dataset.taskId ?? null;
-    selectedTaskId = nextId;
+    if (nextId) {
+      selectionStore.selectOnly(nextId);
+    }
     target.focus();
+  }
+
+  function handleSheetMousedownCapture(event: MouseEvent): void {
+    if (viewport.isMobile || !(event.shiftKey || event.metaKey || event.ctrlKey)) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('button, input, textarea, select, a, form')) return;
+    const rowEl = target?.closest<HTMLElement>('[data-testid="engine-task-row"]');
+    if (!rowEl?.dataset.taskId) return;
+
+    event.preventDefault();
+    suppressNextFocusSelect = true;
+    setTimeout(() => {
+      suppressNextFocusSelect = false;
+    }, 0);
+  }
+
+  function handleSheetClickCapture(event: MouseEvent): void {
+    if (viewport.isMobile || !(event.shiftKey || event.metaKey || event.ctrlKey)) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('button, input, textarea, select, a, form')) return;
+    const rowEl = target?.closest<HTMLElement>('[data-testid="engine-task-row"]');
+    const taskId = rowEl?.dataset.taskId;
+    if (!taskId) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    editingTaskId = null;
+    selectionStore.handleRowClick(taskId, event, getVisibleTaskIds());
+  }
+
+  async function handleBatchWhen(planning: PlanningBucket, evening: boolean): Promise<void> {
+    const ctx = getBatchContext();
+    if (!ctx || !selectionStore.hasSelection) return;
+    try {
+      const result = await executeBatchWhen(ctx, selectionStore.ids, planning, evening);
+      if (result.affectedCount === 0) return;
+      bumpUndo();
+      await refreshSnapshot();
+      toast.show(`Scheduled ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`);
+    } catch (err) {
+      toast.show(`Schedule failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleBatchClearWhen(): Promise<void> {
+    await handleBatchWhen('active', false);
+  }
+
+  async function handleBatchEvening(): Promise<void> {
+    const ctx = getBatchContext();
+    if (!ctx || !selectionStore.hasSelection) return;
+    try {
+      const result = await executeBatchEvening(ctx, selectionStore.ids, todayIso);
+      if (result.affectedCount === 0) return;
+      bumpUndo();
+      await refreshSnapshot();
+      const dest = result.movedToEvening ? 'This Evening' : 'Daytime';
+      toast.show(
+        `Moved ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'} to ${dest}`,
+      );
+    } catch (err) {
+      toast.show(`Evening move failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleBatchMove(
+    parent: TaskParent | null,
+    processing: ProcessingState,
+  ): Promise<void> {
+    const ctx = getBatchContext();
+    if (!ctx || !selectionStore.hasSelection) return;
+    try {
+      const result = await executeBatchMove(ctx, selectionStore.ids, parent, processing);
+      if (result.affectedCount === 0) return;
+      bumpUndo();
+      await refreshSnapshot();
+      toast.show(`Moved ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`);
+    } catch (err) {
+      toast.show(`Move failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleBatchCreateProjectAndMove(projectTitle: string): Promise<void> {
+    if (!engineClient || !engineReady || !selectionStore.hasSelection) return;
+    const cleanTitle = projectTitle.trim();
+    if (!cleanTitle) return;
+    const projectId = crypto.randomUUID();
+    try {
+      await engineClient.dispatch({
+        type: 'create_project',
+        project_id: projectId,
+        title: cleanTitle,
+        notes: '',
+        area_id: null,
+        planning: 'active',
+        deadline: null,
+        tag_ids: [],
+      });
+      await handleBatchMove(
+        { project: { project_id: projectId, heading_id: null } },
+        'processed',
+      );
+    } catch (err) {
+      toast.show(`Create & move failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleBatchDone(): Promise<void> {
+    const ctx = getBatchContext();
+    if (!ctx || !selectionStore.hasSelection) return;
+    try {
+      const result = await executeBatchComplete(ctx, selectionStore.ids);
+      if (result.affectedCount === 0) return;
+      bumpUndo();
+      await refreshSnapshot();
+      const verb = result.completed ? 'Completed' : 'Reopened';
+      toast.show(`${verb} ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`);
+    } catch (err) {
+      toast.show(`Update failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleBatchDuplicate(): Promise<void> {
+    const ctx = getBatchContext();
+    if (!ctx || !selectionStore.hasSelection) return;
+    try {
+      const result = await executeBatchDuplicate(ctx, selectionStore.ids);
+      if (result.affectedCount === 0) return;
+      bumpUndo();
+      await refreshSnapshot();
+      toast.show(`Duplicated ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`);
+    } catch (err) {
+      toast.show(`Duplicate failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleBatchTrash(): Promise<void> {
+    const ctx = getBatchContext();
+    if (!ctx || !selectionStore.hasSelection) return;
+    try {
+      const result = await executeBatchTrash(ctx, selectionStore.ids);
+      if (result.affectedCount === 0) return;
+      selectionStore.clear();
+      bumpUndo();
+      await refreshSnapshot();
+      toast.show(`Moved ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'} to Trash`);
+    } catch (err) {
+      toast.show(`Trash failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleCreateHeading(title: string): Promise<void> {
+    if (!engineClient || !engineReady || activeRoute.kind !== 'project') return;
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    const headingId = crypto.randomUUID();
+    try {
+      await engineClient.dispatch({
+        type: 'create_heading',
+        heading_id: headingId,
+        project_id: activeRoute.id,
+        title: trimmed,
+      } as unknown as DomainAction);
+      await refreshSnapshot();
+      toast.show(`Added heading "${trimmed}"`);
+    } catch (err) {
+      toast.show(`Create heading failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleReorderRow(payload: RowReorderPayload): Promise<void> {
+    if (!engineClient || !engineReady || payload.draggedIds.length === 0) return;
+    const targetTask = allTasks.find((t) => t.id === payload.targetTaskId);
+    if (!targetTask) return;
+
+    const inverseActions: ExtendedDomainAction[] = [];
+
+    try {
+      // Cross-zone move in Today (Daytime <-> This Evening) when dropping directly onto a row
+      if (payload.targetZone !== null) {
+        const wantEvening = payload.targetZone === 'evening';
+        for (const id of payload.draggedIds) {
+          const task = allTasks.find((t) => t.id === id);
+          if (!task) continue;
+          const prevPlan = planByTask.get(id);
+          const wasEvening = Boolean(prevPlan?.evening_intent);
+          if (task.processing === 'inbox') {
+            await engineClient.dispatch({
+              type: 'move_task',
+              task_id: id,
+              parent: task.parent,
+              processing: 'processed',
+            });
+            inverseActions.push({
+              type: 'move_task',
+              task_id: id,
+              parent: task.parent,
+              processing: 'inbox',
+            });
+          }
+          if (wasEvening !== wantEvening) {
+            await engineClient.dispatch({
+              type: 'assign_personal_plan',
+              user_id: engineClient.getUserId(),
+              task_id: id,
+              planning: { scheduled: todayIso },
+              evening_intent: wantEvening,
+              today_order: 'unchanged',
+            });
+            inverseActions.push({
+              type: 'assign_personal_plan',
+              user_id: engineClient.getUserId(),
+              task_id: id,
+              planning: prevPlan?.planning ?? 'active',
+              evening_intent: prevPlan?.evening_intent ?? false,
+              today_order: 'unchanged',
+            });
+          }
+        }
+      }
+
+      // Cross-heading move inside a Project when dropping onto a row under a different heading
+      if (
+        activeRoute.kind === 'project' &&
+        targetTask.parent &&
+        'project' in targetTask.parent
+      ) {
+        const targetHeadingId = targetTask.parent.project.heading_id;
+        for (const id of payload.draggedIds) {
+          const task = allTasks.find((t) => t.id === id);
+          if (!task) continue;
+          const prevHeadingId =
+            task.parent && 'project' in task.parent ? task.parent.project.heading_id : null;
+          if (prevHeadingId !== targetHeadingId) {
+            await engineClient.dispatch({
+              type: 'move_task',
+              task_id: id,
+              parent: { project: { project_id: activeRoute.id, heading_id: targetHeadingId } },
+              processing: 'processed',
+            });
+            inverseActions.push({
+              type: 'move_task',
+              task_id: id,
+              parent: task.parent,
+              processing: task.processing,
+            });
+          }
+        }
+      }
+
+      const orderContext = resolveOrderContextForRoute(activeRoute, engineUserId, targetTask);
+      if (orderContext) {
+        const existingPositions = buildOrderMapForContext(allOrderEntries, orderContext);
+        const updates = computeReorderPositions({
+          orderedIds: payload.orderedIds,
+          draggedIds: payload.draggedIds,
+          targetTaskId: payload.targetTaskId,
+          edge: payload.edge,
+          existingPositions,
+        });
+        for (const upd of updates) {
+          await engineClient.dispatch({
+            type: 'reorder_item',
+            context: orderContext,
+            item_id: upd.taskId,
+            position: upd.position,
+          });
+          if (upd.previousPosition !== null) {
+            inverseActions.push({
+              type: 'reorder_item',
+              context: orderContext,
+              item_id: upd.taskId,
+              position: upd.previousPosition,
+            });
+          }
+        }
+      }
+
+      if (inverseActions.length > 0) {
+        undoStack.push({
+          label: payload.draggedIds.length > 1 ? `reorder ${payload.draggedIds.length} items` : 'reorder task',
+          inverseActions: inverseActions.reverse(),
+        });
+        bumpUndo();
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Reorder failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleDropHeading(payload: HeadingDropPayload): Promise<void> {
+    const ctx = getBatchContext();
+    if (!ctx || activeRoute.kind !== 'project' || payload.draggedIds.length === 0) return;
+    try {
+      const result = await executeBatchMove(
+        ctx,
+        payload.draggedIds,
+        { project: { project_id: activeRoute.id, heading_id: payload.headingId } },
+        'processed',
+      );
+      if (result.affectedCount === 0) return;
+      bumpUndo();
+      await refreshSnapshot();
+      const heading = allHeadings.find((h) => h.id === payload.headingId);
+      toast.show(
+        heading
+          ? `Moved ${result.affectedCount === 1 ? 'item' : `${result.affectedCount} items`} to "${heading.title}"`
+          : `Moved ${result.affectedCount} items`,
+      );
+    } catch (err) {
+      toast.show(`Heading move failed: ${formatError(err)}`);
+    }
   }
 
   async function handleSidebarDrop(
     target: SidebarDropTarget,
     taskIds: string[],
   ): Promise<void> {
-    if (!engineClient || !engineReady || taskIds.length === 0) return;
+    const ctx = getBatchContext();
+    const resolvedIds = taskIds.length > 0 ? taskIds : [...getActiveDragIds()];
+    if (!ctx || !engineClient || resolvedIds.length === 0) return;
+
     try {
-      const logbookIds: string[] = [];
-      for (const taskId of taskIds) {
-        const task = allTasks.find((t) => t.id === taskId);
-        if (!task) continue;
-        if (target.kind === 'trash') {
-          await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
-        } else if (target.kind === 'logbook') {
+      if (target.kind === 'trash') {
+        await executeBatchTrash(ctx, resolvedIds);
+      } else if (target.kind === 'logbook') {
+        const logbookIds: string[] = [];
+        for (const taskId of resolvedIds) {
+          const task = allTasks.find((t) => t.id === taskId);
+          if (!task) continue;
           if (task.lifecycle.status === 'open') {
             await engineClient.dispatch({
               type: 'complete_task',
@@ -1659,95 +2049,33 @@
             });
           }
           logbookIds.push(taskId);
-        } else if (target.kind === 'inbox') {
+        }
+        if (logbookIds.length > 0) {
           await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: null,
-            processing: 'inbox',
-          });
-        } else if (target.kind === 'today') {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: task.parent,
-            processing: 'processed',
-          });
-          await engineClient.dispatch({
-            type: 'assign_personal_plan',
-            user_id: engineClient.getUserId(),
-            task_id: taskId,
-            planning: { scheduled: todayIso },
-            evening_intent: false,
-            today_order: 'unchanged',
-          });
-        } else if (target.kind === 'upcoming') {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: task.parent,
-            processing: 'processed',
-          });
-          await engineClient.dispatch({
-            type: 'assign_personal_plan',
-            user_id: engineClient.getUserId(),
-            task_id: taskId,
-            planning: { scheduled: offsetIsoDate(todayIso, 1) },
-            evening_intent: false,
-            today_order: 'unchanged',
-          });
-        } else if (target.kind === 'anytime') {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: task.parent,
-            processing: 'processed',
-          });
-          await engineClient.dispatch({
-            type: 'assign_personal_plan',
-            user_id: engineClient.getUserId(),
-            task_id: taskId,
-            planning: 'active',
-            evening_intent: false,
-            today_order: 'unchanged',
-          });
-        } else if (target.kind === 'someday') {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: task.parent,
-            processing: 'processed',
-          });
-          await engineClient.dispatch({
-            type: 'assign_personal_plan',
-            user_id: engineClient.getUserId(),
-            task_id: taskId,
-            planning: 'someday',
-            evening_intent: false,
-            today_order: 'unchanged',
-          });
-        } else if (target.kind === 'area') {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: { area: target.id },
-            processing: 'processed',
-          });
-        } else if (target.kind === 'project') {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: { project: { project_id: target.id, heading_id: null } },
-            processing: 'processed',
+            type: 'log_completed',
+            task_ids: logbookIds,
+            project_ids: [],
           });
         }
-      }
-      if (logbookIds.length > 0) {
-        await engineClient.dispatch({
-          type: 'log_completed',
-          task_ids: logbookIds,
-          project_ids: [],
-        });
+      } else if (target.kind === 'inbox') {
+        await executeBatchMove(ctx, resolvedIds, null, 'inbox');
+      } else if (target.kind === 'today') {
+        await executeBatchWhen(ctx, resolvedIds, { scheduled: todayIso }, false);
+      } else if (target.kind === 'upcoming') {
+        await executeBatchWhen(ctx, resolvedIds, { scheduled: offsetIsoDate(todayIso, 1) }, false);
+      } else if (target.kind === 'anytime') {
+        await executeBatchWhen(ctx, resolvedIds, 'active', false);
+      } else if (target.kind === 'someday') {
+        await executeBatchWhen(ctx, resolvedIds, 'someday', false);
+      } else if (target.kind === 'area') {
+        await executeBatchMove(ctx, resolvedIds, { area: target.id }, 'processed');
+      } else if (target.kind === 'project') {
+        await executeBatchMove(
+          ctx,
+          resolvedIds,
+          { project: { project_id: target.id, heading_id: null } },
+          'processed',
+        );
       }
       await refreshSnapshot();
     } catch (err) {
@@ -1756,28 +2084,11 @@
   }
 
   async function handleDropOnDate(dateIso: string, taskIds: string[]): Promise<void> {
-    if (!engineClient || !engineReady || taskIds.length === 0) return;
+    const ctx = getBatchContext();
+    const resolvedIds = taskIds.length > 0 ? taskIds : [...getActiveDragIds()];
+    if (!ctx || resolvedIds.length === 0) return;
     try {
-      for (const taskId of taskIds) {
-        const task = allTasks.find((t) => t.id === taskId);
-        if (!task) continue;
-        if (task.processing === 'inbox') {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: task.parent,
-            processing: 'processed',
-          });
-        }
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: engineClient.getUserId(),
-          task_id: taskId,
-          planning: { scheduled: dateIso },
-          evening_intent: false,
-          today_order: 'unchanged',
-        });
-      }
+      await executeBatchWhen(ctx, resolvedIds, { scheduled: dateIso }, false);
       await refreshSnapshot();
     } catch (err) {
       toast.show(`Schedule failed: ${formatError(err)}`);
@@ -1807,13 +2118,17 @@
     nestedThemeOpen = false;
   }
 
-  function toggleQuickFind(trigger: HTMLElement | null = null): void {
-    if (quickFindOpen && (trigger === null || quickFindAnchor === trigger)) {
+  function toggleQuickFind(_trigger: HTMLElement | null = null): void {
+    if (quickFindOpen) {
       quickFindOpen = false;
       return;
     }
-    quickFindAnchor = trigger;
-    quickFindQuery = '';
+    quickFindInitialQuery = '';
+    quickFindOpen = true;
+  }
+
+  function openQuickFindWithSeed(seed: string): void {
+    quickFindInitialQuery = seed;
     quickFindOpen = true;
   }
 
@@ -1837,8 +2152,82 @@
 
   function openTagManager(): void {
     cancelEditingTask();
+    shortcutsHubOpen = false;
     drawerOpen = false;
     tagManagerOpen = true;
+  }
+
+  function openShortcutsHub(): void {
+    cancelEditingTask();
+    tagManagerOpen = false;
+    drawerOpen = false;
+    mobileShell.closeDrawer();
+    shortcutsHubOpen = true;
+  }
+
+  async function openSidebarCreator(kind: 'project' | 'area'): Promise<void> {
+    if (viewRouter.focusMode) {
+      viewRouter.toggleFocusMode();
+      await tick();
+    }
+    const creator = document.querySelector('[data-testid="inline-list-creator"]');
+    if (!creator) {
+      document.querySelector<HTMLButtonElement>('[data-testid="new-list-trigger"]')?.click();
+      await tick();
+    }
+    if (kind === 'area') {
+      document.querySelector<HTMLButtonElement>('[data-testid="rc-tab-area"]')?.click();
+      await tick();
+    } else {
+      document.querySelector<HTMLButtonElement>('[data-testid="rc-tab-project"]')?.click();
+      await tick();
+    }
+    document.querySelector<HTMLInputElement>('[data-testid="rc-name"]')?.focus();
+  }
+
+  function handlePaletteSelectTask(taskId: string): void {
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const targetRoute = resolveTaskRoute(task, planByTask.get(taskId), todayIso);
+    navigateTo(targetRoute);
+    selectionStore.selectOnly(taskId);
+  }
+
+  function handlePaletteCommand(command: Exclude<PaletteCommandId, 'deep-search'>): void {
+    switch (command) {
+      case 'quick-entry':
+        void focusQuickCapture();
+        break;
+      case 'focus-mode':
+        toggleFocusMode();
+        break;
+      case 'log-completed': {
+        const unlogged = allTasks
+          .filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
+          .map((t) => t.id);
+        if (unlogged.length > 0) {
+          void handleLogCompleted(unlogged);
+        } else {
+          toast.show('No completed items to log');
+        }
+        break;
+      }
+      case 'switch-theme':
+        toggleThemeMode();
+        break;
+      case 'new-project':
+        void openSidebarCreator('project');
+        break;
+      case 'new-area':
+        void openSidebarCreator('area');
+        break;
+      case 'manage-tags':
+        openTagManager();
+        break;
+      case 'shortcuts':
+        openShortcutsHub();
+        break;
+    }
   }
 
   function toggleTagsSurface(trigger: HTMLElement | null = null): void {
@@ -1868,15 +2257,6 @@
     } catch (err) {
       toast.show(`Create tag failed: ${formatError(err)}`);
     }
-  }
-
-  function toggleShortcutsSurface(trigger: HTMLElement | null = null): void {
-    if (shortcutsSurfaceOpen && (trigger === null || shortcutsAnchor === trigger)) {
-      shortcutsSurfaceOpen = false;
-      return;
-    }
-    shortcutsAnchor = trigger;
-    shortcutsSurfaceOpen = true;
   }
 
   $effect(() => {
@@ -1926,6 +2306,49 @@
     });
 
     keyboard.register({
+      id: 'open-shortcuts-hub',
+      keys: '?',
+      handler: () => openShortcutsHub(),
+    });
+
+    keyboard.register({
+      id: 'select-all-visible',
+      keys: 'Mod+a',
+      when: () =>
+        !viewport.isMobile &&
+        !quickFindOpen &&
+        !editingTaskId &&
+        !tagManagerOpen &&
+        !shortcutsHubOpen &&
+        getSurfaceStackSize() === 0,
+      handler: () => {
+        const visible = getVisibleTaskIds();
+        if (visible.length > 0) {
+          selectionStore.selectAll(visible);
+        }
+      },
+    });
+
+    keyboard.register({
+      id: 'clear-selection-or-hub',
+      keys: 'Escape',
+      when: () =>
+        !quickFindOpen &&
+        !editingTaskId &&
+        getSurfaceStackSize() === 0 &&
+        (selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen),
+      handler: () => {
+        if (selectionStore.hasSelection) {
+          selectionStore.clear();
+        } else if (shortcutsHubOpen) {
+          shortcutsHubOpen = false;
+        } else if (tagManagerOpen) {
+          tagManagerOpen = false;
+        }
+      },
+    });
+
+    keyboard.register({
       id: 'undo-task-mutation',
       keys: 'Mod+z',
       handler: () => void handleUndo(),
@@ -1938,11 +2361,12 @@
         handler: () => {
           const matched = allTags.find((t) => t.shortcut_slot === slot);
           if (!matched) return;
-          const activeId = editingTaskId ?? selectedTaskId;
+          const activeId = editingTaskId ?? primarySelectedTask?.id ?? null;
           if (activeId) {
             void handleEditorToggleTag(activeId, matched.id);
           } else {
             tagManagerOpen = false;
+            shortcutsHubOpen = false;
             viewRouter.openTag(cleanTagName(matched.name));
           }
         },
@@ -1966,6 +2390,25 @@
     });
 
     const detach = keyboard.attach(window);
+
+    const handleTypeToSearch = (event: KeyboardEvent): void => {
+      if (
+        !shouldTriggerTypeToSearch(event, {
+          isBlocked:
+            viewport.isMobile ||
+            quickFindOpen ||
+            Boolean(editingTaskId) ||
+            tagManagerOpen ||
+            shortcutsHubOpen ||
+            getSurfaceStackSize() > 0,
+        })
+      ) {
+        return;
+      }
+      event.preventDefault();
+      openQuickFindWithSeed(event.key);
+    };
+    window.addEventListener('keydown', handleTypeToSearch);
 
     let disposed = false;
     let unsubscribeEngine: (() => void) | null = null;
@@ -1995,6 +2438,7 @@
 
     return () => {
       disposed = true;
+      window.removeEventListener('keydown', handleTypeToSearch);
       detach();
       unsubscribeEngine?.();
       void client.close();
@@ -2097,7 +2541,7 @@
       onOpenSearch={() => toggleQuickFind()}
       onOpenManageTags={() => toggleTagsSurface()}
       onToggleTheme={toggleThemeMode}
-      onOpenShortcuts={() => toggleShortcutsSurface()}
+      onOpenShortcuts={() => openShortcutsHub()}
       onOpenPreferences={() => toggleOptions()}
     />
   {:else}
@@ -2121,7 +2565,7 @@
       onCreateArea={handleCreateArea}
       onToggleTheme={toggleThemeMode}
       onOpenManageTags={() => openTagManager()}
-      onOpenShortcuts={toggleShortcutsSurface}
+      onOpenShortcuts={() => openShortcutsHub()}
       onOpenPreferences={toggleOptions}
       onDropTask={(target, ids) => void handleSidebarDrop(target, ids)}
     />
@@ -2184,7 +2628,20 @@
     {/if}
 
     <div bind:this={scrollZoneEl} class="scroll-zone" onscroll={handleScroll}>
-      <div class="sheet" class:mobile-sheet-body={viewport.isMobile} data-testid="workspace-sheet">
+      <div
+        bind:this={workspaceSheetEl}
+        class="sheet"
+        class:mobile-sheet-body={viewport.isMobile}
+        data-testid="workspace-sheet"
+        onmousedowncapture={handleSheetMousedownCapture}
+        onclickcapture={handleSheetClickCapture}
+        use:desktopDnd={{
+          getSelectedIds: () => selectionStore.ids,
+          getProjectHeadings: () => activeProjectHeadings,
+          onReorderRow: handleReorderRow,
+          onDropHeading: handleDropHeading,
+        }}
+      >
         {#if engineError}
           <p class="engine-error" role="alert" data-testid="engine-error">{engineError}</p>
         {/if}
@@ -2308,10 +2765,14 @@
               checklistItems={checklistByTask.get(ctx.task.id) ?? []}
               reminder={reminderByTask.get(ctx.task.id)}
               repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
-              isSelected={selectedTaskId === ctx.task.id}
-              onSelect={(id) => (selectedTaskId = id)}
+              isSelected={selectionStore.isSelected(ctx.task.id)}
+              onSelect={(id) => {
+                if (suppressNextFocusSelect) return;
+                if (selectionStore.count > 1 && selectionStore.isSelected(id)) return;
+                selectionStore.selectOnly(id);
+              }}
               onExpand={(id) => {
-                selectedTaskId = id;
+                selectionStore.selectOnly(id);
                 editingTaskId = id;
               }}
               onToggleComplete={(id) => void handleToggleComplete(id)}
@@ -2324,12 +2785,18 @@
               onOpenArea={(id) => viewRouter.openArea(id)}
               onNavigateRow={handleNavigateRow}
               onQuickFind={() => toggleQuickFind()}
+              onDragTaskStart={(id, e) => prepareTaskDragTransfer(id, selectionStore.ids, e)}
               {checklistPeek}
             />
           {/if}
         {/snippet}
 
-        {#if tagManagerOpen}
+        {#if shortcutsHubOpen}
+          <ShortcutsHub
+            backLabel={`Back to ${activeTitle}`}
+            onBack={() => (shortcutsHubOpen = false)}
+          />
+        {:else if tagManagerOpen}
           <TagManagerView
             tags={allTags}
             {tagUsageCounts}
@@ -2521,27 +2988,31 @@
     </div>
 
     {#if !viewport.isMobile}
-      <div class="dock-wrap">
-        <div class="dock" role="toolbar" aria-label="Quick actions">
-          <button type="button" onclick={focusQuickCapture}>
-            <Icon name="plus" size={16} />
-            <span>New</span>
-          </button>
-          <span class="dock-sep"></span>
-          <button type="button" onclick={(event) => toggleSchedule(event.currentTarget)}>
-            <Icon name="star" size={16} />
-            <span>When</span>
-          </button>
-          <button type="button" onclick={() => selectBuiltIn('today')}>
-            <Icon name="moon" size={16} />
-            <span>Evening</span>
-          </button>
-          <button type="button" onclick={() => navigateTo({ kind: 'all-projects' })}>
-            <Icon name="folder" size={16} />
-            <span>Projects</span>
-          </button>
-        </div>
-      </div>
+      <BatchDock
+        selectedCount={selectionStore.count}
+        {canUndo}
+        inProjectView={activeRoute.kind === 'project'}
+        {todayIso}
+        areas={allAreas}
+        projects={allProjects}
+        headings={allHeadings}
+        currentStartDate={primarySelectedStartDate}
+        currentPlanning={primarySelectedPlan?.planning}
+        currentEvening={primarySelectedPlan?.evening_intent ?? false}
+        currentParent={primarySelectedTask?.parent ?? null}
+        onNewTask={focusQuickCapture}
+        onCreateHeading={handleCreateHeading}
+        onBatchWhen={handleBatchWhen}
+        onBatchClearWhen={handleBatchClearWhen}
+        onBatchEvening={handleBatchEvening}
+        onBatchMove={handleBatchMove}
+        onCreateProjectAndMove={handleBatchCreateProjectAndMove}
+        onBatchDone={handleBatchDone}
+        onBatchDuplicate={handleBatchDuplicate}
+        onBatchTrash={handleBatchTrash}
+        onUndo={handleUndo}
+        onClearSelection={() => selectionStore.clear()}
+      />
     {/if}
 
     {#if viewport.isMobile}
@@ -2570,37 +3041,25 @@
   </main>
 </div>
 
-<FloatingSurface
+<CommandPalette
   bind:open={quickFindOpen}
-  anchor={quickFindAnchor}
-  label="Jump or Run"
-  mobileTitle="Jump or Run"
-  testId="quick-find-surface"
->
-  <div class="surface-stack">
-    <input
-      type="search"
-      placeholder="Jump to a list, project, area, or #tag…"
-      bind:value={quickFindQuery}
-      aria-label="Quick Find query"
-    />
-    {#each quickFindItems as item (`${item.meta}:${item.label}`)}
-      <button
-        type="button"
-        class="surface-action-row"
-        onclick={() => {
-          navigateTo(item.route);
-          quickFindOpen = false;
-        }}
-      >
-        <span class="surface-action-lead">
-          <span>{item.label}</span>
-        </span>
-        <span class="surface-meta">{item.meta}</span>
-      </button>
-    {/each}
-  </div>
-</FloatingSurface>
+  initialQuery={quickFindInitialQuery}
+  tasks={allTasks}
+  plans={allPlans}
+  projects={allProjects}
+  areas={allAreas}
+  tags={allTags}
+  checklistItems={allChecklistItems}
+  {todayIso}
+  userId={engineUserId || undefined}
+  resolvedTheme={theme.resolved}
+  focusMode={viewRouter.focusMode}
+  {unloggedCompletedCount}
+  onNavigate={navigateTo}
+  onSelectTask={handlePaletteSelectTask}
+  onRunCommand={handlePaletteCommand}
+  onClose={() => (quickFindInitialQuery = '')}
+/>
 
 <FloatingSurface
   bind:open={scheduleOpen}
@@ -2870,25 +3329,33 @@
   </div>
 </FloatingSurface>
 
-<FloatingSurface
-  bind:open={shortcutsSurfaceOpen}
-  anchor={shortcutsAnchor}
-  label="Keyboard Shortcuts"
-  mobileTitle="Shortcuts"
-  testId="shortcuts-surface"
->
-  <div class="shortcut-list">
-    <div class="shortcut-row"><kbd>⌘K /</kbd><span>Jump or Run</span></div>
-    <div class="shortcut-row"><kbd>F</kbd><span>Toggle Focus Mode</span></div>
-    <div class="shortcut-row"><kbd>T</kbd><span>Toggle Paper / Graphite theme</span></div>
-    <div class="shortcut-row"><kbd>1 – 6</kbd><span>Inbox, Today, Upcoming, Anytime, Someday, Logbook</span></div>
-    <div class="shortcut-row"><kbd>⇧⌘Y</kbd><span>Log completed items</span></div>
-  </div>
-</FloatingSurface>
-
 <Toast />
 
 <style>
+  :global(.te-row-item.dragging) {
+    opacity: 0.42;
+  }
+
+  :global(.te-row-item.drop-above) {
+    box-shadow: 0 -2px 0 var(--accent);
+  }
+
+  :global(.te-row-item.drop-below) {
+    box-shadow: 0 2px 0 var(--accent);
+  }
+
+  :global(.sec-head.drop-target-active) {
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px var(--select-border);
+    border-radius: 7px;
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+
+  :global(body.is-dragging-task .evening-inline-add) {
+    opacity: 1;
+  }
+
   .surface-stack {
     display: flex;
     flex-direction: column;
@@ -2898,33 +3365,6 @@
   .surface-meta {
     font-size: 11.5px;
     color: var(--muted);
-  }
-
-  .shortcut-list {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    font-size: 12.5px;
-  }
-
-  .shortcut-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    color: var(--popover-text);
-  }
-
-  .shortcut-row kbd {
-    font-size: 11px;
-    font-family: inherit;
-    font-weight: 600;
-    padding: 2px 6px;
-    border-radius: 5px;
-    background: var(--line-soft);
-    border: 1px solid var(--line);
-    color: var(--ink-soft);
-    white-space: nowrap;
   }
 
   .quick-capture {
