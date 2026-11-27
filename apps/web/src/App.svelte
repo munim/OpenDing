@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, type Snippet } from 'svelte';
+  import { onMount, tick, type Snippet } from 'svelte';
   import { Sidebar, type SidebarDropTarget } from './features/sidebar';
   import {
     AnytimeView,
@@ -8,6 +8,7 @@
     extractRepeatTemplates,
     extractTags,
     InboxView,
+    isTaskInToday,
     isTaskOverdue,
     LogbookView,
     offsetIsoDate,
@@ -144,7 +145,10 @@
   const planByTask = $derived(buildPlanMap(allPlans, engineUserId || undefined));
 
   const overdueTodayCount = $derived(
-    allTasks.filter((task) => isTaskOverdue(task, planByTask.get(task.id), todayIso)).length,
+    allTasks.filter((task) => {
+      const plan = planByTask.get(task.id);
+      return isTaskInToday(task, plan, todayIso) && isTaskOverdue(task, plan, todayIso);
+    }).length,
   );
 
   const activeTitle = $derived(
@@ -238,9 +242,10 @@
     engineCounts = viewSnap.counts;
   }
 
-  function focusQuickCapture(): void {
+  async function focusQuickCapture(): Promise<void> {
     if (!showQuickCapture) {
       viewRouter.navigate('inbox');
+      await tick();
     }
     captureInputEl?.focus();
   }
@@ -349,6 +354,10 @@
     }
   }
 
+  function formatError(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+  }
+
   async function handleInboxSchedule(
     taskId: string,
     planning: PlanningBucket,
@@ -358,314 +367,127 @@
     if (!engineClient || !engineReady) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
-    await engineClient.dispatch({
-      type: 'move_task',
-      task_id: taskId,
-      parent: task.parent,
-      processing: 'processed',
-    });
-    await engineClient.dispatch({
-      type: 'assign_personal_plan',
-      user_id: engineClient.getUserId(),
-      task_id: taskId,
-      planning,
-      evening_intent: evening,
-      today_order: 'unchanged',
-    });
-    processedInboxItems = [
-      ...processedInboxItems,
-      { id: task.id, title: task.title, destination: label },
-    ];
-    await refreshSnapshot();
-    toast.show(`Scheduled "${task.title}"${label ? ` for ${label}` : ''}`);
-  }
-
-  async function handleMoveToEvening(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    if (task.processing === 'inbox') {
+    try {
       await engineClient.dispatch({
         type: 'move_task',
         task_id: taskId,
         parent: task.parent,
         processing: 'processed',
       });
+      await engineClient.dispatch({
+        type: 'assign_personal_plan',
+        user_id: engineClient.getUserId(),
+        task_id: taskId,
+        planning,
+        evening_intent: evening,
+        today_order: 'unchanged',
+      });
+      processedInboxItems = [
+        ...processedInboxItems,
+        { id: task.id, title: task.title, destination: label },
+      ];
+      await refreshSnapshot();
+      toast.show(`Scheduled "${task.title}"${label ? ` for ${label}` : ''}`);
+    } catch (err) {
+      toast.show(`Schedule failed: ${formatError(err)}`);
     }
-    await engineClient.dispatch({
-      type: 'assign_personal_plan',
-      user_id: engineClient.getUserId(),
-      task_id: taskId,
-      planning: { scheduled: todayIso },
-      evening_intent: true,
-      today_order: 'unchanged',
-    });
-    await refreshSnapshot();
-    toast.show(`Moved "${task.title}" to This Evening`);
+  }
+
+  async function moveTasksToTodaySlot(taskIds: string[], evening: boolean): Promise<void> {
+    if (!engineClient || !engineReady || taskIds.length === 0) return;
+    const matchedTasks = taskIds
+      .map((id) => allTasks.find((t) => t.id === id))
+      .filter((t): t is Task => t !== undefined);
+    if (matchedTasks.length === 0) return;
+
+    try {
+      for (const task of matchedTasks) {
+        if (task.processing === 'inbox') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: task.id,
+            parent: task.parent,
+            processing: 'processed',
+          });
+        }
+        await engineClient.dispatch({
+          type: 'assign_personal_plan',
+          user_id: engineClient.getUserId(),
+          task_id: task.id,
+          planning: { scheduled: todayIso },
+          evening_intent: evening,
+          today_order: 'unchanged',
+        });
+      }
+      await refreshSnapshot();
+      const targetLabel = evening ? 'This Evening' : 'Daytime';
+      if (matchedTasks.length === 1) {
+        toast.show(`Moved "${matchedTasks[0]!.title}" to ${targetLabel}`);
+      } else {
+        toast.show(`Moved ${matchedTasks.length} items to ${targetLabel}`);
+      }
+    } catch (err) {
+      toast.show(`Move failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleMoveToEvening(taskId: string): Promise<void> {
+    await moveTasksToTodaySlot([taskId], true);
   }
 
   async function handleMoveToDaytime(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    await engineClient.dispatch({
-      type: 'assign_personal_plan',
-      user_id: engineClient.getUserId(),
-      task_id: taskId,
-      planning: { scheduled: todayIso },
-      evening_intent: false,
-      today_order: 'unchanged',
-    });
-    await refreshSnapshot();
-    toast.show(`Moved "${task.title}" to Daytime`);
+    await moveTasksToTodaySlot([taskId], false);
   }
 
   async function handleCreateEveningTask(title: string): Promise<void> {
     if (!engineClient || !engineReady) return;
     const taskId = crypto.randomUUID();
-    await engineClient.dispatch({
-      type: 'create_task',
-      task_id: taskId,
-      title,
-      notes: '',
-      processing: 'processed',
-      parent: null,
-      deadline: null,
-      effort_minutes: null,
-      assignee_id: null,
-      source_url: null,
-      tag_ids: [],
-    });
-    await engineClient.dispatch({
-      type: 'assign_personal_plan',
-      user_id: engineClient.getUserId(),
-      task_id: taskId,
-      planning: { scheduled: todayIso },
-      evening_intent: true,
-      today_order: 'unchanged',
-    });
-    await refreshSnapshot();
-    toast.show(`Added "${title}" to This Evening`);
+    try {
+      await engineClient.dispatch({
+        type: 'create_task',
+        task_id: taskId,
+        title,
+        notes: '',
+        processing: 'processed',
+        parent: null,
+        deadline: null,
+        effort_minutes: null,
+        assignee_id: null,
+        source_url: null,
+        tag_ids: [],
+      });
+      await engineClient.dispatch({
+        type: 'assign_personal_plan',
+        user_id: engineClient.getUserId(),
+        task_id: taskId,
+        planning: { scheduled: todayIso },
+        evening_intent: true,
+        today_order: 'unchanged',
+      });
+      await refreshSnapshot();
+      toast.show(`Added "${title}" to This Evening`);
+    } catch (err) {
+      toast.show(`Save failed: ${formatError(err)}`);
+    }
   }
 
   async function handlePlanOnDate(dateIso: string, title: string): Promise<void> {
     if (!engineClient || !engineReady) return;
     const taskId = crypto.randomUUID();
-    await engineClient.dispatch({
-      type: 'create_task',
-      task_id: taskId,
-      title,
-      notes: '',
-      processing: 'processed',
-      parent: null,
-      deadline: null,
-      effort_minutes: null,
-      assignee_id: null,
-      source_url: null,
-      tag_ids: [],
-    });
-    await engineClient.dispatch({
-      type: 'assign_personal_plan',
-      user_id: engineClient.getUserId(),
-      task_id: taskId,
-      planning: { scheduled: dateIso },
-      evening_intent: false,
-      today_order: 'unchanged',
-    });
-    await refreshSnapshot();
-    toast.show(`Planned "${title}" for ${dateIso}`);
-  }
-
-  async function handleLogCompleted(taskIds: string[]): Promise<void> {
-    if (!engineClient || !engineReady || taskIds.length === 0) return;
-    await engineClient.dispatch({
-      type: 'log_completed',
-      task_ids: taskIds,
-      project_ids: [],
-    });
-    await refreshSnapshot();
-    toast.show(`Logged ${taskIds.length} ${taskIds.length === 1 ? 'item' : 'items'} to Logbook`);
-  }
-
-  async function handleRestoreTask(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    await engineClient.dispatch({ type: 'restore_task', task_id: taskId });
-    await refreshSnapshot();
-    toast.show('Restored from Trash');
-  }
-
-  async function handleEmptyTrash(taskIds: string[]): Promise<void> {
-    if (!engineClient || !engineReady || taskIds.length === 0) return;
-    for (const id of taskIds) {
-      await engineClient.dispatch(
-        { type: 'purge_trashed', target: { task: id } },
-        { capabilities: { allow_permanent_purge: true } },
-      );
-    }
-    await refreshSnapshot();
-    toast.show(`Emptied ${taskIds.length} ${taskIds.length === 1 ? 'item' : 'items'} from Trash`);
-  }
-
-  async function handleCreateProject(payload: {
-    title: string;
-    areaId: string | null;
-  }): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const projectId = crypto.randomUUID();
-    await engineClient.dispatch({
-      type: 'create_project',
-      project_id: projectId,
-      title: payload.title,
-      notes: '',
-      area_id: payload.areaId,
-      planning: 'active',
-      deadline: null,
-      tag_ids: [],
-    });
-    await refreshSnapshot();
-    viewRouter.openProject(projectId);
-    toast.show(`Created project "${payload.title}"`);
-  }
-
-  async function handleCreateArea(payload: { name: string }): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const areaId = crypto.randomUUID();
-    await engineClient.dispatch({
-      type: 'create_area',
-      area_id: areaId,
-      name: payload.name,
-      tag_ids: [],
-    });
-    await refreshSnapshot();
-    viewRouter.openArea(areaId);
-    toast.show(`Created area "${payload.name}"`);
-  }
-
-  async function handleCreateTag(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    const clean = newTagName.trim().replace(/^#/, '');
-    if (!clean || !engineClient || !engineReady) return;
-    await engineClient.dispatch({
-      type: 'upsert_tag',
-      tag_id: crypto.randomUUID(),
-      name: clean,
-      parent_id: null,
-      shortcut_slot: null,
-    });
-    newTagName = '';
-    await refreshSnapshot();
-    toast.show(`Added tag #${clean}`);
-  }
-
-  async function handleSidebarDrop(
-    target: SidebarDropTarget,
-    taskIds: string[],
-  ): Promise<void> {
-    if (!engineClient || !engineReady || taskIds.length === 0) return;
-    for (const taskId of taskIds) {
-      const task = allTasks.find((t) => t.id === taskId);
-      if (!task) continue;
-      if (target.kind === 'trash') {
-        await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
-      } else if (target.kind === 'inbox') {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent: null,
-          processing: 'inbox',
-        });
-      } else if (target.kind === 'today') {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent: task.parent,
-          processing: 'processed',
-        });
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: engineClient.getUserId(),
-          task_id: taskId,
-          planning: { scheduled: todayIso },
-          evening_intent: false,
-          today_order: 'unchanged',
-        });
-      } else if (target.kind === 'upcoming') {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent: task.parent,
-          processing: 'processed',
-        });
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: engineClient.getUserId(),
-          task_id: taskId,
-          planning: { scheduled: offsetIsoDate(todayIso, 1) },
-          evening_intent: false,
-          today_order: 'unchanged',
-        });
-      } else if (target.kind === 'anytime') {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent: task.parent,
-          processing: 'processed',
-        });
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: engineClient.getUserId(),
-          task_id: taskId,
-          planning: 'active',
-          evening_intent: false,
-          today_order: 'unchanged',
-        });
-      } else if (target.kind === 'someday') {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent: task.parent,
-          processing: 'processed',
-        });
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: engineClient.getUserId(),
-          task_id: taskId,
-          planning: 'someday',
-          evening_intent: false,
-          today_order: 'unchanged',
-        });
-      } else if (target.kind === 'area') {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent: { area: target.id },
-          processing: 'processed',
-        });
-      } else if (target.kind === 'project') {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent: { project: { project_id: target.id, heading_id: null } },
-          processing: 'processed',
-        });
-      }
-    }
-    await refreshSnapshot();
-  }
-
-  async function handleDropOnDate(dateIso: string, taskIds: string[]): Promise<void> {
-    if (!engineClient || !engineReady || taskIds.length === 0) return;
-    for (const taskId of taskIds) {
-      const task = allTasks.find((t) => t.id === taskId);
-      if (!task) continue;
-      if (task.processing === 'inbox') {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent: task.parent,
-          processing: 'processed',
-        });
-      }
+    try {
+      await engineClient.dispatch({
+        type: 'create_task',
+        task_id: taskId,
+        title,
+        notes: '',
+        processing: 'processed',
+        parent: null,
+        deadline: null,
+        effort_minutes: null,
+        assignee_id: null,
+        source_url: null,
+        tag_ids: [],
+      });
       await engineClient.dispatch({
         type: 'assign_personal_plan',
         user_id: engineClient.getUserId(),
@@ -674,8 +496,262 @@
         evening_intent: false,
         today_order: 'unchanged',
       });
+      await refreshSnapshot();
+      toast.show(`Planned "${title}" for ${dateIso}`);
+    } catch (err) {
+      toast.show(`Plan failed: ${formatError(err)}`);
     }
-    await refreshSnapshot();
+  }
+
+  async function handleLogCompleted(taskIds: string[]): Promise<void> {
+    if (!engineClient || !engineReady || taskIds.length === 0) return;
+    try {
+      await engineClient.dispatch({
+        type: 'log_completed',
+        task_ids: taskIds,
+        project_ids: [],
+      });
+      await refreshSnapshot();
+      toast.show(`Logged ${taskIds.length} ${taskIds.length === 1 ? 'item' : 'items'} to Logbook`);
+    } catch (err) {
+      toast.show(`Log failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleRestoreTask(taskId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    try {
+      await engineClient.dispatch({ type: 'restore_task', task_id: taskId });
+      await refreshSnapshot();
+      toast.show('Restored from Trash');
+    } catch (err) {
+      toast.show(`Restore failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEmptyTrash(taskIds: string[]): Promise<void> {
+    if (!engineClient || !engineReady || taskIds.length === 0) return;
+    try {
+      for (const id of taskIds) {
+        await engineClient.dispatch(
+          { type: 'purge_trashed', target: { task: id } },
+          { capabilities: { allow_permanent_purge: true } },
+        );
+      }
+      await refreshSnapshot();
+      toast.show(`Emptied ${taskIds.length} ${taskIds.length === 1 ? 'item' : 'items'} from Trash`);
+    } catch (err) {
+      toast.show(`Empty Trash failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleCreateProject(payload: {
+    title: string;
+    areaId: string | null;
+  }): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const projectId = crypto.randomUUID();
+    try {
+      await engineClient.dispatch({
+        type: 'create_project',
+        project_id: projectId,
+        title: payload.title,
+        notes: '',
+        area_id: payload.areaId,
+        planning: 'active',
+        deadline: null,
+        tag_ids: [],
+      });
+      await refreshSnapshot();
+      viewRouter.openProject(projectId);
+      toast.show(`Created project "${payload.title}"`);
+    } catch (err) {
+      toast.show(`Create project failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleCreateArea(payload: { name: string }): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const areaId = crypto.randomUUID();
+    try {
+      await engineClient.dispatch({
+        type: 'create_area',
+        area_id: areaId,
+        name: payload.name,
+        tag_ids: [],
+      });
+      await refreshSnapshot();
+      viewRouter.openArea(areaId);
+      toast.show(`Created area "${payload.name}"`);
+    } catch (err) {
+      toast.show(`Create area failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleCreateTag(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const clean = newTagName.trim().replace(/^#/, '');
+    if (!clean || !engineClient || !engineReady) return;
+    try {
+      await engineClient.dispatch({
+        type: 'upsert_tag',
+        tag_id: crypto.randomUUID(),
+        name: clean,
+        parent_id: null,
+        shortcut_slot: null,
+      });
+      newTagName = '';
+      await refreshSnapshot();
+      toast.show(`Added tag #${clean}`);
+    } catch (err) {
+      toast.show(`Create tag failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleSidebarDrop(
+    target: SidebarDropTarget,
+    taskIds: string[],
+  ): Promise<void> {
+    if (!engineClient || !engineReady || taskIds.length === 0) return;
+    try {
+      const logbookIds: string[] = [];
+      for (const taskId of taskIds) {
+        const task = allTasks.find((t) => t.id === taskId);
+        if (!task) continue;
+        if (target.kind === 'trash') {
+          await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
+        } else if (target.kind === 'logbook') {
+          if (task.lifecycle.status === 'open') {
+            await engineClient.dispatch({
+              type: 'complete_task',
+              task_id: taskId,
+              completed_by: engineClient.getUserId(),
+            });
+          }
+          logbookIds.push(taskId);
+        } else if (target.kind === 'inbox') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: taskId,
+            parent: null,
+            processing: 'inbox',
+          });
+        } else if (target.kind === 'today') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: taskId,
+            parent: task.parent,
+            processing: 'processed',
+          });
+          await engineClient.dispatch({
+            type: 'assign_personal_plan',
+            user_id: engineClient.getUserId(),
+            task_id: taskId,
+            planning: { scheduled: todayIso },
+            evening_intent: false,
+            today_order: 'unchanged',
+          });
+        } else if (target.kind === 'upcoming') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: taskId,
+            parent: task.parent,
+            processing: 'processed',
+          });
+          await engineClient.dispatch({
+            type: 'assign_personal_plan',
+            user_id: engineClient.getUserId(),
+            task_id: taskId,
+            planning: { scheduled: offsetIsoDate(todayIso, 1) },
+            evening_intent: false,
+            today_order: 'unchanged',
+          });
+        } else if (target.kind === 'anytime') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: taskId,
+            parent: task.parent,
+            processing: 'processed',
+          });
+          await engineClient.dispatch({
+            type: 'assign_personal_plan',
+            user_id: engineClient.getUserId(),
+            task_id: taskId,
+            planning: 'active',
+            evening_intent: false,
+            today_order: 'unchanged',
+          });
+        } else if (target.kind === 'someday') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: taskId,
+            parent: task.parent,
+            processing: 'processed',
+          });
+          await engineClient.dispatch({
+            type: 'assign_personal_plan',
+            user_id: engineClient.getUserId(),
+            task_id: taskId,
+            planning: 'someday',
+            evening_intent: false,
+            today_order: 'unchanged',
+          });
+        } else if (target.kind === 'area') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: taskId,
+            parent: { area: target.id },
+            processing: 'processed',
+          });
+        } else if (target.kind === 'project') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: taskId,
+            parent: { project: { project_id: target.id, heading_id: null } },
+            processing: 'processed',
+          });
+        }
+      }
+      if (logbookIds.length > 0) {
+        await engineClient.dispatch({
+          type: 'log_completed',
+          task_ids: logbookIds,
+          project_ids: [],
+        });
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Move failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleDropOnDate(dateIso: string, taskIds: string[]): Promise<void> {
+    if (!engineClient || !engineReady || taskIds.length === 0) return;
+    try {
+      for (const taskId of taskIds) {
+        const task = allTasks.find((t) => t.id === taskId);
+        if (!task) continue;
+        if (task.processing === 'inbox') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: taskId,
+            parent: task.parent,
+            processing: 'processed',
+          });
+        }
+        await engineClient.dispatch({
+          type: 'assign_personal_plan',
+          user_id: engineClient.getUserId(),
+          task_id: taskId,
+          planning: { scheduled: dateIso },
+          evening_intent: false,
+          today_order: 'unchanged',
+        });
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Schedule failed: ${formatError(err)}`);
+    }
   }
 
   function toggleFocusMode(): void {
@@ -1042,12 +1118,8 @@
             onMoveToDaytime={handleMoveToDaytime}
             onCreateEveningTask={handleCreateEveningTask}
             onLogCompleted={handleLogCompleted}
-            onDropDaytime={(ids) => {
-              for (const id of ids) void handleMoveToDaytime(id);
-            }}
-            onDropEvening={(ids) => {
-              for (const id of ids) void handleMoveToEvening(id);
-            }}
+            onDropDaytime={(ids) => void moveTasksToTodaySlot(ids, false)}
+            onDropEvening={(ids) => void moveTasksToTodaySlot(ids, true)}
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
