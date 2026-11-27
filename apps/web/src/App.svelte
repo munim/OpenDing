@@ -69,10 +69,10 @@
   let nestedThemeOpen = $state(false);
   let scheduleOpen = $state(false);
 
-  let quickFindAnchor = $state<HTMLButtonElement | null>(null);
-  let optionsAnchor = $state<HTMLButtonElement | null>(null);
+  let quickFindAnchor = $state<HTMLElement | null>(null);
+  let optionsAnchor = $state<HTMLElement | null>(null);
   let nestedThemeAnchor = $state<HTMLButtonElement | null>(null);
-  let scheduleAnchor = $state<HTMLButtonElement | null>(null);
+  let scheduleAnchor = $state<HTMLElement | null>(null);
 
   let tasks = $state<SampleTask[]>([
     {
@@ -163,6 +163,44 @@
     scrolled = (el?.scrollTop ?? 0) > 8;
   }
 
+  function closeOptions(): void {
+    optionsOpen = false;
+    nestedThemeOpen = false;
+  }
+
+  function toggleQuickFind(trigger: HTMLElement | null = null): void {
+    if (quickFindOpen && (trigger === null || quickFindAnchor === trigger)) {
+      quickFindOpen = false;
+      return;
+    }
+    quickFindAnchor = trigger;
+    quickFindOpen = true;
+  }
+
+  function toggleOptions(trigger: HTMLElement | null = null): void {
+    if (optionsOpen && (trigger === null || optionsAnchor === trigger)) {
+      closeOptions();
+      return;
+    }
+    optionsAnchor = trigger;
+    optionsOpen = true;
+  }
+
+  function toggleSchedule(trigger: HTMLElement | null = null): void {
+    if (scheduleOpen && (trigger === null || scheduleAnchor === trigger)) {
+      scheduleOpen = false;
+      return;
+    }
+    scheduleAnchor = trigger;
+    scheduleOpen = true;
+  }
+
+  $effect(() => {
+    if (!optionsOpen && nestedThemeOpen) {
+      nestedThemeOpen = false;
+    }
+  });
+
   onMount(() => {
     const router = createKeyboardRouter();
 
@@ -181,17 +219,13 @@
     router.register({
       id: 'quick-find',
       keys: ['Mod+k', '/'],
-      handler: () => {
-        quickFindOpen = !quickFindOpen;
-      },
+      handler: () => toggleQuickFind(),
     });
 
     router.register({
       id: 'open-schedule',
       keys: 's',
-      handler: () => {
-        scheduleOpen = !scheduleOpen;
-      },
+      handler: () => toggleSchedule(),
     });
 
     const detach = router.attach(window);
@@ -212,11 +246,10 @@
   <aside aria-label="OpenDing navigation">
     <div class="rail-top">
       <button
-        bind:this={quickFindAnchor}
         type="button"
         class="qf-pill"
         data-testid="quick-find-trigger"
-        onclick={() => (quickFindOpen = !quickFindOpen)}
+        onclick={(event) => toggleQuickFind(event.currentTarget)}
       >
         <Icon name="search" size={16} />
         <span>Quick Find</span>
@@ -313,13 +346,12 @@
           <Icon name="help" size={16} />
         </button>
         <button
-          bind:this={optionsAnchor}
           type="button"
           class="icon-btn"
           data-testid="prefs-trigger"
           aria-label="Preferences"
           title="Preferences"
-          onclick={() => (optionsOpen = !optionsOpen)}
+          onclick={(event) => toggleOptions(event.currentTarget)}
         >
           <Icon name="sliders" size={16} />
         </button>
@@ -345,7 +377,7 @@
         type="button"
         class="mob-top-btn mobile-only-inline"
         aria-label="Quick Find"
-        onclick={() => (quickFindOpen = !quickFindOpen)}
+        onclick={(event) => toggleQuickFind(event.currentTarget)}
       >
         <Icon name="search" size={17} />
       </button>
@@ -364,7 +396,7 @@
         class="mob-top-btn mobile-only-inline"
         data-testid="mob-more-btn"
         aria-label="View options"
-        onclick={() => (optionsOpen = !optionsOpen)}
+        onclick={(event) => toggleOptions(event.currentTarget)}
       >
         <Icon name="more-dots" size={17} />
       </button>
@@ -424,11 +456,10 @@
 
         <div class="action-bar">
           <button
-            bind:this={scheduleAnchor}
             type="button"
             class="meta-pill"
             data-testid="schedule-popover-trigger"
-            onclick={() => (scheduleOpen = !scheduleOpen)}
+            onclick={(event) => toggleSchedule(event.currentTarget)}
           >
             <Icon name="calendar" size={15} />
             <span>Schedule</span>
@@ -438,7 +469,7 @@
             type="button"
             class="meta-pill"
             data-testid="surface-options-trigger"
-            onclick={() => (optionsOpen = !optionsOpen)}
+            onclick={(event) => toggleOptions(event.currentTarget)}
           >
             <Icon name="sliders" size={15} />
             <span>Appearance</span>
@@ -531,7 +562,7 @@
                     type="button"
                     class="icon-btn"
                     aria-label={`More actions for ${task.title}`}
-                    onclick={() => (scheduleOpen = true)}
+                    onclick={(event) => toggleSchedule(event.currentTarget)}
                   >
                     <Icon name="more-dots" size={15} />
                   </button>
@@ -602,7 +633,7 @@
           <span>New</span>
         </button>
         <span class="dock-sep"></span>
-        <button type="button" onclick={() => (scheduleOpen = !scheduleOpen)}>
+        <button type="button" onclick={(event) => toggleSchedule(event.currentTarget)}>
           <Icon name="star" size={16} />
           <span>When</span>
         </button>
@@ -780,9 +811,7 @@
   label="Appearance preferences"
   mobileTitle="Appearance"
   testId="options-surface"
-  onClose={() => {
-    nestedThemeOpen = false;
-  }}
+  onClose={closeOptions}
 >
   <div class="surface-stack">
     <button
@@ -803,7 +832,7 @@
       class="surface-action-row"
       onclick={() => {
         toggleFocusMode();
-        optionsOpen = false;
+        closeOptions();
       }}
     >
       <span class="surface-action-lead">

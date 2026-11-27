@@ -74,4 +74,30 @@ describe('FloatingSurface', () => {
     await fireEvent.pointerUp(grab, { pointerId: 2, clientY: 180 });
     expect(screen.queryByTestId('outer-surface')).not.toBeInTheDocument();
   });
+
+  it('falls back to centered positioning when anchor rect has zero dimensions', async () => {
+    viewport.setForTest(1360);
+    Object.defineProperty(window, 'innerWidth', { value: 1360, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 880, configurable: true });
+
+    render(FloatingSurfaceHarness);
+
+    const anchorBtn = screen.getByTestId('open-outer');
+    anchorBtn.getBoundingClientRect = () => ({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      width: 0,
+      height: 0,
+      toJSON: () => ({}),
+    });
+
+    await fireEvent.click(anchorBtn);
+    const surface = screen.getByTestId('outer-surface');
+    // Default fallback dimensions are 240x180 -> centered at ((1360-240)/2, (880-180)/2) = (560, 350)
+    expect(surface).toHaveStyle({ left: '560px', top: '350px' });
+  });
 });

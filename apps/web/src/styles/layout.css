@@ -554,6 +554,13 @@ main {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .icon-btn {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+  }
+
   aside {
     position: fixed;
     left: 0;

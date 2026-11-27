@@ -67,14 +67,14 @@
     const width = surfaceRect.width || 240;
     const height = surfaceRect.height || 180;
 
-    if (!anchor) {
+    const anchorRect = anchor?.getBoundingClientRect();
+    if (!anchorRect || (anchorRect.width === 0 && anchorRect.height === 0)) {
       posLeft = Math.max(VIEWPORT_MARGIN, Math.round((vw - width) / 2));
       posTop = Math.max(VIEWPORT_MARGIN, Math.round((vh - height) / 2));
       placement = 'bottom';
       return;
     }
 
-    const anchorRect = anchor.getBoundingClientRect();
     const spaceBelow = vh - anchorRect.bottom - offset - VIEWPORT_MARGIN;
     const spaceAbove = anchorRect.top - offset - VIEWPORT_MARGIN;
 
