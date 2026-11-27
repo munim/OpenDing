@@ -263,7 +263,7 @@ async fn five_role_acl_matrix_personal_project_and_area() {
     grant_direct(&repo, proj_scope, revoked.id, ShareRole::Editor, owner.id).await;
 
     // Revoke `revoked` via SharingService so they transition into Revoked Member state.
-    let revoked_evt = svc
+    let revoked_evts = svc
         .remove_member_or_leave(
             owner.id,
             ResourceType::Project,
@@ -273,12 +273,12 @@ async fn five_role_acl_matrix_personal_project_and_area() {
         .await
         .unwrap();
     assert_eq!(
-        revoked_evt,
-        ScopeRevokedEvent {
+        revoked_evts,
+        vec![ScopeRevokedEvent {
             user_id: revoked.id,
             resource_type: ResourceType::Project,
             resource_id: project.id.as_uuid(),
-        }
+        }]
     );
 
     let matrix = [
@@ -804,11 +804,18 @@ async fn last_owner_invariant_and_second_owner_succession() {
     )
     .await
     .unwrap();
-    let leave_evt = svc
+    let leave_evts = svc
         .remove_member_or_leave(alice.id, ResourceType::Project, pid, alice.id)
         .await
         .unwrap();
-    assert_eq!(leave_evt.user_id, alice.id);
+    assert_eq!(
+        leave_evts,
+        vec![ScopeRevokedEvent {
+            user_id: alice.id,
+            resource_type: ResourceType::Project,
+            resource_id: pid,
+        }]
+    );
     assert_eq!(
         acl.effective_project_role(alice.id, project.id)
             .await
@@ -1532,7 +1539,7 @@ async fn axum_sharing_routes_end_to_end() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // 11. Bob self-leaves -> 200 OK with ScopeRevokedEvent.
+    // 11. Bob self-leaves -> 200 OK with ScopeRevokedEvent list.
     let (status, del_resp) = send_json(
         &app,
         Method::DELETE,
@@ -1542,9 +1549,11 @@ async fn axum_sharing_routes_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(del_resp["revoked"]["user_id"], bob.id.to_string());
-    assert_eq!(del_resp["revoked"]["resource_type"], "project");
-    assert_eq!(del_resp["revoked"]["resource_id"], pid.to_string());
+    let revoked_arr = del_resp["revoked"].as_array().unwrap();
+    assert_eq!(revoked_arr.len(), 1);
+    assert_eq!(revoked_arr[0]["user_id"], bob.id.to_string());
+    assert_eq!(revoked_arr[0]["resource_type"], "project");
+    assert_eq!(revoked_arr[0]["resource_id"], pid.to_string());
 
     // 12. Bob can no longer list members -> 403 Forbidden.
     let (status, _) = send_json(
@@ -1556,4 +1565,300 @@ async fn axum_sharing_routes_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+// ============================================================================
+// 8. Regression Tests for Review Findings
+// ============================================================================
+
+#[tokio::test]
+async fn resolve_authorized_scopes_includes_projects_owned_by_former_area_member() {
+    let repo = setup_repo().await;
+    let svc = SharingService::new(Arc::clone(&repo));
+    let acl = svc.acl();
+
+    let owner = create_user(&repo, "area_owner").await;
+    let former_member = create_user(&repo, "former_editor").await;
+    let new_member = create_user(&repo, "new_viewer").await;
+
+    let area = create_area(&repo, owner.id, "Shared Ops").await;
+    let area_scope = ShareScope::Area(area.id);
+    grant_direct(&repo, area_scope, owner.id, ShareRole::Owner, owner.id).await;
+    grant_direct(
+        &repo,
+        area_scope,
+        former_member.id,
+        ShareRole::Editor,
+        owner.id,
+    )
+    .await;
+
+    // Former member creates a project inside the shared Area (DB `owner_id = former_member`).
+    let project = create_project(&repo, former_member.id, Some(area.id), "Runbooks").await;
+
+    // Former member leaves the Area; project stays in the Area.
+    svc.remove_member_or_leave(
+        former_member.id,
+        ResourceType::Area,
+        area.id.as_uuid(),
+        former_member.id,
+    )
+    .await
+    .unwrap();
+
+    // New member joins the Area later.
+    grant_direct(
+        &repo,
+        area_scope,
+        new_member.id,
+        ShareRole::Viewer,
+        owner.id,
+    )
+    .await;
+
+    // Both the remaining Owner AND the new Viewer MUST discover `project:{id}` in authorized scopes!
+    let owner_scopes = acl.resolve_authorized_scopes(owner.id).await.unwrap();
+    let new_member_scopes = acl.resolve_authorized_scopes(new_member.id).await.unwrap();
+    assert!(owner_scopes.contains(&project_scope_key(project.id)));
+    assert!(new_member_scopes.contains(&project_scope_key(project.id)));
+}
+
+#[tokio::test]
+async fn area_removal_preserves_plans_and_scopes_for_directly_accessible_child_projects() {
+    let repo = setup_repo().await;
+    let svc = SharingService::new(Arc::clone(&repo));
+
+    let owner = create_user(&repo, "owner").await;
+    let bob = create_user(&repo, "bob").await;
+
+    let area = create_area(&repo, owner.id, "Product").await;
+    let area_scope = ShareScope::Area(area.id);
+    grant_direct(&repo, area_scope, owner.id, ShareRole::Owner, owner.id).await;
+    grant_direct(&repo, area_scope, bob.id, ShareRole::Editor, owner.id).await;
+
+    // 1) Task directly inside Area (Bob loses access on Area removal).
+    let area_task = create_task(
+        &repo,
+        owner.id,
+        owner.id,
+        Some(TaskParent::Area(area.id)),
+        "Area-level task",
+    )
+    .await;
+    // 2) Child project accessible ONLY via Area (Bob loses access on Area removal).
+    let inherited_proj = create_project(&repo, owner.id, Some(area.id), "Inherited Only").await;
+    let inherited_task = create_task(
+        &repo,
+        owner.id,
+        owner.id,
+        Some(TaskParent::Project {
+            project_id: inherited_proj.id,
+            heading_id: None,
+        }),
+        "Inherited project task",
+    )
+    .await;
+    // 3) Child project where Bob ALSO has a direct Project ShareGrant (Bob keeps access!).
+    let direct_proj = create_project(&repo, owner.id, Some(area.id), "Direct Shared Child").await;
+    grant_direct(
+        &repo,
+        ShareScope::Project(direct_proj.id),
+        bob.id,
+        ShareRole::Viewer,
+        owner.id,
+    )
+    .await;
+    let direct_task = create_task(
+        &repo,
+        owner.id,
+        owner.id,
+        Some(TaskParent::Project {
+            project_id: direct_proj.id,
+            heading_id: None,
+        }),
+        "Direct shared project task",
+    )
+    .await;
+    // 4) Child project created/owned by Bob (`created_by == bob`, Bob keeps access!).
+    let owned_child_proj = create_project(&repo, bob.id, Some(area.id), "Bob Owned Child").await;
+    let owned_child_task = create_task(
+        &repo,
+        bob.id,
+        bob.id,
+        Some(TaskParent::Project {
+            project_id: owned_child_proj.id,
+            heading_id: None,
+        }),
+        "Bob owned project task",
+    )
+    .await;
+
+    for t in [
+        area_task.id,
+        inherited_task.id,
+        direct_task.id,
+        owned_child_task.id,
+    ] {
+        svc.upsert_personal_task_plan(bob.id, &make_plan(bob.id, t, true, "0001"))
+            .await
+            .unwrap();
+    }
+
+    // Remove Bob from the Area.
+    let revoked = svc
+        .remove_member_or_leave(owner.id, ResourceType::Area, area.id.as_uuid(), bob.id)
+        .await
+        .unwrap();
+
+    // Revoked scopes MUST include Area and inherited_proj, and MUST NOT include direct_proj or owned_child_proj!
+    assert!(revoked.contains(&ScopeRevokedEvent {
+        user_id: bob.id,
+        resource_type: ResourceType::Area,
+        resource_id: area.id.as_uuid(),
+    }));
+    assert!(revoked.contains(&ScopeRevokedEvent {
+        user_id: bob.id,
+        resource_type: ResourceType::Project,
+        resource_id: inherited_proj.id.as_uuid(),
+    }));
+    assert!(
+        !revoked
+            .iter()
+            .any(|e| e.resource_id == direct_proj.id.as_uuid())
+    );
+    assert!(
+        !revoked
+            .iter()
+            .any(|e| e.resource_id == owned_child_proj.id.as_uuid())
+    );
+
+    // Plans on lost tasks are purged; plans on directly-accessible child projects are preserved!
+    assert!(
+        repo.get_user_task_plan(bob.id, area_task.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_user_task_plan(bob.id, inherited_task.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.get_user_task_plan(bob.id, direct_task.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        repo.get_user_task_plan(bob.id, owned_child_task.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Conversely, removing a direct Project share while Area access remains emits NO revocation and keeps plans!
+    let carol = create_user(&repo, "carol").await;
+    grant_direct(&repo, area_scope, carol.id, ShareRole::Editor, owner.id).await;
+    grant_direct(
+        &repo,
+        ShareScope::Project(direct_proj.id),
+        carol.id,
+        ShareRole::Viewer,
+        owner.id,
+    )
+    .await;
+    svc.upsert_personal_task_plan(
+        carol.id,
+        &make_plan(carol.id, direct_task.id, false, "0002"),
+    )
+    .await
+    .unwrap();
+
+    let carol_revoked = svc
+        .remove_member_or_leave(
+            owner.id,
+            ResourceType::Project,
+            direct_proj.id.as_uuid(),
+            carol.id,
+        )
+        .await
+        .unwrap();
+    assert!(carol_revoked.is_empty());
+    assert!(
+        repo.get_user_task_plan(carol.id, direct_task.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn owner_accepting_viewer_invite_never_downgrades_or_consumes_use() {
+    let repo = setup_repo().await;
+    let svc = SharingService::new(Arc::clone(&repo));
+
+    let owner = create_user(&repo, "sole_owner").await;
+    let project = create_project(&repo, owner.id, None, "Sole Owner Project").await;
+    let pid = project.id.as_uuid();
+    let t0 = ts(1_700_000_000_000);
+
+    // Create a 1-use Viewer invite.
+    let created = svc
+        .create_invite_at(
+            owner.id,
+            ResourceType::Project,
+            pid,
+            CreateInviteInput {
+                role: ShareRole::Viewer,
+                email: None,
+                username: None,
+                max_uses: Some(1),
+                expires_in_secs: Some(60),
+                expires_at: None,
+            },
+            t0,
+        )
+        .await
+        .unwrap();
+    let (invite, token) = match created {
+        CreateInviteResult::TokenInvite { invite, token } => (invite, token),
+        _ => panic!("expected token invite"),
+    };
+
+    let before_grant = repo
+        .get_share(ShareScope::Project(project.id), owner.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before_grant.role, ShareRole::Owner);
+
+    // Sole Owner accepts the Viewer invite: role remains Owner, row untouched, use_count unconsumed!
+    let returned = svc
+        .accept_invite_at(owner.id, &token, ts(t0.as_millis() + 1_000))
+        .await
+        .unwrap();
+    assert_eq!(returned, before_grant);
+
+    let after_grant = repo
+        .get_share(ShareScope::Project(project.id), owner.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_grant, before_grant);
+
+    let stored_invite = repo
+        .get_share_invite_by_token_hash(&invite.token_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_invite.use_count, 0);
+
+    // Invite validity is STILL enforced for Owner (expired invite rejected!).
+    let expired_err = svc
+        .accept_invite_at(owner.id, &token, ts(t0.as_millis() + 61_000))
+        .await
+        .unwrap_err();
+    assert!(matches!(expired_err, ShareError::InviteInvalid(_)));
 }

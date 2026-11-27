@@ -465,24 +465,11 @@ impl<R: Repository + ?Sized> AclService<R> {
             }
         }
 
-        // Discover projects residing inside any authorized Area.
+        // Discover projects residing inside any authorized Area across all workspace users
+        // (including projects owned by former Area members who later left or were removed).
         if !authorized_areas.is_empty() {
-            let mut candidate_owners = BTreeSet::new();
-            for &area_id in &authorized_areas {
-                if let Some(area) = self.repo.get_area(area_id).await? {
-                    candidate_owners.insert(area.created_by);
-                }
-                for share in self
-                    .repo
-                    .list_resource_shares(ShareScope::Area(area_id))
-                    .await?
-                {
-                    candidate_owners.insert(share.user_id);
-                }
-            }
-
-            for owner_id in candidate_owners {
-                for project in self.repo.list_projects_by_owner(owner_id, true).await? {
+            for user in self.repo.list_users().await? {
+                for project in self.repo.list_projects_by_owner(user.id, true).await? {
                     if let Some(area_id) = project.area_id
                         && authorized_areas.contains(&area_id)
                     {

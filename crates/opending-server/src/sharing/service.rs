@@ -737,12 +737,60 @@ impl<R: Repository + ?Sized> SharingService<R> {
             .await?
             .ok_or_else(|| ShareError::NotFound("invalid invite token".to_string()))?;
 
-        // Ensure target resource still exists and owner row is seeded.
-        let meta = self.load_resource_meta(invite.scope).await?;
-        self.ensure_owner_seeded(invite.scope, &meta, now).await?;
+        // Validate invite state before any membership checks or mutations.
+        if invite.revoked_at.is_some() {
+            return Err(ShareError::InviteInvalid(
+                "share invite has been revoked".to_string(),
+            ));
+        }
+        if let Some(expires_at) = invite.expires_at
+            && now > expires_at
+        {
+            return Err(ShareError::InviteInvalid(
+                "share invite has expired".to_string(),
+            ));
+        }
+        if let Some(max_uses) = invite.max_uses
+            && invite.use_count >= max_uses
+        {
+            return Err(ShareError::InviteInvalid(
+                "share invite max uses reached".to_string(),
+            ));
+        }
 
-        // Capture any pre-existing direct grant so we never downgrade a higher role.
-        let existing_direct = self.repo.get_share(invite.scope, actor_id).await?;
+        // Ensure target resource still exists.
+        let meta = self.load_resource_meta(invite.scope).await?;
+
+        // If actor already holds an equal or higher direct role (including implicit creator
+        // ownership), return the preserved grant without calling `accept_share_invite` so
+        // `resource_shares` is never transiently downgraded or left without an owner.
+        if let Some(prev) = self.repo.get_share(invite.scope, actor_id).await?
+            && role_rank(prev.role) >= role_rank(invite.role)
+        {
+            return Ok(prev);
+        }
+        if let Some(direct_role) = self
+            .acl
+            .direct_resource_role(invite.scope, meta.created_by, actor_id)
+            .await?
+            && role_rank(direct_role) >= role_rank(invite.role)
+        {
+            self.ensure_owner_seeded(invite.scope, &meta, now).await?;
+            if let Some(seeded) = self.repo.get_share(invite.scope, actor_id).await? {
+                return Ok(seeded);
+            }
+            return Ok(ShareGrant {
+                scope: invite.scope,
+                user_id: actor_id,
+                role: direct_role,
+                granted_by: meta.created_by,
+                created_at: meta.created_at,
+                updated_at: now,
+            });
+        }
+
+        // Ensure creator owner row is seeded before adding/upgrading another member.
+        self.ensure_owner_seeded(invite.scope, &meta, now).await?;
 
         let accepted_grant = self
             .repo
@@ -753,21 +801,6 @@ impl<R: Repository + ?Sized> SharingService<R> {
                 DbError::Conflict(msg) => ShareError::InviteInvalid(msg),
                 other => ShareError::from(other),
             })?;
-
-        if let Some(prev) = existing_direct
-            && role_rank(prev.role) > role_rank(accepted_grant.role)
-        {
-            let preserved = ShareGrant {
-                scope: accepted_grant.scope,
-                user_id: actor_id,
-                role: prev.role,
-                granted_by: prev.granted_by,
-                created_at: prev.created_at,
-                updated_at: now,
-            };
-            self.repo.upsert_share(&preserved).await?;
-            return Ok(preserved);
-        }
 
         Ok(accepted_grant)
     }
@@ -826,15 +859,16 @@ impl<R: Repository + ?Sized> SharingService<R> {
     ///
     /// - An `Owner` may remove any member except the last remaining `Owner`.
     /// - Any member may self-leave unless they are the last remaining `Owner`.
-    /// - Immediately purges the target user's `user_task_plans` rows for tasks in the
-    ///   revoked resource (when they lose effective access) and returns a [`ScopeRevokedEvent`].
+    /// - Purges the target user's `user_task_plans` rows only for tasks they can no longer read
+    ///   (preserving plans on child projects where direct access remains).
+    /// - Returns [`ScopeRevokedEvent`]s strictly for scopes the user truly lost effective access to.
     pub async fn remove_member_or_leave(
         &self,
         actor_id: UserId,
         resource_type: ResourceType,
         resource_id: Uuid,
         target_user_id: UserId,
-    ) -> ShareResult<ScopeRevokedEvent> {
+    ) -> ShareResult<Vec<ScopeRevokedEvent>> {
         let scope = resource_type.to_scope(resource_id);
         let meta = self.load_resource_meta(scope).await?;
         let is_self_leave = actor_id == target_user_id;
@@ -893,26 +927,57 @@ impl<R: Repository + ?Sized> SharingService<R> {
             }
         }
 
-        self.repo.delete_share(scope, target_user_id).await?;
-
-        // Purge target user's Personal Today Overlay rows for tasks in the revoked resource
-        // whenever they no longer hold effective access to the container.
-        if self
-            .acl
-            .effective_resource_role(target_user_id, scope)
-            .await?
-            .is_none()
-        {
-            self.repo
-                .purge_user_task_plans_for_resource(target_user_id, scope)
-                .await?;
+        // Collect candidate scopes that could be lost by revoking this share.
+        let mut candidate_scopes = vec![scope];
+        if let ShareScope::Area(area_id) = scope {
+            let mut child_projects = BTreeSet::new();
+            for user in self.repo.list_users().await? {
+                for project in self.repo.list_projects_by_owner(user.id, true).await? {
+                    if project.area_id == Some(area_id) {
+                        child_projects.insert(project.id);
+                    }
+                }
+            }
+            for project_id in child_projects {
+                candidate_scopes.push(ShareScope::Project(project_id));
+            }
         }
 
-        Ok(ScopeRevokedEvent {
-            user_id: target_user_id,
-            resource_type,
-            resource_id,
-        })
+        self.repo.delete_share(scope, target_user_id).await?;
+
+        // Delete personal task plans only for tasks the user can no longer read so plans
+        // on directly-shared or personally-owned child projects remain intact.
+        for plan in self.repo.list_user_task_plans(target_user_id, None).await? {
+            if !self
+                .acl
+                .can_read(target_user_id, EntityRef::Task(plan.task_id))
+                .await?
+            {
+                self.repo
+                    .delete_user_task_plan(target_user_id, plan.task_id)
+                    .await?;
+            }
+        }
+
+        // Emit ScopeRevokedEvent strictly for scopes the user truly lost effective access to.
+        let mut revoked_events = Vec::new();
+        for cand_scope in candidate_scopes {
+            if self
+                .acl
+                .effective_resource_role(target_user_id, cand_scope)
+                .await?
+                .is_none()
+            {
+                let (rt, rid) = ResourceType::from_scope(cand_scope);
+                revoked_events.push(ScopeRevokedEvent {
+                    user_id: target_user_id,
+                    resource_type: rt,
+                    resource_id: rid,
+                });
+            }
+        }
+
+        Ok(revoked_events)
     }
 
     /// Identifies all users who lost effective access to `project_id` when it moved from

@@ -65,10 +65,10 @@ pub struct ShareGrantResponse {
 }
 
 /// Response body for `DELETE /api/v1/shares/{resource_type}/{resource_id}/members/{user_id}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveMemberResponse {
-    /// Revocation event emitted for downstream sync/WS broadcast.
-    pub revoked: ScopeRevokedEvent,
+    /// Revocation events emitted strictly for scopes the user lost effective access to.
+    pub revoked: Vec<ScopeRevokedEvent>,
 }
 
 /// Builds the Axum 0.8 router exposing all sharing endpoints under `/api/v1/shares/...`.
