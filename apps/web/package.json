@@ -1,0 +1,12 @@
+{
+  "name": "web",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "node -e \"console.log('web dev stub')\"",
+    "build": "node -e \"console.log('web build stub')\"",
+    "test": "node -e \"console.log('web test stub')\"",
+    "lint": "node -e \"console.log('web lint stub')\"",
+    "typecheck": "node -e \"console.log('web typecheck stub')\""
+  }
+}

@@ -1,0 +1,20 @@
+# Build outputs
+/target
+apps/web/dist
+apps/web/src/lib/wasm-pkg
+
+# Node & package managers
+node_modules
+
+# OS & editor files
+.DS_Store
+*.log
+
+# Environment & local state
+.env
+.env.local
+.worktrees
+
+# Test artifacts
+playwright-report
+test-results

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/opending-core",
+    "crates/opending-wasm",
+    "crates/opending-server",
+    "crates/opending-desktop",
+    "crates/opending-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/munim/OpenDing"
+
+[workspace.dependencies]
+opending-core = { path = "crates/opending-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.11", features = ["v4", "v5", "v7", "serde"] }
+time = { version = "0.3", features = ["serde"] }
+thiserror = "2.0"
+axum = "0.8"
+sqlx = { version = "0.8", default-features = false }
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros"] }
+wasm-bindgen = "0.2"
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive"] }
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
