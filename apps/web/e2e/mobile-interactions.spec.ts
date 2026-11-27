@@ -207,10 +207,31 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
     await page.keyboard.press('Escape');
     await expect(whenPicker).toBeHidden();
 
-    // Open Move bottom-sheet picker (44px rows)
+    // Open Deadline bottom-sheet picker (v48): 42px presets, 38px calendar cells, zero overflow
+    await page.getByTestId('mob-pill-deadline').click();
+    const deadlinePicker = page.getByTestId('picker-deadline');
+    await expect(deadlinePicker).toBeVisible();
+    await expect(deadlinePicker).toHaveAttribute('data-surface-mode', 'sheet');
+    await assertZeroOverflow(page, 'Editor Deadline bottom sheet');
+    const deadlineSizes = await deadlinePicker.evaluate((el) => {
+      const preset = el.querySelector<HTMLElement>('[data-testid="deadline-preset-today"]');
+      const cell = el.querySelector<HTMLElement>('.mc-day');
+      return {
+        presetH: preset ? Math.round(preset.getBoundingClientRect().height) : 0,
+        cellH: cell ? Math.round(cell.getBoundingClientRect().height) : 0,
+      };
+    });
+    expect(deadlineSizes.presetH).toBeGreaterThanOrEqual(42);
+    expect(deadlineSizes.cellH).toBeGreaterThanOrEqual(38);
+    await page.keyboard.press('Escape');
+    await expect(deadlinePicker).toBeHidden();
+
+    // Open Move bottom-sheet picker (44px rows, zero overflow)
     await page.getByTestId('mob-pill-move').click();
     const movePicker = page.getByTestId('picker-move');
     await expect(movePicker).toBeVisible();
+    await expect(movePicker).toHaveAttribute('data-surface-mode', 'sheet');
+    await assertZeroOverflow(page, 'Editor Move bottom sheet');
     const moveRowH = await movePicker.evaluate((el) => {
       const row = el.querySelector<HTMLElement>('.move-opt');
       return row ? Math.round(row.getBoundingClientRect().height) : 0;
@@ -218,6 +239,62 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
     expect(moveRowH).toBeGreaterThanOrEqual(44);
     await page.keyboard.press('Escape');
     await expect(movePicker).toBeHidden();
+
+    // Open Tags bottom-sheet picker (create tag + zero overflow)
+    await page.getByTestId('mob-pill-tags').click();
+    const tagPicker = page.getByTestId('picker-tags');
+    await expect(tagPicker).toBeVisible();
+    await expect(tagPicker).toHaveAttribute('data-surface-mode', 'sheet');
+    await assertZeroOverflow(page, 'Editor Tags bottom sheet');
+    await page.getByTestId('tag-picker-search').fill('touchqa');
+    await page.getByTestId('tag-picker-create').click();
+    await page.keyboard.press('Escape');
+    await expect(tagPicker).toBeHidden();
+
+    // Open Effort bottom-sheet picker (zero overflow & no inner clipping)
+    await page.getByTestId('mob-pill-effort').click();
+    const effortPicker = page.getByTestId('picker-effort');
+    await expect(effortPicker).toBeVisible();
+    await expect(effortPicker).toHaveAttribute('data-surface-mode', 'sheet');
+    await assertZeroOverflow(page, 'Editor Effort bottom sheet');
+    const effortMetrics = await effortPicker.evaluate((el) => {
+      const seg = el.querySelector<HTMLElement>('.effort-seg');
+      const btns = Array.from(el.querySelectorAll<HTMLElement>('.seg-btn'));
+      const maxBtnRight = btns.reduce((max, b) => Math.max(max, b.getBoundingClientRect().right), 0);
+      const minBtnH = btns.reduce((min, b) => Math.min(min, Math.round(b.getBoundingClientRect().height)), 999);
+      return {
+        sheetScrollW: el.scrollWidth,
+        sheetClientW: el.clientWidth,
+        segScrollW: seg ? seg.scrollWidth : 0,
+        segClientW: seg ? seg.clientWidth : 0,
+        maxBtnRight: Math.round(maxBtnRight),
+        minBtnH,
+      };
+    });
+    expect(effortMetrics.minBtnH).toBeGreaterThanOrEqual(42);
+    expect(
+      effortMetrics.sheetScrollW,
+      `Effort sheet internal overflow: ${effortMetrics.sheetScrollW} > ${effortMetrics.sheetClientW}`,
+    ).toBeLessThanOrEqual(effortMetrics.sheetClientW);
+    expect(
+      effortMetrics.segScrollW,
+      `Effort seg grid overflow: ${effortMetrics.segScrollW} > ${effortMetrics.segClientW}`,
+    ).toBeLessThanOrEqual(effortMetrics.segClientW);
+    expect(
+      effortMetrics.maxBtnRight,
+      `Effort button clipped beyond viewport: right=${effortMetrics.maxBtnRight} > 390`,
+    ).toBeLessThanOrEqual(390);
+    await page.keyboard.press('Escape');
+    await expect(effortPicker).toBeHidden();
+
+    // Open Repeat & Reminder bottom-sheet picker (zero overflow)
+    await page.getByTestId('mob-pill-repeat').click();
+    const repeatPicker = page.getByTestId('picker-repeat-reminder');
+    await expect(repeatPicker).toBeVisible();
+    await expect(repeatPicker).toHaveAttribute('data-surface-mode', 'sheet');
+    await assertZeroOverflow(page, 'Editor Repeat & Reminder bottom sheet');
+    await page.keyboard.press('Escape');
+    await expect(repeatPicker).toBeHidden();
 
     // Open ••• Task Actions bottom sheet
     await page.getByTestId('mob-task-actions-trigger').click();
@@ -231,9 +308,13 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
     await page.getByTestId('inline-task-editor-done').click();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
 
-    // 3. 2-Stage Horizontal Swipes (v44)
-    // Short swipe right -> reveals SwipeWhenStrip inline below row
+    // 3. Vertical-scroll yield (|dy| > |dx| * 0.8) + 2-Stage Horizontal Swipes (v44)
     const gammaRow = page.getByTestId('engine-task-row').filter({ hasText: 'Gamma swipe log' });
+    await swipeRow(gammaRow, 12, 40);
+    await expect(page.getByTestId('swipe-when-strip')).toHaveCount(0);
+    await expect(gammaRow).not.toHaveClass(/completed/);
+
+    // Short swipe right -> reveals SwipeWhenStrip inline below row
     await swipeRow(gammaRow, 74);
     const swipeStrip = page.getByTestId('swipe-when-strip');
     await expect(swipeStrip).toBeVisible();
@@ -329,6 +410,7 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
 
     // 5. Select Multiple Tasks mode (v52) & MobileBatchDock above MobileTabBar
     await page.getByTestId('mob-more-btn').click();
+    await assertZeroOverflow(page, 'Mobile View Options sheet');
     await page.getByTestId('mopt-select-mode').click();
     await expect(page.locator('body')).toHaveClass(/mob-select-mode/);
     await expect(page.getByTestId('mobile-select-banner')).toBeVisible();
@@ -343,13 +425,26 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
     expect(tabbarBox).not.toBeNull();
     expect(dockBox!.y + dockBox!.height).toBeLessThanOrEqual(tabbarBox!.y);
 
-    // Select Beta row and batch complete it
+    // Select Beta row, verify Batch When & Move sheets have zero overflow, then batch complete it
     await page
       .getByTestId('engine-task-row')
       .filter({ hasText: 'Beta swipe evening' })
       .locator('.mob-title')
       .click();
     await expect(page.getByTestId('mob-select-count')).toContainText('1 selected');
+
+    await page.getByTestId('batch-btn-when').click();
+    await expect(page.getByTestId('picker-when')).toBeVisible();
+    await assertZeroOverflow(page, 'BatchDock When bottom sheet');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('picker-when')).toBeHidden();
+
+    await page.getByTestId('batch-btn-move').click();
+    await expect(page.getByTestId('picker-move')).toBeVisible();
+    await assertZeroOverflow(page, 'BatchDock Move bottom sheet');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('picker-move')).toBeHidden();
+
     await page.getByTestId('batch-btn-complete').click();
     await expect(page.locator('body')).not.toHaveClass(/mob-select-mode/);
     await expect(
@@ -392,7 +487,7 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
     await page.keyboard.press('Escape');
     await expect(searchSheet).toBeHidden();
 
-    // 8. Zero horizontal overflow across Inbox, Anytime, Someday, Logbook, Trash
+    // 8. Zero horizontal overflow across Lists drawer, Inbox, Anytime, Someday, Logbook, Trash
     await page.getByTestId('mtab-inbox').click();
     await assertZeroOverflow(page, 'Inbox view');
 
@@ -403,9 +498,36 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
       'drawer-nav-trash',
     ]) {
       await page.getByTestId('mtab-lists').click();
+      await expect(page.getByTestId('mobile-lists-drawer')).toBeVisible();
+      await assertZeroOverflow(page, `Lists drawer before ${drawerNav}`);
       await page.getByTestId(drawerNav).click();
       await assertZeroOverflow(page, drawerNav);
     }
+
+    // Project view, Area view, and Global Tag view zero overflow at 390x844
+    await page.getByTestId('mtab-lists').click();
+    await page.getByTestId('drawer-new-list-trigger').click();
+    await assertZeroOverflow(page, 'Drawer inline list creator');
+    await page.getByTestId('rc-name').fill('Mobile QA Project');
+    await page.getByTestId('rc-save').click();
+    await expect(page.getByTestId('mob-proj-status-strip')).toBeVisible();
+    await assertZeroOverflow(page, 'Project view');
+
+    await page.getByTestId('mtab-lists').click();
+    await page.getByTestId('drawer-new-list-trigger').click();
+    await page.getByTestId('rc-tab-area').click();
+    await page.getByTestId('rc-name').fill('Mobile QA Area');
+    await page.getByTestId('rc-save').click();
+    await assertZeroOverflow(page, 'Area view');
+
+    await page.getByTestId('mob-search-btn').click();
+    await page.getByTestId('mob-scope-tags').click();
+    await page
+      .getByTestId('mobile-search-sheet')
+      .getByTestId('mob-search-result')
+      .filter({ hasText: '#touchqa' })
+      .click();
+    await assertZeroOverflow(page, 'Global Tag view');
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
