@@ -385,6 +385,21 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps card open on Esc when a floating picker is open and closes card on second Esc', async () => {
+    const { callbacks } = renderEditor();
+
+    await fireEvent.click(screen.getByTestId('pill-when'));
+    expect(screen.getByTestId('picker-when')).toBeInTheDocument();
+
+    await fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('picker-when')).not.toBeInTheDocument();
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    const titleInput = screen.getByTestId('task-editor-title');
+    await fireEvent.keyDown(titleInput, { key: 'Escape' });
+    expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('absorbs #tag and ~15m live while keeping URLs with #anchor intact and batching multiple tags', async () => {
     const { callbacks } = renderEditor();
     const titleInput = screen.getByTestId('task-editor-title') as HTMLInputElement;
@@ -464,10 +479,19 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     await fireEvent.click(movePill);
     const search = screen.getByTestId('move-search-input');
     await fireEvent.input(search, { target: { value: 'QA' } });
-    expect(screen.getByTestId('move-opt-heading-h-qa')).toBeInTheDocument();
+    const headingOpt = screen.getByTestId('move-opt-heading-h-qa');
+    expect(headingOpt).toBeInTheDocument();
+    await fireEvent.click(headingOpt);
+    expect(callbacks.onMoveTask).toHaveBeenCalledWith(
+      't-1',
+      { project: { project_id: 'p-launch', heading_id: 'h-qa' } },
+      'processed',
+    );
 
-    // Type non-existent project name -> + Create project "..." & Move
-    await fireEvent.input(search, { target: { value: 'Brand New Roadmap' } });
+    // Re-open and type non-existent project name -> + Create project "..." & Move
+    await fireEvent.click(movePill);
+    const searchAgain = screen.getByTestId('move-search-input');
+    await fireEvent.input(searchAgain, { target: { value: 'Brand New Roadmap' } });
     const createBtn = screen.getByTestId('move-create-project');
     expect(createBtn).toHaveTextContent('Create project “Brand New Roadmap” & Move');
     await fireEvent.click(createBtn);
