@@ -1761,3 +1761,977 @@ fn rescheduling_project_and_task_to_future_date_clears_evening_intent() {
     );
     assert!(!state.user_task_plans[&(user, tid)].evening_intent);
 }
+
+#[test]
+fn inbox_someday_transitions_processed_while_active_and_move_none_stay_inbox() {
+    let mut state = WorkspaceState::new();
+    let user = UserId::new();
+    let tid = TaskId::new();
+    create_inbox_task(&mut state, tid, "Idea to evaluate", user, 100);
+
+    // Assigning PlanningBucket::Active does NOT move an Inbox task out of Inbox.
+    let before_active = state.clone();
+    let active_eff = apply_action(
+        &mut state,
+        DomainAction::AssignPersonalPlan {
+            user_id: user,
+            task_id: tid,
+            planning: PlanningBucket::Active,
+            evening_intent: false,
+            today_order: FieldPatch::Unchanged,
+        },
+        meta(user, 110),
+    )
+    .unwrap();
+    assert_eq!(state.tasks[&tid].processing, ProcessingState::Inbox);
+    assert_undo_and_replay(&before_active, &state, &active_eff);
+
+    // Assigning PlanningBucket::Someday transitions Inbox -> Processed.
+    let before_someday = state.clone();
+    let someday_eff = apply_action(
+        &mut state,
+        DomainAction::AssignPersonalPlan {
+            user_id: user,
+            task_id: tid,
+            planning: PlanningBucket::Someday,
+            evening_intent: false,
+            today_order: FieldPatch::Unchanged,
+        },
+        meta(user, 120),
+    )
+    .unwrap();
+    assert_eq!(state.tasks[&tid].processing, ProcessingState::Processed);
+    assert_undo_and_replay(&before_someday, &state, &someday_eff);
+
+    // MoveTask with parent = None and processing = Inbox returns task to Inbox cleanly.
+    let before_return = state.clone();
+    let return_eff = apply_action(
+        &mut state,
+        DomainAction::MoveTask {
+            task_id: tid,
+            parent: None,
+            processing: ProcessingState::Inbox,
+        },
+        meta(user, 130),
+    )
+    .unwrap();
+    assert_eq!(state.tasks[&tid].parent, None);
+    assert_eq!(state.tasks[&tid].processing, ProcessingState::Inbox);
+    assert_undo_and_replay(&before_return, &state, &return_eff);
+}
+
+#[test]
+fn convert_task_to_project_area_inheritance_cascade_cleanup_determinism_and_undo() {
+    let mut state = WorkspaceState::new();
+    let user = UserId::new();
+    let area_a = AreaId::new();
+    let area_b = AreaId::new();
+    let outer_project = ProjectId::new();
+    let tid = TaskId::new();
+    let cid = ChecklistItemId::new();
+    let rid = ReminderId::new();
+    let ext_id = ExternalRefId::new();
+    let new_pid_inherited = ProjectId::new();
+    let new_pid_override = ProjectId::new();
+
+    for (aid, name) in [(area_a, "Area A"), (area_b, "Area B")] {
+        apply_action(
+            &mut state,
+            DomainAction::CreateArea {
+                area_id: aid,
+                name: name.to_string(),
+                tag_ids: vec![],
+            },
+            meta(user, 100),
+        )
+        .unwrap();
+    }
+    apply_action(
+        &mut state,
+        DomainAction::CreateProject {
+            project_id: outer_project,
+            title: "Outer".to_string(),
+            notes: String::new(),
+            area_id: Some(area_a),
+            planning: PlanningBucket::Active,
+            deadline: None,
+            tag_ids: vec![],
+        },
+        meta(user, 110),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CreateTask {
+            task_id: tid,
+            title: "Sub-project candidate".to_string(),
+            notes: "Details".to_string(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id: outer_project,
+                heading_id: None,
+            }),
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+        meta(user, 120),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::UpsertChecklistItem {
+            item_id: cid,
+            task_id: tid,
+            text: "First milestone".to_string(),
+            completed: false,
+        },
+        meta(user, 130),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::ReorderItem {
+            context: OrderContext::Project(outer_project),
+            item_id: Uuid::from(tid),
+            position: OrderKey::new("P1").unwrap(),
+        },
+        meta(user, 140),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::UpsertReminder {
+            reminder_id: rid,
+            task_id: tid,
+            time: LocalWallTime::new(8, 0).unwrap(),
+            timezone: IanaTz::new("UTC").unwrap(),
+        },
+        meta(user, 150),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::UpsertExternalRef {
+            external_ref_id: ext_id,
+            task_id: tid,
+            provider: "jira".to_string(),
+            external_id: "OD-7".to_string(),
+            external_url: "https://jira.example.com/browse/OD-7".to_string(),
+            remote_status: None,
+            sync_mode: ExternalSyncMode::LinkOnly,
+        },
+        meta(user, 160),
+    )
+    .unwrap();
+
+    // Missing explicit area_id and duplicate project_id fail atomically.
+    let before_err = state.clone();
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::ConvertTaskToProject {
+                task_id: tid,
+                new_project_id: new_pid_inherited,
+                area_id: Some(AreaId::new()),
+            },
+            meta(user, 170),
+        ),
+        Err(DomainError::NotFound { entity: "area", .. })
+    ));
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::ConvertTaskToProject {
+                task_id: tid,
+                new_project_id: outer_project,
+                area_id: None,
+            },
+            meta(user, 171),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+    assert_eq!(state, before_err);
+
+    // Convert with area_id: None inherits outer_project's area_a, purges source auxiliary records,
+    // is deterministic across replicas with the same op_id, and undo restores all records.
+    let before = state.clone();
+    let mut replica = state.clone();
+    let convert_meta = meta(user, 200);
+    let convert_action = DomainAction::ConvertTaskToProject {
+        task_id: tid,
+        new_project_id: new_pid_inherited,
+        area_id: None,
+    };
+    let eff = apply_action(&mut state, convert_action.clone(), convert_meta).unwrap();
+    let replica_eff = apply_action(&mut replica, convert_action, convert_meta).unwrap();
+    assert_eq!(state, replica);
+    assert_eq!(eff, replica_eff);
+    assert_eq!(state.projects[&new_pid_inherited].area_id, Some(area_a));
+    assert!(!state.reminders.contains_key(&rid));
+    assert!(!state.external_refs.contains_key(&ext_id));
+    assert!(
+        !state
+            .order_entries
+            .contains_key(&(OrderContext::Project(outer_project), Uuid::from(tid)))
+    );
+    assert_undo_and_replay(&before, &state, &eff);
+
+    // Undo and re-convert with explicit area_id override -> area_b wins over outer_project's area_a.
+    apply_undo(&mut state, &eff.undo_patch).unwrap();
+    assert_eq!(state, before);
+    let override_eff = apply_action(
+        &mut state,
+        DomainAction::ConvertTaskToProject {
+            task_id: tid,
+            new_project_id: new_pid_override,
+            area_id: Some(area_b),
+        },
+        meta(user, 210),
+    )
+    .unwrap();
+    assert_eq!(state.projects[&new_pid_override].area_id, Some(area_b));
+    assert_undo_and_replay(&before, &state, &override_eff);
+}
+
+#[test]
+fn log_completed_projects_and_manual_project_completion_with_undo() {
+    let mut state = WorkspaceState::new();
+    let user = UserId::new();
+    let pid_complete = ProjectId::new();
+    let pid_open = ProjectId::new();
+    let pid_trashed = ProjectId::new();
+    let tid = TaskId::new();
+
+    for (pid, title) in [
+        (pid_complete, "Ship M1"),
+        (pid_open, "Active M2"),
+        (pid_trashed, "Trashed"),
+    ] {
+        apply_action(
+            &mut state,
+            DomainAction::CreateProject {
+                project_id: pid,
+                title: title.to_string(),
+                notes: String::new(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+            meta(user, 100),
+        )
+        .unwrap();
+    }
+    apply_action(
+        &mut state,
+        DomainAction::CreateTask {
+            task_id: tid,
+            title: "Write reducers".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id: pid_complete,
+                heading_id: None,
+            }),
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+        meta(user, 110),
+    )
+    .unwrap();
+
+    // Under default Manual policy, CompleteProject completes project & child task without logging.
+    let before_complete = state.clone();
+    let complete_eff = apply_action(
+        &mut state,
+        DomainAction::CompleteProject {
+            project_id: pid_complete,
+        },
+        meta(user, 200),
+    )
+    .unwrap();
+    assert!(state.projects[&pid_complete].lifecycle.is_terminal());
+    assert_eq!(state.projects[&pid_complete].logged_at, None);
+    assert!(state.tasks[&tid].lifecycle.is_terminal());
+    assert_eq!(state.tasks[&tid].logged_at, None);
+    assert_undo_and_replay(&before_complete, &state, &complete_eff);
+
+    // Trash a completed project; LogCompleted rejects open and trashed projects atomically.
+    cancel_project(&mut state, pid_trashed, meta(user, 210)).unwrap();
+    trash_project(&mut state, pid_trashed, meta(user, 220)).unwrap();
+    let before_err = state.clone();
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::LogCompleted {
+                task_ids: vec![tid],
+                project_ids: vec![pid_complete, pid_open],
+            },
+            meta(user, 230),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::LogCompleted {
+                task_ids: vec![tid],
+                project_ids: vec![pid_complete, pid_trashed],
+            },
+            meta(user, 231),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+    assert_eq!(state, before_err);
+
+    // Valid LogCompleted logs both task and project together; undo reverts both cleanly.
+    let before_log = state.clone();
+    let log_eff = apply_action(
+        &mut state,
+        DomainAction::LogCompleted {
+            task_ids: vec![tid],
+            project_ids: vec![pid_complete],
+        },
+        meta(user, 300),
+    )
+    .unwrap();
+    assert_eq!(
+        state.tasks[&tid].logged_at,
+        Some(Timestamp::from_millis(300))
+    );
+    assert_eq!(
+        state.projects[&pid_complete].logged_at,
+        Some(Timestamp::from_millis(300))
+    );
+    assert_undo_and_replay(&before_log, &state, &log_eff);
+}
+
+#[test]
+fn restore_edge_cases_deleted_area_stale_heading_project_logged_at_and_task_purge_undo() {
+    let mut state = WorkspaceState::new();
+    let user = UserId::new();
+    let area_id = AreaId::new();
+    let p1 = ProjectId::new();
+    let p2 = ProjectId::new();
+    let h1 = HeadingId::new();
+    let t_area = TaskId::new();
+    let t_heading = TaskId::new();
+    let t_cascaded = TaskId::new();
+    let cid = ChecklistItemId::new();
+    let rid = ReminderId::new();
+    let ext_id = ExternalRefId::new();
+
+    apply_action(
+        &mut state,
+        DomainAction::CreateArea {
+            area_id,
+            name: "Ops".to_string(),
+            tag_ids: vec![],
+        },
+        meta(user, 100),
+    )
+    .unwrap();
+    for (pid, title, aid) in [(p1, "P1", Some(area_id)), (p2, "P2", None)] {
+        apply_action(
+            &mut state,
+            DomainAction::CreateProject {
+                project_id: pid,
+                title: title.to_string(),
+                notes: String::new(),
+                area_id: aid,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+            meta(user, 110),
+        )
+        .unwrap();
+    }
+    apply_action(
+        &mut state,
+        DomainAction::CreateHeading {
+            heading_id: h1,
+            project_id: p1,
+            title: "Section".to_string(),
+        },
+        meta(user, 120),
+    )
+    .unwrap();
+
+    // Task in Area: log, trash, delete area, restore -> parent detaches to None, logged_at preserved.
+    apply_action(
+        &mut state,
+        DomainAction::CreateTask {
+            task_id: t_area,
+            title: "Area task".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Area(area_id)),
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+        meta(user, 130),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CompleteTask {
+            task_id: t_area,
+            completed_by: user,
+        },
+        meta(user, 140),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::LogCompleted {
+            task_ids: vec![t_area],
+            project_ids: vec![],
+        },
+        meta(user, 150),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::TrashTask { task_id: t_area },
+        meta(user, 160),
+    )
+    .unwrap();
+    // Simulate dangling area reference on a trashed task (e.g., from out-of-order sync) and restore.
+    state.areas.remove(&area_id);
+    apply_action(
+        &mut state,
+        DomainAction::RestoreTask { task_id: t_area },
+        meta(user, 170),
+    )
+    .unwrap();
+    assert_eq!(state.tasks[&t_area].parent, None);
+    assert_eq!(
+        state.tasks[&t_area].logged_at,
+        Some(Timestamp::from_millis(150))
+    );
+
+    // Restoring a trashed task whose heading no longer belongs to its project strips stale heading_id.
+    apply_action(
+        &mut state,
+        DomainAction::CreateTask {
+            task_id: t_heading,
+            title: "Heading task".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id: p1,
+                heading_id: Some(h1),
+            }),
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+        meta(user, 180),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::TrashTask { task_id: t_heading },
+        meta(user, 190),
+    )
+    .unwrap();
+    state.headings.get_mut(&h1).unwrap().project_id = p2;
+    apply_action(
+        &mut state,
+        DomainAction::RestoreTask { task_id: t_heading },
+        meta(user, 200),
+    )
+    .unwrap();
+    assert_eq!(
+        state.tasks[&t_heading].parent,
+        Some(TaskParent::Project {
+            project_id: p1,
+            heading_id: None,
+        })
+    );
+
+    // Project trash & restore preserves logged_at on project & cascaded child, clears missing area_id,
+    // and undoing individual RestoreTask restores project_trash_links cleanly.
+    apply_action(
+        &mut state,
+        DomainAction::CreateTask {
+            task_id: t_cascaded,
+            title: "Cascaded child".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id: p1,
+                heading_id: None,
+            }),
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+        meta(user, 210),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::UpsertChecklistItem {
+            item_id: cid,
+            task_id: t_cascaded,
+            text: "Substep".to_string(),
+            completed: false,
+        },
+        meta(user, 215),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::UpsertReminder {
+            reminder_id: rid,
+            task_id: t_cascaded,
+            time: LocalWallTime::new(11, 0).unwrap(),
+            timezone: IanaTz::new("UTC").unwrap(),
+        },
+        meta(user, 216),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::UpsertExternalRef {
+            external_ref_id: ext_id,
+            task_id: t_cascaded,
+            provider: "github".to_string(),
+            external_id: "org/repo#9".to_string(),
+            external_url: "https://github.com/org/repo/issues/9".to_string(),
+            remote_status: Some("closed".to_string()),
+            sync_mode: ExternalSyncMode::LinkOnly,
+        },
+        meta(user, 217),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CompleteProject { project_id: p1 },
+        meta(user, 220),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::LogCompleted {
+            task_ids: vec![t_cascaded],
+            project_ids: vec![p1],
+        },
+        meta(user, 230),
+    )
+    .unwrap();
+    trash_project(&mut state, p1, meta(user, 240)).unwrap();
+    assert_eq!(
+        state.projects[&p1].logged_at,
+        Some(Timestamp::from_millis(230))
+    );
+    assert_eq!(
+        state.tasks[&t_cascaded].logged_at,
+        Some(Timestamp::from_millis(230))
+    );
+
+    // Individually restoring t_cascaded while p1 is trashed removes it from project_trash_links;
+    // undo restores both task and link.
+    let before_ind_restore = state.clone();
+    let ind_restore_eff = apply_action(
+        &mut state,
+        DomainAction::RestoreTask {
+            task_id: t_cascaded,
+        },
+        meta(user, 250),
+    )
+    .unwrap();
+    assert_eq!(state.tasks[&t_cascaded].parent, None);
+    assert!(!state.project_trash_links[&p1].contains(&t_cascaded));
+    assert_undo_and_replay(&before_ind_restore, &state, &ind_restore_eff);
+
+    // Undo individual restore, then test PurgeTrashed(PurgeTarget::Task) cascade + undo roundtrip.
+    apply_undo(&mut state, &ind_restore_eff.undo_patch).unwrap();
+    let before_task_purge = state.clone();
+    let task_purge_eff = apply_action(
+        &mut state,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Task(t_cascaded),
+        },
+        meta(user, 260),
+    )
+    .unwrap();
+    assert!(!state.tasks.contains_key(&t_cascaded));
+    assert!(!state.checklist_items.contains_key(&cid));
+    assert!(!state.reminders.contains_key(&rid));
+    assert!(!state.external_refs.contains_key(&ext_id));
+    assert_undo_and_replay(&before_task_purge, &state, &task_purge_eff);
+
+    // Undo task purge, then restore_project: preserves logged_at on project & cascaded child,
+    // and clears missing area_id on project.
+    apply_undo(&mut state, &task_purge_eff.undo_patch).unwrap();
+    restore_project(&mut state, p1, meta(user, 270)).unwrap();
+    assert_eq!(state.projects[&p1].area_id, None);
+    assert_eq!(
+        state.projects[&p1].logged_at,
+        Some(Timestamp::from_millis(230))
+    );
+    assert_eq!(state.tasks[&t_cascaded].trashed_at, None);
+    assert_eq!(
+        state.tasks[&t_cascaded].logged_at,
+        Some(Timestamp::from_millis(230))
+    );
+}
+
+#[test]
+fn heading_move_cleanup_checklist_guards_today_clear_and_misc_undo_roundtrips() {
+    let mut state = WorkspaceState::new();
+    let user = UserId::new();
+    let area_id = AreaId::new();
+    let p1 = ProjectId::new();
+    let p2 = ProjectId::new();
+    let p_trashed = ProjectId::new();
+    let h1 = HeadingId::new();
+    let t1 = TaskId::new();
+    let t2 = TaskId::new();
+    let c1 = ChecklistItemId::new();
+    let root_tag = TagId::new();
+    let child_tag = TagId::new();
+    let rid = ReminderId::new();
+    let tmpl_id = RepeatTemplateId::new();
+    let ext_id = ExternalRefId::new();
+    let today = CalendarDate::new(2026, 11, 27).unwrap();
+
+    apply_action(
+        &mut state,
+        DomainAction::CreateArea {
+            area_id,
+            name: "Core".to_string(),
+            tag_ids: vec![],
+        },
+        meta(user, 100),
+    )
+    .unwrap();
+    for (pid, title) in [(p1, "P1"), (p2, "P2"), (p_trashed, "PTrashed")] {
+        apply_action(
+            &mut state,
+            DomainAction::CreateProject {
+                project_id: pid,
+                title: title.to_string(),
+                notes: String::new(),
+                area_id: Some(area_id),
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+            meta(user, 110),
+        )
+        .unwrap();
+    }
+    trash_project(&mut state, p_trashed, meta(user, 115)).unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CreateHeading {
+            heading_id: h1,
+            project_id: p1,
+            title: "Section A".to_string(),
+        },
+        meta(user, 120),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::ReorderItem {
+            context: OrderContext::Project(p1),
+            item_id: Uuid::from(h1),
+            position: OrderKey::new("H0").unwrap(),
+        },
+        meta(user, 125),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CreateTask {
+            task_id: t1,
+            title: "Task 1".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id: p1,
+                heading_id: Some(h1),
+            }),
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+        meta(user, 130),
+    )
+    .unwrap();
+    create_inbox_task(&mut state, t2, "Task 2", user, 135);
+    apply_action(
+        &mut state,
+        DomainAction::ReorderItem {
+            context: OrderContext::Heading(h1),
+            item_id: Uuid::from(t1),
+            position: OrderKey::new("K1").unwrap(),
+        },
+        meta(user, 140),
+    )
+    .unwrap();
+
+    // Moving heading into trashed project is rejected atomically; same-project move is no-op;
+    // moving p1 -> p2 drops old project-scope order while preserving Heading(h1) child order.
+    let before_err = state.clone();
+    assert!(matches!(
+        move_heading(&mut state, h1, p_trashed, meta(user, 145)),
+        Err(DomainError::InvalidTransition(_))
+    ));
+    assert_eq!(state, before_err);
+
+    let noop_eff = move_heading(&mut state, h1, p1, meta(user, 146)).unwrap();
+    assert!(noop_eff.op_patch.mutations.is_empty());
+
+    let before_move = state.clone();
+    let move_eff = move_heading(&mut state, h1, p2, meta(user, 150)).unwrap();
+    assert!(
+        !state
+            .order_entries
+            .contains_key(&(OrderContext::Project(p1), Uuid::from(h1)))
+    );
+    assert_eq!(
+        state.order_entries[&(OrderContext::Heading(h1), Uuid::from(t1))]
+            .position
+            .as_str(),
+        "K1"
+    );
+    assert_undo_and_replay(&before_move, &state, &move_eff);
+
+    // ArchiveHeading undo/replay.
+    let before_archive = state.clone();
+    let archive_eff = apply_action(
+        &mut state,
+        DomainAction::ArchiveHeading { heading_id: h1 },
+        meta(user, 160),
+    )
+    .unwrap();
+    assert_undo_and_replay(&before_archive, &state, &archive_eff);
+
+    // Clearing today_order removes PersonalToday OrderEntry without touching Heading(h1) order.
+    apply_action(
+        &mut state,
+        DomainAction::AssignPersonalPlan {
+            user_id: user,
+            task_id: t1,
+            planning: PlanningBucket::Scheduled(today),
+            evening_intent: false,
+            today_order: FieldPatch::Set(OrderKey::new("T1").unwrap()),
+        },
+        meta(user, 170),
+    )
+    .unwrap();
+    let before_clear = state.clone();
+    let clear_eff = apply_action(
+        &mut state,
+        DomainAction::AssignPersonalPlan {
+            user_id: user,
+            task_id: t1,
+            planning: PlanningBucket::Active,
+            evening_intent: false,
+            today_order: FieldPatch::Clear,
+        },
+        meta(user, 175),
+    )
+    .unwrap();
+    assert_eq!(state.user_task_plans[&(user, t1)].today_order, None);
+    assert!(
+        !state
+            .order_entries
+            .contains_key(&(OrderContext::PersonalToday(user), Uuid::from(t1)))
+    );
+    assert_eq!(
+        state.order_entries[&(OrderContext::Heading(h1), Uuid::from(t1))]
+            .position
+            .as_str(),
+        "K1"
+    );
+    assert_undo_and_replay(&before_clear, &state, &clear_eff);
+
+    // Checklist guards: reject mismatched task_id on upsert & checklist reorder.
+    apply_action(
+        &mut state,
+        DomainAction::UpsertChecklistItem {
+            item_id: c1,
+            task_id: t1,
+            text: "Step".to_string(),
+            completed: false,
+        },
+        meta(user, 180),
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::UpsertChecklistItem {
+                item_id: c1,
+                task_id: t2,
+                text: "Hijack".to_string(),
+                completed: false,
+            },
+            meta(user, 181),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::ReorderItem {
+                context: OrderContext::Checklist(t2),
+                item_id: Uuid::from(c1),
+                position: OrderKey::new("a1").unwrap(),
+            },
+            meta(user, 182),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+
+    // Delete area cleans up OrderContext::Area entries and restores them on undo.
+    apply_action(
+        &mut state,
+        DomainAction::ReorderItem {
+            context: OrderContext::Area(area_id),
+            item_id: Uuid::from(p1),
+            position: OrderKey::new("A1").unwrap(),
+        },
+        meta(user, 190),
+    )
+    .unwrap();
+    let before_del_area = state.clone();
+    let del_area_eff = delete_area(&mut state, area_id, meta(user, 195)).unwrap();
+    assert!(
+        !state
+            .order_entries
+            .contains_key(&(OrderContext::Area(area_id), Uuid::from(p1)))
+    );
+    assert_undo_and_replay(&before_del_area, &state, &del_area_eff);
+
+    // Delete root tag reparents child tag to None and removes OrderContext::Tags entry.
+    apply_action(
+        &mut state,
+        DomainAction::UpsertTag {
+            tag_id: root_tag,
+            name: "Root".to_string(),
+            parent_id: None,
+            shortcut_slot: None,
+        },
+        meta(user, 200),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::UpsertTag {
+            tag_id: child_tag,
+            name: "Child".to_string(),
+            parent_id: Some(root_tag),
+            shortcut_slot: None,
+        },
+        meta(user, 205),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::ReorderItem {
+            context: OrderContext::Tags,
+            item_id: Uuid::from(root_tag),
+            position: OrderKey::new("G1").unwrap(),
+        },
+        meta(user, 206),
+    )
+    .unwrap();
+    let before_del_tag = state.clone();
+    let del_tag_eff = delete_tag(&mut state, root_tag, meta(user, 210)).unwrap();
+    assert_eq!(state.tags[&child_tag].parent_id, None);
+    assert!(
+        !state
+            .order_entries
+            .contains_key(&(OrderContext::Tags, Uuid::from(root_tag)))
+    );
+    assert_undo_and_replay(&before_del_tag, &state, &del_tag_eff);
+
+    // Undo/replay round-trips for reminder, repeat template, and external ref actions.
+    let misc_actions = [
+        (
+            220,
+            DomainAction::UpsertReminder {
+                reminder_id: rid,
+                task_id: t1,
+                time: LocalWallTime::new(9, 0).unwrap(),
+                timezone: IanaTz::new("UTC").unwrap(),
+            },
+        ),
+        (
+            221,
+            DomainAction::SnoozeReminder {
+                reminder_id: rid,
+                until: Timestamp::from_millis(500),
+            },
+        ),
+        (222, DomainAction::DismissReminder { reminder_id: rid }),
+        (
+            223,
+            DomainAction::UpsertRepeatTemplate {
+                template_id: tmpl_id,
+                target_kind: RepeatTargetKind::Task,
+                title: "Daily standup".to_string(),
+                notes: String::new(),
+                parent: None,
+                mode: RepeatMode::FixedSchedule,
+                cadence: RepeatCadence::Daily { interval: 1 },
+                deadline_offset_days: None,
+                reminder_time: None,
+                end_date: None,
+            },
+        ),
+        (
+            224,
+            DomainAction::PauseRepeatTemplate {
+                template_id: tmpl_id,
+                paused: true,
+            },
+        ),
+        (
+            225,
+            DomainAction::StopRepeatTemplate {
+                template_id: tmpl_id,
+            },
+        ),
+        (
+            226,
+            DomainAction::UpsertExternalRef {
+                external_ref_id: ext_id,
+                task_id: t1,
+                provider: "github".to_string(),
+                external_id: "munim/OpenDing#7".to_string(),
+                external_url: "https://github.com/munim/OpenDing/issues/7".to_string(),
+                remote_status: Some("open".to_string()),
+                sync_mode: ExternalSyncMode::LinkOnly,
+            },
+        ),
+    ];
+    for (ts, action) in misc_actions {
+        let before_step = state.clone();
+        let eff = apply_action(&mut state, action, meta(user, ts)).unwrap();
+        assert_undo_and_replay(&before_step, &state, &eff);
+    }
+}

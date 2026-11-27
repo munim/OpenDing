@@ -504,4 +504,105 @@ mod tests {
                 .all(|e| e.updated_at == Timestamp::from_millis(2_000))
         );
     }
+
+    #[test]
+    fn order_concurrent_same_bounds_distinct_seeds_across_all_shapes() {
+        let z = OrderKey::new("z").unwrap();
+        let one = OrderKey::new("1").unwrap();
+        let a = OrderKey::new("a").unwrap();
+        let a01 = OrderKey::new("a01").unwrap();
+        let azzz = OrderKey::new("azzz").unwrap();
+        let b = OrderKey::new("b").unwrap();
+
+        let bound_cases: [(Option<&OrderKey>, Option<&OrderKey>); 5] = [
+            (None, None),
+            (Some(&z), None),
+            (None, Some(&one)),
+            (Some(&a), Some(&a01)),
+            (Some(&azzz), Some(&b)),
+        ];
+
+        for (case_idx, (left, right)) in bound_cases.iter().enumerate() {
+            let mut seen = HashSet::with_capacity(100);
+            for seed in 0..100u64 {
+                let key = OrderKey::between(*left, *right, (case_idx as u64) * 1_000 + seed);
+                assert!(key.is_valid_base62());
+                assert!(!key.as_str().ends_with('0'));
+                if let Some(l) = left {
+                    assert!(**l < key, "case {case_idx} seed {seed}: {l} not < {key}");
+                }
+                if let Some(r) = right {
+                    assert!(key < **r, "case {case_idx} seed {seed}: {key} not < {r}");
+                }
+                assert!(
+                    seen.insert(key),
+                    "case {case_idx} seed {seed}: duplicate concurrent key"
+                );
+            }
+            assert_eq!(seen.len(), 100);
+        }
+    }
+
+    #[test]
+    fn order_rebalance_edge_cases_empty_single_duplicates_and_subsequent_inserts() {
+        // Invalid right bounds & multi-zero traps.
+        let bad_right = OrderKey::new("a_1").unwrap();
+        let zeros = OrderKey::new("000").unwrap();
+        let a = OrderKey::new("a").unwrap();
+        let a00 = OrderKey::new("a00").unwrap();
+        assert!(OrderKey::try_between(None, Some(&bad_right), 1).is_err());
+        assert!(OrderKey::try_between(None, Some(&zeros), 1).is_err());
+        assert!(OrderKey::try_between(Some(&a), Some(&a00), 1).is_err());
+
+        // Empty and single-item rebalance.
+        assert!(rebalance_keys(0, 1).is_empty());
+        let mut empty_entries: Vec<OrderEntry> = Vec::new();
+        rebalance_order_entries(&mut empty_entries, Timestamp::from_millis(100), 1);
+        assert!(empty_entries.is_empty());
+
+        let single = rebalance_keys(1, 42);
+        assert_eq!(single.len(), 1);
+        assert!(single[0].is_valid_base62());
+        assert!(!single[0].as_str().ends_with('0'));
+
+        // Duplicate existing positions tie-break deterministically by item_id and allow future inserts.
+        let id_lo = Uuid::from_u128(1);
+        let id_hi = Uuid::from_u128(2);
+        let id_after = Uuid::from_u128(3);
+        let mut entries = vec![
+            OrderEntry {
+                context: OrderContext::Inbox,
+                item_id: id_hi,
+                position: OrderKey::new("V1").unwrap(),
+                updated_at: Timestamp::from_millis(10),
+            },
+            OrderEntry {
+                context: OrderContext::Inbox,
+                item_id: id_after,
+                position: OrderKey::new("W1").unwrap(),
+                updated_at: Timestamp::from_millis(10),
+            },
+            OrderEntry {
+                context: OrderContext::Inbox,
+                item_id: id_lo,
+                position: OrderKey::new("V1").unwrap(),
+                updated_at: Timestamp::from_millis(10),
+            },
+        ];
+        rebalance_order_entries(&mut entries, Timestamp::from_millis(20), 99);
+        assert_eq!(
+            entries.iter().map(|e| e.item_id).collect::<Vec<_>>(),
+            vec![id_lo, id_hi, id_after]
+        );
+        for pair in entries.windows(2) {
+            assert!(pair[0].position < pair[1].position);
+            let between = OrderKey::between(Some(&pair[0].position), Some(&pair[1].position), 7);
+            assert!(pair[0].position < between && between < pair[1].position);
+            assert!(!between.as_str().ends_with('0'));
+        }
+        let before_first = OrderKey::between(None, Some(&entries[0].position), 8);
+        assert!(before_first < entries[0].position);
+        let after_last = OrderKey::between(Some(&entries.last().unwrap().position), None, 9);
+        assert!(entries.last().unwrap().position < after_last);
+    }
 }
