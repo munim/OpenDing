@@ -356,6 +356,23 @@ describe('CommandPalette & ShortcutsHub Svelte components', () => {
     // Footer shows quiet ⌘K hint
     expect(screen.getByTestId('command-palette-footer')).toHaveTextContent('⌘K');
 
+    // Calm inset highlight starts on index 0 and moves cleanly via ArrowDown / ArrowUp
+    const initialItems = screen.getAllByRole('option');
+    expect(initialItems.length).toBeGreaterThan(1);
+    expect(initialItems[0]).toHaveClass('pal-item', 'active');
+    expect(initialItems[0]).toHaveAttribute('data-pal-active', 'true');
+    expect(initialItems[0]).toHaveAttribute('aria-selected', 'true');
+    expect(initialItems[1]).toHaveAttribute('data-pal-active', 'false');
+
+    await fireEvent.keyDown(sheet, { key: 'ArrowDown' });
+    expect(initialItems[0]).toHaveAttribute('data-pal-active', 'false');
+    expect(initialItems[1]).toHaveClass('pal-item', 'active');
+    expect(initialItems[1]).toHaveAttribute('data-pal-active', 'true');
+    expect(initialItems[1]).toHaveAttribute('aria-selected', 'true');
+
+    await fireEvent.keyDown(sheet, { key: 'ArrowUp' });
+    expect(initialItems[0]).toHaveAttribute('data-pal-active', 'true');
+
     // Tab cycles scope from All -> Lists & Projects
     await fireEvent.keyDown(sheet, { key: 'Tab' });
     expect(screen.getByTestId('pal-scope-lists')).toHaveAttribute('aria-selected', 'true');
@@ -371,8 +388,8 @@ describe('CommandPalette & ShortcutsHub Svelte components', () => {
     expect(screen.getByTestId('pal-deep-badge')).toBeInTheDocument();
     expect(screen.getByTestId('pal-item-task:t-check')).toBeInTheDocument();
 
-    // Selecting matched task calls onSelectTask
-    await fireEvent.click(screen.getByTestId('pal-item-task:t-check'));
+    // Pressing Enter activates the highlighted matched task
+    await fireEvent.keyDown(sheet, { key: 'Enter' });
     expect(onSelectTask).toHaveBeenCalledWith('t-check');
   });
 

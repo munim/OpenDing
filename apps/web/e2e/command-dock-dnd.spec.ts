@@ -71,9 +71,24 @@ test('desktop Command Palette (⌘K v59), Continue Search Deep Search, type-to-s
   await expect(palette).toBeVisible();
   await expect(page.getByTestId('command-palette-footer')).toHaveText('⌘K');
 
-  // Zero native <dialog>
-  const dialogCount = await page.evaluate(() => document.querySelectorAll('dialog').length);
-  expect(dialogCount).toBe(0);
+  // Zero native <dialog> & calm inset highlight (not harsh solid fill)
+  const palStyle = await page.evaluate(() => {
+    const active = document.querySelector<HTMLElement>('.pal-item.active');
+    const cs = active ? getComputedStyle(active) : null;
+    return {
+      dialogCount: document.querySelectorAll('dialog').length,
+      activeAttr: active?.getAttribute('data-pal-active'),
+      boxShadow: cs?.boxShadow ?? '',
+    };
+  });
+  expect(palStyle.dialogCount).toBe(0);
+  expect(palStyle.activeAttr).toBe('true');
+  expect(palStyle.boxShadow).toContain('inset');
+
+  await page.keyboard.press('ArrowDown');
+  await expect(palette.locator('.pal-item').nth(1)).toHaveAttribute('data-pal-active', 'true');
+  await page.keyboard.press('ArrowUp');
+  await expect(palette.locator('.pal-item').nth(0)).toHaveAttribute('data-pal-active', 'true');
 
   // Verify scope tabs & Tab keyboard cycling
   await expect(page.getByTestId('pal-scope-all')).toHaveAttribute('aria-selected', 'true');
@@ -261,6 +276,18 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
   // Single-step Undo reverts initial reorder of previously unpositioned tasks cleanly
   await page.keyboard.press(`${modKey}+z`);
   await expect(reorderRows.nth(0).locator('.spine-title')).toHaveText(firstTitleBefore);
+
+  // 5. Select-all via Mod+A, batch drag onto Sidebar (Someday), and single-step Dock Undo
+  await page.getByTestId('today-status-strip').click();
+  await page.keyboard.press(`${modKey}+a`);
+  await expect(page.getByTestId('selection-count')).toContainText('3 selected');
+  await reorderRows.nth(0).dragTo(page.getByTestId('nav-someday'));
+  await expect(page.getByTestId('today-flat-list').getByTestId('engine-task-row')).toHaveCount(0);
+
+  await expect(page.getByTestId('dock-undo')).not.toBeDisabled();
+  await page.getByTestId('dock-undo').click();
+  await expect(page.getByTestId('today-flat-list').getByTestId('engine-task-row')).toHaveCount(3);
+  await page.keyboard.press('Escape');
 
   // Zero horizontal overflow & zero <dialog>
   const layout = await page.evaluate(() => ({

@@ -1,6 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { OrderEntry, Task } from '../../../lib/engine/client';
+import Sidebar from '../../sidebar/Sidebar.svelte';
 import {
+  clearActiveDragIds,
   computeDropEdge,
   computeReorderInversePositions,
   computeReorderPositions,
@@ -9,10 +12,17 @@ import {
   generateKeyBetween,
   generateNKeysBetween,
   isValidOrderKey,
+  parseTransferTaskIds,
+  prepareTaskDragTransfer,
   resolveDragTaskIds,
   resolveOrderContextForRoute,
   sortTasksByOrderContext,
 } from '../index';
+
+afterEach(() => {
+  cleanup();
+  clearActiveDragIds();
+});
 
 function makeTask(id: string, title: string): Task {
   return {
@@ -305,6 +315,77 @@ describe('desktopDnd helpers & DOM action', () => {
     expect(onDropHeading).toHaveBeenCalledWith({
       draggedIds: ['t1'],
       headingId: 'h1',
+    });
+
+    action.destroy();
+    container.remove();
+  });
+
+  it('transfers multi-selected batch IDs to Sidebar drop targets and resolves heading-section IDs', async () => {
+    const onDropTask = vi.fn();
+    render(Sidebar, {
+      props: {
+        activeRoute: { kind: 'today' },
+        counts: { inbox: 0, today: 2, upcoming: 0, anytime: 0, someday: 0, logbook: 0, trash: 0 },
+        areas: [],
+        projects: [],
+        tasks: [],
+        onNavigate: vi.fn(),
+        onOpenQuickFind: vi.fn(),
+        onCreateProject: vi.fn(),
+        onCreateArea: vi.fn(),
+        onToggleTheme: vi.fn(),
+        onOpenManageTags: vi.fn(),
+        onOpenShortcuts: vi.fn(),
+        onOpenPreferences: vi.fn(),
+        onDropTask,
+      },
+    });
+
+    const store: Record<string, string> = {};
+    const dt = {
+      setData: (type: string, val: string) => {
+        store[type] = val;
+      },
+      getData: (type: string) => store[type] ?? '',
+      effectAllowed: 'move',
+      dropEffect: 'move',
+    } as unknown as DataTransfer;
+
+    const dragEv = new Event('dragstart', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(dragEv, 'dataTransfer', { value: dt });
+
+    // Dragging a selected task serializes the full multi-select batch for Sidebar drops
+    const dragged = prepareTaskDragTransfer('t2', ['t1', 't2', 't3'], dragEv);
+    expect(dragged).toEqual(['t1', 't2', 't3']);
+    expect(parseTransferTaskIds(dt)).toEqual(['t1', 't2', 't3']);
+
+    const somedayItem = screen.getByTestId('nav-someday');
+    await fireEvent.dragOver(somedayItem, { dataTransfer: dt });
+    await fireEvent.drop(somedayItem, { dataTransfer: dt });
+    expect(onDropTask).toHaveBeenCalledWith({ kind: 'someday' }, ['t1', 't2', 't3']);
+
+    // ProjectView heading section drop resolves heading ID from data-testid="project-heading-section-<id>"
+    const container = document.createElement('div');
+    container.innerHTML = `
+      <div class="proj-heading-group" data-testid="project-heading-section-h-launch">
+        <div class="sec-head proj-sec-head"><h2 class="project-heading">Launch</h2></div>
+      </div>
+    `;
+    document.body.appendChild(container);
+    const onDropHeading = vi.fn();
+    const action = desktopDnd(container, {
+      getSelectedIds: () => ['t1', 't2', 't3'],
+      onReorderRow: vi.fn(),
+      onDropHeading,
+    });
+    const secHead = container.querySelector<HTMLElement>('.proj-sec-head')!;
+    const dropHead = new MouseEvent('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(dropHead, 'dataTransfer', { value: dt });
+    secHead.dispatchEvent(dropHead);
+    expect(onDropHeading).toHaveBeenCalledWith({
+      draggedIds: ['t1', 't2', 't3'],
+      headingId: 'h-launch',
     });
 
     action.destroy();
