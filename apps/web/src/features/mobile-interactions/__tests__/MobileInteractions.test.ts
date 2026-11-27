@@ -1,0 +1,416 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Area, Project, Task, UserTaskPlan } from '../../../lib/engine/client';
+import type { TagEntity, TaskRowContext } from '../../views/model';
+import MobileBatchDock from '../MobileBatchDock.svelte';
+import MobileSearchSheet from '../MobileSearchSheet.svelte';
+import MobileSelectBanner from '../MobileSelectBanner.svelte';
+import MobileTaskEditor from '../MobileTaskEditor.svelte';
+import MobileTaskRow from '../MobileTaskRow.svelte';
+import MobileUpcomingStrip from '../MobileUpcomingStrip.svelte';
+import SwipeWhenStrip from '../SwipeWhenStrip.svelte';
+
+const TODAY = '2026-11-27';
+
+function makeTask(overrides: Partial<Task> = {}): Task {
+  return {
+    id: overrides.id ?? 'task-1',
+    title: overrides.title ?? 'Draft mobile gesture specs',
+    notes: overrides.notes ?? '',
+    processing: overrides.processing ?? 'processed',
+    parent: overrides.parent ?? null,
+    deadline: overrides.deadline ?? null,
+    effort_minutes: overrides.effort_minutes ?? null,
+    lifecycle: overrides.lifecycle ?? { status: 'open' },
+    logged_at: overrides.logged_at ?? null,
+    trashed_at: overrides.trashed_at ?? null,
+    assignee_id: null,
+    created_by: 'u1',
+    updated_by: 'u1',
+    completed_by: null,
+    repeat_occurrence: null,
+    source_url: null,
+    tag_ids: overrides.tag_ids ?? [],
+    created_at: 1000,
+    updated_at: 1000,
+  };
+}
+
+function makePlan(taskId: string, overrides: Partial<UserTaskPlan> = {}): UserTaskPlan {
+  return {
+    user_id: 'u1',
+    task_id: taskId,
+    planning: overrides.planning ?? { scheduled: TODAY },
+    evening_intent: overrides.evening_intent ?? false,
+    today_order: null,
+    updated_at: 1000,
+  };
+}
+
+function makeContext(task: Task, plan?: UserTaskPlan): TaskRowContext {
+  return {
+    task,
+    plan,
+    tags: [],
+    isEvening: Boolean(plan?.evening_intent),
+    isOverdue: false,
+    isToday: true,
+    showProjectBadge: false,
+  };
+}
+
+describe('M1-11 Mobile Interactions components', () => {
+  afterEach(() => {
+    cleanup();
+    document.body.innerHTML = '';
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('SwipeWhenStrip schedules Today, Evening, Tomorrow, Someday, and NL input', async () => {
+    const onSchedule = vi.fn();
+    const onClose = vi.fn();
+
+    render(SwipeWhenStrip, {
+      props: { taskId: 't-1', todayIso: TODAY, onSchedule, onClose },
+    });
+
+    await fireEvent.click(screen.getByTestId('swipe-when-evening'));
+    expect(onSchedule).toHaveBeenCalledWith('t-1', { scheduled: TODAY }, true, 'This Evening');
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await fireEvent.click(screen.getByTestId('swipe-when-tomorrow'));
+    expect(onSchedule).toHaveBeenCalledWith('t-1', { scheduled: '2026-11-28' }, false, 'Tomorrow');
+
+    await fireEvent.click(screen.getByTestId('swipe-when-someday'));
+    expect(onSchedule).toHaveBeenCalledWith('t-1', 'someday', false, 'Someday');
+
+    const nlInput = screen.getByTestId('swipe-when-nl');
+    await fireEvent.input(nlInput, { target: { value: '+3d' } });
+    await fireEvent.submit(nlInput.closest('form')!);
+    expect(onSchedule).toHaveBeenCalledWith('t-1', { scheduled: '2026-11-30' }, false, expect.any(String));
+  });
+
+  it('MobileUpcomingStrip displays 7 day pills with indicator dots and smooth-scrolls to day block', async () => {
+    const day2Block = document.createElement('div');
+    day2Block.className = 'up-day-block';
+    day2Block.dataset.date = '2026-11-29';
+    const scrollSpy = vi.fn();
+    day2Block.scrollIntoView = scrollSpy;
+    document.body.appendChild(day2Block);
+
+    const taskDay2 = makeTask({ id: 't-day2', title: 'Review roadmap' });
+    const plans: UserTaskPlan[] = [makePlan('t-day2', { planning: { scheduled: '2026-11-29' } })];
+    const onJumpToDate = vi.fn();
+
+    render(MobileUpcomingStrip, {
+      props: {
+        todayIso: TODAY,
+        tasks: [taskDay2],
+        plans,
+        onJumpToDate,
+      },
+    });
+
+    expect(screen.getByTestId('mobile-upcoming-strip')).toBeInTheDocument();
+    expect(screen.queryByTestId('mob-up-dot-1')).toBeNull();
+    expect(screen.getByTestId('mob-up-dot-2')).toBeInTheDocument();
+    expect(screen.queryByTestId('mob-up-dot-3')).toBeNull();
+
+    await fireEvent.click(screen.getByTestId('mob-up-pill-2'));
+    expect(onJumpToDate).toHaveBeenCalledWith('2026-11-29');
+    expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
+  });
+
+  it('MobileSelectBanner and MobileBatchDock coordinate multi-select count, Done, and batch actions', async () => {
+    const onDone = vi.fn();
+    const onClearSelection = vi.fn();
+    const onBatchEvening = vi.fn();
+    const onBatchComplete = vi.fn();
+    const onBatchTrash = vi.fn();
+    const onBatchWhen = vi.fn();
+    const onBatchMove = vi.fn();
+
+    const { rerender } = render(MobileSelectBanner, {
+      props: { selectedCount: 0, onDone, onClearSelection },
+    });
+    expect(screen.getByTestId('mob-select-count')).toHaveTextContent('Tap tasks to select');
+
+    await rerender({ selectedCount: 2, onDone, onClearSelection });
+    expect(screen.getByTestId('mob-select-count')).toHaveTextContent('2 selected');
+    await fireEvent.click(screen.getByTestId('mob-select-done'));
+    expect(onDone).toHaveBeenCalledTimes(1);
+
+    const dockRender = render(MobileBatchDock, {
+      props: {
+        selectedCount: 0,
+        todayIso: TODAY,
+        areas: [],
+        projects: [],
+        headings: [],
+        onBatchWhen,
+        onBatchEvening,
+        onBatchMove,
+        onBatchComplete,
+        onBatchTrash,
+      },
+    });
+    expect(screen.getByTestId('batch-btn-evening')).toBeDisabled();
+
+    await dockRender.rerender({
+      selectedCount: 2,
+      todayIso: TODAY,
+      areas: [],
+      projects: [],
+      headings: [],
+      onBatchWhen,
+      onBatchEvening,
+      onBatchMove,
+      onBatchComplete,
+      onBatchTrash,
+    });
+    expect(screen.getByTestId('batch-btn-evening')).not.toBeDisabled();
+    await fireEvent.click(screen.getByTestId('batch-btn-evening'));
+    expect(onBatchEvening).toHaveBeenCalledTimes(1);
+    await fireEvent.click(screen.getByTestId('batch-btn-complete'));
+    expect(onBatchComplete).toHaveBeenCalledTimes(1);
+    await fireEvent.click(screen.getByTestId('batch-btn-trash'));
+    expect(onBatchTrash).toHaveBeenCalledTimes(1);
+  });
+
+  it('MobileSearchSheet renders scope chips without desktop kbd badges and filters results', async () => {
+    const onNavigate = vi.fn();
+    const onSelectTask = vi.fn();
+    const runCmd = vi.fn();
+
+    const tasks = [makeTask({ id: 't1', title: 'Buy espresso beans' })];
+    const projects: Project[] = [
+      {
+        id: 'p1',
+        title: 'Mobile Polish',
+        notes: '',
+        area_id: null,
+        planning: 'active',
+        deadline: null,
+        evening_intent: false,
+        lifecycle: { status: 'open' },
+        logged_at: null,
+        trashed_at: null,
+        tag_ids: [],
+        created_by: 'u1',
+        updated_by: 'u1',
+        created_at: 1,
+        updated_at: 1,
+      },
+    ];
+    const areas: Area[] = [];
+    const tags: TagEntity[] = [{ id: 'tag1', name: 'urgent', parent_id: null, shortcut_slot: null }];
+
+    render(MobileSearchSheet, {
+      props: {
+        open: true,
+        tasks,
+        projects,
+        areas,
+        tags,
+        commands: [{ id: 'theme', label: 'Toggle Theme', icon: 'sun', run: runCmd }],
+        onNavigate,
+        onSelectTask,
+      },
+    });
+
+    const sheet = screen.getByTestId('mobile-search-sheet');
+    expect(sheet.querySelectorAll('kbd')).toHaveLength(0);
+
+    // Scope chips present
+    expect(screen.getByTestId('mob-scope-all')).toBeInTheDocument();
+    expect(screen.getByTestId('mob-scope-lists')).toBeInTheDocument();
+    expect(screen.getByTestId('mob-scope-todos')).toBeInTheDocument();
+    expect(screen.getByTestId('mob-scope-tags')).toBeInTheDocument();
+    expect(screen.getByTestId('mob-scope-commands')).toBeInTheDocument();
+
+    // Filter to To-Dos
+    await fireEvent.click(screen.getByTestId('mob-scope-todos'));
+    const todoRow = screen.getByText('Buy espresso beans');
+    await fireEvent.click(todoRow);
+    expect(onSelectTask).toHaveBeenCalledWith(tasks[0]);
+  });
+
+  it('MobileTaskRow supports 1-tap open, metadata line, zero drag grips, swipes, and 350ms long-press Evening drop', async () => {
+    vi.useFakeTimers();
+
+    const task = makeTask({
+      id: 't-mob',
+      title: 'Polish touch swipe physics',
+      notes: 'Include 2-stage reveal',
+      effort_minutes: 25,
+      deadline: '2026-11-28',
+      tag_ids: ['tag-ux'],
+    });
+    const plan = makePlan('t-mob');
+    const allTags: TagEntity[] = [
+      { id: 'tag-ux', name: 'ux', parent_id: null, shortcut_slot: null },
+    ];
+
+    const onOpenEditor = vi.fn();
+    const onToggleComplete = vi.fn();
+    const onCompleteAndLog = vi.fn();
+    const onMoveToEvening = vi.fn();
+    const onToggleSwipeWhen = vi.fn();
+    const onTouchDrop = vi.fn();
+
+    const { container } = render(MobileTaskRow, {
+      props: {
+        context: makeContext(task, plan),
+        todayIso: TODAY,
+        allTags,
+        checklistItems: [
+          { id: 'c1', task_id: 't-mob', text: 'Step 1', completed: true },
+          { id: 'c2', task_id: 't-mob', text: 'Step 2', completed: false },
+        ],
+        onOpenEditor,
+        onToggleComplete,
+        onCompleteAndLog,
+        onMoveToEvening,
+        onToggleSwipeWhen,
+        onTouchDrop,
+      },
+    });
+
+    // Zero desktop drag grips or hover icons
+    expect(container.querySelector('.te-drag-grip')).toBeNull();
+    expect(screen.getByTestId('mob-notes-glyph')).toBeInTheDocument();
+    expect(screen.getByTestId('mob-checklist-peek-btn')).toHaveTextContent('1/2');
+    expect(screen.getByTestId('mob-effort-chip')).toHaveTextContent('25m');
+    expect(screen.getByTestId('mob-dl-flag')).toBeInTheDocument();
+    expect(screen.getByText('#ux')).toBeInTheDocument();
+
+    // 1-tap anywhere on row opens inline editor
+    const surface = screen.getByTestId('mobile-edit-task');
+    await fireEvent.click(surface);
+    expect(onOpenEditor).toHaveBeenCalledWith('t-mob');
+
+    // Short swipe right -> reveals SwipeWhenStrip
+    const wrap = container.querySelector('.mob-row-wrap')!;
+    await fireEvent.pointerDown(wrap, { pointerId: 1, clientX: 50, clientY: 100, pointerType: 'touch' });
+    await fireEvent.pointerMove(window, { pointerId: 1, clientX: 120, clientY: 102, pointerType: 'touch' });
+    await fireEvent.pointerUp(window, { pointerId: 1, clientX: 120, clientY: 102, pointerType: 'touch' });
+    expect(onToggleSwipeWhen).toHaveBeenCalledWith('t-mob');
+
+    // Deep swipe right -> instant Move to This Evening
+    await fireEvent.pointerDown(wrap, { pointerId: 2, clientX: 40, clientY: 100, pointerType: 'touch' });
+    await fireEvent.pointerMove(window, { pointerId: 2, clientX: 180, clientY: 102, pointerType: 'touch' });
+    await fireEvent.pointerUp(window, { pointerId: 2, clientX: 180, clientY: 102, pointerType: 'touch' });
+    expect(onMoveToEvening).toHaveBeenCalledWith('t-mob');
+
+    // Short swipe left -> Complete
+    await fireEvent.pointerDown(wrap, { pointerId: 3, clientX: 200, clientY: 100, pointerType: 'touch' });
+    await fireEvent.pointerMove(window, { pointerId: 3, clientX: 125, clientY: 102, pointerType: 'touch' });
+    await fireEvent.pointerUp(window, { pointerId: 3, clientX: 125, clientY: 102, pointerType: 'touch' });
+    expect(onToggleComplete).toHaveBeenCalledWith('t-mob');
+
+    // Deep swipe left -> Complete & Log
+    await fireEvent.pointerDown(wrap, { pointerId: 4, clientX: 260, clientY: 100, pointerType: 'touch' });
+    await fireEvent.pointerMove(window, { pointerId: 4, clientX: 120, clientY: 102, pointerType: 'touch' });
+    await fireEvent.pointerUp(window, { pointerId: 4, clientX: 120, clientY: 102, pointerType: 'touch' });
+    expect(onCompleteAndLog).toHaveBeenCalledWith('t-mob');
+
+    // 350ms long-press drag & drop onto This Evening
+    const eveningEl = document.createElement('section');
+    eveningEl.dataset.dropEvening = '1';
+    document.body.appendChild(eveningEl);
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue(eveningEl),
+    });
+
+    await fireEvent.pointerDown(wrap, { pointerId: 5, clientX: 120, clientY: 100, pointerType: 'touch' });
+    // Before 350ms long-press activates, touchmove is NOT prevented so native scrolling works
+    const beforeDragMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    window.dispatchEvent(beforeDragMove);
+    expect(beforeDragMove.defaultPrevented).toBe(false);
+
+    vi.advanceTimersByTime(360);
+    expect(document.querySelector('.touch-drag-ghost')).not.toBeNull();
+
+    // While actively dragging, non-passive touchmove MUST call preventDefault()
+    const duringDragMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    window.dispatchEvent(duringDragMove);
+    expect(duringDragMove.defaultPrevented).toBe(true);
+
+    await fireEvent.pointerMove(window, { pointerId: 5, clientX: 120, clientY: 300, pointerType: 'touch' });
+    await fireEvent.pointerUp(window, { pointerId: 5, clientX: 120, clientY: 300, pointerType: 'touch' });
+    expect(onTouchDrop).toHaveBeenCalledWith('t-mob', { kind: 'evening' });
+    expect(document.querySelector('.touch-drag-ghost')).toBeNull();
+
+    // After drag ends, touchmove listener is cleaned up and no longer prevents default
+    const afterDragMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    window.dispatchEvent(afterDragMove);
+    expect(afterDragMove.defaultPrevented).toBe(false);
+  });
+
+  it('MobileTaskEditor flushes debounced content before executing Task Actions sheet mutations', async () => {
+    const task = makeTask({ id: 't-ed', title: 'Initial title', notes: 'Initial notes' });
+    const callOrder: string[] = [];
+    const onSaveContent = vi.fn(async () => {
+      callOrder.push('save');
+    });
+    const onDuplicate = vi.fn(async () => {
+      callOrder.push('duplicate');
+    });
+    const onConvertToProject = vi.fn(async () => {
+      callOrder.push('convert');
+    });
+    const onToggleCancel = vi.fn(async () => {
+      callOrder.push('cancel');
+    });
+
+    render(MobileTaskEditor, {
+      props: {
+        task,
+        todayIso: TODAY,
+        allTags: [],
+        projects: [],
+        areas: [],
+        headings: [],
+        debounceMs: 5000,
+        onSaveContent,
+        onToggleComplete: vi.fn(),
+        onSelectWhen: vi.fn(),
+        onClearWhen: vi.fn(),
+        onSelectDeadline: vi.fn(),
+        onMoveTask: vi.fn(),
+        onCreateProjectAndMove: vi.fn(),
+        onToggleTag: vi.fn(),
+        onCreateAndAttachTag: vi.fn(),
+        onSetEffort: vi.fn(),
+        onSetReminder: vi.fn(),
+        onSaveRepeat: vi.fn(),
+        onDuplicate,
+        onConvertToProject,
+        onToggleCancel,
+        onTrash: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+
+    // Edit title without blurring (debounced save has not fired yet)
+    const input = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.input(input, { target: { value: 'Updated before duplicate' } });
+    expect(onSaveContent).not.toHaveBeenCalled();
+
+    // Open ••• Task Actions and tap Duplicate To-Do
+    await fireEvent.click(screen.getByTestId('mob-task-actions-trigger'));
+    await fireEvent.click(screen.getByTestId('mob-act-duplicate'));
+
+    await vi.waitFor(() => {
+      expect(onSaveContent).toHaveBeenCalledWith('t-ed', {
+        title: 'Updated before duplicate',
+        notes: 'Initial notes',
+      });
+      expect(onDuplicate).toHaveBeenCalledWith('t-ed');
+    });
+    expect(callOrder).toEqual(['save', 'duplicate']);
+  });
+});

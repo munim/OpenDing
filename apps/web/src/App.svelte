@@ -8,9 +8,19 @@
     type ChecklistItemEntity,
   } from './features/checklists';
   import {
+    MobileBatchDock,
+    MobileQuickEntryHost,
+    MobileSearchSheet,
+    MobileSelectBanner,
+    MobileTaskEditor,
+    MobileTaskRow,
+    MobileUpcomingStrip,
+    type DragDropTarget,
+    type MobileSearchCommand,
+  } from './features/mobile-interactions';
+  import {
     MobileCompactHeader,
     MobileListsDrawer,
-    MobileQuickEntrySheet,
     MobileTabBar,
     MobileTopBar,
     MobileViewOptionsSheet,
@@ -22,6 +32,12 @@
     type MobileViewId,
     type SmartListId,
   } from './features/mobile-shell';
+  import type {
+    QuickEntryDefaultDest,
+    QuickEntryHeadingOption,
+    QuickEntryInitialContext,
+    QuickEntryTagOption,
+  } from './features/quick-entry';
   import { MarkdownNotes } from './features/notes';
   import { AreaView, ProjectView } from './features/projects';
   import { Sidebar, type SidebarDropTarget } from './features/sidebar';
@@ -61,7 +77,6 @@
     routeLabel,
     SomedayView,
     SpecialViews,
-    TaskRow,
     TodayView,
     TrashView,
     UpcomingView,
@@ -120,6 +135,7 @@
     type TaskParent,
     type UserTaskPlan,
     type ViewCounts,
+    type ViewSnapshot,
   } from './lib/engine';
   import Icon from './lib/icons/Icon.svelte';
   import type { IconName } from './lib/icons/icons';
@@ -201,7 +217,8 @@
   let suppressNextFocusSelect = false;
 
   let editingTaskId = $state<string | null>(null);
-  let editingTaskDraft = $state('');
+  let mobileSwipeWhenTaskId = $state<string | null>(null);
+  let mobileSelectedIds = $state<string[]>([]);
 
   let engineClient = $state<EngineClient | null>(null);
   let engineReady = $state(false);
@@ -410,6 +427,88 @@
     return orderedTasks.filter((task) => task.tag_ids.includes(tagId));
   });
 
+  const quickEntrySnapshot = $derived<ViewSnapshot>({
+    view: 'all',
+    tasks: allTasks,
+    user_task_plans: allPlans,
+    projects: allProjects,
+    areas: allAreas,
+    counts: engineCounts,
+  });
+
+  const quickEntryHeadings = $derived<QuickEntryHeadingOption[]>(
+    allHeadings.map((h) => ({ id: h.id, project_id: h.project_id, title: h.title })),
+  );
+
+  const quickEntryTags = $derived<QuickEntryTagOption[]>(
+    allTags.map((t) => ({ id: t.id, name: cleanTagName(t.name) })),
+  );
+
+  const quickEntryInitialContext = $derived.by<QuickEntryInitialContext>(() => {
+    const r = activeRoute;
+    const defaultDest: QuickEntryDefaultDest =
+      r.kind === 'project'
+        ? { projectId: r.id }
+        : r.kind === 'area'
+          ? { areaId: r.id }
+          : 'inbox';
+    return { defaultDest };
+  });
+
+  const mobileSearchCommands = $derived<MobileSearchCommand[]>([
+    {
+      id: 'new-todo',
+      label: 'New To-Do',
+      meta: 'Quick Entry',
+      icon: 'plus',
+      run: () => {
+        mobileShell.quickEntryOpen = true;
+      },
+    },
+    {
+      id: 'select-multiple',
+      label: mobileShell.viewOptions.selectMode ? 'Exit Multi-Select' : 'Select Multiple Tasks',
+      meta: 'Batch',
+      icon: 'checklist',
+      run: () => {
+        mobileShell.toggleSelectMode();
+        if (!mobileShell.viewOptions.selectMode) {
+          mobileSelectedIds = [];
+        }
+      },
+    },
+    {
+      id: 'toggle-theme',
+      label: 'Toggle Theme (Paper / Graphite)',
+      meta: theme.resolved === 'graphite' ? 'Dark' : 'Light',
+      icon: theme.resolved === 'graphite' ? 'sun' : 'moon-theme',
+      run: () => toggleThemeMode(),
+    },
+    {
+      id: 'manage-tags',
+      label: 'Manage Tags',
+      meta: 'Tags',
+      icon: 'tag',
+      run: () => toggleTagsSurface(),
+    },
+    {
+      id: 'log-completed',
+      label: 'Log Completed Items',
+      meta: 'Logbook',
+      icon: 'check-circle',
+      run: () => {
+        const unlogged = allTasks
+          .filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
+          .map((t) => t.id);
+        if (unlogged.length > 0) {
+          void handleLogCompleted(unlogged);
+        } else {
+          toast.show('No completed items to log');
+        }
+      },
+    },
+  ]);
+
   const unloggedCompletedCount = $derived(
     allTasks.filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open').length,
   );
@@ -502,34 +601,13 @@
 
   function cancelEditingTask(): void {
     editingTaskId = null;
-    editingTaskDraft = '';
     mobileShell.setEditingTask(false);
   }
 
   function startEditingTask(task: Task): void {
+    mobileSwipeWhenTaskId = null;
     editingTaskId = task.id;
-    editingTaskDraft = task.title;
     mobileShell.setEditingTask(true);
-  }
-
-  async function commitEditingTask(): Promise<void> {
-    const taskId = editingTaskId;
-    const trimmed = editingTaskDraft.trim();
-    cancelEditingTask();
-    if (!taskId || !trimmed || !engineClient || !engineReady) return;
-    try {
-      await engineClient.dispatch({
-        type: 'update_task_content',
-        task_id: taskId,
-        title: trimmed,
-        notes: null,
-        assignee_id: 'unchanged',
-        source_url: 'unchanged',
-      });
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Update failed: ${formatError(err)}`);
-    }
   }
 
   $effect(() => {
@@ -543,9 +621,277 @@
     selectionStore.prune(valid);
   });
 
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    const active = viewport.isMobile && mobileShell.viewOptions.selectMode;
+    document.body.classList.toggle('mob-select-mode', active);
+    if (!active && mobileSelectedIds.length > 0) {
+      mobileSelectedIds = [];
+    }
+    return () => {
+      document.body.classList.remove('mob-select-mode');
+    };
+  });
+
+  function toggleMobileSelect(taskId: string): void {
+    if (mobileSelectedIds.includes(taskId)) {
+      mobileSelectedIds = mobileSelectedIds.filter((id) => id !== taskId);
+    } else {
+      mobileSelectedIds = [...mobileSelectedIds, taskId];
+    }
+  }
+
+  function exitMobileSelectMode(): void {
+    mobileShell.viewOptions.selectMode = false;
+    mobileSelectedIds = [];
+  }
+
+  async function handleMobileCompleteAndLog(taskId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    try {
+      if (task.lifecycle.status === 'open') {
+        await engineClient.dispatch({
+          type: 'complete_task',
+          task_id: taskId,
+          completed_by: engineClient.getUserId(),
+        });
+      }
+      await engineClient.dispatch({
+        type: 'log_completed',
+        task_ids: [taskId],
+        project_ids: [],
+      });
+      await refreshSnapshot();
+      toast.show(`Completed & logged "${task.title}"`);
+    } catch (err) {
+      toast.show(`Complete & log failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleMobileSwipeSchedule(
+    taskId: string,
+    planning: PlanningBucket,
+    evening: boolean,
+    label?: string,
+  ): Promise<void> {
+    const task = allTasks.find((t) => t.id === taskId);
+    await handleEditorSelectWhen(taskId, planning, evening);
+    if (task) {
+      toast.show(`Scheduled "${task.title}"${label ? ` for ${label}` : ''}`);
+    }
+  }
+
+  async function handleMobileTouchDrop(taskId: string, target: DragDropTarget): Promise<void> {
+    if (!target || !engineClient || !engineReady) return;
+    if (target.kind === 'evening') {
+      await handleMoveToEvening(taskId);
+      return;
+    }
+    if (target.kind === 'daytime') {
+      await handleMoveToDaytime(taskId);
+      return;
+    }
+    if (target.kind === 'date') {
+      await handleDropOnDate(target.dateIso, [taskId]);
+      toast.show(`Scheduled for ${target.dateIso}`);
+      return;
+    }
+    if (target.kind === 'row') {
+      if (target.taskId === taskId) return;
+      const renderedIds = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"][data-task-id]'),
+      )
+        .map((el) => el.dataset.taskId)
+        .filter((id): id is string => Boolean(id));
+      const orderedIds = renderedIds.includes(target.taskId)
+        ? renderedIds
+        : viewTasks.map((t) => t.id);
+
+      const targetPlan = planByTask.get(target.taskId);
+      const targetZone: 'daytime' | 'evening' | null =
+        activeRoute.kind === 'today'
+          ? targetPlan?.evening_intent
+            ? 'evening'
+            : 'daytime'
+          : null;
+
+      await handleReorderRow({
+        draggedIds: [taskId],
+        targetTaskId: target.taskId,
+        edge: target.position === 'before' ? 'above' : 'below',
+        orderedIds,
+        targetZone,
+      });
+      toast.show('Reordered task');
+    }
+  }
+
+  async function handleMobileBatchWhen(planning: PlanningBucket, evening: boolean): Promise<void> {
+    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
+    const ids = [...mobileSelectedIds];
+    try {
+      for (const taskId of ids) {
+        const task = allTasks.find((t) => t.id === taskId);
+        if (!task) continue;
+        if (task.processing === 'inbox') {
+          await engineClient.dispatch({
+            type: 'move_task',
+            task_id: taskId,
+            parent: task.parent,
+            processing: 'processed',
+          });
+        }
+        await engineClient.dispatch({
+          type: 'assign_personal_plan',
+          user_id: engineClient.getUserId(),
+          task_id: taskId,
+          planning,
+          evening_intent: evening,
+          today_order: 'unchanged',
+        });
+      }
+      await refreshSnapshot();
+      exitMobileSelectMode();
+      toast.show(`Scheduled ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'}`);
+    } catch (err) {
+      toast.show(`Batch schedule failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleMobileBatchEvening(): Promise<void> {
+    const ids = [...mobileSelectedIds];
+    if (ids.length === 0) return;
+    await moveTasksToTodaySlot(ids, true);
+    exitMobileSelectMode();
+  }
+
+  async function handleMobileBatchMove(
+    parent: TaskParent | null,
+    processing: ProcessingState,
+  ): Promise<void> {
+    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
+    const ids = [...mobileSelectedIds];
+    try {
+      for (const taskId of ids) {
+        await engineClient.dispatch({
+          type: 'move_task',
+          task_id: taskId,
+          parent,
+          processing,
+        });
+      }
+      await refreshSnapshot();
+      exitMobileSelectMode();
+      toast.show(`Moved ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'}`);
+    } catch (err) {
+      toast.show(`Batch move failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleMobileBatchCreateProjectAndMove(projectTitle: string): Promise<void> {
+    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
+    const cleanTitle = projectTitle.trim();
+    if (!cleanTitle) return;
+    const projectId = crypto.randomUUID();
+    try {
+      await engineClient.dispatch({
+        type: 'create_project',
+        project_id: projectId,
+        title: cleanTitle,
+        notes: '',
+        area_id: null,
+        planning: 'active',
+        deadline: null,
+        tag_ids: [],
+      });
+      await handleMobileBatchMove(
+        { project: { project_id: projectId, heading_id: null } },
+        'processed',
+      );
+    } catch (err) {
+      toast.show(`Create & move failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleMobileBatchComplete(): Promise<void> {
+    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
+    const ids = [...mobileSelectedIds];
+    try {
+      for (const taskId of ids) {
+        const task = allTasks.find((t) => t.id === taskId);
+        if (!task || task.lifecycle.status === 'completed') continue;
+        await engineClient.dispatch({
+          type: 'complete_task',
+          task_id: taskId,
+          completed_by: engineClient.getUserId(),
+        });
+      }
+      if (logMode === 'immediate') {
+        await engineClient.dispatch({
+          type: 'log_completed',
+          task_ids: ids,
+          project_ids: [],
+        });
+      }
+      await refreshSnapshot();
+      exitMobileSelectMode();
+      toast.show(`Completed ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'}`);
+    } catch (err) {
+      toast.show(`Batch complete failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleMobileBatchTrash(): Promise<void> {
+    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
+    const ids = [...mobileSelectedIds];
+    try {
+      for (const taskId of ids) {
+        await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
+      }
+      await refreshSnapshot();
+      exitMobileSelectMode();
+      toast.show(`Moved ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'} to Trash`);
+    } catch (err) {
+      toast.show(`Batch trash failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleMobileSearchSelectTask(task: Task): Promise<void> {
+    const plan = planByTask.get(task.id);
+    let targetRoute: AppRoute = { kind: 'anytime' };
+    if (task.logged_at) {
+      targetRoute = { kind: 'logbook' };
+    } else if (task.processing === 'inbox') {
+      targetRoute = { kind: 'inbox' };
+    } else if (isTaskInToday(task, plan, todayIso)) {
+      targetRoute = { kind: 'today' };
+    } else if (plan?.planning === 'someday') {
+      targetRoute = { kind: 'someday' };
+    } else if (
+      plan &&
+      typeof plan.planning === 'object' &&
+      'scheduled' in plan.planning &&
+      plan.planning.scheduled > todayIso
+    ) {
+      targetRoute = { kind: 'upcoming' };
+    } else if (task.parent && 'project' in task.parent) {
+      targetRoute = { kind: 'project', id: task.parent.project.project_id };
+    } else if (task.parent && 'area' in task.parent) {
+      targetRoute = { kind: 'area', id: task.parent.area };
+    }
+    navigateTo(targetRoute);
+    await tick();
+    if (!task.trashed_at) {
+      startEditingTask(task);
+    }
+  }
+
   function navigateTo(route: AppRoute): void {
     tagManagerOpen = false;
     shortcutsHubOpen = false;
+    mobileSwipeWhenTaskId = null;
     cancelEditingTask();
     selectionStore.clear();
     viewRouter.navigate(route);
@@ -2478,75 +2824,105 @@
   });
 </script>
 
+{#snippet defaultChecklistPeek(slot: ChecklistPeekSlotProps)}
+  <InlineChecklistPeek
+    taskId={slot.task.id}
+    items={checklistByTask[slot.task.id] ?? []}
+    disabled={slot.task.lifecycle.status !== 'open'}
+    {engineClient}
+    onMutated={refreshSnapshot}
+  />
+{/snippet}
+
+{#snippet defaultChecklistSlot(slot: ChecklistSlotProps)}
+  <ChecklistEditor
+    taskId={slot.task.id}
+    items={checklistByTask[slot.task.id] ?? []}
+    {engineClient}
+    onMutated={refreshSnapshot}
+  />
+{/snippet}
+
+{#snippet defaultNotesSlot(slot: NotesSlotProps)}
+  <MarkdownNotes
+    value={slot.notes}
+    placeholder="Notes"
+    ariaLabel="Task notes"
+    testId="task-editor-notes"
+    onChange={slot.onChangeNotes}
+    onCommit={(next) => {
+      slot.onChangeNotes(next);
+      slot.onBlurNotes();
+    }}
+  />
+{/snippet}
+
 {#snippet mobileTaskRow(ctx: TaskRowContext)}
-  {#if editingTaskId === ctx.task.id}
-    <li class="spine-row task-row" data-testid="engine-task-row" data-task-id={ctx.task.id}>
-      <div class="spine-check">
-        <button
-          type="button"
-          class="chk"
-          class:checked={ctx.task.lifecycle.status === 'completed'}
-          aria-pressed={ctx.task.lifecycle.status === 'completed'}
-          aria-label={`Toggle "${ctx.task.title}"`}
-          onclick={() => void handleToggleComplete(ctx.task.id)}
-        ></button>
-      </div>
-      <div class="spine-content">
-        <div class="inline-editor-card" data-testid="inline-task-editor">
-          <input
-            type="text"
-            class="inline-editor-input"
-            data-testid="inline-task-editor-input"
-            bind:value={editingTaskDraft}
-            aria-label="Edit task title"
-            onkeydown={(event) => {
-              if (event.key === 'Enter') void commitEditingTask();
-              if (event.key === 'Escape') cancelEditingTask();
-            }}
-          />
-          <div class="inline-editor-actions">
-            <button
-              type="button"
-              class="inline-editor-done"
-              data-testid="inline-task-editor-done"
-              onclick={() => void commitEditingTask()}
-            >
-              Done
-            </button>
-            <button
-              type="button"
-              class="inline-editor-cancel"
-              data-testid="inline-task-editor-cancel"
-              onclick={cancelEditingTask}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      </div>
-      <div class="spine-trailing"></div>
-    </li>
+  {#if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
+    <MobileTaskEditor
+      task={ctx.task}
+      plan={ctx.plan}
+      {todayIso}
+      {allTags}
+      projects={allProjects}
+      areas={allAreas}
+      headings={allHeadings}
+      checklistItems={checklistByTask[ctx.task.id] ?? []}
+      reminder={reminderByTask.get(ctx.task.id)}
+      repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
+      onSaveContent={handleSaveTaskContent}
+      onToggleComplete={handleToggleComplete}
+      onSelectWhen={handleEditorSelectWhen}
+      onClearWhen={handleEditorClearWhen}
+      onSelectDeadline={handleEditorSelectDeadline}
+      onMoveTask={handleEditorMoveTask}
+      onCreateProjectAndMove={handleEditorCreateProjectAndMove}
+      onToggleTag={handleEditorToggleTag}
+      onCreateAndAttachTag={handleEditorCreateAndAttachTag}
+      onSetEffort={handleEditorSetEffort}
+      onSetReminder={handleEditorSetReminder}
+      onSaveRepeat={handleEditorSaveRepeat}
+      onPauseRepeat={handleEditorPauseRepeat}
+      onStopRepeat={handleEditorStopRepeat}
+      onDuplicate={handleEditorDuplicate}
+      onConvertToProject={handleEditorConvertToProject}
+      onToggleCancel={handleEditorToggleCancel}
+      onTrash={handleEditorTrash}
+      onClose={cancelEditingTask}
+      notesSlot={notesSlot ?? defaultNotesSlot}
+      checklistSlot={checklistSlot ?? defaultChecklistSlot}
+    />
   {:else}
-    <TaskRow
+    <MobileTaskRow
       context={ctx}
+      {todayIso}
+      {allTags}
+      projects={allProjects}
+      areas={allAreas}
+      headings={allHeadings}
+      checklistItems={checklistByTask[ctx.task.id] ?? []}
+      reminder={reminderByTask.get(ctx.task.id)}
+      repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
+      selectMode={mobileShell.viewOptions.selectMode}
+      isSelected={mobileSelectedIds.includes(ctx.task.id)}
+      swipeWhenOpen={mobileSwipeWhenTaskId === ctx.task.id}
+      onOpenEditor={(id) => {
+        const target = allTasks.find((t) => t.id === id);
+        if (target) startEditingTask(target);
+      }}
+      onToggleSelect={toggleMobileSelect}
       onToggleComplete={(id) => void handleToggleComplete(id)}
+      onCompleteAndLog={(id) => void handleMobileCompleteAndLog(id)}
+      onMoveToEvening={(id) => void handleMoveToEvening(id)}
+      onScheduleTask={handleMobileSwipeSchedule}
+      onToggleSwipeWhen={(id) => (mobileSwipeWhenTaskId = id)}
+      onTouchDrop={handleMobileTouchDrop}
+      onRestoreTask={handleRestoreTask}
       onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
       onOpenProject={(id) => navigateTo({ kind: 'project', id })}
       onOpenArea={(id) => navigateTo({ kind: 'area', id })}
-    >
-      {#snippet trailing()}
-        <button
-          type="button"
-          class="mob-row-edit-btn"
-          data-testid="mobile-edit-task"
-          data-edit-task-id={ctx.task.id}
-          aria-label={`Edit "${ctx.task.title}"`}
-          onclick={() => startEditingTask(ctx.task)}
-        >
-          <Icon name="notes" size={14} />
-        </button>
-      {/snippet}
-    </TaskRow>
+      checklistPeek={checklistPeek ?? defaultChecklistPeek}
+    />
   {/if}
 {/snippet}
 
@@ -2698,6 +3074,26 @@
             onProjectNotesChange={(notes) => void handleProjectNotesChange(notes)}
             onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
           />
+
+          {#if mobileShell.viewOptions.selectMode}
+            <MobileSelectBanner
+              selectedCount={mobileSelectedIds.length}
+              onDone={exitMobileSelectMode}
+              onClearSelection={() => (mobileSelectedIds = [])}
+            />
+          {/if}
+
+          {#if activeRoute.kind === 'upcoming'}
+            <MobileUpcomingStrip
+              {todayIso}
+              tasks={viewTasks}
+              plans={allPlans}
+              repeatTemplates={allRepeatTemplates}
+              {calendarEvents}
+              {calendarVisible}
+              userId={engineUserId || undefined}
+            />
+          {/if}
         {:else if showQuickCapture}
           <form
             class="quick-capture"
@@ -2743,39 +3139,6 @@
             </button>
           </form>
         {/if}
-
-        {#snippet defaultChecklistPeek(slot: ChecklistPeekSlotProps)}
-          <InlineChecklistPeek
-            taskId={slot.task.id}
-            items={checklistByTask[slot.task.id] ?? []}
-            disabled={slot.task.lifecycle.status !== 'open'}
-            {engineClient}
-            onMutated={refreshSnapshot}
-          />
-        {/snippet}
-
-        {#snippet defaultChecklistSlot(slot: ChecklistSlotProps)}
-          <ChecklistEditor
-            taskId={slot.task.id}
-            items={checklistByTask[slot.task.id] ?? []}
-            {engineClient}
-            onMutated={refreshSnapshot}
-          />
-        {/snippet}
-
-        {#snippet defaultNotesSlot(slot: NotesSlotProps)}
-          <MarkdownNotes
-            value={slot.notes}
-            placeholder="Notes"
-            ariaLabel="Task notes"
-            testId="task-editor-notes"
-            onChange={slot.onChangeNotes}
-            onCommit={(next) => {
-              slot.onChangeNotes(next);
-              slot.onBlurNotes();
-            }}
-          />
-        {/snippet}
 
         {#snippet defaultTaskRow(ctx: TaskRowContext)}
           {#if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
@@ -3122,6 +3485,23 @@
     {/if}
 
     {#if viewport.isMobile}
+      {#if mobileShell.viewOptions.selectMode && !mobileShell.isEditingTask}
+        <MobileBatchDock
+          selectedCount={mobileSelectedIds.length}
+          {todayIso}
+          areas={allAreas}
+          projects={allProjects}
+          headings={allHeadings}
+          onBatchWhen={handleMobileBatchWhen}
+          onBatchClearWhen={() => handleMobileBatchWhen('active', false)}
+          onBatchEvening={handleMobileBatchEvening}
+          onBatchMove={handleMobileBatchMove}
+          onBatchCreateProjectAndMove={handleMobileBatchCreateProjectAndMove}
+          onBatchComplete={handleMobileBatchComplete}
+          onBatchTrash={handleMobileBatchTrash}
+        />
+      {/if}
+
       {#if mobileTabbar}
         {@render mobileTabbar({
           activeKind: viewRouter.current.kind,
@@ -3147,25 +3527,39 @@
   </main>
 </div>
 
-<CommandPalette
-  bind:open={quickFindOpen}
-  initialQuery={quickFindInitialQuery}
-  tasks={allTasks}
-  plans={allPlans}
-  projects={allProjects}
-  areas={allAreas}
-  tags={allTags}
-  checklistItems={allChecklistItems}
-  {todayIso}
-  userId={engineUserId || undefined}
-  resolvedTheme={theme.resolved}
-  focusMode={viewRouter.focusMode}
-  {unloggedCompletedCount}
-  onNavigate={navigateTo}
-  onSelectTask={handlePaletteSelectTask}
-  onRunCommand={handlePaletteCommand}
-  onClose={() => (quickFindInitialQuery = '')}
-/>
+{#if viewport.isMobile}
+  <MobileSearchSheet
+    bind:open={quickFindOpen}
+    tasks={allTasks}
+    projects={allProjects}
+    areas={allAreas}
+    tags={allTags}
+    commands={mobileSearchCommands}
+    onNavigate={navigateTo}
+    onSelectTask={(task) => void handleMobileSearchSelectTask(task)}
+    onClose={() => (quickFindInitialQuery = '')}
+  />
+{:else}
+  <CommandPalette
+    bind:open={quickFindOpen}
+    initialQuery={quickFindInitialQuery}
+    tasks={allTasks}
+    plans={allPlans}
+    projects={allProjects}
+    areas={allAreas}
+    tags={allTags}
+    checklistItems={allChecklistItems}
+    {todayIso}
+    userId={engineUserId || undefined}
+    resolvedTheme={theme.resolved}
+    focusMode={viewRouter.focusMode}
+    {unloggedCompletedCount}
+    onNavigate={navigateTo}
+    onSelectTask={handlePaletteSelectTask}
+    onRunCommand={handlePaletteCommand}
+    onClose={() => (quickFindInitialQuery = '')}
+  />
+{/if}
 
 <FloatingSurface
   bind:open={scheduleOpen}
@@ -3269,11 +3663,19 @@
     }}
   />
 
-  <MobileQuickEntrySheet
+  <MobileQuickEntryHost
     bind:open={mobileShell.quickEntryOpen}
-    disabled={!engineReady}
-    busy={captureBusy}
-    onSubmit={submitQuickEntry}
+    engine={engineClient}
+    snapshot={quickEntrySnapshot}
+    {todayIso}
+    headings={quickEntryHeadings}
+    tags={quickEntryTags}
+    initialContext={quickEntryInitialContext}
+    onClose={() => (mobileShell.quickEntryOpen = false)}
+    onCommitted={(count) => {
+      void refreshSnapshot();
+      toast.show(count === 1 ? 'Captured to-do' : `Captured ${count} to-dos`);
+    }}
   />
 {:else}
   <FloatingSurface
@@ -3524,66 +3926,39 @@
     margin-bottom: 0;
   }
 
-  .mob-row-edit-btn {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
-    display: inline-grid;
-    place-items: center;
-    color: var(--muted);
-    flex: none;
-  }
-
-  .mob-row-edit-btn:active {
-    background: var(--row-hover);
-    color: var(--ink);
-  }
-
-  .inline-editor-card {
+  .tag-create-form {
     display: flex;
-    flex-direction: column;
+    align-items: center;
     gap: 8px;
-    padding: 10px;
-    border-radius: 12px;
-    background: var(--card);
-    border: 1px solid var(--select-border);
-    box-shadow: 0 8px 24px -8px rgba(15, 23, 42, 0.16);
+    margin-bottom: 6px;
   }
 
-  .inline-editor-input {
-    width: 100%;
-    min-height: 36px;
+  .tag-create-form input {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 38px;
     padding: 6px 10px;
     border-radius: 9px;
     border: 1px solid var(--line);
     background: var(--input);
     color: var(--ink);
-    font: inherit;
-    font-size: 14.5px;
   }
 
-  .inline-editor-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .inline-editor-done {
-    min-height: 34px;
-    padding: 5px 14px;
+  .tag-add-btn {
+    min-height: 38px;
+    padding: 0 14px;
     border-radius: 9px;
     background: var(--accent);
     color: #ffffff;
     font-size: 13px;
-    font-weight: 650;
+    font-weight: 640;
+    flex: none;
   }
 
-  .inline-editor-cancel {
-    min-height: 34px;
-    padding: 5px 12px;
-    border-radius: 9px;
-    color: var(--muted);
+  .surface-empty {
+    margin: 8px 0;
     font-size: 13px;
-    font-weight: 560;
+    color: var(--muted);
+    text-align: center;
   }
 </style>

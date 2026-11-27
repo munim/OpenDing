@@ -1,0 +1,141 @@
+/* M1-11 Scoped Mobile Touch-Sizing Rules for Bottom-Sheet Pickers (v48),
+ * Floating Touch Drag Ghost & Magic Drop Line (v44), and Select Mode (v52).
+ * Strictly scoped to mobile <= 780px or mobile-only classes so desktop > 780px is 100% untouched.
+ */
+
+.touch-drag-ghost {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  z-index: 80;
+  pointer-events: none;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--ink);
+  border: 1.5px solid var(--accent);
+  box-shadow: var(--popover-shadow);
+  font-size: 14px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0.96;
+}
+
+.touch-drag-ghost-icon {
+  color: var(--accent);
+  font-weight: 700;
+  flex: none;
+}
+
+.touch-drag-ghost-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.magic-drop-line {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  margin: 4px 0;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  pointer-events: none;
+}
+
+body.is-dragging-task {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+@media (max-width: 780px) {
+  .float-sheet {
+    border-radius: 22px 22px 0 0;
+  }
+
+  /* Full-width inner panels inside mobile bottom sheets */
+  .float-sheet .picker-body,
+  .float-sheet .when-panel,
+  .float-sheet .picker-panel,
+  .float-sheet .tag-panel,
+  .float-sheet .move-body,
+  .float-sheet .tag-picker-body,
+  .float-sheet .effort-panel,
+  .float-sheet .effort-body,
+  .float-sheet .dl-panel,
+  .float-sheet .link-panel,
+  .float-sheet .rr-body {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  /* 2-column 42px quick buttons inside When / Deadline / Effort pickers */
+  .float-sheet .preset-grid,
+  .float-sheet .when-grid,
+  .float-sheet .dl-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .float-sheet .preset-btn,
+  .float-sheet .when-chip,
+  .float-sheet .dl-chip,
+  .float-sheet .effort-chip,
+  .float-sheet .effort-btn,
+  .float-sheet .effort-opt,
+  .float-sheet .effort-step-btn,
+  .float-sheet .seg-btn,
+  .float-sheet .step-btn {
+    min-height: 42px;
+    padding: 8px 12px;
+    font-size: 14px;
+    border-radius: 10px;
+  }
+
+  /* 38px touch-friendly calendar cells */
+  .float-sheet .mc-day,
+  .float-sheet .mini-cal-day {
+    min-height: 38px;
+    height: 38px;
+    font-size: 13.5px;
+    border-radius: 9px;
+  }
+
+  .float-sheet .mc-nav,
+  .float-sheet .mini-cal-nav {
+    min-width: 36px;
+    min-height: 36px;
+    font-size: 16px;
+  }
+
+  /* 44px Move & Tag list rows */
+  .float-sheet .move-opt,
+  .float-sheet .move-row,
+  .float-sheet .tag-row,
+  .float-sheet .picker-row,
+  .float-sheet .surface-action-row {
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 14.5px;
+    border-radius: 10px;
+  }
+
+  .float-sheet .picker-input,
+  .float-sheet .nl-input,
+  .float-sheet .move-search,
+  .float-sheet .picker-search,
+  .float-sheet .tag-search {
+    min-height: 42px;
+    font-size: 16px;
+    padding: 8px 12px;
+    border-radius: 10px;
+  }
+
+  /* Ensure toast clears MobileBatchDock when in select mode */
+  body.mob-select-mode .toast {
+    bottom: calc(128px + env(safe-area-inset-bottom, 0px));
+  }
+}
