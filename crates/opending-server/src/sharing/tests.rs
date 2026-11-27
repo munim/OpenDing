@@ -28,6 +28,10 @@ fn ts(ms: i64) -> Timestamp {
 }
 
 async fn setup_repo() -> Arc<SqliteRepository> {
+    // Serialize in-memory SQLite migration startup across concurrent sharing tests so they
+    // don't stampede the shared lib test binary's SQLite boot-time test under parallel load.
+    static CONNECT_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = CONNECT_GUARD.lock().await;
     let repo = SqliteRepository::connect("sqlite::memory:", 1)
         .await
         .expect("in-memory sqlite connect");
@@ -1861,4 +1865,509 @@ async fn owner_accepting_viewer_invite_never_downgrades_or_consumes_use() {
         .await
         .unwrap_err();
     assert!(matches!(expired_err, ShareError::InviteInvalid(_)));
+}
+
+// ============================================================================
+// 9. QA Edge-Case Coverage (Direct Invites, Self-Leave, Revoked Tokens, Guards)
+// ============================================================================
+
+#[tokio::test]
+async fn direct_invite_email_username_validation_and_role_preservation() {
+    let repo = setup_repo().await;
+    let svc = Arc::new(SharingService::new(Arc::clone(&repo)));
+    let app = sharing_router(Arc::clone(&svc));
+
+    let owner = create_user(&repo, "qa_owner").await;
+    let by_email = create_user(&repo, "qa_email").await;
+    let by_username = create_user(&repo, "qa_uname").await;
+    let mut disabled = create_user(&repo, "qa_disabled").await;
+    disabled.disabled_at = Some(ts(1_700_000_000_500));
+    repo.update_user(&disabled).await.unwrap();
+
+    let area = create_area(&repo, owner.id, "QA Direct Invite Area").await;
+    let aid = area.id.as_uuid();
+    let invites_uri = format!("/api/v1/shares/area/{aid}/invites");
+
+    // 1. Direct invite by email (mixed case + surrounding whitespace) -> 201 Created.
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        &invites_uri,
+        Some(owner.id),
+        Some(json!({
+            "role": "editor",
+            "email": format!("  {}  ", by_email.email.to_uppercase())
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(resp["kind"], "direct_grant");
+    assert_eq!(resp["grant"]["user_id"], by_email.id.to_string());
+    assert_eq!(resp["grant"]["role"], "editor");
+
+    // 2. Direct invite by username (surrounding whitespace) -> 201 Created.
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        &invites_uri,
+        Some(owner.id),
+        Some(json!({
+            "role": "viewer",
+            "username": format!("  {}  ", by_username.username)
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(resp["kind"], "direct_grant");
+    assert_eq!(resp["grant"]["user_id"], by_username.id.to_string());
+    assert_eq!(resp["grant"]["role"], "viewer");
+
+    // 3. Direct invite MUST NOT downgrade existing Editor or Owner.
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        &invites_uri,
+        Some(owner.id),
+        Some(json!({
+            "role": "viewer",
+            "email": by_email.email
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(resp["grant"]["role"], "editor");
+
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        &invites_uri,
+        Some(owner.id),
+        Some(json!({
+            "role": "viewer",
+            "username": owner.username
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(resp["grant"]["role"], "owner");
+
+    // 4. Direct invite upgrades Viewer -> Editor.
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        &invites_uri,
+        Some(owner.id),
+        Some(json!({
+            "role": "editor",
+            "username": by_username.username
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(resp["grant"]["role"], "editor");
+
+    // 5. Validation failures: both email+username, blank inputs, unknown user, disabled user.
+    let (status, err) = send_json(
+        &app,
+        Method::POST,
+        &invites_uri,
+        Some(owner.id),
+        Some(json!({
+            "role": "viewer",
+            "email": by_email.email,
+            "username": by_username.username
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "bad_request");
+
+    for payload in [
+        json!({ "role": "viewer", "email": "   " }),
+        json!({ "role": "viewer", "username": "   " }),
+        json!({ "role": "viewer", "email": disabled.email }),
+        json!({ "role": "viewer", "max_uses": 0 }),
+        json!({ "role": "viewer", "expires_in_secs": 0 }),
+    ] {
+        let (status, err) = send_json(
+            &app,
+            Method::POST,
+            &invites_uri,
+            Some(owner.id),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"]["code"], "bad_request");
+    }
+
+    for payload in [
+        json!({ "role": "viewer", "email": "missing@example.com" }),
+        json!({ "role": "viewer", "username": "missing_user" }),
+    ] {
+        let (status, err) = send_json(
+            &app,
+            Method::POST,
+            &invites_uri,
+            Some(owner.id),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(err["error"]["code"], "not_found");
+    }
+
+    // 6. Explicit past/equal expires_at rejected at service layer.
+    let t0 = ts(1_700_000_000_000);
+    let err = svc
+        .create_invite_at(
+            owner.id,
+            ResourceType::Area,
+            aid,
+            CreateInviteInput {
+                role: ShareRole::Viewer,
+                email: None,
+                username: None,
+                max_uses: Some(1),
+                expires_in_secs: None,
+                expires_at: Some(t0),
+            },
+            t0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ShareError::BadRequest(_)));
+
+    // 7. Token invite upgrades existing Viewer -> Editor and consumes 1 use.
+    let viewer = create_user(&repo, "qa_upgrade_viewer").await;
+    grant_direct(
+        &repo,
+        ShareScope::Area(area.id),
+        viewer.id,
+        ShareRole::Viewer,
+        owner.id,
+    )
+    .await;
+    let created = svc
+        .create_invite_at(
+            owner.id,
+            ResourceType::Area,
+            aid,
+            CreateInviteInput {
+                role: ShareRole::Editor,
+                email: None,
+                username: None,
+                max_uses: Some(1),
+                expires_in_secs: Some(60),
+                expires_at: None,
+            },
+            t0,
+        )
+        .await
+        .unwrap();
+    let (inv, token) = match created {
+        CreateInviteResult::TokenInvite { invite, token } => (invite, token),
+        CreateInviteResult::DirectGrant { .. } => panic!("expected token invite"),
+    };
+    let upgraded = svc
+        .accept_invite_at(viewer.id, &token, ts(t0.as_millis() + 1_000))
+        .await
+        .unwrap();
+    assert_eq!(upgraded.role, ShareRole::Editor);
+    let stored = repo
+        .get_share_invite_by_token_hash(&inv.token_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.use_count, 1);
+}
+
+#[tokio::test]
+async fn http_edge_cases_self_leave_revoked_token_and_non_member_guards() {
+    let repo = setup_repo().await;
+    let svc = Arc::new(SharingService::new(Arc::clone(&repo)));
+    let app = sharing_router(Arc::clone(&svc));
+
+    let owner = create_user(&repo, "edge_owner").await;
+    let editor = create_user(&repo, "edge_editor").await;
+    let viewer = create_user(&repo, "edge_viewer").await;
+    let outsider = create_user(&repo, "edge_outsider").await;
+
+    let area = create_area(&repo, owner.id, "Edge Ops").await;
+    let other_area = create_area(&repo, owner.id, "Other Ops").await;
+    let child_project = create_project(&repo, owner.id, Some(area.id), "Child Initiative").await;
+    let child_task = create_task(
+        &repo,
+        owner.id,
+        owner.id,
+        Some(TaskParent::Project {
+            project_id: child_project.id,
+            heading_id: None,
+        }),
+        "Audit permissions",
+    )
+    .await;
+
+    let aid = area.id.as_uuid();
+    let pid = child_project.id.as_uuid();
+
+    // Seed editor (by email) and viewer (by username) via HTTP.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/shares/area/{aid}/invites"),
+        Some(owner.id),
+        Some(json!({ "role": "editor", "email": editor.email })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/shares/area/{aid}/invites"),
+        Some(owner.id),
+        Some(json!({ "role": "viewer", "username": viewer.username })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Editor and Viewer create personal Today plans on the inherited child task.
+    svc.upsert_personal_task_plan(
+        editor.id,
+        &make_plan(editor.id, child_task.id, false, "0001"),
+    )
+    .await
+    .unwrap();
+    svc.upsert_personal_task_plan(
+        viewer.id,
+        &make_plan(viewer.id, child_task.id, true, "0002"),
+    )
+    .await
+    .unwrap();
+
+    // Non-member calling GET /members and DELETE /members (both self and another member) -> 403.
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/shares/area/{aid}/members"),
+        Some(outsider.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shares/area/{aid}/members/{}", outsider.id),
+        Some(outsider.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shares/area/{aid}/members/{}", viewer.id),
+        Some(outsider.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Viewer can list Area members and Child Project members (showing inherited_from_area).
+    let (status, area_members) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/shares/area/{aid}/members"),
+        Some(viewer.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(area_members["members"].as_array().unwrap().len(), 3);
+
+    let (status, proj_members) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/shares/project/{pid}/members"),
+        Some(viewer.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let viewer_entry = proj_members["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["user_id"] == viewer.id.to_string())
+        .expect("viewer inherited on child project");
+    assert_eq!(viewer_entry["inherited_from_area"], aid.to_string());
+
+    // Editor cannot remove Viewer -> 403; Sole Owner cannot self-leave Area -> 409.
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shares/area/{aid}/members/{}", viewer.id),
+        Some(editor.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, err) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shares/area/{aid}/members/{}", owner.id),
+        Some(owner.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "last_owner_violation");
+
+    // Editor self-leaves Area -> 200 OK, revokes both Area and Child Project, purges plan.
+    let (status, del_editor) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shares/area/{aid}/members/{}", editor.id),
+        Some(editor.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let revoked_ids: Vec<&str> = del_editor["revoked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["resource_id"].as_str().unwrap())
+        .collect();
+    assert!(revoked_ids.contains(&aid.to_string().as_str()));
+    assert!(revoked_ids.contains(&pid.to_string().as_str()));
+    assert!(
+        repo.get_user_task_plan(editor.id, child_task.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/shares/area/{aid}/members"),
+        Some(editor.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Viewer self-leaves Area -> 200 OK, revokes both Area and Child Project, purges plan.
+    let (status, del_viewer) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shares/area/{aid}/members/{}", viewer.id),
+        Some(viewer.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(del_viewer["revoked"].as_array().unwrap().len(), 2);
+    assert!(
+        repo.get_user_task_plan(viewer.id, child_task.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Revoked invite token reuse via HTTP (for both outsider and owner) + cross-resource revoke guard.
+    let (status, inv_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/shares/area/{aid}/invites"),
+        Some(owner.id),
+        Some(json!({ "role": "viewer", "max_uses": 3, "expires_in_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let invite_id = Uuid::parse_str(inv_resp["invite"]["id"].as_str().unwrap()).unwrap();
+    let token = inv_resp["token"].as_str().unwrap().to_string();
+
+    // Non-owner cannot revoke; Owner cannot revoke via a different Area.
+    assert!(matches!(
+        svc.revoke_invite(outsider.id, ResourceType::Area, aid, invite_id)
+            .await,
+        Err(ShareError::Forbidden(_))
+    ));
+    assert!(matches!(
+        svc.revoke_invite(
+            owner.id,
+            ResourceType::Area,
+            other_area.id.as_uuid(),
+            invite_id
+        )
+        .await,
+        Err(ShareError::NotFound(_))
+    ));
+
+    // Owner revokes invite; idempotent second call returns false.
+    assert!(
+        svc.revoke_invite(owner.id, ResourceType::Area, aid, invite_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !svc.revoke_invite(owner.id, ResourceType::Area, aid, invite_id)
+            .await
+            .unwrap()
+    );
+
+    // Reusing revoked token via HTTP returns 409 Conflict (`invite_invalid`) for outsider AND owner.
+    for actor in [outsider.id, owner.id] {
+        let (status, err) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/shares/invites/{token}/accept"),
+            Some(actor),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(err["error"]["code"], "invite_invalid");
+    }
+
+    // Malformed UUID path parameters -> 400 Bad Request; unknown resource -> 404 Not Found.
+    let (status, err) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/shares/area/not-a-uuid/members",
+        Some(owner.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "bad_request");
+
+    let (status, err) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/shares/area/{aid}/members/not-a-uuid"),
+        Some(owner.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "bad_request");
+
+    let missing_id = Uuid::now_v7();
+    let (status, err) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/shares/project/{missing_id}/members"),
+        Some(owner.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err["error"]["code"], "not_found");
 }
