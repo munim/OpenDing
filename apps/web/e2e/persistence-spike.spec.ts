@@ -6,6 +6,7 @@ test('persists WASM + IndexedDB tasks across full browser reload with zero exter
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   const unexpectedRequests: string[] = [];
+  const isolationHeaders: string[] = [];
 
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
@@ -23,9 +24,16 @@ test('persists WASM + IndexedDB tasks across full browser reload with zero exter
       unexpectedRequests.push(req.url());
     }
   });
+  page.on('response', (res) => {
+    const headers = res.headers();
+    if (headers['cross-origin-opener-policy'] || headers['cross-origin-embedder-policy']) {
+      isolationHeaders.push(res.url());
+    }
+  });
 
   await page.goto('/');
   await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+  expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(false);
 
   const taskTitle = 'Persist across browser reload';
   const input = page.getByTestId('quick-capture-input');
@@ -66,6 +74,7 @@ test('persists WASM + IndexedDB tasks across full browser reload with zero exter
   );
 
   expect(unexpectedRequests).toEqual([]);
+  expect(isolationHeaders).toEqual([]);
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
