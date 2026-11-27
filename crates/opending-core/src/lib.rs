@@ -7,6 +7,7 @@ pub mod error;
 pub mod model;
 pub mod parser;
 pub mod ports;
+pub mod repeat;
 pub mod tags;
 pub mod wire;
 
