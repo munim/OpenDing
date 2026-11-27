@@ -1,0 +1,8 @@
+{
+  "identifier": "default",
+  "description": "Default capability for OpenDing main and quick-entry windows",
+  "windows": ["main", "quick-entry"],
+  "permissions": [
+    "core:default"
+  ]
+}

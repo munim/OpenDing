@@ -5,8 +5,35 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "opending_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opending-desktop"
+path = "src/main.rs"
+
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
+async-trait.workspace = true
+directories = "6"
 opending-core.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time"] }
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
 
 [lints]
 workspace = true
