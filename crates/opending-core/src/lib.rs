@@ -5,8 +5,10 @@ pub mod action;
 pub mod calendar;
 pub mod error;
 pub mod model;
+pub mod order;
 pub mod parser;
 pub mod ports;
+pub mod reducer;
 pub mod repeat;
 pub mod tags;
 pub mod wire;
@@ -33,7 +35,14 @@ pub use model::{
     RepeatTemplate, RepeatTemplateId, ShareGrant, ShareRole, ShareScope, Snapshot, Tag, TagId,
     Task, TaskId, TaskParent, Timestamp, UserId, UserTaskPlan,
 };
+pub use order::{
+    DEFAULT_REBALANCE_THRESHOLD, needs_rebalance, rebalance_keys, rebalance_order_entries,
+};
 pub use ports::{StoragePort, StorageTransaction};
+pub use reducer::{
+    ActionContext, ActionEffect, LoggingPolicy, OpPatch, StateMutation, UndoPatch, WorkspaceState,
+    apply_action, apply_action_with_context, apply_op_patch, apply_undo,
+};
 
 /// Bootstrap error type preserved for compatibility with M0-1 stubs.
 #[derive(Debug, Error, PartialEq, Eq)]
