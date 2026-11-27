@@ -1590,3 +1590,174 @@ fn reminders_repeat_templates_external_refs_and_snapshot_roundtrip() {
     let hydrated = WorkspaceState::from_snapshot(snapshot.clone());
     assert_eq!(hydrated.to_snapshot(), snapshot);
 }
+
+#[test]
+fn rescheduling_project_and_task_to_future_date_clears_evening_intent() {
+    let mut state = WorkspaceState::new();
+    let user = UserId::new();
+    let pid = ProjectId::new();
+    let tid = TaskId::new();
+    let today = CalendarDate::new(2026, 11, 27).unwrap();
+    let tomorrow = today.add_days(1).unwrap();
+    let ctx_today = ActionContext {
+        capabilities: ActorCapabilities::default(),
+        today: Some(today),
+    };
+
+    // Create project scheduled on today and enable evening_intent.
+    apply_action(
+        &mut state,
+        DomainAction::CreateProject {
+            project_id: pid,
+            title: "Evening project".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Scheduled(today),
+            deadline: None,
+            tag_ids: vec![],
+        },
+        meta(user, 100),
+    )
+    .unwrap();
+    apply_action_with_context(
+        &mut state,
+        DomainAction::UpdateProject {
+            project_id: pid,
+            title: None,
+            notes: None,
+            area_id: FieldPatch::Unchanged,
+            planning: None,
+            deadline: FieldPatch::Unchanged,
+            evening_intent: Some(true),
+        },
+        meta(user, 110),
+        ctx_today,
+    )
+    .unwrap();
+    assert!(state.projects[&pid].evening_intent);
+
+    // Updating title/notes or re-setting the same Scheduled(today) preserves evening_intent.
+    apply_action_with_context(
+        &mut state,
+        DomainAction::UpdateProject {
+            project_id: pid,
+            title: Some("Evening project v2".to_string()),
+            notes: None,
+            area_id: FieldPatch::Unchanged,
+            planning: Some(PlanningBucket::Scheduled(today)),
+            deadline: FieldPatch::Unchanged,
+            evening_intent: None,
+        },
+        meta(user, 115),
+        ctx_today,
+    )
+    .unwrap();
+    assert!(state.projects[&pid].evening_intent);
+
+    // Rescheduling from Scheduled(today) -> Scheduled(tomorrow) with evening_intent: None clears it.
+    let before_reschedule = state.clone();
+    let eff = apply_action_with_context(
+        &mut state,
+        DomainAction::UpdateProject {
+            project_id: pid,
+            title: None,
+            notes: None,
+            area_id: FieldPatch::Unchanged,
+            planning: Some(PlanningBucket::Scheduled(tomorrow)),
+            deadline: FieldPatch::Unchanged,
+            evening_intent: None,
+        },
+        meta(user, 120),
+        ctx_today,
+    )
+    .unwrap();
+    assert_eq!(
+        state.projects[&pid].planning,
+        PlanningBucket::Scheduled(tomorrow)
+    );
+    assert!(!state.projects[&pid].evening_intent);
+    assert_undo_and_replay(&before_reschedule, &state, &eff);
+
+    // Also clears even when ctx.today is None because the scheduled date changed.
+    apply_action(
+        &mut state,
+        DomainAction::UpdateProject {
+            project_id: pid,
+            title: None,
+            notes: None,
+            area_id: FieldPatch::Unchanged,
+            planning: Some(PlanningBucket::Scheduled(today)),
+            deadline: FieldPatch::Unchanged,
+            evening_intent: Some(true),
+        },
+        meta(user, 125),
+    )
+    .unwrap();
+    assert!(state.projects[&pid].evening_intent);
+    apply_action(
+        &mut state,
+        DomainAction::UpdateProject {
+            project_id: pid,
+            title: None,
+            notes: None,
+            area_id: FieldPatch::Unchanged,
+            planning: Some(PlanningBucket::Scheduled(tomorrow)),
+            deadline: FieldPatch::Unchanged,
+            evening_intent: None,
+        },
+        meta(user, 130),
+    )
+    .unwrap();
+    assert!(!state.projects[&pid].evening_intent);
+
+    // Task rescheduling from Scheduled(today) w/ evening_intent = true -> Scheduled(tomorrow)
+    // rejects evening_intent = true when ctx.today is set, and clears evening_intent when false.
+    create_inbox_task(&mut state, tid, "Evening task", user, 200);
+    apply_action_with_context(
+        &mut state,
+        DomainAction::AssignPersonalPlan {
+            user_id: user,
+            task_id: tid,
+            planning: PlanningBucket::Scheduled(today),
+            evening_intent: true,
+            today_order: FieldPatch::Unchanged,
+        },
+        meta(user, 210),
+        ctx_today,
+    )
+    .unwrap();
+    assert!(state.user_task_plans[&(user, tid)].evening_intent);
+
+    let err = apply_action_with_context(
+        &mut state,
+        DomainAction::AssignPersonalPlan {
+            user_id: user,
+            task_id: tid,
+            planning: PlanningBucket::Scheduled(tomorrow),
+            evening_intent: true,
+            today_order: FieldPatch::Unchanged,
+        },
+        meta(user, 220),
+        ctx_today,
+    );
+    assert!(matches!(err, Err(DomainError::InvalidTransition(_))));
+
+    apply_action_with_context(
+        &mut state,
+        DomainAction::AssignPersonalPlan {
+            user_id: user,
+            task_id: tid,
+            planning: PlanningBucket::Scheduled(tomorrow),
+            evening_intent: false,
+            today_order: FieldPatch::Unchanged,
+        },
+        meta(user, 230),
+        ctx_today,
+    )
+    .unwrap();
+    assert_eq!(
+        state.user_task_plans[&(user, tid)].planning,
+        PlanningBucket::Scheduled(tomorrow)
+    );
+    assert!(!state.user_task_plans[&(user, tid)].evening_intent);
+}

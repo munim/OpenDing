@@ -112,8 +112,15 @@ pub(crate) fn reduce_update_project(
     apply_field_patch(&mut project.area_id, input.area_id);
 
     if let Some(new_planning) = input.planning {
+        let planning_changed = new_planning != project.planning;
         project.planning = new_planning;
-        if !matches!(new_planning, PlanningBucket::Scheduled(_)) && input.evening_intent.is_none() {
+        if input.evening_intent.is_none()
+            && (!matches!(new_planning, PlanningBucket::Scheduled(_))
+                || planning_changed
+                || today.is_some_and(|today_date| {
+                    new_planning != PlanningBucket::Scheduled(today_date)
+                }))
+        {
             project.evening_intent = false;
         }
     }
