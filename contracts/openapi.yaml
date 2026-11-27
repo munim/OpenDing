@@ -1,0 +1,1810 @@
+openapi: 3.1.0
+info:
+  title: OpenDing v1 API
+  version: 1.0.0
+  summary: Self-hosted REST, Offline-First Sync, and Integration API for OpenDing.
+  description: >
+    Versioned HTTP, Sync, and Integration contract for OpenDing (`protocol_version = 1`).
+    Supports session cookie + scoped Personal Access Token (PAT) authentication,
+    idempotent op-log sync (`/api/v1/sync/*`), domain CRUD, container sharing,
+    ICS calendar feeds, webhooks, inbound email capture, and ExternalRef upserts.
+  license:
+    name: MIT OR Apache-2.0
+    identifier: MIT
+servers:
+  - url: https://{host}
+    description: Self-hosted OpenDing server instance
+    variables:
+      host:
+        default: opending.internal
+        description: Hostname (and optional port) of your self-hosted OpenDing server.
+tags:
+  - name: Health
+    description: Liveness and readiness probes.
+  - name: Auth
+    description: Session login, logout, OIDC callback, and current user identity.
+  - name: Tokens
+    description: Scoped Personal Access Token (PAT) management.
+  - name: Sync
+    description: Idempotent op-log push, cursor-paginated pull, and WS/SSE live delta stream.
+  - name: Tasks
+    description: Actionable task resources.
+  - name: Projects
+    description: Finite project containers.
+  - name: Areas
+    description: Ongoing areas of responsibility.
+  - name: Headings
+    description: Section headings within projects.
+  - name: Tags
+    description: Hierarchical tag taxonomy.
+  - name: Shares
+    description: Container-level Owner/Editor/Viewer collaboration grants.
+  - name: Calendar
+    description: Outbound ICS feeds and external read-only calendar sources.
+  - name: Webhooks
+    description: Outbound event webhook subscriptions.
+  - name: Integrations
+    description: Inbound email capture and typed ExternalRef task synchronization.
+security:
+  - BearerPat: []
+  - SessionCookie: []
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      operationId: getHealthz
+      summary: Liveness probe
+      description: Returns process liveness status.
+      security: []
+      responses:
+        '200':
+          description: Service is alive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /readyz:
+    get:
+      tags: [Health]
+      operationId: getReadyz
+      summary: Readiness probe
+      description: Verifies database connectivity and readiness to accept traffic.
+      security: []
+      responses:
+        '200':
+          description: Service is ready.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: loginUser
+      summary: Authenticate with local credentials
+      description: Exchanges email and password for an HTTP-only session cookie and user profile.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authenticated session established.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSessionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logoutUser
+      summary: Terminate active session
+      description: Revokes the active session cookie.
+      responses:
+        '204':
+          description: Session terminated.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/auth/oidc/callback:
+    get:
+      tags: [Auth]
+      operationId: handleOidcCallback
+      summary: Complete OIDC authorization code flow
+      description: Handles OIDC provider redirect callback and establishes a local session.
+      security: []
+      parameters:
+        - name: code
+          in: query
+          required: true
+          description: OIDC authorization code.
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: true
+          description: CSRF state token.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OIDC login completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSessionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Get current authenticated identity
+      description: Returns profile and granted token scopes for the authenticated caller.
+      responses:
+        '200':
+          description: Authenticated user details.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/tokens:
+    get:
+      tags: [Tokens]
+      operationId: listPersonalTokens
+      summary: List scoped Personal Access Tokens
+      description: Lists active PAT metadata (never returning plaintext secrets).
+      responses:
+        '200':
+          description: List of PAT metadata records.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PersonalTokenSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Tokens]
+      operationId: createPersonalToken
+      summary: Create a scoped Personal Access Token
+      description: Creates a new scoped PAT for CLI, agent, or integration access. The raw token is returned once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTokenRequest'
+      responses:
+        '201':
+          description: PAT created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedTokenResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/tokens/{id}:
+    delete:
+      tags: [Tokens]
+      operationId: revokePersonalToken
+      summary: Revoke a Personal Access Token
+      description: Permanently revokes the specified PAT.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '204':
+          description: Token revoked.
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/sync/push:
+    post:
+      tags: [Sync]
+      operationId: syncPushOps
+      summary: Push local operation envelopes
+      description: Applies a batch of idempotent OpEnvelope mutations keyed by op_id and returns per-op acknowledgements.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncPushRequest'
+      responses:
+        '200':
+          description: Batch processed with per-op acks.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPushResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/sync/pull:
+    post:
+      tags: [Sync]
+      operationId: syncPullOps
+      summary: Pull paginated operation deltas
+      description: Returns server-sequenced operation records strictly after the requested monotonic cursor.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncPullRequest'
+      responses:
+        '200':
+          description: Page of sequenced operation records.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPullResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/sync/events:
+    get:
+      tags: [Sync]
+      operationId: subscribeSyncEvents
+      summary: Subscribe to live delta events (SSE / WebSocket)
+      description: Streams tagged LiveDeltaEvent frames (`hello`, `op_batch`, `heartbeat`, `resync_required`, `error`) starting after `cursor`.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: Starting server cursor (defaults to latest cursor).
+          schema:
+            type: integer
+            minimum: 0
+        - name: protocol_version
+          in: query
+          required: false
+          description: Requested sync protocol version (must be 1).
+          schema:
+            $ref: '#/components/schemas/ProtocolVersion'
+      responses:
+        '200':
+          description: Server-Sent Events stream of JSON-encoded LiveDeltaEvent frames.
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/LiveDeltaEvent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/tasks:
+    get:
+      tags: [Tasks]
+      operationId: listTasks
+      summary: List tasks
+      description: Lists tasks visible to the caller, optionally filtered by view or tag IDs.
+      parameters:
+        - name: view
+          in: query
+          required: false
+          description: Optional smart list filter (`inbox`, `today`, `anytime`, `upcoming`, `someday`, `logbook`, `trash`).
+          schema:
+            type: string
+            enum: [inbox, today, anytime, upcoming, someday, logbook, trash]
+      responses:
+        '200':
+          description: List of tasks.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Task'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Tasks]
+      operationId: createTask
+      summary: Create a task
+      description: Creates a new task in Inbox or directly under a Project/Area.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskWriteRequest'
+      responses:
+        '201':
+          description: Task created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/tasks/{id}:
+    get:
+      tags: [Tasks]
+      operationId: getTask
+      summary: Get a task by ID
+      description: Retrieves a single task if accessible to the authenticated user.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200':
+          description: Task record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Tasks]
+      operationId: updateTask
+      summary: Update a task
+      description: Applies partial updates to a task's content, parent, deadline, or lifecycle.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskWriteRequest'
+      responses:
+        '200':
+          description: Task updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Tasks]
+      operationId: trashTask
+      summary: Soft-trash a task
+      description: Moves the task to recoverable Trash (`trashed_at` set).
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '204':
+          description: Task moved to Trash.
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/projects:
+    get:
+      tags: [Projects]
+      operationId: listProjects
+      summary: List projects
+      description: Lists projects accessible to the authenticated user.
+      responses:
+        '200':
+          description: List of projects.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Project'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Projects]
+      operationId: createProject
+      summary: Create a project
+      description: Creates a new project optionally placed inside an Area.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectWriteRequest'
+      responses:
+        '201':
+          description: Project created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/projects/{id}:
+    get:
+      tags: [Projects]
+      operationId: getProject
+      summary: Get a project by ID
+      description: Retrieves a single project.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '200':
+          description: Project record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Projects]
+      operationId: updateProject
+      summary: Update a project
+      description: Updates project title, notes, area, planning bucket, or deadline.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectWriteRequest'
+      responses:
+        '200':
+          description: Project updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Projects]
+      operationId: trashProject
+      summary: Soft-trash a project
+      description: Moves the project to recoverable Trash.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '204':
+          description: Project moved to Trash.
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/areas:
+    get:
+      tags: [Areas]
+      operationId: listAreas
+      summary: List areas
+      description: Lists areas of responsibility accessible to the caller.
+      responses:
+        '200':
+          description: List of areas.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Area'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Areas]
+      operationId: createArea
+      summary: Create an area
+      description: Creates a new area of responsibility.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AreaWriteRequest'
+      responses:
+        '201':
+          description: Area created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Area'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/areas/{id}:
+    patch:
+      tags: [Areas]
+      operationId: updateArea
+      summary: Update an area
+      description: Renames an area or updates its direct tags.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AreaWriteRequest'
+      responses:
+        '200':
+          description: Area updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Area'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Areas]
+      operationId: deleteArea
+      summary: Delete an area
+      description: Deletes an area container after detaching child items.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '204':
+          description: Area deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/headings:
+    get:
+      tags: [Headings]
+      operationId: listHeadings
+      summary: List project headings
+      description: Lists headings, optionally scoped to a specific project_id.
+      parameters:
+        - name: project_id
+          in: query
+          required: false
+          description: Filter headings by owning project ID.
+          schema:
+            $ref: '#/components/schemas/Uuid'
+      responses:
+        '200':
+          description: List of headings.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Heading'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Headings]
+      operationId: createHeading
+      summary: Create a heading
+      description: Creates a new section heading inside a project.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HeadingWriteRequest'
+      responses:
+        '201':
+          description: Heading created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Heading'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/headings/{id}:
+    patch:
+      tags: [Headings]
+      operationId: updateHeading
+      summary: Rename or archive a heading
+      description: Updates a heading's title or archive state.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HeadingWriteRequest'
+      responses:
+        '200':
+          description: Heading updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Heading'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Headings]
+      operationId: archiveHeading
+      summary: Archive a heading
+      description: Archives the specified heading within its project.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '204':
+          description: Heading archived.
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/tags:
+    get:
+      tags: [Tags]
+      operationId: listTags
+      summary: List tags
+      description: Lists all hierarchical tag definitions.
+      responses:
+        '200':
+          description: List of tags.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Tag'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Tags]
+      operationId: createTag
+      summary: Create a tag
+      description: Creates a new top-level or nested tag.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TagWriteRequest'
+      responses:
+        '201':
+          description: Tag created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tag'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/tags/{id}:
+    patch:
+      tags: [Tags]
+      operationId: updateTag
+      summary: Update a tag
+      description: Updates tag name, parent tag, or shortcut slot (1..=9).
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TagWriteRequest'
+      responses:
+        '200':
+          description: Tag updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tag'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Tags]
+      operationId: deleteTag
+      summary: Delete a tag
+      description: Deletes a tag and removes its direct associations.
+      parameters:
+        - $ref: '#/components/parameters/ResourceId'
+      responses:
+        '204':
+          description: Tag deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/shares:
+    get:
+      tags: [Shares]
+      operationId: listShares
+      summary: List container share grants
+      description: Lists Owner/Editor/Viewer grants for Areas and Projects visible to the caller.
+      responses:
+        '200':
+          description: List of share grants.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ShareGrant'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Shares]
+      operationId: createShare
+      summary: Grant container access
+      description: Grants Owner, Editor, or Viewer access to a user on an Area or Project.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShareGrantRequest'
+      responses:
+        '201':
+          description: Share grant created or updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShareGrant'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/calendar/feed.ics:
+    get:
+      tags: [Calendar]
+      operationId: getCalendarFeedIcs
+      summary: Export personal iCalendar feed
+      description: Returns RFC 5545 iCalendar (`text/calendar`) events for scheduled tasks and deadlines.
+      responses:
+        '200':
+          description: RFC 5545 iCalendar feed.
+          content:
+            text/calendar:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/calendar/sources:
+    get:
+      tags: [Calendar]
+      operationId: listCalendarSources
+      summary: List subscribed external calendar sources
+      description: Lists read-only ICS/CalDAV calendar subscriptions overlaid in Today/Upcoming.
+      responses:
+        '200':
+          description: List of external calendar sources.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CalendarSource'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Calendar]
+      operationId: createCalendarSource
+      summary: Subscribe to an external calendar source
+      description: Registers a read-only external ICS/CalDAV feed URL for Today/Upcoming display.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCalendarSourceRequest'
+      responses:
+        '201':
+          description: Calendar source registered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CalendarSource'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/webhooks:
+    get:
+      tags: [Webhooks]
+      operationId: listWebhooks
+      summary: List outbound webhooks
+      description: Lists configured outbound webhook endpoints and subscribed event topics.
+      responses:
+        '200':
+          description: List of outbound webhooks.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WebhookSubscription'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Webhooks]
+      operationId: createWebhook
+      summary: Create an outbound webhook subscription
+      description: Registers a signed outbound webhook URL for task/project lifecycle events.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWebhookRequest'
+      responses:
+        '201':
+          description: Webhook subscription created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookSubscription'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/integrations/email/inbound:
+    post:
+      tags: [Integrations]
+      operationId: ingestInboundEmail
+      summary: Ingest inbound email into Inbox
+      description: Receives signed inbound mail webhook payloads and creates an Inbox task with an ExternalRef link.
+      security:
+        - WebhookSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InboundEmailPayload'
+      responses:
+        '201':
+          description: Task created from inbound email.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExternalRefUpsertResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/external-refs:
+    get:
+      tags: [Integrations]
+      operationId: listExternalRefs
+      summary: List external references
+      description: Lists typed links connecting OpenDing tasks to third-party trackers (GitHub, Jira, Linear, email).
+      parameters:
+        - name: provider
+          in: query
+          required: false
+          description: Optional provider filter (e.g., `github`, `jira`).
+          schema:
+            type: string
+      responses:
+        '200':
+          description: List of external references.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ExternalRef'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Integrations]
+      operationId: createExternalRef
+      summary: Attach an ExternalRef to an existing task
+      description: Creates or updates an ExternalRef record linked to an existing task_id.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExternalRefWriteRequest'
+      responses:
+        '201':
+          description: External reference stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExternalRef'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/v1/external-refs/upsert-task:
+    post:
+      tags: [Integrations]
+      operationId: upsertTaskByExternalRef
+      summary: Idempotently upsert a task by (provider, external_id)
+      description: Creates or updates an OpenDing task keyed by `(provider, external_id)` without embedding third-party schemas in core task fields.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExternalRefUpsertTaskRequest'
+      responses:
+        '200':
+          description: Linked task upserted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExternalRefUpsertResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+components:
+  securitySchemes:
+    BearerPat:
+      type: http
+      scheme: bearer
+      bearerFormat: OpenDing PAT
+      description: "Scoped Personal Access Token (`Authorization: Bearer od_pat_...`)."
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: opending_session
+      description: HTTP-only session cookie issued by `/api/v1/auth/login` or OIDC callback.
+    WebhookSignature:
+      type: apiKey
+      in: header
+      name: X-OpenDing-Signature
+      description: HMAC-SHA256 signature header for inbound email webhook verification.
+
+  parameters:
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      description: Target resource UUID.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+
+  responses:
+    BadRequest:
+      description: Invalid request payload or domain validation error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Unauthorized:
+      description: Missing, expired, or invalid authentication credentials.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Forbidden:
+      description: Caller lacks required container role or token scope.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NotFound:
+      description: Requested resource was not found.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    ServiceUnavailable:
+      description: Server dependency is not ready.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+
+  schemas:
+    ProtocolVersion:
+      type: integer
+      const: 1
+      description: Explicit OpenDing wire protocol version.
+    Uuid:
+      type: string
+      format: uuid
+    CalendarDate:
+      type: string
+      format: date
+      pattern: '^\d{4}-\d{2}-\d{2}$'
+      description: Timezone-independent ISO 8601 date (`YYYY-MM-DD`).
+    TimestampMs:
+      type: integer
+      format: int64
+      description: UTC epoch milliseconds.
+    HealthStatus:
+      type: object
+      required: [status, protocol_version]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        protocol_version:
+          $ref: '#/components/schemas/ProtocolVersion'
+    ApiError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          description: Optional structured diagnostic details.
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+    UserProfile:
+      type: object
+      required: [id, email, display_name]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        email:
+          type: string
+          format: email
+        display_name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+    AuthSessionResponse:
+      type: object
+      required: [user, expires_at_ms]
+      properties:
+        user:
+          $ref: '#/components/schemas/UserProfile'
+        expires_at_ms:
+          $ref: '#/components/schemas/TimestampMs'
+    PersonalTokenSummary:
+      type: object
+      required: [id, name, scopes, created_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        expires_at:
+          type: ['integer', 'null']
+          format: int64
+        created_at:
+          $ref: '#/components/schemas/TimestampMs'
+    CreateTokenRequest:
+      type: object
+      required: [name, scopes]
+      properties:
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        expires_at:
+          type: ['integer', 'null']
+          format: int64
+    CreatedTokenResponse:
+      type: object
+      required: [token, summary]
+      properties:
+        token:
+          type: string
+          description: Plaintext PAT returned once upon creation.
+        summary:
+          $ref: '#/components/schemas/PersonalTokenSummary'
+    ActorType:
+      type: string
+      enum: [human, agent, integration]
+    PushOpStatus:
+      type: string
+      enum: [applied, duplicate, rejected]
+    DomainAction:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum:
+            - create_task
+            - update_task_content
+            - assign_personal_plan
+            - assign_deadline
+            - set_effort
+            - move_task
+            - complete_task
+            - cancel_task
+            - reopen_task
+            - log_completed
+            - trash_task
+            - restore_task
+            - purge_trashed
+            - convert_task_to_project
+            - create_project
+            - update_project
+            - complete_project
+            - create_area
+            - update_area
+            - create_heading
+            - rename_heading
+            - archive_heading
+            - upsert_checklist_item
+            - toggle_checklist_item
+            - delete_checklist_item
+            - upsert_tag
+            - set_item_tags
+            - reorder_item
+            - upsert_reminder
+            - dismiss_reminder
+            - snooze_reminder
+            - upsert_repeat_template
+            - pause_repeat_template
+            - stop_repeat_template
+            - upsert_external_ref
+    OpEnvelope:
+      type: object
+      required: [protocol_version, op_id, actor_id, actor_type, timestamp_ms, client_seq, action]
+      properties:
+        protocol_version:
+          $ref: '#/components/schemas/ProtocolVersion'
+        op_id:
+          $ref: '#/components/schemas/Uuid'
+        actor_id:
+          $ref: '#/components/schemas/Uuid'
+        actor_type:
+          $ref: '#/components/schemas/ActorType'
+        timestamp_ms:
+          $ref: '#/components/schemas/TimestampMs'
+        client_seq:
+          type: integer
+          minimum: 0
+        action:
+          $ref: '#/components/schemas/DomainAction'
+    ServerOpRecord:
+      type: object
+      required: [server_seq, received_at_ms, envelope]
+      properties:
+        server_seq:
+          type: integer
+          minimum: 1
+        received_at_ms:
+          $ref: '#/components/schemas/TimestampMs'
+        envelope:
+          $ref: '#/components/schemas/OpEnvelope'
+    SyncPushRequest:
+      type: object
+      required: [protocol_version, device_id, ops]
+      properties:
+        protocol_version:
+          $ref: '#/components/schemas/ProtocolVersion'
+        device_id:
+          type: string
+        ops:
+          type: array
+          items:
+            $ref: '#/components/schemas/OpEnvelope'
+    SyncPushAck:
+      type: object
+      required: [op_id, server_seq, status]
+      properties:
+        op_id:
+          $ref: '#/components/schemas/Uuid'
+        server_seq:
+          type: integer
+          minimum: 0
+        status:
+          $ref: '#/components/schemas/PushOpStatus'
+        error:
+          $ref: '#/components/schemas/ApiError'
+    SyncPushResponse:
+      type: object
+      required: [protocol_version, acks, server_cursor, server_time_ms]
+      properties:
+        protocol_version:
+          $ref: '#/components/schemas/ProtocolVersion'
+        acks:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncPushAck'
+        server_cursor:
+          type: integer
+          minimum: 0
+        server_time_ms:
+          $ref: '#/components/schemas/TimestampMs'
+    SyncPullRequest:
+      type: object
+      required: [protocol_version, cursor, limit]
+      properties:
+        protocol_version:
+          $ref: '#/components/schemas/ProtocolVersion'
+        cursor:
+          type: integer
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 1000
+    SyncPullResponse:
+      type: object
+      required: [protocol_version, ops, next_cursor, has_more, server_time_ms]
+      properties:
+        protocol_version:
+          $ref: '#/components/schemas/ProtocolVersion'
+        ops:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServerOpRecord'
+        next_cursor:
+          type: integer
+          minimum: 0
+        has_more:
+          type: boolean
+        server_time_ms:
+          $ref: '#/components/schemas/TimestampMs'
+    LiveDeltaEvent:
+      oneOf:
+        - type: object
+          required: [type, protocol_version, server_cursor]
+          properties:
+            type:
+              const: hello
+            protocol_version:
+              $ref: '#/components/schemas/ProtocolVersion'
+            server_cursor:
+              type: integer
+              minimum: 0
+        - type: object
+          required: [type, protocol_version, ops, cursor]
+          properties:
+            type:
+              const: op_batch
+            protocol_version:
+              $ref: '#/components/schemas/ProtocolVersion'
+            ops:
+              type: array
+              items:
+                $ref: '#/components/schemas/ServerOpRecord'
+            cursor:
+              type: integer
+              minimum: 0
+        - type: object
+          required: [type, protocol_version, server_time_ms]
+          properties:
+            type:
+              const: heartbeat
+            protocol_version:
+              $ref: '#/components/schemas/ProtocolVersion'
+            server_time_ms:
+              $ref: '#/components/schemas/TimestampMs'
+        - type: object
+          required: [type, protocol_version, reason]
+          properties:
+            type:
+              const: resync_required
+            protocol_version:
+              $ref: '#/components/schemas/ProtocolVersion'
+            reason:
+              type: string
+        - type: object
+          required: [type, protocol_version, error]
+          properties:
+            type:
+              const: error
+            protocol_version:
+              $ref: '#/components/schemas/ProtocolVersion'
+            error:
+              $ref: '#/components/schemas/ApiError'
+    LifecycleState:
+      oneOf:
+        - type: object
+          required: [status]
+          properties:
+            status:
+              const: open
+        - type: object
+          required: [status, at]
+          properties:
+            status:
+              const: completed
+            at:
+              $ref: '#/components/schemas/TimestampMs'
+        - type: object
+          required: [status, at]
+          properties:
+            status:
+              const: canceled
+            at:
+              $ref: '#/components/schemas/TimestampMs'
+    PlanningBucket:
+      oneOf:
+        - type: string
+          enum: [active, someday]
+        - type: object
+          required: [scheduled]
+          properties:
+            scheduled:
+              $ref: '#/components/schemas/CalendarDate'
+    TaskParent:
+      oneOf:
+        - type: object
+          required: [area]
+          properties:
+            area:
+              $ref: '#/components/schemas/Uuid'
+        - type: object
+          required: [project]
+          properties:
+            project:
+              type: object
+              required: [project_id]
+              properties:
+                project_id:
+                  $ref: '#/components/schemas/Uuid'
+                heading_id:
+                  type: ['string', 'null']
+                  format: uuid
+    Task:
+      type: object
+      required: [id, title, notes, processing, lifecycle, created_by, updated_by, tag_ids, created_at, updated_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        title:
+          type: string
+        notes:
+          type: string
+        processing:
+          type: string
+          enum: [inbox, processed]
+        parent:
+          oneOf:
+            - $ref: '#/components/schemas/TaskParent'
+            - type: 'null'
+        deadline:
+          oneOf:
+            - $ref: '#/components/schemas/CalendarDate'
+            - type: 'null'
+        effort_minutes:
+          type: ['integer', 'null']
+          minimum: 0
+        lifecycle:
+          $ref: '#/components/schemas/LifecycleState'
+        logged_at:
+          type: ['integer', 'null']
+          format: int64
+        trashed_at:
+          type: ['integer', 'null']
+          format: int64
+        assignee_id:
+          type: ['string', 'null']
+          format: uuid
+        created_by:
+          $ref: '#/components/schemas/Uuid'
+        updated_by:
+          $ref: '#/components/schemas/Uuid'
+        completed_by:
+          type: ['string', 'null']
+          format: uuid
+        source_url:
+          type: ['string', 'null']
+          format: uri
+        tag_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+        created_at:
+          $ref: '#/components/schemas/TimestampMs'
+        updated_at:
+          $ref: '#/components/schemas/TimestampMs'
+    TaskWriteRequest:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+        notes:
+          type: string
+        processing:
+          type: string
+          enum: [inbox, processed]
+        parent:
+          oneOf:
+            - $ref: '#/components/schemas/TaskParent'
+            - type: 'null'
+        deadline:
+          oneOf:
+            - $ref: '#/components/schemas/CalendarDate'
+            - type: 'null'
+        effort_minutes:
+          type: ['integer', 'null']
+          minimum: 0
+        tag_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+    Project:
+      type: object
+      required: [id, title, notes, planning, evening_intent, lifecycle, tag_ids, created_by, updated_by, created_at, updated_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        title:
+          type: string
+        notes:
+          type: string
+        area_id:
+          type: ['string', 'null']
+          format: uuid
+        planning:
+          $ref: '#/components/schemas/PlanningBucket'
+        deadline:
+          oneOf:
+            - $ref: '#/components/schemas/CalendarDate'
+            - type: 'null'
+        evening_intent:
+          type: boolean
+        lifecycle:
+          $ref: '#/components/schemas/LifecycleState'
+        logged_at:
+          type: ['integer', 'null']
+          format: int64
+        trashed_at:
+          type: ['integer', 'null']
+          format: int64
+        tag_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+        created_by:
+          $ref: '#/components/schemas/Uuid'
+        updated_by:
+          $ref: '#/components/schemas/Uuid'
+        created_at:
+          $ref: '#/components/schemas/TimestampMs'
+        updated_at:
+          $ref: '#/components/schemas/TimestampMs'
+    ProjectWriteRequest:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+        notes:
+          type: string
+        area_id:
+          type: ['string', 'null']
+          format: uuid
+        planning:
+          $ref: '#/components/schemas/PlanningBucket'
+        deadline:
+          oneOf:
+            - $ref: '#/components/schemas/CalendarDate'
+            - type: 'null'
+        tag_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+    Area:
+      type: object
+      required: [id, name, tag_ids, created_by, updated_by, created_at, updated_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        name:
+          type: string
+        tag_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+        created_by:
+          $ref: '#/components/schemas/Uuid'
+        updated_by:
+          $ref: '#/components/schemas/Uuid'
+        created_at:
+          $ref: '#/components/schemas/TimestampMs'
+        updated_at:
+          $ref: '#/components/schemas/TimestampMs'
+    AreaWriteRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        tag_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+    Heading:
+      type: object
+      required: [id, project_id, title, created_at, updated_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        project_id:
+          $ref: '#/components/schemas/Uuid'
+        title:
+          type: string
+        archived_at:
+          type: ['integer', 'null']
+          format: int64
+        created_at:
+          $ref: '#/components/schemas/TimestampMs'
+        updated_at:
+          $ref: '#/components/schemas/TimestampMs'
+    HeadingWriteRequest:
+      type: object
+      required: [project_id, title]
+      properties:
+        project_id:
+          $ref: '#/components/schemas/Uuid'
+        title:
+          type: string
+    Tag:
+      type: object
+      required: [id, name, created_at, updated_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        name:
+          type: string
+        parent_id:
+          type: ['string', 'null']
+          format: uuid
+        shortcut_slot:
+          type: ['integer', 'null']
+          minimum: 1
+          maximum: 9
+        created_at:
+          $ref: '#/components/schemas/TimestampMs'
+        updated_at:
+          $ref: '#/components/schemas/TimestampMs'
+    TagWriteRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        parent_id:
+          type: ['string', 'null']
+          format: uuid
+        shortcut_slot:
+          type: ['integer', 'null']
+          minimum: 1
+          maximum: 9
+    ShareScope:
+      oneOf:
+        - type: object
+          required: [area]
+          properties:
+            area:
+              $ref: '#/components/schemas/Uuid'
+        - type: object
+          required: [project]
+          properties:
+            project:
+              $ref: '#/components/schemas/Uuid'
+    ShareRole:
+      type: string
+      enum: [owner, editor, viewer]
+    ShareGrant:
+      type: object
+      required: [scope, user_id, role, granted_by, created_at, updated_at]
+      properties:
+        scope:
+          $ref: '#/components/schemas/ShareScope'
+        user_id:
+          $ref: '#/components/schemas/Uuid'
+        role:
+          $ref: '#/components/schemas/ShareRole'
+        granted_by:
+          $ref: '#/components/schemas/Uuid'
+        created_at:
+          $ref: '#/components/schemas/TimestampMs'
+        updated_at:
+          $ref: '#/components/schemas/TimestampMs'
+    ShareGrantRequest:
+      type: object
+      required: [scope, user_id, role]
+      properties:
+        scope:
+          $ref: '#/components/schemas/ShareScope'
+        user_id:
+          $ref: '#/components/schemas/Uuid'
+        role:
+          $ref: '#/components/schemas/ShareRole'
+    CalendarSource:
+      type: object
+      required: [id, name, feed_url, enabled, created_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        name:
+          type: string
+        feed_url:
+          type: string
+          format: uri
+        enabled:
+          type: boolean
+        created_at:
+          $ref: '#/components/schemas/TimestampMs'
+    CreateCalendarSourceRequest:
+      type: object
+      required: [name, feed_url]
+      properties:
+        name:
+          type: string
+        feed_url:
+          type: string
+          format: uri
+    WebhookSubscription:
+      type: object
+      required: [id, target_url, events, enabled, created_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        target_url:
+          type: string
+          format: uri
+        events:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+        created_at:
+          $ref: '#/components/schemas/TimestampMs'
+    CreateWebhookRequest:
+      type: object
+      required: [target_url, events]
+      properties:
+        target_url:
+          type: string
+          format: uri
+        events:
+          type: array
+          items:
+            type: string
+        secret:
+          type: string
+    InboundEmailPayload:
+      type: object
+      required: [message_id, from, to, subject, text_body]
+      properties:
+        message_id:
+          type: string
+        from:
+          type: string
+        to:
+          type: string
+        subject:
+          type: string
+        text_body:
+          type: string
+        received_at_ms:
+          $ref: '#/components/schemas/TimestampMs'
+    ExternalSyncMode:
+      type: string
+      enum: [link_only, two_way_complete]
+    ExternalRef:
+      type: object
+      required: [id, task_id, provider, external_id, external_url, sync_mode]
+      properties:
+        id:
+          $ref: '#/components/schemas/Uuid'
+        task_id:
+          $ref: '#/components/schemas/Uuid'
+        provider:
+          type: string
+        external_id:
+          type: string
+        external_url:
+          type: string
+          format: uri
+        remote_status:
+          type: ['string', 'null']
+        sync_mode:
+          $ref: '#/components/schemas/ExternalSyncMode'
+        last_synced_at:
+          type: ['integer', 'null']
+          format: int64
+    ExternalRefWriteRequest:
+      type: object
+      required: [task_id, provider, external_id, external_url, sync_mode]
+      properties:
+        task_id:
+          $ref: '#/components/schemas/Uuid'
+        provider:
+          type: string
+        external_id:
+          type: string
+        external_url:
+          type: string
+          format: uri
+        remote_status:
+          type: ['string', 'null']
+        sync_mode:
+          $ref: '#/components/schemas/ExternalSyncMode'
+    ExternalRefUpsertTaskRequest:
+      type: object
+      required: [provider, external_id, external_url, title, sync_mode]
+      properties:
+        provider:
+          type: string
+        external_id:
+          type: string
+        external_url:
+          type: string
+          format: uri
+        title:
+          type: string
+        notes:
+          type: string
+        remote_status:
+          type: ['string', 'null']
+        sync_mode:
+          $ref: '#/components/schemas/ExternalSyncMode'
+    ExternalRefUpsertResponse:
+      type: object
+      required: [task, external_ref, created]
+      properties:
+        task:
+          $ref: '#/components/schemas/Task'
+        external_ref:
+          $ref: '#/components/schemas/ExternalRef'
+        created:
+          type: boolean
