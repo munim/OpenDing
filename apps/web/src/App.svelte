@@ -2,6 +2,28 @@
   import { onMount, tick, type Snippet } from 'svelte';
   import { Sidebar, type SidebarDropTarget } from './features/sidebar';
   import {
+    buildRepeatCadence,
+    cleanTagName,
+    countTagUsage,
+    extractChecklistItems,
+    extractReminders,
+    getLocalTimezone,
+    groupChecklistByTask,
+    indexRemindersByTask,
+    TagManagerView,
+    TaskEditorCard,
+    TaskRow as EditorTaskRow,
+    TaskUndoStack,
+    type ChecklistItemEntity,
+    type ChecklistPeekSlotProps,
+    type ChecklistSlotProps,
+    type ExtendedDomainAction,
+    type NotesSlotProps,
+    type ReminderEntity,
+    type RepeatCadencePreset,
+    type RepeatModeOption,
+  } from './features/task-editor';
+  import {
     AnytimeView,
     buildPlanMap,
     extractHeadings,
@@ -33,11 +55,14 @@
     createEngineClient,
     localTodayIso,
     type Area,
+    type DomainAction,
     type EngineClient,
     type PlanningBucket,
+    type ProcessingState,
     type Project,
     type Snapshot,
     type Task,
+    type TaskParent,
     type UserTaskPlan,
     type ViewCounts,
   } from './lib/engine';
@@ -68,6 +93,12 @@
   interface Props {
     /** Extension slot for M1-6 interactive task row / inline editor */
     taskRow?: Snippet<[TaskRowContext]>;
+    /** Extension slot for M1-7 inline checklist peek underneath TaskRow */
+    checklistPeek?: Snippet<[ChecklistPeekSlotProps]>;
+    /** Extension slot for M1-7 ChecklistEditor inside TaskEditorCard */
+    checklistSlot?: Snippet<[ChecklistSlotProps]>;
+    /** Extension slot for M1-7 MarkdownNotes inside TaskEditorCard */
+    notesSlot?: Snippet<[NotesSlotProps]>;
     /** Extension slot for M1-10 mobile top bar */
     mobileHeader?: Snippet<[MobileHeaderSlotProps]>;
     /** Extension slot for M1-10 mobile bottom tabbar */
@@ -80,6 +111,9 @@
 
   let {
     taskRow,
+    checklistPeek,
+    checklistSlot,
+    notesSlot,
     mobileHeader,
     mobileTabbar,
     calendarSlot,
@@ -94,14 +128,13 @@
   let optionsOpen = $state(false);
   let nestedThemeOpen = $state(false);
   let scheduleOpen = $state(false);
-  let tagsSurfaceOpen = $state(false);
+  let tagManagerOpen = $state(false);
   let shortcutsSurfaceOpen = $state(false);
 
   let quickFindAnchor = $state<HTMLElement | null>(null);
   let optionsAnchor = $state<HTMLElement | null>(null);
   let nestedThemeAnchor = $state<HTMLButtonElement | null>(null);
   let scheduleAnchor = $state<HTMLElement | null>(null);
-  let tagsAnchor = $state<HTMLElement | null>(null);
   let shortcutsAnchor = $state<HTMLElement | null>(null);
   let captureInputEl = $state<HTMLInputElement | null>(null);
 
@@ -120,7 +153,13 @@
   let allAreas = $state<Area[]>([]);
   let allTags = $state<TagEntity[]>([]);
   let allHeadings = $state<HeadingEntity[]>([]);
+  let allChecklistItems = $state<ChecklistItemEntity[]>([]);
+  let allReminders = $state<ReminderEntity[]>([]);
   let allRepeatTemplates = $state<RepeatTemplateEntity[]>([]);
+  let taskRepeatTemplateMap = $state<Record<string, string>>({});
+  let selectedTaskId = $state<string | null>(null);
+  let editingTaskId = $state<string | null>(null);
+  const undoStack = new TaskUndoStack();
   let engineCounts = $state<ViewCounts>({
     inbox: 0,
     today: 0,
@@ -135,7 +174,6 @@
   let logMode = $state<LogMode>('manual');
   let calendarVisible = $state(true);
   let processedInboxItems = $state<ProcessedInboxItem[]>([]);
-  let newTagName = $state('');
 
   const todayIso = $derived(localTodayIso());
   const activeRoute = $derived(viewRouter.current);
@@ -159,8 +197,20 @@
   );
 
   const showQuickCapture = $derived(
-    viewRouter.current.kind !== 'logbook' && viewRouter.current.kind !== 'trash',
+    !tagManagerOpen &&
+      viewRouter.current.kind !== 'logbook' &&
+      viewRouter.current.kind !== 'trash',
   );
+
+  const checklistByTask = $derived(groupChecklistByTask(allChecklistItems));
+  const reminderByTask = $derived(indexRemindersByTask(allReminders));
+  const repeatTemplateById = $derived(new Map(allRepeatTemplates.map((t) => [t.id, t])));
+  const tagUsageCounts = $derived(countTagUsage(allTasks, allProjects, allAreas));
+
+  function resolveTaskRepeatTemplate(task: Task): RepeatTemplateEntity | undefined {
+    const id = task.repeat_occurrence?.template_id ?? taskRepeatTemplateMap[task.id];
+    return id ? repeatTemplateById.get(id) : undefined;
+  }
 
   const capturePlaceholder = $derived.by(() => {
     const r = viewRouter.current;
@@ -217,6 +267,8 @@
   });
 
   function navigateTo(route: AppRoute): void {
+    tagManagerOpen = false;
+    editingTaskId = null;
     viewRouter.navigate(route);
     drawerOpen = false;
   }
@@ -238,6 +290,8 @@
     allAreas = full.areas;
     allTags = extractTags(full.tags);
     allHeadings = extractHeadings(full.headings);
+    allChecklistItems = extractChecklistItems(full.checklist_items);
+    allReminders = extractReminders(full.reminders);
     allRepeatTemplates = extractRepeatTemplates(full.repeat_templates);
     engineCounts = viewSnap.counts;
   }
@@ -588,24 +642,679 @@
     }
   }
 
-  async function handleCreateTag(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    const clean = newTagName.trim().replace(/^#/, '');
-    if (!clean || !engineClient || !engineReady) return;
+  async function dispatchAction(action: ExtendedDomainAction): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    await engineClient.dispatch(action as DomainAction);
+  }
+
+  async function handleUndo(): Promise<void> {
+    if (!engineClient || !engineReady || !undoStack.canUndo) return;
     try {
+      const label = await undoStack.undo(engineClient);
+      await refreshSnapshot();
+      if (label) {
+        toast.show(`Undid ${label}`);
+      }
+    } catch (err) {
+      toast.show(`Undo failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleSaveTaskContent(
+    taskId: string,
+    patch: { title: string; notes: string },
+  ): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const prev = allTasks.find((t) => t.id === taskId);
+    if (!prev) return;
+    if (prev.title === patch.title && prev.notes === patch.notes) return;
+    try {
+      await engineClient.dispatch({
+        type: 'update_task_content',
+        task_id: taskId,
+        title: patch.title,
+        notes: patch.notes,
+        assignee_id: 'unchanged',
+        source_url: 'unchanged',
+      });
+      undoStack.push({
+        label: 'edit task',
+        inverseActions: [
+          {
+            type: 'update_task_content',
+            task_id: taskId,
+            title: prev.title,
+            notes: prev.notes,
+            assignee_id: 'unchanged',
+            source_url: 'unchanged',
+          },
+        ],
+      });
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Save failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorSelectWhen(
+    taskId: string,
+    planning: PlanningBucket,
+    evening: boolean,
+  ): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const prevPlan = planByTask.get(taskId);
+    try {
+      const inverseActions: ExtendedDomainAction[] = [];
+      if (task.processing === 'inbox') {
+        await engineClient.dispatch({
+          type: 'move_task',
+          task_id: taskId,
+          parent: task.parent,
+          processing: 'processed',
+        });
+        inverseActions.push({
+          type: 'move_task',
+          task_id: taskId,
+          parent: task.parent,
+          processing: 'inbox',
+        });
+      }
+      await engineClient.dispatch({
+        type: 'assign_personal_plan',
+        user_id: engineClient.getUserId(),
+        task_id: taskId,
+        planning,
+        evening_intent: evening,
+        today_order: 'unchanged',
+      });
+      inverseActions.push({
+        type: 'assign_personal_plan',
+        user_id: engineClient.getUserId(),
+        task_id: taskId,
+        planning: prevPlan?.planning ?? 'active',
+        evening_intent: prevPlan?.evening_intent ?? false,
+        today_order: 'unchanged',
+      });
+      undoStack.push({ label: 'schedule change', inverseActions });
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Schedule failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorClearWhen(taskId: string): Promise<void> {
+    // Clearing When moves task to Anytime (`planning: 'active'`, `evening_intent: false`)
+    // and NEVER touches `deadline`.
+    await handleEditorSelectWhen(taskId, 'active', false);
+  }
+
+  async function handleEditorSelectDeadline(
+    taskId: string,
+    deadlineIso: string | null,
+  ): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const prevDeadline = task.deadline;
+    try {
+      // Clearing or setting deadline NEVER touches start_date / personal plan.
+      await engineClient.dispatch({
+        type: 'assign_deadline',
+        task_id: taskId,
+        deadline: deadlineIso,
+      });
+      undoStack.push({
+        label: 'deadline change',
+        inverseActions: [
+          {
+            type: 'assign_deadline',
+            task_id: taskId,
+            deadline: prevDeadline,
+          },
+        ],
+      });
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Deadline update failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorMoveTask(
+    taskId: string,
+    parent: TaskParent | null,
+    processing: ProcessingState,
+  ): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const prevParent = task.parent;
+    const prevProcessing = task.processing;
+    try {
+      await engineClient.dispatch({
+        type: 'move_task',
+        task_id: taskId,
+        parent,
+        processing,
+      });
+      undoStack.push({
+        label: 'move task',
+        inverseActions: [
+          {
+            type: 'move_task',
+            task_id: taskId,
+            parent: prevParent,
+            processing: prevProcessing,
+          },
+        ],
+      });
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Move failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorCreateProjectAndMove(
+    taskId: string,
+    projectTitle: string,
+  ): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const cleanTitle = projectTitle.trim();
+    if (!cleanTitle) return;
+    const projectId = crypto.randomUUID();
+    try {
+      await engineClient.dispatch({
+        type: 'create_project',
+        project_id: projectId,
+        title: cleanTitle,
+        notes: '',
+        area_id: null,
+        planning: 'active',
+        deadline: null,
+        tag_ids: [],
+      });
+      await handleEditorMoveTask(
+        taskId,
+        { project: { project_id: projectId, heading_id: null } },
+        'processed',
+      );
+      toast.show(`Created "${cleanTitle}" and moved task`);
+    } catch (err) {
+      toast.show(`Create & move failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorToggleTag(taskId: string, tagId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const prevTags = [...task.tag_ids];
+    const nextTags = prevTags.includes(tagId)
+      ? prevTags.filter((id) => id !== tagId)
+      : [...prevTags, tagId];
+    try {
+      await engineClient.dispatch({
+        type: 'set_item_tags',
+        target: { task: taskId },
+        tag_ids: nextTags,
+      });
+      undoStack.push({
+        label: 'tag change',
+        inverseActions: [
+          {
+            type: 'set_item_tags',
+            target: { task: taskId },
+            tag_ids: prevTags,
+          },
+        ],
+      });
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Tag update failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorCreateAndAttachTag(
+    taskId: string,
+    rawName: string,
+  ): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const clean = cleanTagName(rawName);
+    if (!clean) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    try {
+      const existing = allTags.find(
+        (t) => cleanTagName(t.name).toLowerCase() === clean.toLowerCase(),
+      );
+      let tagId = existing?.id;
+      if (!tagId) {
+        tagId = crypto.randomUUID();
+        await engineClient.dispatch({
+          type: 'upsert_tag',
+          tag_id: tagId,
+          name: clean,
+          parent_id: null,
+          shortcut_slot: null,
+        });
+      }
+      if (!task.tag_ids.includes(tagId)) {
+        const prevTags = [...task.tag_ids];
+        await engineClient.dispatch({
+          type: 'set_item_tags',
+          target: { task: taskId },
+          tag_ids: [...prevTags, tagId],
+        });
+        undoStack.push({
+          label: `add #${clean}`,
+          inverseActions: [
+            {
+              type: 'set_item_tags',
+              target: { task: taskId },
+              tag_ids: prevTags,
+            },
+          ],
+        });
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Tag attach failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorSetEffort(
+    taskId: string,
+    minutes: number | null,
+  ): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const prevMinutes = task.effort_minutes;
+    try {
+      await engineClient.dispatch({
+        type: 'set_effort',
+        task_id: taskId,
+        effort_minutes: minutes,
+      });
+      undoStack.push({
+        label: 'effort change',
+        inverseActions: [
+          {
+            type: 'set_effort',
+            task_id: taskId,
+            effort_minutes: prevMinutes,
+          },
+        ],
+      });
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Effort update failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorSetReminder(
+    taskId: string,
+    time: string | null,
+  ): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const existing = reminderByTask.get(taskId);
+    try {
+      if (!time) {
+        if (existing) {
+          await dispatchAction({
+            type: 'dismiss_reminder',
+            reminder_id: existing.id,
+          });
+        }
+      } else {
+        await dispatchAction({
+          type: 'upsert_reminder',
+          reminder_id: existing?.id ?? crypto.randomUUID(),
+          task_id: taskId,
+          time,
+          timezone: getLocalTimezone(),
+        });
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Reminder update failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorSaveRepeat(
+    taskId: string,
+    config: { cadence: RepeatCadencePreset; interval: number; mode: RepeatModeOption },
+  ): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const existingTemplate = resolveTaskRepeatTemplate(task);
+    try {
+      if (config.cadence === 'none') {
+        if (existingTemplate && existingTemplate.stopped_at === null) {
+          await dispatchAction({
+            type: 'stop_repeat_template',
+            template_id: existingTemplate.id,
+          });
+        }
+      } else {
+        const templateId =
+          existingTemplate && existingTemplate.stopped_at === null
+            ? existingTemplate.id
+            : crypto.randomUUID();
+        const activeReminder = reminderByTask.get(taskId);
+        await dispatchAction({
+          type: 'upsert_repeat_template',
+          template_id: templateId,
+          target_kind: 'task',
+          title: task.title,
+          notes: task.notes,
+          parent: task.parent,
+          mode: config.mode,
+          cadence: buildRepeatCadence(config.cadence, config.interval, todayIso),
+          deadline_offset_days: null,
+          reminder_time: activeReminder?.time ?? null,
+          end_date: null,
+        });
+        taskRepeatTemplateMap = { ...taskRepeatTemplateMap, [taskId]: templateId };
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Repeat update failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorPauseRepeat(taskId: string, paused: boolean): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const existingTemplate = resolveTaskRepeatTemplate(task);
+    if (!existingTemplate) return;
+    try {
+      await dispatchAction({
+        type: 'pause_repeat_template',
+        template_id: existingTemplate.id,
+        paused,
+      });
+      await refreshSnapshot();
+      toast.show(paused ? 'Repeat paused' : 'Repeat resumed');
+    } catch (err) {
+      toast.show(`Repeat pause failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorStopRepeat(taskId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const existingTemplate = resolveTaskRepeatTemplate(task);
+    if (!existingTemplate) return;
+    try {
+      await dispatchAction({
+        type: 'stop_repeat_template',
+        template_id: existingTemplate.id,
+      });
+      await refreshSnapshot();
+      toast.show('Repeat stopped');
+    } catch (err) {
+      toast.show(`Repeat stop failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorDuplicate(taskId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const plan = planByTask.get(taskId);
+    const copyId = crypto.randomUUID();
+    try {
+      await engineClient.dispatch({
+        type: 'create_task',
+        task_id: copyId,
+        title: `${task.title} (copy)`,
+        notes: task.notes,
+        processing: task.processing,
+        parent: task.parent,
+        deadline: task.deadline,
+        effort_minutes: task.effort_minutes,
+        assignee_id: task.assignee_id,
+        source_url: task.source_url,
+        tag_ids: [...task.tag_ids],
+      });
+      if (plan) {
+        await engineClient.dispatch({
+          type: 'assign_personal_plan',
+          user_id: engineClient.getUserId(),
+          task_id: copyId,
+          planning: plan.planning,
+          evening_intent: plan.evening_intent,
+          today_order: 'unchanged',
+        });
+      }
+      await refreshSnapshot();
+      toast.show(`Duplicated "${task.title}"`);
+    } catch (err) {
+      toast.show(`Duplicate failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorConvertToProject(taskId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const plan = planByTask.get(taskId);
+    const projectId = crypto.randomUUID();
+    const areaId =
+      task.parent && 'area' in task.parent
+        ? task.parent.area
+        : task.parent && 'project' in task.parent
+          ? (projectById.get(task.parent.project.project_id)?.area_id ?? null)
+          : null;
+    try {
+      await engineClient.dispatch({
+        type: 'create_project',
+        project_id: projectId,
+        title: task.title,
+        notes: task.notes,
+        area_id: areaId,
+        planning: plan?.planning ?? 'active',
+        deadline: task.deadline,
+        tag_ids: [...task.tag_ids],
+      });
+      await engineClient.dispatch({
+        type: 'trash_task',
+        task_id: taskId,
+      });
+      await refreshSnapshot();
+      viewRouter.openProject(projectId);
+      toast.show(`Converted "${task.title}" to Project`);
+    } catch (err) {
+      toast.show(`Convert failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorToggleCancel(taskId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    const wasCanceled = task.lifecycle.status === 'canceled';
+    try {
+      if (wasCanceled) {
+        await engineClient.dispatch({ type: 'reopen_task', task_id: taskId });
+      } else {
+        await engineClient.dispatch({ type: 'cancel_task', task_id: taskId });
+      }
+      undoStack.push({
+        label: wasCanceled ? 'reopen task' : 'cancel task',
+        inverseActions: [
+          wasCanceled
+            ? { type: 'cancel_task', task_id: taskId }
+            : { type: 'reopen_task', task_id: taskId },
+        ],
+      });
+      await refreshSnapshot();
+      toast.show(wasCanceled ? `Reopened "${task.title}"` : `Canceled "${task.title}"`);
+    } catch (err) {
+      toast.show(`Update failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEditorTrash(taskId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return;
+    try {
+      await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
+      undoStack.push({
+        label: 'move to Trash',
+        inverseActions: [{ type: 'restore_task', task_id: taskId }],
+      });
+      await refreshSnapshot();
+      toast.show(`Moved "${task.title}" to Trash`);
+    } catch (err) {
+      toast.show(`Trash failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleTagManagerCreate(payload: {
+    name: string;
+    parentId: string | null;
+    shortcutSlot: number | null;
+  }): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const clean = cleanTagName(payload.name);
+    if (!clean) return;
+    try {
+      if (payload.shortcutSlot !== null) {
+        for (const existing of allTags) {
+          if (existing.shortcut_slot === payload.shortcutSlot) {
+            await engineClient.dispatch({
+              type: 'upsert_tag',
+              tag_id: existing.id,
+              name: cleanTagName(existing.name),
+              parent_id: existing.parent_id,
+              shortcut_slot: null,
+            });
+          }
+        }
+      }
       await engineClient.dispatch({
         type: 'upsert_tag',
         tag_id: crypto.randomUUID(),
         name: clean,
-        parent_id: null,
-        shortcut_slot: null,
+        parent_id: payload.parentId,
+        shortcut_slot: payload.shortcutSlot,
       });
-      newTagName = '';
       await refreshSnapshot();
       toast.show(`Added tag #${clean}`);
     } catch (err) {
       toast.show(`Create tag failed: ${formatError(err)}`);
     }
+  }
+
+  async function handleTagManagerUpdate(payload: {
+    tagId: string;
+    name: string;
+    parentId: string | null;
+    shortcutSlot: number | null;
+  }): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const clean = cleanTagName(payload.name);
+    if (!clean) return;
+    try {
+      if (payload.shortcutSlot !== null) {
+        for (const existing of allTags) {
+          if (existing.id !== payload.tagId && existing.shortcut_slot === payload.shortcutSlot) {
+            await engineClient.dispatch({
+              type: 'upsert_tag',
+              tag_id: existing.id,
+              name: cleanTagName(existing.name),
+              parent_id: existing.parent_id,
+              shortcut_slot: null,
+            });
+          }
+        }
+      }
+      await engineClient.dispatch({
+        type: 'upsert_tag',
+        tag_id: payload.tagId,
+        name: clean,
+        parent_id: payload.parentId,
+        shortcut_slot: payload.shortcutSlot,
+      });
+      await refreshSnapshot();
+    } catch (err) {
+      toast.show(`Update tag failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleTagManagerDelete(tagId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const targetTag = allTags.find((t) => t.id === tagId);
+    if (!targetTag) return;
+    try {
+      // Non-destructive delete: detach tag from all tasks/projects/areas and reparent children.
+      for (const task of allTasks) {
+        if (task.tag_ids.includes(tagId)) {
+          await engineClient.dispatch({
+            type: 'set_item_tags',
+            target: { task: task.id },
+            tag_ids: task.tag_ids.filter((id) => id !== tagId),
+          });
+        }
+      }
+      for (const proj of allProjects) {
+        if (proj.tag_ids.includes(tagId)) {
+          await engineClient.dispatch({
+            type: 'set_item_tags',
+            target: { project: proj.id },
+            tag_ids: proj.tag_ids.filter((id) => id !== tagId),
+          });
+        }
+      }
+      for (const area of allAreas) {
+        if (area.tag_ids.includes(tagId)) {
+          await engineClient.dispatch({
+            type: 'set_item_tags',
+            target: { area: area.id },
+            tag_ids: area.tag_ids.filter((id) => id !== tagId),
+          });
+        }
+      }
+      for (const child of allTags) {
+        if (child.parent_id === tagId) {
+          await engineClient.dispatch({
+            type: 'upsert_tag',
+            tag_id: child.id,
+            name: cleanTagName(child.name),
+            parent_id: targetTag.parent_id,
+            shortcut_slot: child.shortcut_slot,
+          });
+        }
+      }
+      const exported = JSON.parse(await engineClient.exportJson()) as Snapshot;
+      exported.tags = exported.tags.filter((raw) => raw.id !== tagId);
+      await engineClient.importJson(JSON.stringify(exported));
+      await refreshSnapshot();
+      toast.show(`Deleted #${cleanTagName(targetTag.name)} (tasks preserved)`);
+    } catch (err) {
+      toast.show(`Delete tag failed: ${formatError(err)}`);
+    }
+  }
+
+  function handleNavigateRow(direction: 'up' | 'down', currentId: string): void {
+    const rows = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"]'),
+    );
+    const idx = rows.findIndex((el) => el.dataset.taskId === currentId);
+    if (idx === -1) return;
+    const nextIdx = direction === 'down' ? idx + 1 : idx - 1;
+    const target = rows[nextIdx];
+    if (!target) return;
+    const nextId = target.dataset.taskId ?? null;
+    selectedTaskId = nextId;
+    target.focus();
   }
 
   async function handleSidebarDrop(
@@ -802,13 +1511,10 @@
     scheduleOpen = true;
   }
 
-  function toggleTagsSurface(trigger: HTMLElement | null = null): void {
-    if (tagsSurfaceOpen && (trigger === null || tagsAnchor === trigger)) {
-      tagsSurfaceOpen = false;
-      return;
-    }
-    tagsAnchor = trigger;
-    tagsSurfaceOpen = true;
+  function openTagManager(): void {
+    editingTaskId = null;
+    drawerOpen = false;
+    tagManagerOpen = true;
   }
 
   function toggleShortcutsSurface(trigger: HTMLElement | null = null): void {
@@ -865,6 +1571,30 @@
         }
       },
     });
+
+    keyboard.register({
+      id: 'undo-task-mutation',
+      keys: 'Mod+z',
+      handler: () => void handleUndo(),
+    });
+
+    for (let slot = 1; slot <= 6; slot += 1) {
+      keyboard.register({
+        id: `tag-quick-key-${slot}`,
+        keys: `Alt+${slot}`,
+        handler: () => {
+          const matched = allTags.find((t) => t.shortcut_slot === slot);
+          if (!matched) return;
+          const activeId = editingTaskId ?? selectedTaskId;
+          if (activeId) {
+            void handleEditorToggleTag(activeId, matched.id);
+          } else {
+            tagManagerOpen = false;
+            viewRouter.openTag(cleanTagName(matched.name));
+          }
+        },
+      });
+    }
 
     const numericViews: BuiltInViewKind[] = [
       'inbox',
@@ -946,7 +1676,7 @@
     onCreateProject={handleCreateProject}
     onCreateArea={handleCreateArea}
     onToggleTheme={toggleThemeMode}
-    onOpenManageTags={toggleTagsSurface}
+    onOpenManageTags={() => openTagManager()}
     onOpenShortcuts={toggleShortcutsSurface}
     onOpenPreferences={toggleOptions}
     onDropTask={(target, ids) => void handleSidebarDrop(target, ids)}
@@ -1082,7 +1812,92 @@
           </form>
         {/if}
 
-        {#if activeRoute.kind === 'inbox'}
+        {#snippet defaultTaskRow(ctx: TaskRowContext)}
+          {#if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
+            <TaskEditorCard
+              task={ctx.task}
+              plan={ctx.plan}
+              {todayIso}
+              allTags={allTags}
+              projects={allProjects}
+              areas={allAreas}
+              headings={allHeadings}
+              checklistItems={checklistByTask.get(ctx.task.id) ?? []}
+              reminder={reminderByTask.get(ctx.task.id)}
+              repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
+              onSaveContent={handleSaveTaskContent}
+              onToggleComplete={handleToggleComplete}
+              onSelectWhen={handleEditorSelectWhen}
+              onClearWhen={handleEditorClearWhen}
+              onSelectDeadline={handleEditorSelectDeadline}
+              onMoveTask={handleEditorMoveTask}
+              onCreateProjectAndMove={handleEditorCreateProjectAndMove}
+              onToggleTag={handleEditorToggleTag}
+              onCreateAndAttachTag={handleEditorCreateAndAttachTag}
+              onSetEffort={handleEditorSetEffort}
+              onSetReminder={handleEditorSetReminder}
+              onSaveRepeat={handleEditorSaveRepeat}
+              onPauseRepeat={handleEditorPauseRepeat}
+              onStopRepeat={handleEditorStopRepeat}
+              onDuplicate={handleEditorDuplicate}
+              onConvertToProject={handleEditorConvertToProject}
+              onToggleCancel={handleEditorToggleCancel}
+              onTrash={handleEditorTrash}
+              onUndo={handleUndo}
+              onClose={() => {
+                if (editingTaskId === ctx.task.id) {
+                  editingTaskId = null;
+                }
+              }}
+              {notesSlot}
+              {checklistSlot}
+            />
+          {:else}
+            <EditorTaskRow
+              context={ctx}
+              {todayIso}
+              allTags={allTags}
+              projects={allProjects}
+              areas={allAreas}
+              headings={allHeadings}
+              checklistItems={checklistByTask.get(ctx.task.id) ?? []}
+              reminder={reminderByTask.get(ctx.task.id)}
+              repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
+              isSelected={selectedTaskId === ctx.task.id}
+              onSelect={(id) => (selectedTaskId = id)}
+              onExpand={(id) => {
+                selectedTaskId = id;
+                editingTaskId = id;
+              }}
+              onToggleComplete={(id) => void handleToggleComplete(id)}
+              onMoveToEvening={handleMoveToEvening}
+              onMoveToDaytime={handleMoveToDaytime}
+              onScheduleInboxTask={handleInboxSchedule}
+              onRestoreTask={handleRestoreTask}
+              onSelectTag={(tag) => viewRouter.openTag(tag)}
+              onOpenProject={(id) => viewRouter.openProject(id)}
+              onOpenArea={(id) => viewRouter.openArea(id)}
+              onNavigateRow={handleNavigateRow}
+              onQuickFind={() => toggleQuickFind()}
+              {checklistPeek}
+            />
+          {/if}
+        {/snippet}
+
+        {#if tagManagerOpen}
+          <TagManagerView
+            tags={allTags}
+            {tagUsageCounts}
+            onBack={() => (tagManagerOpen = false)}
+            onCreateTag={handleTagManagerCreate}
+            onUpdateTag={handleTagManagerUpdate}
+            onDeleteTag={handleTagManagerDelete}
+            onOpenTag={(tagName) => {
+              tagManagerOpen = false;
+              viewRouter.openTag(tagName);
+            }}
+          />
+        {:else if activeRoute.kind === 'inbox'}
           <InboxView
             tasks={allTasks}
             plans={allPlans}
@@ -1098,7 +1913,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? defaultTaskRow}
           />
         {:else if activeRoute.kind === 'today'}
           <TodayView
@@ -1124,7 +1939,7 @@
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
             {calendarSlot}
-            {taskRow}
+            taskRow={taskRow ?? defaultTaskRow}
           />
         {:else if activeRoute.kind === 'upcoming'}
           <UpcomingView
@@ -1144,7 +1959,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? defaultTaskRow}
           />
         {:else if activeRoute.kind === 'anytime'}
           <AnytimeView
@@ -1159,7 +1974,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? defaultTaskRow}
           />
         {:else if activeRoute.kind === 'someday'}
           <SomedayView
@@ -1174,7 +1989,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? defaultTaskRow}
           />
         {:else if activeRoute.kind === 'logbook'}
           <LogbookView
@@ -1189,7 +2004,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? defaultTaskRow}
           />
         {:else if activeRoute.kind === 'trash'}
           <TrashView
@@ -1203,7 +2018,7 @@
             onEmptyTrash={handleEmptyTrash}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? defaultTaskRow}
           />
         {:else}
           <SpecialViews
@@ -1223,7 +2038,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? defaultTaskRow}
           />
         {/if}
       </div>
@@ -1534,48 +2349,6 @@
 </FloatingSurface>
 
 <FloatingSurface
-  bind:open={tagsSurfaceOpen}
-  anchor={tagsAnchor}
-  label="Manage Tags"
-  mobileTitle="Manage Tags"
-  testId="manage-tags-surface"
->
-  <div class="surface-stack">
-    <form class="tag-create-form" onsubmit={handleCreateTag}>
-      <input
-        type="text"
-        placeholder="New tag name…"
-        bind:value={newTagName}
-        aria-label="New tag name"
-      />
-      <button type="submit" class="btn-primary tag-add-btn" disabled={!newTagName.trim()}>
-        Add
-      </button>
-    </form>
-    {#if allTags.length === 0}
-      <p class="surface-empty">No tags created yet.</p>
-    {:else}
-      {#each allTags as tag (tag.id)}
-        <button
-          type="button"
-          class="surface-action-row"
-          onclick={() => {
-            viewRouter.openTag(tag.name);
-            tagsSurfaceOpen = false;
-          }}
-        >
-          <span class="surface-action-lead">
-            <Icon name="tag" size={14} />
-            <span>#{tag.name}</span>
-          </span>
-          <span class="surface-meta">View</span>
-        </button>
-      {/each}
-    {/if}
-  </div>
-</FloatingSurface>
-
-<FloatingSurface
   bind:open={shortcutsSurfaceOpen}
   anchor={shortcutsAnchor}
   label="Keyboard Shortcuts"
@@ -1603,30 +2376,6 @@
   .surface-meta {
     font-size: 11.5px;
     color: var(--muted);
-  }
-
-  .surface-empty {
-    margin: 6px 4px;
-    font-size: 12.5px;
-    color: var(--muted);
-  }
-
-  .tag-create-form {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-bottom: 4px;
-  }
-
-  .tag-create-form input {
-    flex: 1;
-    min-width: 0;
-    font-size: 13px;
-  }
-
-  .tag-add-btn {
-    font-size: 12px;
-    padding: 5px 10px;
   }
 
   .shortcut-list {

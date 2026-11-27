@@ -1,0 +1,1080 @@
+<script lang="ts">
+  import { onDestroy, onMount, type Snippet } from 'svelte';
+  import type {
+    Area,
+    PlanningBucket,
+    ProcessingState,
+    Project,
+    Task,
+    TaskParent,
+    UserTaskPlan,
+  } from '../../lib/engine/client';
+  import Icon from '../../lib/icons/Icon.svelte';
+  import FloatingSurface from '../../lib/ui/FloatingSurface.svelte';
+  import {
+    formatEffort,
+    getTaskScheduledDate,
+    type HeadingEntity,
+    type RepeatTemplateEntity,
+    type TagEntity,
+  } from '../views/model';
+  import {
+    absorbLiveTitleTokens,
+    cleanTagName,
+    computeDeadlineBadge,
+    formatMoveBreadcrumb,
+    formatWhenPillLabel,
+    parseRepeatConfig,
+    splitDirectAndInheritedTags,
+    type ChecklistItemEntity,
+    type ReminderEntity,
+    type RepeatCadencePreset,
+    type RepeatModeOption,
+  } from './model';
+  import DeadlinePicker from './pickers/DeadlinePicker.svelte';
+  import EffortPicker from './pickers/EffortPicker.svelte';
+  import MovePicker from './pickers/MovePicker.svelte';
+  import RepeatReminderPicker from './pickers/RepeatReminderPicker.svelte';
+  import TagPicker from './pickers/TagPicker.svelte';
+  import WhenPicker from './pickers/WhenPicker.svelte';
+
+  export interface NotesSlotProps {
+    task: Task;
+    notes: string;
+    onChangeNotes: (value: string) => void;
+    onBlurNotes: () => void;
+  }
+
+  export interface ChecklistSlotProps {
+    task: Task;
+    items: readonly ChecklistItemEntity[];
+  }
+
+  type PickerKind = 'when' | 'deadline' | 'move' | 'tags' | 'effort' | 'repeat' | null;
+
+  interface Props {
+    task: Task;
+    plan?: UserTaskPlan;
+    todayIso: string;
+    allTags: readonly TagEntity[];
+    projects: readonly Project[];
+    areas: readonly Area[];
+    headings: readonly HeadingEntity[];
+    checklistItems?: readonly ChecklistItemEntity[];
+    reminder?: ReminderEntity;
+    repeatTemplate?: RepeatTemplateEntity;
+    debounceMs?: number;
+    onSaveContent: (taskId: string, patch: { title: string; notes: string }) => void | Promise<void>;
+    onToggleComplete: (taskId: string) => void | Promise<void>;
+    onSelectWhen: (taskId: string, planning: PlanningBucket, evening: boolean) => void | Promise<void>;
+    onClearWhen: (taskId: string) => void | Promise<void>;
+    onSelectDeadline: (taskId: string, deadlineIso: string | null) => void | Promise<void>;
+    onMoveTask: (taskId: string, parent: TaskParent | null, processing: ProcessingState) => void | Promise<void>;
+    onCreateProjectAndMove: (taskId: string, projectTitle: string) => void | Promise<void>;
+    onToggleTag: (taskId: string, tagId: string) => void | Promise<void>;
+    onCreateAndAttachTag: (taskId: string, tagName: string) => void | Promise<void>;
+    onSetEffort: (taskId: string, minutes: number | null) => void | Promise<void>;
+    onSetReminder: (taskId: string, time: string | null) => void | Promise<void>;
+    onSaveRepeat: (
+      taskId: string,
+      config: { cadence: RepeatCadencePreset; interval: number; mode: RepeatModeOption },
+    ) => void | Promise<void>;
+    onPauseRepeat?: (taskId: string, paused: boolean) => void | Promise<void>;
+    onStopRepeat?: (taskId: string) => void | Promise<void>;
+    onDuplicate: (taskId: string) => void | Promise<void>;
+    onConvertToProject: (taskId: string) => void | Promise<void>;
+    onToggleCancel: (taskId: string) => void | Promise<void>;
+    onTrash: (taskId: string) => void | Promise<void>;
+    onUndo?: () => void | Promise<void>;
+    onClose: () => void;
+    /** Optional M1-7 extension slot for MarkdownNotes */
+    notesSlot?: Snippet<[NotesSlotProps]>;
+    /** Optional M1-7 extension slot for ChecklistEditor */
+    checklistSlot?: Snippet<[ChecklistSlotProps]>;
+  }
+
+  let {
+    task,
+    plan,
+    todayIso,
+    allTags,
+    projects,
+    areas,
+    headings,
+    checklistItems = [],
+    reminder,
+    repeatTemplate,
+    debounceMs = 250,
+    onSaveContent,
+    onToggleComplete,
+    onSelectWhen,
+    onClearWhen,
+    onSelectDeadline,
+    onMoveTask,
+    onCreateProjectAndMove,
+    onToggleTag,
+    onCreateAndAttachTag,
+    onSetEffort,
+    onSetReminder,
+    onSaveRepeat,
+    onPauseRepeat,
+    onStopRepeat,
+    onDuplicate,
+    onConvertToProject,
+    onToggleCancel,
+    onTrash,
+    onUndo,
+    onClose,
+    notesSlot,
+    checklistSlot,
+  }: Props = $props();
+
+  let cardEl = $state<HTMLDivElement | null>(null);
+  let titleInputEl = $state<HTMLInputElement | null>(null);
+  let notesAreaEl = $state<HTMLTextAreaElement | null>(null);
+
+  let whenBtnEl = $state<HTMLButtonElement | null>(null);
+  let deadlineBtnEl = $state<HTMLButtonElement | null>(null);
+  let moveBtnEl = $state<HTMLButtonElement | null>(null);
+  let tagsBtnEl = $state<HTMLButtonElement | null>(null);
+  let effortBtnEl = $state<HTMLButtonElement | null>(null);
+  let repeatBtnEl = $state<HTMLButtonElement | null>(null);
+  let overflowBtnEl = $state<HTMLButtonElement | null>(null);
+
+  let activePicker = $state<PickerKind>(null);
+  let overflowOpen = $state(false);
+
+  let trackedTaskId = $state('');
+  let draftTitle = $state('');
+  let draftNotes = $state('');
+  let lastCommittedTitle = $state('');
+  let lastCommittedNotes = $state('');
+  let poppedTagNames = $state<string[]>([]);
+  let effortPopped = $state(false);
+
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+
+  $effect(() => {
+    if (trackedTaskId !== task.id) {
+      trackedTaskId = task.id;
+      draftTitle = task.title;
+      draftNotes = task.notes;
+      lastCommittedTitle = task.title;
+      lastCommittedNotes = task.notes;
+    } else if (!saveTimer) {
+      // Sync external undo updates when no local debounce is pending.
+      if (task.title !== lastCommittedTitle && draftTitle === lastCommittedTitle) {
+        draftTitle = task.title;
+        lastCommittedTitle = task.title;
+      }
+      if (task.notes !== lastCommittedNotes && draftNotes === lastCommittedNotes) {
+        draftNotes = task.notes;
+        lastCommittedNotes = task.notes;
+      }
+    }
+  });
+
+  const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
+  const areaById = $derived(new Map(areas.map((a) => [a.id, a])));
+
+  const isCompleted = $derived(task.lifecycle.status === 'completed');
+  const isCanceled = $derived(task.lifecycle.status === 'canceled');
+  const startDate = $derived(getTaskScheduledDate(plan));
+  const whenDisplay = $derived(formatWhenPillLabel(task, plan, todayIso));
+  const deadlineBadge = $derived(computeDeadlineBadge(task.deadline, todayIso));
+  const moveBreadcrumb = $derived(formatMoveBreadcrumb(task, projects, areas, headings));
+
+  const splitTags = $derived(splitDirectAndInheritedTags(task, allTags, projectById, areaById));
+  const inheritedTagIds = $derived(splitTags.inherited.map((t) => t.id));
+
+  const activeReminder = $derived(
+    reminder && reminder.state !== 'dismissed' ? reminder : undefined,
+  );
+  const repeatConfig = $derived(parseRepeatConfig(repeatTemplate));
+  const hasActiveRepeat = $derived(repeatConfig.cadence !== 'none' && !repeatConfig.stopped);
+  const repeatReminderLabel = $derived.by(() => {
+    const parts: string[] = [];
+    if (activeReminder) parts.push(activeReminder.time);
+    if (hasActiveRepeat) {
+      parts.push(
+        repeatConfig.paused ? `${repeatConfig.cadence} (paused)` : repeatConfig.cadence,
+      );
+    }
+    return parts.join(' · ');
+  });
+
+  function clearSaveTimer(): void {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+  }
+
+  function resizeNotes(): void {
+    if (!notesAreaEl) return;
+    notesAreaEl.style.height = 'auto';
+    notesAreaEl.style.height = `${Math.max(44, notesAreaEl.scrollHeight)}px`;
+  }
+
+  async function flushContentNow(): Promise<void> {
+    clearSaveTimer();
+    const nextTitle = draftTitle.trim() || lastCommittedTitle || task.title;
+    const nextNotes = draftNotes;
+    if (nextTitle === lastCommittedTitle && nextNotes === lastCommittedNotes) {
+      return;
+    }
+    lastCommittedTitle = nextTitle;
+    lastCommittedNotes = nextNotes;
+    await onSaveContent(task.id, { title: nextTitle, notes: nextNotes });
+  }
+
+  function scheduleDebouncedSave(): void {
+    clearSaveTimer();
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      void flushContentNow();
+    }, debounceMs);
+  }
+
+  async function flushAndClose(): Promise<void> {
+    if (closed) return;
+    closed = true;
+    activePicker = null;
+    overflowOpen = false;
+    await flushContentNow();
+    onClose();
+  }
+
+  function togglePicker(kind: Exclude<PickerKind, null>): void {
+    overflowOpen = false;
+    activePicker = activePicker === kind ? null : kind;
+  }
+
+  function toggleOverflow(): void {
+    activePicker = null;
+    overflowOpen = !overflowOpen;
+  }
+
+  function handleTitleInput(event: Event): void {
+    const input = event.currentTarget as HTMLInputElement;
+    const raw = input.value;
+    const absorbed = absorbLiveTitleTokens(raw);
+
+    if (absorbed.absorbedTags.length > 0 || absorbed.absorbedEffortMinutes !== null) {
+      draftTitle = absorbed.title;
+
+      for (const tagName of absorbed.absorbedTags) {
+        if (!poppedTagNames.includes(tagName.toLowerCase())) {
+          poppedTagNames = [...poppedTagNames, tagName.toLowerCase()];
+        }
+        void onCreateAndAttachTag(task.id, tagName);
+      }
+
+      if (absorbed.absorbedEffortMinutes !== null) {
+        effortPopped = true;
+        void onSetEffort(task.id, absorbed.absorbedEffortMinutes);
+      }
+    } else {
+      draftTitle = raw;
+    }
+
+    scheduleDebouncedSave();
+  }
+
+  function handleNotesInput(value: string): void {
+    draftNotes = value;
+    resizeNotes();
+    scheduleDebouncedSave();
+  }
+
+  function handleCardKeydown(event: KeyboardEvent): void {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      void flushAndClose();
+      return;
+    }
+
+    if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'z') {
+      if (onUndo && !saveTimer) {
+        const target = event.target as HTMLElement | null;
+        const inText = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+        if (!inText || (draftTitle === lastCommittedTitle && draftNotes === lastCommittedNotes)) {
+          event.preventDefault();
+          void onUndo();
+        }
+      }
+      return;
+    }
+
+    if (event.key === 'Escape') {
+      if (activePicker !== null || overflowOpen) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      void flushAndClose();
+    }
+  }
+
+  function isTargetInsideFloatingSurface(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    return Boolean(target.closest('.float-popover, .float-sheet, .surface-scrim'));
+  }
+
+  onMount(() => {
+    titleInputEl?.focus();
+    resizeNotes();
+
+    const onDocumentPointerDown = (event: PointerEvent): void => {
+      if (closed) return;
+      // When a picker or overflow menu is open, FloatingSurface's surfaceStack closes it first.
+      if (activePicker !== null || overflowOpen) return;
+      const target = event.target;
+      if (target instanceof Node && cardEl?.contains(target)) return;
+      if (isTargetInsideFloatingSurface(target)) return;
+      void flushAndClose();
+    };
+
+    document.addEventListener('pointerdown', onDocumentPointerDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocumentPointerDown);
+    };
+  });
+
+  onDestroy(() => {
+    clearSaveTimer();
+  });
+</script>
+
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<li class="te-card-li" data-task-id={task.id}>
+  <div
+    bind:this={cardEl}
+    class="task-card te-editor-card"
+    data-testid="task-editor-card"
+    data-task-id={task.id}
+    role="region"
+    aria-label={`Edit task "${task.title}"`}
+    onkeydown={handleCardKeydown}
+  >
+    <div class="te-card-head">
+      <button
+        type="button"
+        class="chk te-card-chk"
+        class:checked={isCompleted}
+        class:is-canceled={isCanceled}
+        aria-pressed={isCompleted}
+        aria-label={isCompleted ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
+        onclick={() => void onToggleComplete(task.id)}
+      >
+        {#if isCompleted}
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m2.5 6.2 2.3 2.3 4.7-5" />
+          </svg>
+        {:else if isCanceled}
+          <svg
+            width="10"
+            height="10"
+            viewBox="0 0 10 10"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path d="m2.5 2.5 5 5m0-5-5 5" />
+          </svg>
+        {/if}
+      </button>
+
+      <input
+        bind:this={titleInputEl}
+        type="text"
+        class="te-card-title"
+        data-testid="task-editor-title"
+        value={draftTitle}
+        placeholder="New To-Do (type #tag or ~15m)"
+        autocomplete="off"
+        aria-label="Task title"
+        oninput={handleTitleInput}
+        onblur={() => void flushContentNow()}
+      />
+    </div>
+
+    <div class="te-card-notes-wrap">
+      {#if notesSlot}
+        {@render notesSlot({
+          task,
+          notes: draftNotes,
+          onChangeNotes: handleNotesInput,
+          onBlurNotes: () => void flushContentNow(),
+        })}
+      {:else}
+        <textarea
+          bind:this={notesAreaEl}
+          class="te-card-notes"
+          data-testid="task-editor-notes"
+          placeholder="Notes"
+          rows="2"
+          value={draftNotes}
+          aria-label="Task notes"
+          oninput={(e) => handleNotesInput((e.currentTarget as HTMLTextAreaElement).value)}
+          onblur={() => void flushContentNow()}
+        ></textarea>
+      {/if}
+    </div>
+
+    {#if checklistSlot}
+      <div class="te-card-checklist-slot" data-testid="task-editor-checklist-slot">
+        {@render checklistSlot({ task, items: checklistItems })}
+      </div>
+    {/if}
+
+    <!-- Quiet 27px Bottom Whisper Token Row (v56) -->
+    <div
+      class="te-token-row"
+      data-testid="whisper-meta-row"
+      role="group"
+      aria-label="Task metadata and schedule"
+    >
+      <div class="te-token-left">
+        <!-- When pill: active Today is the SOLE blue emphasis -->
+        <button
+          bind:this={whenBtnEl}
+          type="button"
+          class="te-pill"
+          class:is-today-blue={whenDisplay.isActiveBlue}
+          class:is-quiet={!whenDisplay.isActiveBlue}
+          class:is-open={activePicker === 'when'}
+          data-testid="pill-when"
+          aria-expanded={activePicker === 'when'}
+          onclick={() => togglePicker('when')}
+        >
+          <Icon name={whenDisplay.icon} size={13} />
+          <span>{whenDisplay.label}</span>
+        </button>
+
+        <!-- Deadline pill or ghost flag -->
+        {#if deadlineBadge}
+          <button
+            bind:this={deadlineBtnEl}
+            type="button"
+            class="te-pill"
+            class:is-danger={deadlineBadge.tone === 'overdue'}
+            class:is-quiet={deadlineBadge.tone !== 'overdue'}
+            class:is-open={activePicker === 'deadline'}
+            data-testid="pill-deadline"
+            aria-expanded={activePicker === 'deadline'}
+            onclick={() => togglePicker('deadline')}
+          >
+            <Icon name="flag" size={13} />
+            <span>{deadlineBadge.label}</span>
+          </button>
+        {:else}
+          <button
+            bind:this={deadlineBtnEl}
+            type="button"
+            class="te-ghost-btn"
+            class:is-open={activePicker === 'deadline'}
+            data-testid="pill-deadline"
+            title="Set deadline"
+            aria-label="Set deadline"
+            aria-expanded={activePicker === 'deadline'}
+            onclick={() => togglePicker('deadline')}
+          >
+            <Icon name="flag" size={13.5} />
+          </button>
+        {/if}
+
+        <!-- Move pill with .pill-move-cap truncation or ghost folder -->
+        {#if moveBreadcrumb}
+          <button
+            bind:this={moveBtnEl}
+            type="button"
+            class="te-pill is-quiet pill-move-cap"
+            class:is-open={activePicker === 'move'}
+            data-testid="pill-move"
+            title={moveBreadcrumb}
+            aria-expanded={activePicker === 'move'}
+            onclick={() => togglePicker('move')}
+          >
+            <Icon name="folder" size={13} />
+            <span class="pill-move-text">{moveBreadcrumb}</span>
+          </button>
+        {:else}
+          <button
+            bind:this={moveBtnEl}
+            type="button"
+            class="te-ghost-btn"
+            class:is-open={activePicker === 'move'}
+            data-testid="pill-move"
+            title="Move to project, heading, or area"
+            aria-label="Move to project, heading, or area"
+            aria-expanded={activePicker === 'move'}
+            onclick={() => togglePicker('move')}
+          >
+            <Icon name="folder" size={13.5} />
+          </button>
+        {/if}
+
+        <!-- Direct #tag whisper tokens (with tokenPop animation) -->
+        {#each splitTags.direct as tag (tag.id)}
+          {@const clean = cleanTagName(tag.name)}
+          <button
+            type="button"
+            class="whisper-token te-token-pop"
+            class:is-fresh={poppedTagNames.includes(clean.toLowerCase())}
+            data-testid={`ed-active-tag-${clean}`}
+            title={`Remove #${clean}`}
+            onclick={() => void onToggleTag(task.id, tag.id)}
+          >
+            <span class="tok-lbl"><span class="tok-hash">#</span>{clean}</span>
+            <span class="tok-x" aria-hidden="true">×</span>
+          </button>
+        {/each}
+
+        <!-- Active effort whisper token -->
+        {#if task.effort_minutes}
+          <button
+            bind:this={effortBtnEl}
+            type="button"
+            class="whisper-token te-token-pop"
+            class:is-fresh={effortPopped}
+            data-testid="ed-active-effort"
+            title="Change estimated effort"
+            aria-expanded={activePicker === 'effort'}
+            onclick={() => togglePicker('effort')}
+          >
+            <Icon name="clock" size={12.5} />
+            <span>{formatEffort(task.effort_minutes)}</span>
+          </button>
+        {/if}
+
+        <!-- Active reminder / repeat whisper token -->
+        {#if repeatReminderLabel}
+          <button
+            bind:this={repeatBtnEl}
+            type="button"
+            class="whisper-token"
+            data-testid="ed-active-repeat"
+            title="Reminder & repeat"
+            aria-expanded={activePicker === 'repeat'}
+            onclick={() => togglePicker('repeat')}
+          >
+            <Icon name="repeat" size={12.5} />
+            <span>{repeatReminderLabel}</span>
+          </button>
+        {/if}
+      </div>
+
+      <!-- Right-aligned ghost icon triggers + overflow menu (never orphaned wrap) -->
+      <div class="te-token-right">
+        <button
+          bind:this={tagsBtnEl}
+          type="button"
+          class="te-ghost-btn"
+          class:is-open={activePicker === 'tags'}
+          data-testid="ghost-btn-tags"
+          title="Add or edit tags"
+          aria-label="Add or edit tags"
+          aria-expanded={activePicker === 'tags'}
+          onclick={() => togglePicker('tags')}
+        >
+          <Icon name="tag" size={13.5} />
+        </button>
+
+        {#if !task.effort_minutes}
+          <button
+            bind:this={effortBtnEl}
+            type="button"
+            class="te-ghost-btn"
+            class:is-open={activePicker === 'effort'}
+            data-testid="ghost-btn-effort"
+            title="Estimate effort"
+            aria-label="Estimate effort"
+            aria-expanded={activePicker === 'effort'}
+            onclick={() => togglePicker('effort')}
+          >
+            <Icon name="clock" size={13.5} />
+          </button>
+        {/if}
+
+        {#if !repeatReminderLabel}
+          <button
+            bind:this={repeatBtnEl}
+            type="button"
+            class="te-ghost-btn"
+            class:is-open={activePicker === 'repeat'}
+            data-testid="ghost-btn-repeat"
+            title="Reminder & repeat"
+            aria-label="Reminder & repeat"
+            aria-expanded={activePicker === 'repeat'}
+            onclick={() => togglePicker('repeat')}
+          >
+            <Icon name="repeat" size={13.5} />
+          </button>
+        {/if}
+
+        <button
+          bind:this={overflowBtnEl}
+          type="button"
+          class="te-ghost-btn"
+          class:is-open={overflowOpen}
+          data-testid="editor-more-btn"
+          title="More task actions"
+          aria-label="More task actions"
+          aria-expanded={overflowOpen}
+          onclick={toggleOverflow}
+        >
+          <Icon name="more-dots" size={14} />
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 6 Anchored Floating Pickers (all wrapped in FloatingSurface) -->
+  <WhenPicker
+    open={activePicker === 'when'}
+    anchor={whenBtnEl}
+    {todayIso}
+    currentStartDate={startDate}
+    currentPlanning={plan?.planning}
+    currentEvening={Boolean(plan?.evening_intent)}
+    onSelectWhen={(planning, evening) => onSelectWhen(task.id, planning, evening)}
+    onClearWhen={() => onClearWhen(task.id)}
+    onClose={() => {
+      if (activePicker === 'when') activePicker = null;
+    }}
+  />
+
+  <DeadlinePicker
+    open={activePicker === 'deadline'}
+    anchor={deadlineBtnEl}
+    {todayIso}
+    currentDeadline={task.deadline}
+    onSelectDeadline={(iso) => onSelectDeadline(task.id, iso)}
+    onClose={() => {
+      if (activePicker === 'deadline') activePicker = null;
+    }}
+  />
+
+  <MovePicker
+    open={activePicker === 'move'}
+    anchor={moveBtnEl}
+    {areas}
+    {projects}
+    {headings}
+    currentParent={task.parent}
+    onMove={(parent, processing) => onMoveTask(task.id, parent, processing)}
+    onCreateProjectAndMove={(title) => onCreateProjectAndMove(task.id, title)}
+    onClose={() => {
+      if (activePicker === 'move') activePicker = null;
+    }}
+  />
+
+  <TagPicker
+    open={activePicker === 'tags'}
+    anchor={tagsBtnEl}
+    {allTags}
+    directTagIds={task.tag_ids}
+    {inheritedTagIds}
+    onToggleTag={(tagId) => onToggleTag(task.id, tagId)}
+    onCreateTag={(name) => onCreateAndAttachTag(task.id, name)}
+    onClose={() => {
+      if (activePicker === 'tags') activePicker = null;
+    }}
+  />
+
+  <EffortPicker
+    open={activePicker === 'effort'}
+    anchor={effortBtnEl}
+    currentMinutes={task.effort_minutes}
+    onSelectEffort={(mins) => onSetEffort(task.id, mins)}
+    onClose={() => {
+      if (activePicker === 'effort') activePicker = null;
+    }}
+  />
+
+  <RepeatReminderPicker
+    open={activePicker === 'repeat'}
+    anchor={repeatBtnEl}
+    reminder={activeReminder}
+    {repeatConfig}
+    onSetReminder={(time) => onSetReminder(task.id, time)}
+    onSaveRepeat={(cfg) => onSaveRepeat(task.id, cfg)}
+    onPauseRepeat={onPauseRepeat ? (paused) => onPauseRepeat(task.id, paused) : undefined}
+    onStopRepeat={onStopRepeat ? () => onStopRepeat(task.id) : undefined}
+    onClose={() => {
+      if (activePicker === 'repeat') activePicker = null;
+    }}
+  />
+
+  <!-- Overflow ••• menu -->
+  <FloatingSurface
+    bind:open={overflowOpen}
+    anchor={overflowBtnEl}
+    align="end"
+    label="Task actions"
+    mobileTitle="Task Actions"
+    testId="editor-overflow-menu"
+  >
+    <div class="overflow-list">
+      <button
+        type="button"
+        class="surface-action-row"
+        data-testid="overflow-duplicate"
+        onclick={async () => {
+          overflowOpen = false;
+          await flushContentNow();
+          await onDuplicate(task.id);
+        }}
+      >
+        <span class="surface-action-lead">
+          <Icon name="plus" size={15} />
+          <span>Duplicate</span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="surface-action-row"
+        data-testid="overflow-convert-project"
+        onclick={async () => {
+          overflowOpen = false;
+          await flushContentNow();
+          await onConvertToProject(task.id);
+          onClose();
+        }}
+      >
+        <span class="surface-action-lead">
+          <Icon name="folder" size={15} />
+          <span>Convert to Project</span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="surface-action-row"
+        data-testid="overflow-mark-canceled"
+        onclick={async () => {
+          overflowOpen = false;
+          await flushContentNow();
+          await onToggleCancel(task.id);
+        }}
+      >
+        <span class="surface-action-lead">
+          <Icon name="check-circle" size={15} />
+          <span>{isCanceled ? 'Reopen Task' : 'Mark Canceled'}</span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="surface-action-row danger-row"
+        data-testid="overflow-move-trash"
+        onclick={async () => {
+          overflowOpen = false;
+          await onTrash(task.id);
+          onClose();
+        }}
+      >
+        <span class="surface-action-lead">
+          <Icon name="trash" size={15} />
+          <span>Move to Trash</span>
+        </span>
+      </button>
+    </div>
+  </FloatingSurface>
+</li>
+
+<style>
+  .te-card-li {
+    list-style: none;
+    margin: 6px -10px;
+  }
+
+  .te-editor-card {
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 13px;
+    padding: 13px 14px 11px;
+    box-shadow: var(--card-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .te-card-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .te-card-chk:active:not(:disabled) {
+    transform: scale(0.86);
+  }
+
+  .te-card-chk.is-canceled {
+    border-color: var(--muted-faint);
+    color: var(--muted);
+  }
+
+  .te-card-title {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    padding: 2px 0;
+    font-size: 15px;
+    font-weight: 560;
+    color: var(--ink);
+    outline: none;
+  }
+
+  .te-card-title:focus-visible {
+    outline: none;
+  }
+
+  .te-card-notes-wrap {
+    padding-left: var(--spine-col);
+  }
+
+  .te-card-notes {
+    width: 100%;
+    border: 1px solid transparent;
+    background: transparent;
+    border-radius: 8px;
+    padding: 4px 6px;
+    margin-left: -6px;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--ink-soft);
+    min-height: 44px;
+    resize: none;
+    overflow: hidden;
+  }
+
+  .te-card-notes:hover {
+    background: var(--row-hover);
+  }
+
+  .te-card-notes:focus {
+    background: var(--input);
+    border-color: var(--card-border);
+    outline: none;
+  }
+
+  .te-card-checklist-slot {
+    padding-left: var(--spine-col);
+  }
+
+  /* Quiet 27px token row (v56) */
+  .te-token-row {
+    margin-left: var(--spine-col);
+    margin-top: 2px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-height: 27px;
+    flex-wrap: nowrap;
+  }
+
+  .te-token-left {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex: 1;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .te-token-left::-webkit-scrollbar {
+    display: none;
+  }
+
+  .te-token-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+  }
+
+  .te-pill,
+  .whisper-token,
+  .te-ghost-btn {
+    height: 27px;
+    min-height: 27px;
+    max-height: 27px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    line-height: 1;
+  }
+
+  .te-pill {
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 540;
+    border: 1px solid transparent;
+    color: var(--ink-soft);
+    background: var(--line-soft);
+  }
+
+  .te-pill:hover,
+  .te-pill.is-open {
+    border-color: var(--card-border);
+    color: var(--ink);
+  }
+
+  /* Sole blue emphasis for active Today */
+  .te-pill.is-today-blue {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .te-pill.is-today-blue:hover {
+    border-color: var(--select-border);
+    color: var(--accent);
+  }
+
+  .te-pill.is-danger {
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-weight: 600;
+  }
+
+  /* .pill-move-cap truncation prevents repeat/overflow icons from wrapping awkwardly */
+  .pill-move-cap {
+    max-width: 210px;
+    min-width: 0;
+    flex-shrink: 1;
+  }
+
+  .pill-move-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  @keyframes tokenPop {
+    0% {
+      transform: scale(0.92);
+      background: var(--accent-soft);
+    }
+    100% {
+      transform: scale(1);
+    }
+  }
+
+  .whisper-token {
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-soft);
+    background: var(--line-soft);
+    border: 1px solid transparent;
+  }
+
+  .whisper-token.te-token-pop {
+    animation: tokenPop 0.18s ease;
+  }
+
+  .whisper-token:hover {
+    border-color: var(--card-border);
+    color: var(--ink);
+  }
+
+  .tok-hash {
+    opacity: 0.52;
+  }
+
+  .tok-x {
+    opacity: 0.45;
+    font-size: 11px;
+    margin-left: 1px;
+  }
+
+  .whisper-token:hover .tok-x {
+    opacity: 0.95;
+    color: var(--danger);
+  }
+
+  .te-ghost-btn {
+    justify-content: center;
+    padding: 0 7px;
+    border-radius: 8px;
+    color: var(--muted-faint);
+    background: transparent;
+    border: 1px solid transparent;
+  }
+
+  .te-ghost-btn:hover,
+  .te-ghost-btn.is-open {
+    color: var(--ink-soft);
+    background: var(--line-soft);
+    border-color: var(--line);
+  }
+
+  .overflow-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 196px;
+  }
+
+  .danger-row {
+    color: var(--danger);
+  }
+
+  .danger-row:hover {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  @media (max-width: 780px) {
+    .te-card-li {
+      margin: 6px 0;
+    }
+
+    .te-card-notes-wrap,
+    .te-card-checklist-slot,
+    .te-token-row {
+      margin-left: 0;
+      padding-left: 0;
+    }
+
+    .te-token-row {
+      flex-wrap: wrap;
+    }
+
+    .te-pill,
+    .whisper-token,
+    .te-ghost-btn {
+      height: 34px;
+      min-height: 34px;
+      max-height: 34px;
+    }
+  }
+</style>

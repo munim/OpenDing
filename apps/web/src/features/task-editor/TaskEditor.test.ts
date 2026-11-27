@@ -1,0 +1,547 @@
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Area, EngineClient, Project, Task, UserTaskPlan } from '../../lib/engine/client';
+import { viewport } from '../../lib/ui/viewport.svelte';
+import type { HeadingEntity, RepeatTemplateEntity, TagEntity, TaskRowContext } from '../views/model';
+import {
+  absorbLiveTitleTokens,
+  buildMoveDestinations,
+  computeDeadlineBadge,
+  splitDirectAndInheritedTags,
+  type ChecklistItemEntity,
+} from './model';
+import TagManagerView from './TagManagerView.svelte';
+import TaskEditorCard from './TaskEditorCard.svelte';
+import TaskRowSlotHarness from './TaskRowSlotHarness.svelte';
+import { TaskUndoStack } from './undo';
+
+const TODAY = '2026-11-27';
+
+function makeTask(overrides: Partial<Task> = {}): Task {
+  return {
+    id: overrides.id ?? 't-1',
+    title: overrides.title ?? 'Draft architecture spec',
+    notes: overrides.notes ?? '',
+    processing: overrides.processing ?? 'processed',
+    parent: overrides.parent ?? null,
+    deadline: overrides.deadline ?? null,
+    effort_minutes: overrides.effort_minutes ?? null,
+    lifecycle: overrides.lifecycle ?? { status: 'open' },
+    logged_at: overrides.logged_at ?? null,
+    trashed_at: overrides.trashed_at ?? null,
+    assignee_id: null,
+    created_by: 'u-1',
+    updated_by: 'u-1',
+    completed_by: null,
+    repeat_occurrence: overrides.repeat_occurrence ?? null,
+    source_url: null,
+    tag_ids: overrides.tag_ids ?? [],
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
+function makePlan(overrides: Partial<UserTaskPlan> = {}): UserTaskPlan {
+  return {
+    user_id: 'u-1',
+    task_id: overrides.task_id ?? 't-1',
+    planning: overrides.planning ?? { scheduled: TODAY },
+    evening_intent: overrides.evening_intent ?? false,
+    today_order: null,
+    updated_at: 1,
+  };
+}
+
+const SAMPLE_AREAS: Area[] = [
+  {
+    id: 'a-work',
+    name: 'Work',
+    tag_ids: ['tag-work'],
+    created_by: 'u-1',
+    updated_by: 'u-1',
+    created_at: 1,
+    updated_at: 1,
+  },
+];
+
+const SAMPLE_PROJECTS: Project[] = [
+  {
+    id: 'p-launch',
+    title: 'OpenDing Desktop Launch Milestone v1',
+    notes: '',
+    area_id: 'a-work',
+    planning: 'active',
+    deadline: null,
+    evening_intent: false,
+    lifecycle: { status: 'open' },
+    logged_at: null,
+    trashed_at: null,
+    tag_ids: ['tag-release'],
+    created_by: 'u-1',
+    updated_by: 'u-1',
+    created_at: 1,
+    updated_at: 1,
+  },
+];
+
+const SAMPLE_HEADINGS: HeadingEntity[] = [
+  {
+    id: 'h-qa',
+    project_id: 'p-launch',
+    title: 'QA & Verification',
+    archived_at: null,
+  },
+];
+
+const SAMPLE_TAGS: TagEntity[] = [
+  { id: 'tag-work', name: 'work', parent_id: null, shortcut_slot: 1 },
+  { id: 'tag-release', name: 'release', parent_id: 'tag-work', shortcut_slot: 2 },
+  { id: 'tag-deep', name: '#deep', parent_id: null, shortcut_slot: null },
+];
+
+describe('task-editor pure model helpers', () => {
+  it('absorbs #tag and ~effort tokens while preserving URLs with #anchor', () => {
+    const res = absorbLiveTitleTokens(
+      'Check https://docs.rs/opending#section-2 #urgent ~15m ',
+    );
+    expect(res.title.trim()).toBe('Check https://docs.rs/opending#section-2');
+    expect(res.absorbedTags).toEqual(['urgent']);
+    expect(res.absorbedEffortMinutes).toBe(15);
+
+    const hours = absorbLiveTitleTokens('Deep review ~1.5h ');
+    expect(hours.title.trim()).toBe('Deep review');
+    expect(hours.absorbedEffortMinutes).toBe(90);
+
+    // Token without trailing whitespace is not absorbed mid-typing
+    const typing = absorbLiveTitleTokens('Draft spec #urg');
+    expect(typing.absorbedTags).toEqual([]);
+    expect(typing.title).toBe('Draft spec #urg');
+  });
+
+  it('computes deadline badges for overdue, today, soon, and far dates', () => {
+    expect(computeDeadlineBadge('2026-11-25', TODAY)).toMatchObject({
+      label: '2d overdue',
+      tone: 'overdue',
+    });
+    expect(computeDeadlineBadge(TODAY, TODAY)).toMatchObject({
+      label: 'Today',
+      tone: 'today',
+    });
+    expect(computeDeadlineBadge('2026-11-30', TODAY)).toMatchObject({
+      label: '3d left',
+      tone: 'soon',
+    });
+    expect(computeDeadlineBadge('2026-12-15', TODAY)).toMatchObject({
+      label: '2026-12-15',
+      tone: 'normal',
+    });
+  });
+
+  it('splits direct and inherited tags with zero duplicates', () => {
+    const task = makeTask({
+      parent: { project: { project_id: 'p-launch', heading_id: 'h-qa' } },
+      tag_ids: ['tag-deep', 'tag-release'],
+    });
+    const projectMap = new Map(SAMPLE_PROJECTS.map((p) => [p.id, p]));
+    const areaMap = new Map(SAMPLE_AREAS.map((a) => [a.id, a]));
+    const split = splitDirectAndInheritedTags(task, SAMPLE_TAGS, projectMap, areaMap);
+    expect(split.direct.map((t) => t.id)).toEqual(['tag-deep', 'tag-release']);
+    expect(split.inherited.map((t) => t.id)).toEqual(['tag-work']);
+  });
+
+  it('builds MovePicker destinations with auto-surfaced Headings and create-on-move', () => {
+    const headingSearch = buildMoveDestinations(
+      SAMPLE_AREAS,
+      SAMPLE_PROJECTS,
+      SAMPLE_HEADINGS,
+      'QA',
+    );
+    expect(headingSearch.items.some((i) => i.kind === 'heading' && i.id === 'h-qa')).toBe(true);
+    expect(headingSearch.canCreateProject).toBe(true);
+
+    const exactProject = buildMoveDestinations(
+      SAMPLE_AREAS,
+      SAMPLE_PROJECTS,
+      SAMPLE_HEADINGS,
+      'OpenDing Desktop Launch Milestone v1',
+    );
+    expect(exactProject.canCreateProject).toBe(false);
+  });
+
+  it('replays undo entries through EngineClient.dispatch', async () => {
+    const dispatch = vi.fn().mockResolvedValue({});
+    const mockClient = { dispatch } as unknown as EngineClient;
+    const stack = new TaskUndoStack();
+    stack.push({
+      label: 'edit title',
+      inverseActions: [
+        {
+          type: 'update_task_content',
+          task_id: 't-1',
+          title: 'Original',
+          notes: '',
+          assignee_id: 'unchanged',
+          source_url: 'unchanged',
+        },
+      ],
+    });
+    expect(stack.canUndo).toBe(true);
+    const undone = await stack.undo(mockClient);
+    expect(undone).toBe('edit title');
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(stack.canUndo).toBe(false);
+  });
+});
+
+describe('TaskRow (v54 spine-aligned)', () => {
+  it('renders outer-rail grip, notes glyph, checklist badge + peek slot, zero duplicate ##, dashed inherited tags, and keyboard controls', async () => {
+    const task = makeTask({
+      id: 't-row',
+      title: 'Review release checklist',
+      notes: 'Some markdown notes',
+      effort_minutes: 30,
+      deadline: '2026-11-30',
+      parent: { project: { project_id: 'p-launch', heading_id: 'h-qa' } },
+      tag_ids: ['tag-deep'],
+    });
+    const checklistItems: ChecklistItemEntity[] = [
+      { id: 'c1', task_id: 't-row', text: 'Verify build', completed: true },
+      { id: 'c2', task_id: 't-row', text: 'Run smoke tests', completed: false },
+    ];
+    const ctx: TaskRowContext = {
+      task,
+      plan: makePlan({ task_id: 't-row' }),
+      project: SAMPLE_PROJECTS[0],
+      tags: SAMPLE_TAGS,
+      isEvening: false,
+      isOverdue: false,
+      isToday: true,
+      showProjectBadge: true,
+    };
+
+    const onExpand = vi.fn();
+    const onToggleComplete = vi.fn();
+    const onNavigateRow = vi.fn();
+
+    render(TaskRowSlotHarness, {
+      props: {
+        context: ctx,
+        todayIso: TODAY,
+        projects: SAMPLE_PROJECTS,
+        areas: SAMPLE_AREAS,
+        checklistItems,
+        onExpand,
+        onToggleComplete,
+        onNavigateRow,
+      },
+    });
+
+    expect(screen.getByTestId('drag-grip-t-row')).toBeInTheDocument();
+    expect(screen.getByTestId('notes-glyph-t-row')).toBeInTheDocument();
+    expect(screen.getByTestId('effort-chip-t-row')).toHaveTextContent('30m');
+    expect(screen.getByTestId('row-deadline-t-row')).toHaveTextContent('3d left');
+
+    // Direct tag has single '#' (zero duplicate '##')
+    const directTag = screen.getByTestId('row-tag-deep');
+    expect(directTag.textContent?.replace(/\s+/g, '')).toBe('#deep');
+
+    // Inherited tag has dashed styling class
+    const inheritedTag = screen.getByTestId('row-inherited-tag-work');
+    expect(inheritedTag).toHaveClass('inherited');
+
+    // Clickable inline checklist badge toggles checklistPeek slot
+    const chkBtn = screen.getByTestId('inline-chk-btn-t-row');
+    expect(chkBtn).toHaveTextContent('☑ 1/2');
+    expect(screen.queryByTestId('mounted-checklist-peek')).not.toBeInTheDocument();
+    await fireEvent.click(chkBtn);
+    expect(screen.getByTestId('mounted-checklist-peek')).toHaveTextContent('Verify build');
+
+    // Keyboard: ArrowDown, Space, Enter
+    const row = screen.getByTestId('engine-task-row');
+    await fireEvent.keyDown(row, { key: 'ArrowDown' });
+    expect(onNavigateRow).toHaveBeenCalledWith('down', 't-row');
+    await fireEvent.keyDown(row, { key: ' ' });
+    expect(onToggleComplete).toHaveBeenCalledWith('t-row');
+    await fireEvent.keyDown(row, { key: 'Enter' });
+    expect(onExpand).toHaveBeenCalledWith('t-row');
+  });
+});
+
+describe('TaskEditorCard & 6 Floating Pickers', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    viewport.setForTest(1360);
+  });
+
+  function renderEditor(overrides: {
+    task?: Task;
+    plan?: UserTaskPlan;
+    repeatTemplate?: RepeatTemplateEntity;
+    debounceMs?: number;
+  } = {}) {
+    const task = overrides.task ?? makeTask();
+    const callbacks = {
+      onSaveContent: vi.fn(),
+      onToggleComplete: vi.fn(),
+      onSelectWhen: vi.fn(),
+      onClearWhen: vi.fn(),
+      onSelectDeadline: vi.fn(),
+      onMoveTask: vi.fn(),
+      onCreateProjectAndMove: vi.fn(),
+      onToggleTag: vi.fn(),
+      onCreateAndAttachTag: vi.fn(),
+      onSetEffort: vi.fn(),
+      onSetReminder: vi.fn(),
+      onSaveRepeat: vi.fn(),
+      onPauseRepeat: vi.fn(),
+      onStopRepeat: vi.fn(),
+      onDuplicate: vi.fn(),
+      onConvertToProject: vi.fn(),
+      onToggleCancel: vi.fn(),
+      onTrash: vi.fn(),
+      onUndo: vi.fn(),
+      onClose: vi.fn(),
+    };
+
+    const view = render(TaskEditorCard, {
+      props: {
+        task,
+        plan: overrides.plan ?? makePlan({ task_id: task.id }),
+        todayIso: TODAY,
+        allTags: SAMPLE_TAGS,
+        projects: SAMPLE_PROJECTS,
+        areas: SAMPLE_AREAS,
+        headings: SAMPLE_HEADINGS,
+        repeatTemplate: overrides.repeatTemplate,
+        debounceMs: overrides.debounceMs ?? 250,
+        ...callbacks,
+      },
+    });
+
+    return { view, task, callbacks };
+  }
+
+  it('has ZERO Done or Discard buttons and auto-saves via 250ms debounce', async () => {
+    vi.useFakeTimers();
+    const { callbacks } = renderEditor();
+
+    expect(screen.queryByRole('button', { name: /^done$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^discard$/i })).not.toBeInTheDocument();
+
+    const titleInput = screen.getByTestId('task-editor-title');
+    await fireEvent.input(titleInput, { target: { value: 'Updated title quietly' } });
+    expect(callbacks.onSaveContent).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(250);
+    expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-1', {
+      title: 'Updated title quietly',
+      notes: '',
+    });
+  });
+
+  it('flushes immediately on outside pointerdown and on Esc', async () => {
+    vi.useFakeTimers();
+    const { callbacks } = renderEditor();
+
+    const titleInput = screen.getByTestId('task-editor-title');
+    await fireEvent.input(titleInput, { target: { value: 'Flushed on outside click' } });
+    expect(callbacks.onSaveContent).not.toHaveBeenCalled();
+
+    await fireEvent.pointerDown(document.body);
+    expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-1', {
+      title: 'Flushed on outside click',
+      notes: '',
+    });
+    expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('flushes immediately on Esc when no floating picker is open', async () => {
+    vi.useFakeTimers();
+    const { callbacks } = renderEditor();
+
+    const titleInput = screen.getByTestId('task-editor-title');
+    await fireEvent.input(titleInput, { target: { value: 'Flushed on Escape' } });
+    await fireEvent.keyDown(titleInput, { key: 'Escape' });
+
+    expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-1', {
+      title: 'Flushed on Escape',
+      notes: '',
+    });
+    expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('absorbs #tag and ~15m live while keeping URLs with #anchor intact', async () => {
+    const { callbacks } = renderEditor();
+    const titleInput = screen.getByTestId('task-editor-title') as HTMLInputElement;
+
+    await fireEvent.input(titleInput, {
+      target: { value: 'Read https://example.com/a#b #focus ~15m ' },
+    });
+
+    expect(titleInput.value.trim()).toBe('Read https://example.com/a#b');
+    expect(callbacks.onCreateAndAttachTag).toHaveBeenCalledWith('t-1', 'focus');
+    expect(callbacks.onSetEffort).toHaveBeenCalledWith('t-1', 15);
+  });
+
+  it('keeps clearing When and clearing Deadline strictly independent', async () => {
+    const task = makeTask({ deadline: '2026-12-05' });
+    const { callbacks } = renderEditor({ task });
+
+    // Today pill is active blue
+    expect(screen.getByTestId('pill-when')).toHaveClass('is-today-blue');
+
+    // Open WhenPicker and click Clear -> calls onClearWhen, NEVER onSelectDeadline
+    await fireEvent.click(screen.getByTestId('pill-when'));
+    expect(screen.getByTestId('picker-when')).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId('when-clear-btn'));
+    expect(callbacks.onClearWhen).toHaveBeenCalledWith('t-1');
+    expect(callbacks.onSelectDeadline).not.toHaveBeenCalled();
+
+    // Open DeadlinePicker and click Clear -> calls onSelectDeadline(null), NEVER onSelectWhen/onClearWhen again
+    await fireEvent.click(screen.getByTestId('pill-deadline'));
+    expect(screen.getByTestId('picker-deadline')).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId('deadline-clear-btn'));
+    expect(callbacks.onSelectDeadline).toHaveBeenCalledWith('t-1', null);
+    expect(callbacks.onSelectWhen).not.toHaveBeenCalled();
+    expect(callbacks.onClearWhen).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies .pill-move-cap truncation and supports MovePicker heading search + create-on-move', async () => {
+    const task = makeTask({
+      parent: { project: { project_id: 'p-launch', heading_id: 'h-qa' } },
+    });
+    const { callbacks } = renderEditor({ task });
+
+    const movePill = screen.getByTestId('pill-move');
+    expect(movePill).toHaveClass('pill-move-cap');
+    expect(movePill).toHaveTextContent('OpenDing Desktop Launch Milestone v1 › QA & Verification');
+
+    await fireEvent.click(movePill);
+    const search = screen.getByTestId('move-search-input');
+    await fireEvent.input(search, { target: { value: 'QA' } });
+    expect(screen.getByTestId('move-opt-heading-h-qa')).toBeInTheDocument();
+
+    // Type non-existent project name -> + Create project "..." & Move
+    await fireEvent.input(search, { target: { value: 'Brand New Roadmap' } });
+    const createBtn = screen.getByTestId('move-create-project');
+    expect(createBtn).toHaveTextContent('Create project “Brand New Roadmap” & Move');
+    await fireEvent.click(createBtn);
+    expect(callbacks.onCreateProjectAndMove).toHaveBeenCalledWith('t-1', 'Brand New Roadmap');
+  });
+
+  it('supports TagPicker create, EffortPicker 6-stop + stepper, RepeatReminderPicker, and overflow menu', async () => {
+    const repeatTemplate: RepeatTemplateEntity = {
+      id: 'rt-1',
+      title: 'Draft architecture spec',
+      target_kind: 'task',
+      cadence: { unit: 'weekly', interval: 1, weekdays: ['fri'] },
+      mode: 'after_completion',
+      paused: false,
+      stopped_at: null,
+      parent: null,
+    };
+    const { callbacks } = renderEditor({ repeatTemplate });
+
+    // TagPicker create
+    await fireEvent.click(screen.getByTestId('ghost-btn-tags'));
+    const tagSearch = screen.getByTestId('tag-picker-search');
+    await fireEvent.input(tagSearch, { target: { value: 'sprints' } });
+    await fireEvent.click(screen.getByTestId('tag-picker-create'));
+    expect(callbacks.onCreateAndAttachTag).toHaveBeenCalledWith('t-1', 'sprints');
+
+    // EffortPicker 6-stop + stepper
+    await fireEvent.click(screen.getByTestId('ghost-btn-effort'));
+    await fireEvent.click(screen.getByTestId('effort-stop-30'));
+    expect(callbacks.onSetEffort).toHaveBeenCalledWith('t-1', 30);
+    await fireEvent.click(screen.getByTestId('effort-plus-5'));
+    expect(callbacks.onSetEffort).toHaveBeenCalledWith('t-1', 5);
+
+    // RepeatReminderPicker pause + stop
+    await fireEvent.click(screen.getByTestId('ed-active-repeat'));
+    await fireEvent.click(screen.getByTestId('repeat-pause-btn'));
+    expect(callbacks.onPauseRepeat).toHaveBeenCalledWith('t-1', true);
+    await fireEvent.click(screen.getByTestId('repeat-stop-btn'));
+    expect(callbacks.onStopRepeat).toHaveBeenCalledWith('t-1');
+
+    // Overflow ••• menu
+    await fireEvent.click(screen.getByTestId('editor-more-btn'));
+    expect(screen.getByTestId('overflow-duplicate')).toBeInTheDocument();
+    expect(screen.getByTestId('overflow-convert-project')).toBeInTheDocument();
+    expect(screen.getByTestId('overflow-mark-canceled')).toBeInTheDocument();
+    expect(screen.getByTestId('overflow-move-trash')).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId('overflow-duplicate'));
+    expect(callbacks.onDuplicate).toHaveBeenCalledWith('t-1');
+  });
+});
+
+describe('TagManagerView', () => {
+  it('renders nested tag hierarchy, ← Back, create, rename, non-destructive delete, and ⌥1–⌥6 quick keys', async () => {
+    const onBack = vi.fn();
+    const onCreateTag = vi.fn();
+    const onUpdateTag = vi.fn();
+    const onDeleteTag = vi.fn();
+
+    render(TagManagerView, {
+      props: {
+        tags: SAMPLE_TAGS,
+        tagUsageCounts: new Map([['tag-work', 3]]),
+        onBack,
+        onCreateTag,
+        onUpdateTag,
+        onDeleteTag,
+      },
+    });
+
+    // Nested depth: tag-release is a child of tag-work
+    expect(screen.getByTestId('tag-mgr-row-tag-work')).toHaveAttribute('data-depth', '0');
+    expect(screen.getByTestId('tag-mgr-row-tag-release')).toHaveAttribute('data-depth', '1');
+
+    // Create nested tag with ⌥4 quick key
+    await fireEvent.input(screen.getByTestId('tag-manager-new-name'), {
+      target: { value: 'ops' },
+    });
+    await fireEvent.change(screen.getByTestId('tag-manager-new-parent'), {
+      target: { value: 'tag-work' },
+    });
+    await fireEvent.change(screen.getByTestId('tag-manager-new-slot'), {
+      target: { value: '4' },
+    });
+    await fireEvent.submit(screen.getByTestId('tag-manager-create-form'));
+    expect(onCreateTag).toHaveBeenCalledWith({
+      name: 'ops',
+      parentId: 'tag-work',
+      shortcutSlot: 4,
+    });
+
+    // Rename tag
+    await fireEvent.click(screen.getByTestId('tag-mgr-rename-tag-deep'));
+    const renameInput = screen.getByTestId('tag-mgr-rename-input-tag-deep');
+    await fireEvent.input(renameInput, { target: { value: 'deep-focus' } });
+    await fireEvent.click(screen.getByTestId('tag-mgr-save-tag-deep'));
+    expect(onUpdateTag).toHaveBeenCalledWith({
+      tagId: 'tag-deep',
+      name: 'deep-focus',
+      parentId: null,
+      shortcutSlot: null,
+    });
+
+    // Reassign quick key slot ⌥3
+    await fireEvent.change(screen.getByTestId('tag-mgr-slot-tag-work'), {
+      target: { value: '3' },
+    });
+    expect(onUpdateTag).toHaveBeenCalledWith({
+      tagId: 'tag-work',
+      name: 'work',
+      parentId: null,
+      shortcutSlot: 3,
+    });
+
+    // Non-destructive delete
+    await fireEvent.click(screen.getByTestId('tag-mgr-delete-tag-release'));
+    expect(onDeleteTag).toHaveBeenCalledWith('tag-release');
+
+    // Back button
+    await fireEvent.click(screen.getByTestId('tag-manager-back'));
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+});
