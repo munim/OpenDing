@@ -155,14 +155,24 @@
   let effortPopped = $state(false);
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let suppressTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
   let suppressOutsideClose = false;
 
+  function clearSuppressTimer(): void {
+    if (suppressTimer !== null) {
+      clearTimeout(suppressTimer);
+      suppressTimer = null;
+    }
+  }
+
   function markSurfaceClosed(): void {
     suppressOutsideClose = true;
-    queueMicrotask(() => {
+    clearSuppressTimer();
+    suppressTimer = setTimeout(() => {
+      suppressTimer = null;
       suppressOutsideClose = false;
-    });
+    }, 0);
   }
 
   function closePicker(kind: Exclude<PickerKind, null>): void {
@@ -360,8 +370,13 @@
     const onDocumentPointerDown = (event: PointerEvent): void => {
       if (closed) return;
       // When a picker or overflow menu was just closed during capture phase on this same
-      // pointerdown (via FloatingSurface's surfaceStack), suppress closing the card.
-      if (suppressOutsideClose || activePicker !== null || overflowOpen) return;
+      // pointerdown (via FloatingSurface's surfaceStack), consume the suppression and keep card open.
+      if (suppressOutsideClose) {
+        suppressOutsideClose = false;
+        clearSuppressTimer();
+        return;
+      }
+      if (activePicker !== null || overflowOpen) return;
       const target = event.target;
       if (target instanceof Node && cardEl?.contains(target)) return;
       if (isTargetInsideFloatingSurface(target)) return;
@@ -376,6 +391,7 @@
 
   onDestroy(() => {
     clearSaveTimer();
+    clearSuppressTimer();
   });
 </script>
 

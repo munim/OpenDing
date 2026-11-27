@@ -8,8 +8,10 @@ pub mod model;
 pub mod order;
 pub mod parser;
 pub mod ports;
+pub mod query;
 pub mod reducer;
 pub mod repeat;
+pub mod search;
 pub mod tags;
 pub mod wire;
 
@@ -39,9 +41,17 @@ pub use order::{
     DEFAULT_REBALANCE_THRESHOLD, needs_rebalance, rebalance_keys, rebalance_order_entries,
 };
 pub use ports::{StoragePort, StorageTransaction};
+pub use query::{
+    ViewKind, ViewQuery, ViewResult, WorkspaceSummary, evaluate_view, evaluate_view_from_snapshot,
+    inspect_workspace, midnight_rollover_check, workspace_state_from_snapshot,
+};
 pub use reducer::{
     ActionContext, ActionEffect, LoggingPolicy, OpPatch, StateMutation, UndoPatch, WorkspaceState,
     apply_action, apply_action_with_context, apply_op_patch, apply_undo,
+};
+pub use search::{
+    BuiltInView, CommandPaletteTab, MatchSource, SearchHit, SearchHitKind, SearchQuery,
+    SearchResults, continue_search, quick_find, search,
 };
 
 /// Bootstrap error type preserved for compatibility with M0-1 stubs.
