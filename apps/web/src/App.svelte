@@ -1,6 +1,22 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    MobileCompactHeader,
+    MobileListsDrawer,
+    MobileQuickEntrySheet,
+    MobileTabBar,
+    MobileTopBar,
+    MobileViewOptionsSheet,
+    mobileShell,
+    type MobileAreaItem,
+    type MobileNavCounts,
+    type MobileProjectAction,
+    type MobileProjectItem,
+    type MobileTagItem,
+    type MobileViewId,
+    type SmartListId,
+  } from './features/mobile-shell';
+  import {
     createEngineClient,
     type EngineClient,
     type Task as EngineTask,
@@ -14,8 +30,9 @@
   import Toast from './lib/ui/Toast.svelte';
   import { theme } from './lib/ui/theme.svelte';
   import { toast } from './lib/ui/toastStore.svelte';
+  import { viewport } from './lib/ui/viewport.svelte';
 
-  type ViewId = 'inbox' | 'today' | 'upcoming' | 'anytime' | 'someday' | 'logbook' | 'trash';
+  type ViewId = SmartListId;
 
   interface NavItem {
     id: ViewId;
@@ -24,17 +41,12 @@
     count?: number;
   }
 
-  interface SampleProject {
-    id: string;
-    name: string;
-    progress: number;
-  }
-
   interface SampleTask {
     id: string;
     title: string;
     completed: boolean;
     view: ViewId;
+    projectId?: string;
     evening?: boolean;
     deadline?: string;
     duration?: string;
@@ -58,17 +70,57 @@
     { id: 'trash', label: 'Trash', icon: 'trash' },
   ];
 
-  const PROJECTS: readonly SampleProject[] = [
-    { id: 'p-shell', name: 'Web Foundation', progress: 0.5 },
-    { id: 'p-sync', name: 'Local-First Engine', progress: 0 },
-    { id: 'p-tokens', name: 'Design Tokens', progress: 1 },
+  const AREAS: readonly MobileAreaItem[] = [
+    { id: 'a-work', name: 'Product & Engineering' },
+    { id: 'a-craft', name: 'Design Systems' },
   ];
 
+  let projects = $state<MobileProjectItem[]>([
+    {
+      id: 'p-shell',
+      name: 'Web Foundation',
+      progress: 0.5,
+      areaId: 'a-work',
+      when: 'today',
+      deadline: 'Dec 18',
+      openCount: 2,
+      headings: ['Shell Ergonomics', 'Responsive Verification'],
+      notes:
+        'Unify desktop and mobile ergonomics around the flush-left spine.\nKeep Today header under 175px on 390×844 so tasks and This Evening remain immediately visible above the fold.\nEnsure zero overlapping floating FABs and smooth swipe-left drawer dismissal.',
+    },
+    {
+      id: 'p-sync',
+      name: 'Local-First Engine',
+      progress: 0.25,
+      areaId: 'a-work',
+      when: 'anytime',
+      deadline: null,
+      openCount: 3,
+      headings: ['SQLite WASM', 'IndexedDB Snapshots'],
+      notes:
+        'Durable local persistence with zero external network calls.\nVerify command replay and view projections across full browser reloads.',
+    },
+    {
+      id: 'p-tokens',
+      name: 'Design Tokens',
+      progress: 0.8,
+      areaId: 'a-craft',
+      when: 'anytime',
+      deadline: 'Dec 22',
+      openCount: 1,
+      headings: ['Calm Paper', 'Graphite Dark'],
+      notes: 'Maintain accessible contrast ratios across both Calm Paper and Graphite Dark.',
+    },
+  ]);
+
   let activeView = $state<ViewId>('today');
+  let activeProjectId = $state<string | null>(null);
   let focusMode = $state(false);
   let drawerOpen = $state(false);
   let scrolled = $state(false);
   let quickFindQuery = $state('');
+  let editingTaskId = $state<string | null>(null);
+  let editingTaskDraft = $state('');
 
   let quickFindOpen = $state(false);
   let optionsOpen = $state(false);
@@ -77,9 +129,11 @@
 
   let quickFindAnchor = $state<HTMLElement | null>(null);
   let optionsAnchor = $state<HTMLElement | null>(null);
-  let nestedThemeAnchor = $state<HTMLButtonElement | null>(null);
+  let nestedThemeAnchor = $state<HTMLElement | null>(null);
   let scheduleAnchor = $state<HTMLElement | null>(null);
   let captureInputEl = $state<HTMLInputElement | null>(null);
+  let scrollZoneEl = $state<HTMLDivElement | null>(null);
+  let mobileHeaderEl = $state<HTMLElement | null>(null);
 
   let engineClient: EngineClient | null = null;
   let engineReady = $state(false);
@@ -103,6 +157,7 @@
       title: 'Calibrate Calm Paper and Graphite Dark surface contrast',
       completed: false,
       view: 'today',
+      projectId: 'p-tokens',
       deadline: 'Today',
       duration: '25m',
       checklist: '2/3',
@@ -114,6 +169,7 @@
       title: 'Verify flush-left spine alignment across desktop and 390px phone',
       completed: false,
       view: 'today',
+      projectId: 'p-shell',
       duration: '15m',
       repeat: 'Weekly',
       hasAttachment: true,
@@ -124,6 +180,7 @@
       title: 'Review keyboard router input suppression rules',
       completed: false,
       view: 'today',
+      projectId: 'p-shell',
       evening: true,
       hasNotes: true,
       tag: 'shortcuts',
@@ -133,6 +190,7 @@
       title: 'Draft local IndexedDB migration plan',
       completed: false,
       view: 'inbox',
+      projectId: 'p-sync',
       hasNotes: true,
     },
     {
@@ -140,6 +198,7 @@
       title: 'Audit reduced-motion transitions on bottom sheets',
       completed: true,
       view: 'inbox',
+      projectId: 'p-shell',
     },
   ]);
 
@@ -147,15 +206,71 @@
     [...NAV_PRIMARY, ...NAV_SECONDARY].find((item) => item.id === activeView) ?? NAV_PRIMARY[1],
   );
 
-  const dayTasks = $derived(tasks.filter((task) => !task.evening));
-  const eveningTasks = $derived(tasks.filter((task) => task.evening));
-  const completedCount = $derived(tasks.filter((task) => task.completed).length);
-  const progressRatio = $derived(tasks.length > 0 ? completedCount / tasks.length : 0);
+  const activeProject = $derived(
+    activeProjectId ? (projects.find((project) => project.id === activeProjectId) ?? null) : null,
+  );
+
+  const mobileViewId = $derived<MobileViewId>(
+    activeProject ? `project:${activeProject.id}` : activeView,
+  );
+
+  const currentViewTitle = $derived(activeProject ? activeProject.name : activeNav.label);
+
+  const availableTags = $derived.by<MobileTagItem[]>(() => {
+    const counts: Record<string, number> = {};
+    for (const task of tasks) {
+      if (task.tag) {
+        counts[task.tag] = (counts[task.tag] ?? 0) + 1;
+      }
+    }
+    return Object.entries(counts).map(([id, count]) => ({ id, label: id, count }));
+  });
+
+  const scopedTasks = $derived.by(() => {
+    let list = tasks;
+    if (activeProject) {
+      list = list.filter((task) => task.projectId === activeProject.id);
+    }
+    if (viewport.isMobile && mobileShell.activeTag) {
+      list = list.filter((task) => task.tag === mobileShell.activeTag);
+    }
+    return list;
+  });
+
+  const dayTasks = $derived(scopedTasks.filter((task) => !task.evening));
+  const eveningTasks = $derived(scopedTasks.filter((task) => task.evening));
+  const completedCount = $derived(scopedTasks.filter((task) => task.completed).length);
+  const progressRatio = $derived(scopedTasks.length > 0 ? completedCount / scopedTasks.length : 0);
+
+  const mobileCounts = $derived<MobileNavCounts>({
+    inbox: engineReady && engineCounts.inbox > 0
+      ? engineCounts.inbox
+      : tasks.filter((t) => t.view === 'inbox' && !t.completed).length,
+    today: engineReady && engineCounts.today > 0
+      ? engineCounts.today
+      : tasks.filter((t) => t.view === 'today' && !t.completed).length,
+    upcoming: engineReady ? engineCounts.upcoming : 0,
+    anytime: engineReady ? engineCounts.anytime : 0,
+    someday: engineReady ? engineCounts.someday : 0,
+    logbook: engineReady ? engineCounts.logbook : 0,
+    trash: engineReady ? engineCounts.trash : 0,
+  });
 
   function selectView(view: ViewId): void {
+    activeProjectId = null;
     activeView = view;
     drawerOpen = false;
+    mobileShell.closeDrawer();
     void refreshEngineView(view);
+  }
+
+  function selectMobileView(view: MobileViewId): void {
+    if (view.startsWith('project:')) {
+      activeProjectId = view.slice('project:'.length);
+      mobileShell.closeDrawer();
+      return;
+    }
+    selectView(view as ViewId);
   }
 
   async function refreshEngineView(view: ViewId = activeView): Promise<void> {
@@ -166,12 +281,15 @@
   }
 
   function focusQuickCapture(): void {
+    if (viewport.isMobile) {
+      mobileShell.quickEntryOpen = true;
+      return;
+    }
     captureInputEl?.focus();
   }
 
-  async function handleQuickCapture(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    const raw = captureTitle.trim();
+  async function submitQuickEntry(rawTitle: string): Promise<void> {
+    const raw = rawTitle.trim();
     if (!raw || !engineClient || !engineReady || captureBusy) return;
 
     captureBusy = true;
@@ -205,8 +323,8 @@
         });
       }
 
-      captureTitle = '';
       if (parsed.planning === null && activeView !== 'inbox') {
+        activeProjectId = null;
         activeView = 'inbox';
       }
       await refreshEngineView(activeView);
@@ -217,6 +335,83 @@
       toast.show(`Save failed: ${msg}`);
     } finally {
       captureBusy = false;
+    }
+  }
+
+  async function handleQuickCapture(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const raw = captureTitle.trim();
+    if (!raw || !engineClient || !engineReady || captureBusy) return;
+    captureTitle = '';
+    await submitQuickEntry(raw);
+  }
+
+  function startEditingTask(task: SampleTask): void {
+    editingTaskId = task.id;
+    editingTaskDraft = task.title;
+    mobileShell.setEditingTask(true);
+  }
+
+  function commitEditingTask(): void {
+    if (editingTaskId) {
+      const target = tasks.find((item) => item.id === editingTaskId);
+      const trimmed = editingTaskDraft.trim();
+      if (target && trimmed) {
+        target.title = trimmed;
+      }
+    }
+    editingTaskId = null;
+    editingTaskDraft = '';
+    mobileShell.setEditingTask(false);
+  }
+
+  function cancelEditingTask(): void {
+    editingTaskId = null;
+    editingTaskDraft = '';
+    mobileShell.setEditingTask(false);
+  }
+
+  function handleProjectNotesChange(notes: string): void {
+    if (!activeProject) return;
+    activeProject.notes = notes;
+  }
+
+  function handleMobileProjectAction(action: MobileProjectAction): void {
+    if (!activeProject) return;
+    if (action === 'add-heading') {
+      const count = (activeProject.headings?.length ?? 0) + 1;
+      activeProject.headings = [...(activeProject.headings ?? []), `Section ${count}`];
+      toast.show(`Added heading to "${activeProject.name}"`);
+    } else if (action === 'park-someday') {
+      activeProject.when = activeProject.when === 'someday' ? 'anytime' : 'someday';
+      toast.show(
+        activeProject.when === 'someday'
+          ? `Parked "${activeProject.name}" in Someday`
+          : `Activated "${activeProject.name}"`,
+      );
+    } else if (action === 'duplicate') {
+      const copy: MobileProjectItem = {
+        ...activeProject,
+        id: `${activeProject.id}-copy-${Date.now()}`,
+        name: `${activeProject.name} (Copy)`,
+        headings: [...(activeProject.headings ?? [])],
+      };
+      projects = [...projects, copy];
+      toast.show(`Duplicated "${activeProject.name}"`);
+    } else if (action === 'complete-project') {
+      activeProject.completed = !activeProject.completed;
+      activeProject.progress = activeProject.completed ? 1 : 0.5;
+      toast.show(
+        activeProject.completed
+          ? `Completed "${activeProject.name}"`
+          : `Reopened "${activeProject.name}"`,
+      );
+    } else if (action === 'trash-project') {
+      const name = activeProject.name;
+      projects = projects.filter((p) => p.id !== activeProject.id);
+      activeProjectId = null;
+      activeView = 'today';
+      toast.show(`Moved "${name}" to Trash`);
     }
   }
 
@@ -275,7 +470,10 @@
 
   function handleScroll(event: Event): void {
     const el = event.currentTarget as HTMLDivElement | null;
-    scrolled = (el?.scrollTop ?? 0) > 8;
+    const top = el?.scrollTop ?? 0;
+    scrolled = top > 8;
+    mobileShell.headerScrolled = top > 8;
+    mobileShell.titleRevealed = top > 36;
   }
 
   function closeOptions(): void {
@@ -387,285 +585,322 @@
   data-testid="shell"
   data-engine-ready={engineReady ? 'true' : 'false'}
 >
-  <button
-    type="button"
-    class="drawer-backdrop"
-    aria-label="Close navigation drawer"
-    onclick={() => (drawerOpen = false)}
-  ></button>
+  {#if viewport.isMobile}
+    <MobileListsDrawer
+      bind:open={mobileShell.drawerOpen}
+      activeView={mobileViewId}
+      counts={mobileCounts}
+      areas={AREAS}
+      {projects}
+      collapsedAreas={mobileShell.collapsedAreas}
+      onSelectView={selectMobileView}
+      onToggleArea={(areaId) => mobileShell.toggleArea(areaId)}
+      onOpenSearch={() => toggleQuickFind()}
+      onToggleTheme={toggleThemeMode}
+      onOpenShortcuts={() => toast.show('Shortcuts: F Focus, T Theme, S Schedule, / Quick Find')}
+      onOpenPreferences={() => toggleOptions()}
+    />
+  {:else}
+    <button
+      type="button"
+      class="drawer-backdrop"
+      aria-label="Close navigation drawer"
+      onclick={() => (drawerOpen = false)}
+    ></button>
 
-  <aside aria-label="OpenDing navigation">
-    <div class="rail-top">
-      <button
-        type="button"
-        class="qf-pill"
-        data-testid="quick-find-trigger"
-        onclick={(event) => toggleQuickFind(event.currentTarget)}
-      >
-        <Icon name="search" size={16} />
-        <span>Quick Find</span>
-        <kbd>⌘K</kbd>
-      </button>
-      <button
-        type="button"
-        class="icon-btn"
-        aria-label="Account"
-        title="OpenDing workspace"
-        onclick={() => toast.show('Local-first OpenDing workspace ready')}
-      >
-        <Icon name="user" size={16} />
-      </button>
-    </div>
-
-    <nav aria-label="Smart lists">
-      {#each NAV_PRIMARY as item (item.id)}
+    <aside aria-label="OpenDing navigation">
+      <div class="rail-top">
         <button
           type="button"
-          class="nav-item"
-          class:active={activeView === item.id}
-          data-testid={`nav-${item.id}`}
-          onclick={() => selectView(item.id)}
+          class="qf-pill"
+          data-testid="quick-find-trigger"
+          onclick={(event) => toggleQuickFind(event.currentTarget)}
         >
-          <Icon name={item.icon} size={17} />
-          <span class="label">{item.label}</span>
-          {#if navBadgeCount(item) !== undefined}
-            <span class="nav-count">{navBadgeCount(item)}</span>
-          {/if}
-        </button>
-      {/each}
-
-      <div class="nav-gap"></div>
-
-      {#each NAV_SECONDARY as item (item.id)}
-        <button
-          type="button"
-          class="nav-item"
-          class:active={activeView === item.id}
-          data-testid={`nav-${item.id}`}
-          onclick={() => selectView(item.id)}
-        >
-          <Icon name={item.icon} size={17} />
-          <span class="label">{item.label}</span>
-        </button>
-      {/each}
-
-      <div class="nav-gap"></div>
-      <div class="nav-section-label">Projects</div>
-
-      {#each PROJECTS as project (project.id)}
-        <button
-          type="button"
-          class="nav-item"
-          onclick={() => toast.show(`${project.name}: ${Math.round(project.progress * 100)}% complete`)}
-        >
-          <ProgressPie value={project.progress} size={17} />
-          <span class="label">{project.name}</span>
-          <span class="nav-count">{Math.round(project.progress * 100)}%</span>
-        </button>
-      {/each}
-    </nav>
-
-    <div class="rail-foot">
-      <button
-        type="button"
-        class="icon-btn"
-        data-testid="theme-toggle"
-        title={theme.resolved === 'graphite' ? 'Switch to Calm Paper (T)' : 'Switch to Graphite Dark (T)'}
-        aria-label="Toggle theme"
-        onclick={toggleThemeMode}
-      >
-        <Icon name={theme.resolved === 'graphite' ? 'sun' : 'moon-theme'} size={17} />
-      </button>
-
-      <div class="rail-foot-right">
-        <button
-          type="button"
-          class="icon-btn"
-          aria-label="Share"
-          title="Share workspace"
-          onclick={() => toast.show('Export and sync arrive in upcoming milestones')}
-        >
-          <Icon name="share" size={16} />
+          <Icon name="search" size={16} />
+          <span>Quick Find</span>
+          <kbd>⌘K</kbd>
         </button>
         <button
           type="button"
           class="icon-btn"
-          aria-label="Keyboard shortcuts"
-          title="Keyboard shortcuts"
-          onclick={() => toast.show('Shortcuts: F Focus, T Theme, S Schedule, / Quick Find')}
+          aria-label="Account"
+          title="OpenDing workspace"
+          onclick={() => toast.show('Local-first OpenDing workspace ready')}
         >
-          <Icon name="help" size={16} />
-        </button>
-        <button
-          type="button"
-          class="icon-btn"
-          data-testid="prefs-trigger"
-          aria-label="Preferences"
-          title="Preferences"
-          onclick={(event) => toggleOptions(event.currentTarget)}
-        >
-          <Icon name="sliders" size={16} />
+          <Icon name="user" size={16} />
         </button>
       </div>
-    </div>
-  </aside>
 
-  <main>
-    <header class="canvas-top" class:is-scrolled={scrolled}>
-      <button
-        type="button"
-        class="icon-btn mobile-menu"
-        data-testid="mobile-menu"
-        aria-label="Open navigation menu"
-        onclick={() => (drawerOpen = true)}
-      >
-        <Icon name="menu" size={18} />
-      </button>
-
-      <span class="mob-top-title mobile-only-inline">{activeNav.label}</span>
-
-      <button
-        type="button"
-        class="mob-top-btn mobile-only-inline"
-        aria-label="Quick Find"
-        onclick={(event) => toggleQuickFind(event.currentTarget)}
-      >
-        <Icon name="search" size={17} />
-      </button>
-
-      <button
-        type="button"
-        class="mob-top-btn mobile-only-inline"
-        aria-label="Toggle theme"
-        onclick={toggleThemeMode}
-      >
-        <Icon name={theme.resolved === 'graphite' ? 'sun' : 'moon-theme'} size={17} />
-      </button>
-
-      <button
-        type="button"
-        class="mob-top-btn mobile-only-inline"
-        data-testid="mob-more-btn"
-        aria-label="View options"
-        onclick={(event) => toggleOptions(event.currentTarget)}
-      >
-        <Icon name="more-dots" size={17} />
-      </button>
-
-      <button
-        type="button"
-        class="focus-pill"
-        class:active={focusMode}
-        data-testid="focus-toggle"
-        title="Toggle Focus Mode (F)"
-        onclick={toggleFocusMode}
-      >
-        <Icon name="sidebar" size={16} />
-        <span>Focus</span>
-      </button>
-
-      <button
-        type="button"
-        class="focus-pill"
-        data-testid="quick-entry-trigger"
-        title="Quick Entry"
-        onclick={focusQuickCapture}
-      >
-        <Icon name="bolt" size={16} />
-        <span>Quick Entry</span>
-      </button>
-
-      <span class="top-spacer"></span>
-
-      <button
-        type="button"
-        class="focus-pill"
-        data-testid="topbar-theme-pill"
-        onclick={toggleThemeMode}
-      >
-        <Icon name={theme.resolved === 'graphite' ? 'moon-theme' : 'sun'} size={16} />
-        <span>{theme.resolved === 'graphite' ? 'Graphite Dark' : 'Calm Paper'}</span>
-      </button>
-    </header>
-
-    <div class="scroll-zone" onscroll={handleScroll}>
-      <div class="sheet" data-testid="workspace-sheet">
-        <div class="page-head">
-          <div class="title-row">
-            <h1>
-              <Icon name={activeNav.icon} size={22} />
-              <span>{activeNav.label}</span>
-            </h1>
-            <ProgressPie
-              value={progressRatio}
-              size={20}
-              label={`${Math.round(progressRatio * 100)}% completed`}
-            />
-          </div>
-          <p class="head-sub">OpenDing v62 foundation shell — flush-left spine rhythm</p>
-        </div>
-
-        <div class="action-bar">
+      <nav aria-label="Smart lists">
+        {#each NAV_PRIMARY as item (item.id)}
           <button
             type="button"
-            class="meta-pill"
-            data-testid="schedule-popover-trigger"
-            onclick={(event) => toggleSchedule(event.currentTarget)}
+            class="nav-item"
+            class:active={!activeProject && activeView === item.id}
+            data-testid={`nav-${item.id}`}
+            onclick={() => selectView(item.id)}
           >
-            <Icon name="calendar" size={15} />
-            <span>Schedule</span>
+            <Icon name={item.icon} size={17} />
+            <span class="label">{item.label}</span>
+            {#if navBadgeCount(item) !== undefined}
+              <span class="nav-count">{navBadgeCount(item)}</span>
+            {/if}
           </button>
+        {/each}
 
+        <div class="nav-gap"></div>
+
+        {#each NAV_SECONDARY as item (item.id)}
           <button
             type="button"
-            class="meta-pill"
-            data-testid="surface-options-trigger"
+            class="nav-item"
+            class:active={!activeProject && activeView === item.id}
+            data-testid={`nav-${item.id}`}
+            onclick={() => selectView(item.id)}
+          >
+            <Icon name={item.icon} size={17} />
+            <span class="label">{item.label}</span>
+          </button>
+        {/each}
+
+        <div class="nav-gap"></div>
+        <div class="nav-section-label">Projects</div>
+
+        {#each projects as project (project.id)}
+          <button
+            type="button"
+            class="nav-item"
+            class:active={activeProjectId === project.id}
+            onclick={() => {
+              activeProjectId = project.id;
+              toast.show(`${project.name}: ${Math.round(project.progress * 100)}% complete`);
+            }}
+          >
+            <ProgressPie value={project.progress} size={17} />
+            <span class="label">{project.name}</span>
+            <span class="nav-count">{Math.round(project.progress * 100)}%</span>
+          </button>
+        {/each}
+      </nav>
+
+      <div class="rail-foot">
+        <button
+          type="button"
+          class="icon-btn"
+          data-testid="theme-toggle"
+          title={theme.resolved === 'graphite' ? 'Switch to Calm Paper (T)' : 'Switch to Graphite Dark (T)'}
+          aria-label="Toggle theme"
+          onclick={toggleThemeMode}
+        >
+          <Icon name={theme.resolved === 'graphite' ? 'sun' : 'moon-theme'} size={17} />
+        </button>
+
+        <div class="rail-foot-right">
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="Share"
+            title="Share workspace"
+            onclick={() => toast.show('Export and sync arrive in upcoming milestones')}
+          >
+            <Icon name="share" size={16} />
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts"
+            onclick={() => toast.show('Shortcuts: F Focus, T Theme, S Schedule, / Quick Find')}
+          >
+            <Icon name="help" size={16} />
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            data-testid="prefs-trigger"
+            aria-label="Preferences"
+            title="Preferences"
             onclick={(event) => toggleOptions(event.currentTarget)}
           >
-            <Icon name="sliders" size={15} />
-            <span>Appearance</span>
-          </button>
-
-          <button
-            type="button"
-            class="meta-pill"
-            onclick={() => toast.show('Filtered by monochrome tags')}
-          >
-            <Icon name="tag" size={15} />
-            <span>Tags</span>
+            <Icon name="sliders" size={16} />
           </button>
         </div>
+      </div>
+    </aside>
+  {/if}
 
-        <form class="quick-capture" onsubmit={handleQuickCapture} aria-label="Quick capture to Inbox">
-          <input
-            bind:this={captureInputEl}
-            type="text"
-            class="quick-capture-input"
-            data-testid="quick-capture-input"
-            placeholder="Add a task to Inbox..."
-            bind:value={captureTitle}
-            disabled={!engineReady || captureBusy}
-            aria-label="New task title"
+  <main>
+    {#if viewport.isMobile}
+      <MobileTopBar
+        title={currentViewTitle}
+        scrolled={mobileShell.headerScrolled}
+        titleRevealed={mobileShell.titleRevealed}
+        observeTarget={mobileHeaderEl}
+        scrollRoot={scrollZoneEl}
+        tagsOpen={mobileShell.tagsStripOpen}
+        hasActiveTagFilter={mobileShell.activeTag !== null}
+        onOpenDrawer={() => mobileShell.openDrawer()}
+        onOpenSearch={(anchor) => toggleQuickFind(anchor)}
+        onToggleTags={() => mobileShell.toggleTagsStrip()}
+        onOpenOptions={(anchor) => toggleOptions(anchor)}
+      />
+    {:else}
+      <header class="canvas-top" class:is-scrolled={scrolled}>
+        <button
+          type="button"
+          class="focus-pill"
+          class:active={focusMode}
+          data-testid="focus-toggle"
+          title="Toggle Focus Mode (F)"
+          onclick={toggleFocusMode}
+        >
+          <Icon name="sidebar" size={16} />
+          <span>Focus</span>
+        </button>
+
+        <button
+          type="button"
+          class="focus-pill"
+          data-testid="quick-entry-trigger"
+          title="Quick Entry"
+          onclick={focusQuickCapture}
+        >
+          <Icon name="bolt" size={16} />
+          <span>Quick Entry</span>
+        </button>
+
+        <span class="top-spacer"></span>
+
+        <button
+          type="button"
+          class="focus-pill"
+          data-testid="topbar-theme-pill"
+          onclick={toggleThemeMode}
+        >
+          <Icon name={theme.resolved === 'graphite' ? 'moon-theme' : 'sun'} size={16} />
+          <span>{theme.resolved === 'graphite' ? 'Graphite Dark' : 'Calm Paper'}</span>
+        </button>
+      </header>
+    {/if}
+
+    <div bind:this={scrollZoneEl} class="scroll-zone" onscroll={handleScroll}>
+      <div class="sheet" data-testid="workspace-sheet">
+        {#if viewport.isMobile}
+          <MobileCompactHeader
+            bind:headerEl={mobileHeaderEl}
+            title={currentViewTitle}
+            icon={activeNav.icon}
+            {progressRatio}
+            {completedCount}
+            totalCount={scopedTasks.length + engineTasks.length}
+            project={activeProject}
+            tags={availableTags}
+            tagsOpen={mobileShell.tagsStripOpen}
+            activeTag={mobileShell.activeTag}
+            calendarVisible={mobileShell.viewOptions.calendarVisible}
+            onOpenSchedule={(anchor) => toggleSchedule(anchor)}
+            onSelectTag={(tag) => mobileShell.selectTag(tag)}
+            onProjectNotesChange={handleProjectNotesChange}
+            onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
           />
-          <button
-            type="submit"
-            class="meta-pill quick-capture-submit"
-            data-testid="quick-capture-submit"
-            disabled={!engineReady || captureBusy || !captureTitle.trim()}
-          >
-            <Icon name="plus" size={14} />
-            <span>Add</span>
-          </button>
-        </form>
+        {:else}
+          <div class="page-head">
+            <div class="title-row">
+              <h1>
+                <Icon name={activeNav.icon} size={22} />
+                <span>{currentViewTitle}</span>
+              </h1>
+              <ProgressPie
+                value={progressRatio}
+                size={20}
+                label={`${Math.round(progressRatio * 100)}% completed`}
+              />
+            </div>
+            <p class="head-sub">OpenDing v62 foundation shell — flush-left spine rhythm</p>
+          </div>
+
+          <div class="action-bar">
+            <button
+              type="button"
+              class="meta-pill"
+              data-testid="schedule-popover-trigger"
+              onclick={(event) => toggleSchedule(event.currentTarget)}
+            >
+              <Icon name="calendar" size={15} />
+              <span>Schedule</span>
+            </button>
+
+            <button
+              type="button"
+              class="meta-pill"
+              data-testid="surface-options-trigger"
+              onclick={(event) => toggleOptions(event.currentTarget)}
+            >
+              <Icon name="sliders" size={15} />
+              <span>Appearance</span>
+            </button>
+
+            <button
+              type="button"
+              class="meta-pill"
+              onclick={() => toast.show('Filtered by monochrome tags')}
+            >
+              <Icon name="tag" size={15} />
+              <span>Tags</span>
+            </button>
+          </div>
+
+          <form class="quick-capture" onsubmit={handleQuickCapture} aria-label="Quick capture to Inbox">
+            <input
+              bind:this={captureInputEl}
+              type="text"
+              class="quick-capture-input"
+              data-testid="quick-capture-input"
+              placeholder="Add a task to Inbox..."
+              bind:value={captureTitle}
+              disabled={!engineReady || captureBusy}
+              aria-label="New task title"
+            />
+            <button
+              type="submit"
+              class="meta-pill quick-capture-submit"
+              data-testid="quick-capture-submit"
+              disabled={!engineReady || captureBusy || !captureTitle.trim()}
+            >
+              <Icon name="plus" size={14} />
+              <span>Add</span>
+            </button>
+          </form>
+        {/if}
 
         {#if engineError}
           <p class="engine-error" role="alert" data-testid="engine-error">{engineError}</p>
         {/if}
 
-        <section class="spine-section" aria-label="Tasks">
+        {#if activeProject && activeProject.headings && activeProject.headings.length > 0}
+          <div class="proj-headings-bar" data-testid="project-headings">
+            {#each activeProject.headings as heading (heading)}
+              <div class="spine-head proj-heading-row">
+                <span>{heading}</span>
+                {#if !viewport.isMobile}
+                  <button
+                    type="button"
+                    class="archive-heading-link"
+                    data-archive-heading={heading}
+                    onclick={() => toast.show(`Archived heading "${heading}"`)}
+                  >
+                    Archive heading
+                  </button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        <section class="spine-section" class:mob-compact-section={viewport.isMobile} aria-label="Tasks">
           <div class="spine-head">
-            <span>Focus Queue</span>
-            <span>{completedCount}/{tasks.length + engineTasks.length}</span>
+            <span>{activeProject ? activeProject.name : 'Focus Queue'}</span>
+            <span>{completedCount}/{scopedTasks.length + engineTasks.length}</span>
           </div>
 
           <ul class="spine-list" data-testid="task-list">
@@ -712,7 +947,7 @@
             {/each}
 
             {#each dayTasks as task (task.id)}
-              <li class="spine-row" class:completed={task.completed}>
+              <li class="spine-row" class:completed={task.completed} data-testid={`sample-task-${task.id}`}>
                 <div class="spine-check">
                   <button
                     type="button"
@@ -731,7 +966,50 @@
                 </div>
 
                 <div class="spine-content">
-                  <span class="spine-title">{task.title}</span>
+                  {#if viewport.isMobile && editingTaskId === task.id}
+                    <div class="inline-editor-card" data-testid="inline-task-editor">
+                      <input
+                        type="text"
+                        class="inline-editor-input"
+                        data-testid="inline-task-editor-input"
+                        bind:value={editingTaskDraft}
+                        aria-label="Edit task title"
+                        onkeydown={(event) => {
+                          if (event.key === 'Enter') commitEditingTask();
+                          if (event.key === 'Escape') cancelEditingTask();
+                        }}
+                      />
+                      <div class="inline-editor-actions">
+                        <button
+                          type="button"
+                          class="inline-editor-done"
+                          data-testid="inline-task-editor-done"
+                          onclick={commitEditingTask}
+                        >
+                          Done
+                        </button>
+                        <button
+                          type="button"
+                          class="inline-editor-cancel"
+                          data-testid="inline-task-editor-cancel"
+                          onclick={cancelEditingTask}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  {:else if viewport.isMobile}
+                    <button
+                      type="button"
+                      class="spine-title spine-title-btn"
+                      data-testid={`edit-task-${task.id}`}
+                      onclick={() => startEditingTask(task)}
+                    >
+                      {task.title}
+                    </button>
+                  {:else}
+                    <span class="spine-title">{task.title}</span>
+                  {/if}
                   <div class="spine-meta">
                     {#if task.deadline}
                       <span class="spine-meta-item">
@@ -777,21 +1055,23 @@
                 </div>
 
                 <div class="spine-trailing">
-                  <button
-                    type="button"
-                    class="icon-btn"
-                    aria-label={`More actions for ${task.title}`}
-                    onclick={(event) => toggleSchedule(event.currentTarget)}
-                  >
-                    <Icon name="more-dots" size={15} />
-                  </button>
+                  {#if !viewport.isMobile}
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      aria-label={`More actions for ${task.title}`}
+                      onclick={(event) => toggleSchedule(event.currentTarget)}
+                    >
+                      <Icon name="more-dots" size={15} />
+                    </button>
+                  {/if}
                 </div>
               </li>
             {/each}
           </ul>
         </section>
 
-        <section class="spine-section evening-panel" aria-label="This Evening">
+        <section class="spine-section evening-panel" class:mob-compact-evening={viewport.isMobile} aria-label="This Evening">
           <div class="spine-head evening-head">
             <span class="evening-label">
               <Icon name="moon" size={15} />
@@ -842,91 +1122,78 @@
             {/each}
           </ul>
         </section>
+
+        {#if viewport.isMobile}
+          <form
+            class="quick-capture mob-footer-capture"
+            onsubmit={handleQuickCapture}
+            aria-label="Quick capture to Inbox"
+          >
+            <input
+              bind:this={captureInputEl}
+              type="text"
+              class="quick-capture-input"
+              data-testid="quick-capture-input"
+              placeholder="Quick capture to Inbox..."
+              bind:value={captureTitle}
+              disabled={!engineReady || captureBusy}
+              aria-label="New task title"
+            />
+            <button
+              type="submit"
+              class="meta-pill quick-capture-submit"
+              data-testid="quick-capture-submit"
+              disabled={!engineReady || captureBusy || !captureTitle.trim()}
+            >
+              <Icon name="plus" size={14} />
+              <span>Add</span>
+            </button>
+          </form>
+        {/if}
       </div>
     </div>
 
-    <div class="dock-wrap">
-      <div class="dock" role="toolbar" aria-label="Quick actions">
-        <button type="button" onclick={focusQuickCapture}>
-          <Icon name="plus" size={16} />
-          <span>New</span>
-        </button>
-        <span class="dock-sep"></span>
-        <button type="button" onclick={(event) => toggleSchedule(event.currentTarget)}>
-          <Icon name="star" size={16} />
-          <span>When</span>
-        </button>
-        <button type="button" onclick={() => toast.show('Moved to This Evening')}>
-          <Icon name="moon" size={16} />
-          <span>Evening</span>
-        </button>
-        <button type="button" onclick={() => toast.show('Move to Project or Area')}>
-          <Icon name="folder" size={16} />
-          <span>Move</span>
-        </button>
-        <span class="dock-sep"></span>
-        <button type="button" onclick={() => toast.show('Undo stack ready')}>
-          <Icon name="undo" size={16} />
-          <span>Undo</span>
-        </button>
+    {#if !viewport.isMobile}
+      <div class="dock-wrap">
+        <div class="dock" role="toolbar" aria-label="Quick actions">
+          <button type="button" onclick={focusQuickCapture}>
+            <Icon name="plus" size={16} />
+            <span>New</span>
+          </button>
+          <span class="dock-sep"></span>
+          <button type="button" onclick={(event) => toggleSchedule(event.currentTarget)}>
+            <Icon name="star" size={16} />
+            <span>When</span>
+          </button>
+          <button type="button" onclick={() => toast.show('Moved to This Evening')}>
+            <Icon name="moon" size={16} />
+            <span>Evening</span>
+          </button>
+          <button type="button" onclick={() => toast.show('Move to Project or Area')}>
+            <Icon name="folder" size={16} />
+            <span>Move</span>
+          </button>
+          <span class="dock-sep"></span>
+          <button type="button" onclick={() => toast.show('Undo stack ready')}>
+            <Icon name="undo" size={16} />
+            <span>Undo</span>
+          </button>
+        </div>
       </div>
-    </div>
+    {/if}
 
-    <nav class="mobile-tabbar" data-testid="mobile-tabbar" aria-label="Mobile navigation">
-      <button
-        type="button"
-        class="mtab-btn"
-        class:active={activeView === 'inbox'}
-        data-testid="mtab-inbox"
-        onclick={() => selectView('inbox')}
-      >
-        <Icon name="inbox" size={20} />
-        <span>Inbox</span>
-        <span class="mtab-badge">2</span>
-      </button>
-
-      <button
-        type="button"
-        class="mtab-btn"
-        class:active={activeView === 'today'}
-        data-testid="mtab-today"
-        onclick={() => selectView('today')}
-      >
-        <Icon name="star" size={20} />
-        <span>Today</span>
-      </button>
-
-      <button
-        type="button"
-        class="mtab-add-btn"
-        data-testid="mtab-add"
-        aria-label="New task"
-        onclick={focusQuickCapture}
-      >
-        <Icon name="plus" size={20} strokeWidth={1.8} />
-      </button>
-
-      <button
-        type="button"
-        class="mtab-btn"
-        class:active={activeView === 'upcoming'}
-        data-testid="mtab-upcoming"
-        onclick={() => selectView('upcoming')}
-      >
-        <Icon name="calendar" size={20} />
-        <span>Upcoming</span>
-      </button>
-
-      <button
-        type="button"
-        class="mtab-btn"
-        data-testid="mtab-lists"
-        onclick={() => (drawerOpen = true)}
-      >
-        <Icon name="menu" size={20} />
-        <span>Lists</span>
-      </button>
-    </nav>
+    {#if viewport.isMobile}
+      <MobileTabBar
+        activeView={mobileViewId}
+        inboxCount={mobileCounts.inbox}
+        todayCount={mobileCounts.today}
+        drawerOpen={mobileShell.drawerOpen}
+        isEditingTask={mobileShell.isEditingTask}
+        onSelectView={(view) => selectView(view)}
+        onQuickEntry={() => (mobileShell.quickEntryOpen = true)}
+        onOpenLists={() => mobileShell.toggleDrawer()}
+      />
+    {/if}
   </main>
 </div>
 
@@ -1023,44 +1290,98 @@
   </div>
 </FloatingSurface>
 
-<FloatingSurface
-  bind:open={optionsOpen}
-  anchor={optionsAnchor}
-  align="end"
-  label="Appearance preferences"
-  mobileTitle="Appearance"
-  testId="options-surface"
-  onClose={closeOptions}
->
-  <div class="surface-stack">
-    <button
-      bind:this={nestedThemeAnchor}
-      type="button"
-      class="surface-action-row"
-      data-testid="nested-theme-trigger"
-      onclick={() => (nestedThemeOpen = !nestedThemeOpen)}
-    >
-      <span class="surface-action-lead">
-        <Icon name={theme.resolved === 'graphite' ? 'moon-theme' : 'sun'} size={16} />
-        <span>Theme ({theme.mode})</span>
-      </span>
-      <Icon name="more-dots" size={15} />
-    </button>
-    <button
-      type="button"
-      class="surface-action-row"
-      onclick={() => {
-        toggleFocusMode();
-        closeOptions();
-      }}
-    >
-      <span class="surface-action-lead">
-        <Icon name="sidebar" size={16} />
-        <span>{focusMode ? 'Show Sidebar' : 'Focus Mode'}</span>
-      </span>
-    </button>
-  </div>
-</FloatingSurface>
+{#if viewport.isMobile}
+  <MobileViewOptionsSheet
+    bind:open={optionsOpen}
+    anchor={optionsAnchor}
+    activeView={mobileViewId}
+    project={activeProject}
+    options={mobileShell.viewOptions}
+    testId="options-surface"
+    onClose={closeOptions}
+    onToggleGroupByProject={() => {
+      mobileShell.toggleGroupByProject();
+      toast.show(
+        mobileShell.viewOptions.groupByProject
+          ? 'Grouped Today by project'
+          : 'Flat Today order',
+      );
+    }}
+    onToggleLogMode={() => {
+      mobileShell.toggleLogMode();
+      toast.show(
+        mobileShell.viewOptions.logMode === 'manual'
+          ? 'Manual Logging enabled'
+          : 'Log Completed immediately',
+      );
+    }}
+    onToggleSelectMode={() => {
+      mobileShell.toggleSelectMode();
+      toast.show(
+        mobileShell.viewOptions.selectMode
+          ? 'Multi-select active'
+          : 'Exited multi-select',
+      );
+    }}
+    onToggleCalendar={() => {
+      mobileShell.toggleCalendarVisible();
+      toast.show(
+        mobileShell.viewOptions.calendarVisible ? 'Calendar shown' : 'Calendar hidden',
+      );
+    }}
+    onProjectAction={handleMobileProjectAction}
+    onOpenThemePicker={(anchorEl) => {
+      nestedThemeAnchor = anchorEl;
+      nestedThemeOpen = !nestedThemeOpen;
+    }}
+  />
+
+  <MobileQuickEntrySheet
+    bind:open={mobileShell.quickEntryOpen}
+    disabled={!engineReady}
+    busy={captureBusy}
+    onSubmit={submitQuickEntry}
+  />
+{:else}
+  <FloatingSurface
+    bind:open={optionsOpen}
+    anchor={optionsAnchor}
+    align="end"
+    label="Appearance preferences"
+    mobileTitle="Appearance"
+    testId="options-surface"
+    onClose={closeOptions}
+  >
+    <div class="surface-stack">
+      <button
+        bind:this={nestedThemeAnchor}
+        type="button"
+        class="surface-action-row"
+        data-testid="nested-theme-trigger"
+        onclick={() => (nestedThemeOpen = !nestedThemeOpen)}
+      >
+        <span class="surface-action-lead">
+          <Icon name={theme.resolved === 'graphite' ? 'moon-theme' : 'sun'} size={16} />
+          <span>Theme ({theme.mode})</span>
+        </span>
+        <Icon name="more-dots" size={15} />
+      </button>
+      <button
+        type="button"
+        class="surface-action-row"
+        onclick={() => {
+          toggleFocusMode();
+          closeOptions();
+        }}
+      >
+        <span class="surface-action-lead">
+          <Icon name="sidebar" size={16} />
+          <span>{focusMode ? 'Show Sidebar' : 'Focus Mode'}</span>
+        </span>
+      </button>
+    </div>
+  </FloatingSurface>
+{/if}
 
 <FloatingSurface
   bind:open={nestedThemeOpen}
@@ -1187,5 +1508,99 @@
     margin: 0 0 12px;
     font-size: 13px;
     color: var(--danger, #c43d3d);
+  }
+
+  .mob-compact-section {
+    margin-top: 8px;
+  }
+
+  .mob-compact-evening {
+    margin-top: 12px;
+    padding: 10px 12px;
+  }
+
+  .mob-footer-capture {
+    margin-top: 16px;
+    margin-bottom: 0;
+  }
+
+  .proj-headings-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 8px;
+  }
+
+  .proj-heading-row {
+    margin-bottom: 0;
+  }
+
+  .archive-heading-link {
+    font-size: 11.5px;
+    font-weight: 560;
+    color: var(--muted);
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+
+  .archive-heading-link:hover {
+    color: var(--ink);
+    background: var(--row-hover);
+  }
+
+  .spine-title-btn {
+    text-align: left;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    width: 100%;
+  }
+
+  .inline-editor-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 12px;
+    background: var(--card);
+    border: 1px solid var(--select-border);
+    box-shadow: 0 8px 24px -8px rgba(15, 23, 42, 0.16);
+  }
+
+  .inline-editor-input {
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--input);
+    color: var(--ink);
+    font: inherit;
+    font-size: 14.5px;
+  }
+
+  .inline-editor-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .inline-editor-done {
+    min-height: 34px;
+    padding: 5px 14px;
+    border-radius: 9px;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 650;
+  }
+
+  .inline-editor-cancel {
+    min-height: 34px;
+    padding: 5px 12px;
+    border-radius: 9px;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 560;
   }
 </style>
