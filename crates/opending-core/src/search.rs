@@ -452,13 +452,11 @@ pub fn search(state: &WorkspaceState, query: &SearchQuery) -> SearchResults {
                 can_continue_search: false,
             };
         }
-        // Tag-filter-only query: evaluate matching projects and/or tasks per tab,
-        // then sort active hits ahead of Logbook hits before applying any limit.
+        // Tag-filter-only query: `ListsAndProjects` returns tag-matched projects,
+        // while `All` and `Todos` return tag-matched tasks (per vector `ts-02`),
+        // sorted active-before-Logbook prior to applying any limit.
         let mut hits = Vec::new();
-        if matches!(
-            query.tab,
-            CommandPaletteTab::All | CommandPaletteTab::ListsAndProjects
-        ) {
+        if query.tab == CommandPaletteTab::ListsAndProjects {
             for project in state.projects.values() {
                 let is_logged = project.logged_at.is_some();
                 if project.trashed_at.is_some() || (is_logged && !include_logbook) {
@@ -1256,15 +1254,10 @@ mod tests {
 
         for case in &suite.cases {
             let state = WorkspaceState::from_snapshot(case.input.state.clone());
-            let tab = if case.input.search_text.is_some() {
-                CommandPaletteTab::All
-            } else {
-                CommandPaletteTab::Todos
-            };
             let query = SearchQuery {
                 text: case.input.search_text.clone().unwrap_or_default(),
                 mode: case.input.search_mode,
-                tab,
+                tab: CommandPaletteTab::All,
                 include_logbook: case.input.include_logbook,
                 tag_filter: case.input.tag_filter_ids.clone(),
                 limit: None,
@@ -1552,12 +1545,12 @@ mod tests {
         assert_eq!(lists.matched_project_ids(), vec![proj_id]);
         assert!(lists.matched_task_ids().is_empty());
 
-        // All returns both matching project and active task.
+        // All returns tag-matched tasks only when text is empty (consistent with vector ts-02).
         let all = search(
             &state,
             &SearchQuery::quick_find("", CommandPaletteTab::All).with_tags(vec![tag_id]),
         );
-        assert_eq!(all.matched_project_ids(), vec![proj_id]);
+        assert!(all.matched_project_ids().is_empty());
         assert_eq!(all.matched_task_ids(), vec![active_task_id]);
 
         // DeepSearch + include_logbook + limit=1 on Todos must sort active (500) ahead of logged (300) before truncating.

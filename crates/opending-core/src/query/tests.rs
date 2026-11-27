@@ -282,17 +282,12 @@ fn conformance_vector_02_tags_and_search_through_query_and_search() {
             );
         }
 
-        let tab = if case.input.search_text.is_some() {
-            CommandPaletteTab::All
-        } else {
-            CommandPaletteTab::Todos
-        };
         let results = search(
             &state,
             &SearchQuery {
                 text: case.input.search_text.clone().unwrap_or_default(),
                 mode: case.input.search_mode,
-                tab,
+                tab: CommandPaletteTab::All,
                 include_logbook: case.input.include_logbook,
                 tag_filter: case.input.tag_filter_ids.clone(),
                 limit: None,
