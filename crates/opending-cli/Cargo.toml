@@ -5,12 +5,27 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "opending_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "opending"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
 opending-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+opending-desktop = { path = "../opending-desktop" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [lints]
 workspace = true

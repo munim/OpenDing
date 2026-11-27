@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 fn main() {
-    println!("opending-desktop (core v{})", opending_core::version());
+    opending_desktop::run();
 }
