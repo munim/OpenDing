@@ -1,0 +1,1682 @@
+<script lang="ts">
+  import { tick, type Snippet } from 'svelte';
+  import type {
+    Area,
+    EngineClient,
+    OrderEntry,
+    PlanningBucket,
+    Project,
+    Task,
+    UserTaskPlan,
+  } from '../../lib/engine/client';
+  import Icon from '../../lib/icons/Icon.svelte';
+  import FloatingSurface from '../../lib/ui/FloatingSurface.svelte';
+  import ProgressPie from '../../lib/ui/ProgressPie.svelte';
+  import { toast } from '../../lib/ui/toastStore.svelte';
+  import {
+    TaskRowWithPeek,
+    type ChecklistItemEntity,
+  } from '../checklists';
+  import { MarkdownNotes } from '../notes';
+  import {
+    buildPlanMap,
+    formatEffort,
+    formatShortDate,
+    getEffectiveTagIds,
+    getTaskAreaId,
+    getTaskHeadingId,
+    getTaskProjectId,
+    getTaskScheduledDate,
+    isTaskInToday,
+    isTaskOpen,
+    isTaskOverdue,
+    parseNaturalDateHint,
+    type HeadingEntity,
+    type TagEntity,
+    type TaskRowContext,
+  } from '../views/model';
+  import {
+    computeProjectHealth,
+    dispatchArchiveHeading,
+    dispatchCompleteProject,
+    dispatchCreateHeading,
+    dispatchDuplicateProject,
+    dispatchRenameHeading,
+    dispatchSetItemTags,
+    dispatchTrashProject,
+    dispatchUpdateProject,
+    formatProjectPlanLabel,
+    generateUuid,
+  } from './actions';
+
+  interface Props {
+    project: Project | undefined;
+    tasks: readonly Task[];
+    plans: readonly UserTaskPlan[];
+    projects: readonly Project[];
+    areas: readonly Area[];
+    tags: readonly TagEntity[];
+    headings: readonly HeadingEntity[];
+    checklistItems?: readonly ChecklistItemEntity[];
+    orderEntries?: readonly OrderEntry[];
+    todayIso: string;
+    userId?: string;
+    engineClient?: EngineClient | null;
+    onMutated?: () => void | Promise<void>;
+    onToggleComplete?: (taskId: string) => void;
+    onSelectTag?: (tagName: string) => void;
+    onOpenProject?: (projectId: string) => void;
+    onOpenArea?: (areaId: string) => void;
+    onNavigateAfterTrash?: () => void;
+    taskRow?: Snippet<[TaskRowContext]>;
+  }
+
+  let {
+    project,
+    tasks,
+    plans,
+    projects,
+    areas,
+    tags,
+    headings,
+    checklistItems = [],
+    orderEntries = [],
+    todayIso,
+    userId,
+    engineClient = null,
+    onMutated,
+    onToggleComplete,
+    onSelectTag,
+    onOpenProject,
+    onOpenArea,
+    onNavigateAfterTrash,
+    taskRow,
+  }: Props = $props();
+
+  // Inline UI states (zero modal <dialog>)
+  let editingTitle = $state(false);
+  let titleDraft = $state('');
+  let notesDraft = $state('');
+
+  let planMenuOpen = $state(false);
+  let planAnchor = $state<HTMLElement | null>(null);
+  let planNaturalInput = $state('');
+
+  let deadlineMenuOpen = $state(false);
+  let deadlineAnchor = $state<HTMLElement | null>(null);
+  let deadlineNaturalInput = $state('');
+
+  let tagsMenuOpen = $state(false);
+  let tagsAnchor = $state<HTMLElement | null>(null);
+  let newTagDraft = $state('');
+
+  let moreMenuOpen = $state(false);
+  let moreAnchor = $state<HTMLElement | null>(null);
+
+  let addingHeading = $state(false);
+  let newHeadingTitle = $state('');
+  let headingInputEl = $state<HTMLInputElement | null>(null);
+
+  let renamingHeadingId = $state<string | null>(null);
+  let renameHeadingDraft = $state('');
+
+  let showLater = $state(false);
+  let showLogged = $state(false);
+  let confirmCompleteOpen = $state(false);
+
+  // Local fallback overrides for standalone unit tests without engineClient
+  let localHeadings = $state<HeadingEntity[] | null>(null);
+  let localProjectOverride = $state<Project | null>(null);
+  let localCompletedTaskIds = $state<Set<string>>(new Set());
+
+  $effect(() => {
+    void project?.id;
+    notesDraft = project?.notes ?? '';
+    editingTitle = false;
+    addingHeading = false;
+    renamingHeadingId = null;
+    confirmCompleteOpen = false;
+    localHeadings = null;
+    localProjectOverride = null;
+    localCompletedTaskIds = new Set();
+  });
+
+  $effect(() => {
+    void headings;
+    localHeadings = null;
+  });
+
+  const activeProject = $derived(localProjectOverride ?? project);
+  const planByTask = $derived(buildPlanMap(plans, userId));
+  const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
+  const areaById = $derived(new Map(areas.map((a) => [a.id, a])));
+  const tagById = $derived(new Map(tags.map((t) => [t.id, t])));
+
+  const effectiveTasks = $derived.by(() => {
+    if (localCompletedTaskIds.size === 0) return tasks;
+    const now = Date.now();
+    return tasks.map((t) =>
+      localCompletedTaskIds.has(t.id)
+        ? { ...t, lifecycle: { status: 'completed' as const, at: now } }
+        : t,
+    );
+  });
+
+  const parentArea = $derived(
+    activeProject?.area_id ? areaById.get(activeProject.area_id) : undefined,
+  );
+
+  const projectTags = $derived(
+    (activeProject?.tag_ids ?? [])
+      .map((id) => tagById.get(id))
+      .filter((t): t is TagEntity => t !== undefined),
+  );
+
+  const projectHeadings = $derived.by(() => {
+    if (!activeProject) return [];
+    const source = localHeadings ?? headings;
+    return source.filter((h) => h.project_id === activeProject.id && h.archived_at === null);
+  });
+
+  const projectAllNonLogged = $derived.by(() => {
+    if (!activeProject) return [];
+    return effectiveTasks.filter(
+      (t) => !t.trashed_at && !t.logged_at && getTaskProjectId(t) === activeProject.id,
+    );
+  });
+
+  const projectActiveNow = $derived(
+    projectAllNonLogged.filter((t) => {
+      const plan = planByTask.get(t.id);
+      if (plan?.planning === 'someday') return false;
+      const sched = getTaskScheduledDate(plan);
+      return !sched || sched <= todayIso;
+    }),
+  );
+
+  const projectLaterTasks = $derived(
+    projectAllNonLogged.filter((t) => !projectActiveNow.includes(t)),
+  );
+
+  const projectLoggedTasks = $derived.by(() => {
+    if (!activeProject) return [];
+    return effectiveTasks.filter(
+      (t) => !t.trashed_at && t.logged_at !== null && getTaskProjectId(t) === activeProject.id,
+    );
+  });
+
+  const unheadedTasks = $derived(
+    projectActiveNow.filter((t) => {
+      const hid = getTaskHeadingId(t);
+      if (!hid) return true;
+      return !projectHeadings.some((h) => h.id === hid);
+    }),
+  );
+
+  const health = $derived(
+    activeProject
+      ? computeProjectHealth(activeProject.id, effectiveTasks)
+      : { completed: 0, open: 0, total: 0, ratio: 0, percent: 0, nextTaskTitle: null, effortMinutes: 0 },
+  );
+
+  const openChildTasks = $derived(
+    activeProject
+      ? effectiveTasks.filter((t) => isTaskOpen(t) && getTaskProjectId(t) === activeProject.id)
+      : [],
+  );
+
+  const effortLabel = $derived(formatEffort(health.effortMinutes) || '0m');
+  const planLabel = $derived(
+    activeProject ? formatProjectPlanLabel(activeProject.planning, todayIso) : 'Plan',
+  );
+  const isCompletedProject = $derived(activeProject?.lifecycle.status === 'completed');
+  const isSomedayProject = $derived(activeProject?.planning === 'someday');
+  const isDeadlineOverdue = $derived(
+    Boolean(activeProject?.deadline && activeProject.deadline < todayIso),
+  );
+
+  function buildContext(
+    task: Task,
+    opts: { showStartPrefix?: boolean; showStopDate?: boolean } = {},
+  ): TaskRowContext {
+    const plan = planByTask.get(task.id);
+    const projectId = getTaskProjectId(task);
+    const areaId = getTaskAreaId(task);
+    const taskTags = getEffectiveTagIds(task, projectById, areaById)
+      .map((id) => tagById.get(id))
+      .filter((t): t is TagEntity => t !== undefined);
+    return {
+      task,
+      plan,
+      project: projectId ? projectById.get(projectId) : undefined,
+      area: areaId ? areaById.get(areaId) : undefined,
+      tags: taskTags,
+      isEvening: false,
+      isOverdue: isTaskOverdue(task, plan, todayIso),
+      isToday: isTaskInToday(task, plan, todayIso),
+      showProjectBadge: false,
+      showStartPrefix: opts.showStartPrefix ?? false,
+      showStopDate: opts.showStopDate ?? false,
+    };
+  }
+
+  function startTitleEdit(): void {
+    if (!activeProject) return;
+    titleDraft = activeProject.title;
+    editingTitle = true;
+  }
+
+  async function saveTitleEdit(event?: SubmitEvent): Promise<void> {
+    event?.preventDefault();
+    if (!activeProject) return;
+    const clean = titleDraft.trim();
+    editingTitle = false;
+    if (!clean || clean === activeProject.title) return;
+    try {
+      const dispatched = await dispatchUpdateProject(engineClient, {
+        projectId: activeProject.id,
+        title: clean,
+      });
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        localProjectOverride = { ...activeProject, title: clean };
+      }
+      toast.show(`Renamed project to "${clean}"`);
+    } catch (err) {
+      toast.show(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleCommitNotes(nextNotes: string): Promise<void> {
+    if (!activeProject) return;
+    if (nextNotes === activeProject.notes) return;
+    try {
+      const dispatched = await dispatchUpdateProject(engineClient, {
+        projectId: activeProject.id,
+        notes: nextNotes,
+      });
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        localProjectOverride = { ...activeProject, notes: nextNotes };
+      }
+    } catch (err) {
+      toast.show(`Save notes failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function applyPlanning(planning: PlanningBucket, label?: string): Promise<void> {
+    if (!activeProject) return;
+    planMenuOpen = false;
+    moreMenuOpen = false;
+    try {
+      const dispatched = await dispatchUpdateProject(engineClient, {
+        projectId: activeProject.id,
+        planning,
+      });
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        localProjectOverride = { ...activeProject, planning };
+      }
+      if (label) toast.show(label);
+    } catch (err) {
+      toast.show(`Update plan failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function submitNaturalPlan(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const parsed = parseNaturalDateHint(planNaturalInput, todayIso);
+    if (!parsed) return;
+    planNaturalInput = '';
+    await applyPlanning(parsed.planning, `Project planned for ${parsed.label}`);
+  }
+
+  async function applyDeadline(isoDate: string | null): Promise<void> {
+    if (!activeProject) return;
+    deadlineMenuOpen = false;
+    try {
+      const dispatched = await dispatchUpdateProject(engineClient, {
+        projectId: activeProject.id,
+        deadline: isoDate ? { set: isoDate } : 'clear',
+      });
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        localProjectOverride = { ...activeProject, deadline: isoDate };
+      }
+      toast.show(isoDate ? `Deadline set to ${formatShortDate(isoDate)}` : 'Deadline cleared');
+    } catch (err) {
+      toast.show(`Update deadline failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function submitNaturalDeadline(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const raw = deadlineNaturalInput.trim().toLowerCase();
+    if (!raw) return;
+    if (raw === 'clear' || raw === 'none') {
+      deadlineNaturalInput = '';
+      await applyDeadline(null);
+      return;
+    }
+    const parsed = parseNaturalDateHint(raw, todayIso);
+    if (parsed && typeof parsed.planning === 'object' && 'scheduled' in parsed.planning) {
+      deadlineNaturalInput = '';
+      await applyDeadline(parsed.planning.scheduled);
+    }
+  }
+
+  async function toggleProjectTag(tagId: string): Promise<void> {
+    if (!activeProject) return;
+    const has = activeProject.tag_ids.includes(tagId);
+    const nextIds = has
+      ? activeProject.tag_ids.filter((id) => id !== tagId)
+      : [...activeProject.tag_ids, tagId];
+    try {
+      const dispatched = await dispatchSetItemTags(
+        engineClient,
+        { project: activeProject.id },
+        nextIds,
+      );
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        localProjectOverride = { ...activeProject, tag_ids: nextIds };
+      }
+    } catch (err) {
+      toast.show(`Tag update failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function createAndAttachTag(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (!activeProject || !engineClient) return;
+    const clean = newTagDraft.trim().replace(/^#/, '');
+    if (!clean) return;
+    try {
+      const existing = tags.find((t) => t.name.toLowerCase() === clean.toLowerCase());
+      let tagId = existing?.id;
+      if (!tagId) {
+        tagId = generateUuid();
+        await engineClient.dispatch({
+          type: 'upsert_tag',
+          tag_id: tagId,
+          name: clean,
+          parent_id: null,
+          shortcut_slot: null,
+        });
+      }
+      const nextIds = activeProject.tag_ids.includes(tagId)
+        ? activeProject.tag_ids
+        : [...activeProject.tag_ids, tagId];
+      await dispatchSetItemTags(engineClient, { project: activeProject.id }, nextIds);
+      newTagDraft = '';
+      await onMutated?.();
+      toast.show(`Attached #${clean}`);
+    } catch (err) {
+      toast.show(`Tag creation failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function openInlineHeadingCreator(): Promise<void> {
+    moreMenuOpen = false;
+    addingHeading = true;
+    newHeadingTitle = '';
+    await tick();
+    headingInputEl?.focus();
+  }
+
+  async function submitNewHeading(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (!activeProject) return;
+    const clean = newHeadingTitle.trim();
+    if (!clean) return;
+
+    const headingId = generateUuid();
+    try {
+      const dispatched = await dispatchCreateHeading(engineClient, {
+        headingId,
+        projectId: activeProject.id,
+        title: clean,
+      });
+      addingHeading = false;
+      newHeadingTitle = '';
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        const base = localHeadings ?? [...headings];
+        localHeadings = [
+          ...base,
+          { id: headingId, project_id: activeProject.id, title: clean, archived_at: null },
+        ];
+      }
+      toast.show(`Added heading "${clean}"`);
+    } catch (err) {
+      toast.show(`Add heading failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  function startRenameHeading(heading: HeadingEntity): void {
+    renamingHeadingId = heading.id;
+    renameHeadingDraft = heading.title;
+  }
+
+  async function submitRenameHeading(heading: HeadingEntity, event?: SubmitEvent): Promise<void> {
+    event?.preventDefault();
+    const clean = renameHeadingDraft.trim();
+    renamingHeadingId = null;
+    if (!clean || clean === heading.title) return;
+    try {
+      const dispatched = await dispatchRenameHeading(engineClient, {
+        headingId: heading.id,
+        title: clean,
+      });
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        const base = localHeadings ?? [...headings];
+        localHeadings = base.map((h) => (h.id === heading.id ? { ...h, title: clean } : h));
+      }
+      toast.show(`Renamed heading to "${clean}"`);
+    } catch (err) {
+      toast.show(`Rename heading failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleArchiveHeading(heading: HeadingEntity): Promise<void> {
+    try {
+      const dispatched = await dispatchArchiveHeading(engineClient, heading.id);
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        const base = localHeadings ?? [...headings];
+        localHeadings = base.map((h) =>
+          h.id === heading.id ? { ...h, archived_at: Date.now() } : h,
+        );
+      }
+      toast.show(`Archived heading "${heading.title}"`);
+    } catch (err) {
+      toast.show(`Archive heading failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleDuplicateProject(): Promise<void> {
+    if (!activeProject) return;
+    moreMenuOpen = false;
+    try {
+      const copyId = await dispatchDuplicateProject(engineClient, {
+        project: activeProject,
+        headings: projectHeadings,
+        tasks: effectiveTasks,
+        checklistItems,
+      });
+      await onMutated?.();
+      toast.show(`Duplicated "${activeProject.title}"`);
+      if (copyId) {
+        onOpenProject?.(copyId);
+      }
+    } catch (err) {
+      toast.show(`Duplicate failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  function requestCompleteProject(): void {
+    moreMenuOpen = false;
+    if (!activeProject) return;
+    if (openChildTasks.length > 0) {
+      confirmCompleteOpen = true;
+    } else {
+      void executeCompleteProject();
+    }
+  }
+
+  async function executeCompleteProject(): Promise<void> {
+    if (!activeProject) return;
+    confirmCompleteOpen = false;
+    const projectTitle = activeProject.title;
+    const openCount = openChildTasks.length;
+    try {
+      const { dispatched, previousSnapshotJson } = await dispatchCompleteProject(
+        engineClient,
+        activeProject.id,
+      );
+      if (dispatched) {
+        await onMutated?.();
+        toast.show(
+          openCount > 0
+            ? `Completed "${projectTitle}" and ${openCount} open ${openCount === 1 ? 'task' : 'tasks'}`
+            : `Completed "${projectTitle}"`,
+          previousSnapshotJson
+            ? {
+                duration: 6000,
+                action: {
+                  label: 'Undo',
+                  onClick: () => {
+                    if (!engineClient) return;
+                    void engineClient.importJson(previousSnapshotJson).then(() => onMutated?.());
+                  },
+                },
+              }
+            : undefined,
+        );
+      } else {
+        const now = Date.now();
+        localProjectOverride = {
+          ...activeProject,
+          lifecycle: { status: 'completed', at: now },
+        };
+        localCompletedTaskIds = new Set([
+          ...localCompletedTaskIds,
+          ...openChildTasks.map((t) => t.id),
+        ]);
+        toast.show(`Completed "${projectTitle}"`, {
+          duration: 6000,
+          action: {
+            label: 'Undo',
+            onClick: () => {
+              localProjectOverride = null;
+              localCompletedTaskIds = new Set();
+            },
+          },
+        });
+      }
+    } catch (err) {
+      toast.show(`Complete project failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleTrashProject(): Promise<void> {
+    if (!activeProject) return;
+    moreMenuOpen = false;
+    const title = activeProject.title;
+    try {
+      const { dispatched, previousSnapshotJson } = await dispatchTrashProject(
+        engineClient,
+        activeProject.id,
+      );
+      if (dispatched) {
+        await onMutated?.();
+        onNavigateAfterTrash?.();
+        toast.show(
+          `Moved "${title}" to Trash`,
+          previousSnapshotJson
+            ? {
+                duration: 6000,
+                action: {
+                  label: 'Undo',
+                  onClick: () => {
+                    if (!engineClient) return;
+                    void engineClient.importJson(previousSnapshotJson).then(() => onMutated?.());
+                  },
+                },
+              }
+            : undefined,
+        );
+      } else {
+        localProjectOverride = { ...activeProject, trashed_at: Date.now() };
+        onNavigateAfterTrash?.();
+        toast.show(`Moved "${title}" to Trash`);
+      }
+    } catch (err) {
+      toast.show(`Trash project failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+</script>
+
+<section
+  class="view-root project-view"
+  data-testid="special-view-project"
+  data-project-id={activeProject?.id ?? ''}
+>
+  <header class="page-head proj-page-head">
+    {#if parentArea}
+      <button
+        type="button"
+        class="proj-area-crumb"
+        data-testid="proj-area-crumb"
+        onclick={() => onOpenArea?.(parentArea.id)}
+      >
+        <Icon name="folder" size={12.5} />
+        <span>{parentArea.name}</span>
+      </button>
+    {/if}
+
+    <div class="title-row proj-title-row">
+      {#if editingTitle}
+        <form class="proj-title-form" onsubmit={(e) => void saveTitleEdit(e)}>
+          <ProgressPie value={isCompletedProject ? 1 : health.ratio} size={22} />
+          <input
+            type="text"
+            class="proj-title-input"
+            data-testid="proj-title-input"
+            bind:value={titleDraft}
+            aria-label="Project title"
+            onblur={() => void saveTitleEdit()}
+            onkeydown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                editingTitle = false;
+              }
+            }}
+          />
+        </form>
+      {:else}
+        <h1 data-testid="proj-title">
+          <ProgressPie
+            value={isCompletedProject ? 1 : health.ratio}
+            size={22}
+            label={`${activeProject?.title ?? 'Project'} ${health.percent}% complete`}
+          />
+          <button
+            type="button"
+            class="proj-title-btn"
+            class:is-done={isCompletedProject}
+            title="Click to rename project"
+            onclick={startTitleEdit}
+          >
+            {activeProject?.title ?? 'Project'}
+          </button>
+        </h1>
+      {/if}
+    </div>
+
+    <!-- Single-row v57 27px metadata bar -->
+    <div class="proj-meta-bar" data-testid="proj-meta-bar" role="toolbar" aria-label="Project metadata">
+      <button
+        type="button"
+        class="proj-pill"
+        class:active={activeProject?.planning !== 'active'}
+        data-testid="proj-plan-pill"
+        onclick={(e) => {
+          planAnchor = e.currentTarget;
+          planMenuOpen = !planMenuOpen;
+        }}
+      >
+        <Icon name={isSomedayProject ? 'archive-box' : 'star'} size={13} />
+        <span>{planLabel}</span>
+      </button>
+
+      <button
+        type="button"
+        class="proj-pill"
+        class:active={Boolean(activeProject?.deadline)}
+        class:overdue={isDeadlineOverdue}
+        data-testid="proj-deadline-pill"
+        onclick={(e) => {
+          deadlineAnchor = e.currentTarget;
+          deadlineMenuOpen = !deadlineMenuOpen;
+        }}
+      >
+        <Icon name="flag" size={13} />
+        <span>{activeProject?.deadline ? `Due ${formatShortDate(activeProject.deadline)}` : 'Deadline'}</span>
+      </button>
+
+      <button
+        type="button"
+        class="proj-pill"
+        class:active={projectTags.length > 0}
+        data-testid="proj-tags-pill"
+        onclick={(e) => {
+          tagsAnchor = e.currentTarget;
+          tagsMenuOpen = !tagsMenuOpen;
+        }}
+      >
+        <Icon name="tag" size={13} />
+        <span>
+          {#if projectTags.length === 0}
+            Tags
+          {:else if projectTags.length === 1}
+            #{projectTags[0]!.name}
+          {:else}
+            #{projectTags[0]!.name} +{projectTags.length - 1}
+          {/if}
+        </span>
+      </button>
+
+      <span
+        class="proj-effort-pill"
+        data-testid="proj-effort-sum"
+        title="Total effort of open project tasks"
+      >
+        <Icon name="clock" size={12.5} />
+        <span>{effortLabel}</span>
+      </span>
+
+      <div class="proj-more-wrap">
+        <button
+          type="button"
+          class="proj-pill proj-add-heading-pill"
+          data-testid="proj-add-heading-inline"
+          title="Insert section heading inline"
+          onclick={() => void openInlineHeadingCreator()}
+        >
+          <Icon name="plus" size={12.5} />
+          <span>Heading</span>
+        </button>
+
+        <button
+          type="button"
+          class="proj-more-btn"
+          class:is-open={moreMenuOpen}
+          data-testid="proj-more-btn"
+          aria-label="Project options"
+          aria-expanded={moreMenuOpen}
+          onclick={(e) => {
+            moreAnchor = e.currentTarget;
+            moreMenuOpen = !moreMenuOpen;
+          }}
+        >
+          <Icon name="more-dots" size={15} />
+        </button>
+      </div>
+    </div>
+
+    {#if confirmCompleteOpen && activeProject}
+      <div
+        class="inline-confirm-bar"
+        data-testid="proj-complete-confirm"
+        role="region"
+        aria-label="Confirm project completion"
+      >
+        <span class="confirm-copy">
+          Complete <strong>{activeProject.title}</strong> and cascade to
+          <strong>{openChildTasks.length}</strong> open {openChildTasks.length === 1 ? 'task' : 'tasks'}?
+        </span>
+        <div class="confirm-actions">
+          <button
+            type="button"
+            class="btn-primary confirm-ok-btn"
+            data-testid="proj-complete-confirm-btn"
+            onclick={() => void executeCompleteProject()}
+          >
+            Complete Project
+          </button>
+          <button
+            type="button"
+            class="confirm-cancel-btn"
+            data-testid="proj-complete-cancel-btn"
+            onclick={() => (confirmCompleteOpen = false)}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    {#if isCompletedProject}
+      <div class="proj-completed-banner" data-testid="proj-completed-banner">
+        <Icon name="check-circle" size={15} />
+        <span>Project completed</span>
+      </div>
+    {/if}
+
+    <!-- Spine-aligned auto-growing Clean Live Markdown Notes (zero toolbar, zero WikiLinks) -->
+    <MarkdownNotes
+      bind:value={notesDraft}
+      spineAligned={true}
+      testId="proj-notes"
+      ariaLabel="Project notes"
+      placeholder="Write project notes — supports **bold**, *italic*, `code`, lists, and https:// links…"
+      onCommit={(next) => void handleCommitNotes(next)}
+    />
+  </header>
+
+  {#if addingHeading}
+    <form
+      class="inline-heading-card"
+      data-testid="inline-heading-form"
+      onsubmit={(e) => void submitNewHeading(e)}
+    >
+      <span class="heading-glyph" aria-hidden="true">§</span>
+      <input
+        bind:this={headingInputEl}
+        type="text"
+        class="inline-heading-input"
+        data-testid="inline-heading-input"
+        placeholder="Section heading title… (Enter to save, Esc to cancel)"
+        autocomplete="off"
+        bind:value={newHeadingTitle}
+        aria-label="New heading title"
+        onkeydown={(e) => {
+          if (e.key === 'Escape') {
+            e.stopPropagation();
+            addingHeading = false;
+          }
+        }}
+      />
+      <button
+        type="submit"
+        class="btn-primary heading-submit-btn"
+        data-testid="inline-heading-submit"
+        disabled={!newHeadingTitle.trim()}
+      >
+        Add Heading
+      </button>
+      <button
+        type="button"
+        class="heading-cancel-btn"
+        data-testid="inline-heading-cancel"
+        onclick={() => (addingHeading = false)}
+      >
+        Cancel
+      </button>
+    </form>
+  {/if}
+
+  {#if unheadedTasks.length > 0}
+    <ul class="spine-list" data-testid="project-unheaded-list">
+      {#each unheadedTasks as task (task.id)}
+        {@const ctx = buildContext(task)}
+        {#if taskRow}
+          {@render taskRow(ctx)}
+        {:else}
+          <TaskRowWithPeek
+            context={ctx}
+            {checklistItems}
+            {orderEntries}
+            {engineClient}
+            {onMutated}
+            {onToggleComplete}
+            {onSelectTag}
+            {onOpenProject}
+            {onOpenArea}
+          />
+        {/if}
+      {/each}
+    </ul>
+  {:else if projectHeadings.length === 0 && !addingHeading}
+    <div class="empty-state" data-testid="project-empty-state">
+      No active tasks in this project yet.
+    </div>
+  {/if}
+
+  {#each projectHeadings as heading (heading.id)}
+    {@const hTasks = projectActiveNow.filter((t) => getTaskHeadingId(t) === heading.id)}
+    <div class="proj-heading-group" data-testid={`project-heading-section-${heading.id}`}>
+      <div class="sec-head proj-sec-head">
+        {#if renamingHeadingId === heading.id}
+          <form
+            class="rename-heading-form"
+            data-testid={`heading-rename-form-${heading.id}`}
+            onsubmit={(e) => void submitRenameHeading(heading, e)}
+          >
+            <input
+              type="text"
+              class="rename-heading-input"
+              data-testid={`heading-rename-input-${heading.id}`}
+              bind:value={renameHeadingDraft}
+              aria-label="Rename heading"
+              onblur={() => void submitRenameHeading(heading)}
+              onkeydown={(e) => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  renamingHeadingId = null;
+                }
+              }}
+            />
+            <button type="submit" class="btn-primary rename-save-btn">Save</button>
+          </form>
+        {:else}
+          <h2 class="project-heading">
+            <button
+              type="button"
+              class="heading-title-btn"
+              data-testid={`heading-title-${heading.id}`}
+              title="Click to rename heading"
+              onclick={() => startRenameHeading(heading)}
+            >
+              {heading.title}
+            </button>
+          </h2>
+        {/if}
+
+        <button
+          type="button"
+          class="archive-heading-btn"
+          data-testid={`archive-heading-${heading.id}`}
+          onclick={() => void handleArchiveHeading(heading)}
+        >
+          Archive heading
+        </button>
+      </div>
+
+      {#if hTasks.length === 0}
+        <p class="quiet-hint">No active tasks under this heading.</p>
+      {:else}
+        <ul class="spine-list">
+          {#each hTasks as task (task.id)}
+            {@const ctx = buildContext(task)}
+            {#if taskRow}
+              {@render taskRow(ctx)}
+            {:else}
+              <TaskRowWithPeek
+                context={ctx}
+                {checklistItems}
+                {orderEntries}
+                {engineClient}
+                {onMutated}
+                {onToggleComplete}
+                {onSelectTag}
+                {onOpenProject}
+                {onOpenArea}
+              />
+            {/if}
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/each}
+
+  {#if projectLaterTasks.length > 0}
+    <div class="disclosure-wrap" data-testid="project-later-section">
+      <button
+        type="button"
+        class="disclosure-btn"
+        data-testid="toggle-later"
+        aria-expanded={showLater}
+        onclick={() => (showLater = !showLater)}
+      >
+        {showLater
+          ? `▾ Hide Later (${projectLaterTasks.length})`
+          : `▸ Later (${projectLaterTasks.length})`}
+      </button>
+      {#if showLater}
+        <ul class="spine-list" data-testid="project-later-list">
+          {#each projectLaterTasks as task (task.id)}
+            {@const ctx = buildContext(task, { showStartPrefix: true })}
+            {#if taskRow}
+              {@render taskRow(ctx)}
+            {:else}
+              <TaskRowWithPeek
+                context={ctx}
+                {checklistItems}
+                {orderEntries}
+                {engineClient}
+                {onMutated}
+                {onToggleComplete}
+                {onSelectTag}
+                {onOpenProject}
+                {onOpenArea}
+              />
+            {/if}
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+
+  {#if projectLoggedTasks.length > 0}
+    <div class="disclosure-wrap" data-testid="project-logged-section">
+      <button
+        type="button"
+        class="disclosure-btn"
+        data-testid="toggle-logged"
+        aria-expanded={showLogged}
+        onclick={() => (showLogged = !showLogged)}
+      >
+        {showLogged
+          ? `▾ Hide logged (${projectLoggedTasks.length})`
+          : `▸ Show ${projectLoggedTasks.length} logged`}
+      </button>
+      {#if showLogged}
+        <ul class="spine-list" data-testid="project-logged-list">
+          {#each projectLoggedTasks as task (task.id)}
+            {@const ctx = buildContext(task, { showStopDate: true })}
+            {#if taskRow}
+              {@render taskRow(ctx)}
+            {:else}
+              <TaskRowWithPeek
+                context={ctx}
+                {checklistItems}
+                {orderEntries}
+                {engineClient}
+                {onMutated}
+                {onToggleComplete}
+                {onSelectTag}
+                {onOpenProject}
+                {onOpenArea}
+              />
+            {/if}
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+</section>
+
+<!-- Plan / When FloatingSurface -->
+<FloatingSurface
+  bind:open={planMenuOpen}
+  anchor={planAnchor}
+  label="Plan project"
+  mobileTitle="When"
+  testId="proj-plan-surface"
+>
+  <div class="surface-stack">
+    <form class="surface-nl-form" onsubmit={(e) => void submitNaturalPlan(e)}>
+      <input
+        type="text"
+        placeholder="today, fri, next week, someday…"
+        bind:value={planNaturalInput}
+        aria-label="Project schedule expression"
+      />
+    </form>
+    <button
+      type="button"
+      class="surface-action-row"
+      onclick={() => void applyPlanning({ scheduled: todayIso }, 'Project planned for Today')}
+    >
+      <span class="surface-action-lead">
+        <Icon name="star" size={15} />
+        <span>Today</span>
+      </span>
+    </button>
+    <button
+      type="button"
+      class="surface-action-row"
+      onclick={() => void applyPlanning('active', 'Project set to Anytime')}
+    >
+      <span class="surface-action-lead">
+        <Icon name="layers" size={15} />
+        <span>Anytime</span>
+      </span>
+    </button>
+    <button
+      type="button"
+      class="surface-action-row"
+      onclick={() => void applyPlanning('someday', 'Parked project in Someday')}
+    >
+      <span class="surface-action-lead">
+        <Icon name="archive-box" size={15} />
+        <span>Someday</span>
+      </span>
+    </button>
+  </div>
+</FloatingSurface>
+
+<!-- Deadline FloatingSurface -->
+<FloatingSurface
+  bind:open={deadlineMenuOpen}
+  anchor={deadlineAnchor}
+  label="Project deadline"
+  mobileTitle="Deadline"
+  testId="proj-deadline-surface"
+>
+  <div class="surface-stack">
+    <form class="surface-nl-form" onsubmit={(e) => void submitNaturalDeadline(e)}>
+      <input
+        type="text"
+        placeholder="fri, in 7d, 2026-12-20, or clear…"
+        bind:value={deadlineNaturalInput}
+        aria-label="Project deadline expression"
+      />
+    </form>
+    <input
+      type="date"
+      value={activeProject?.deadline ?? ''}
+      aria-label="Pick project deadline date"
+      onchange={(e) => {
+        const val = (e.currentTarget as HTMLInputElement).value;
+        void applyDeadline(val || null);
+      }}
+    />
+    {#if activeProject?.deadline}
+      <button
+        type="button"
+        class="surface-action-row danger-row"
+        onclick={() => void applyDeadline(null)}
+      >
+        <span>Clear deadline</span>
+      </button>
+    {/if}
+  </div>
+</FloatingSurface>
+
+<!-- Tags FloatingSurface -->
+<FloatingSurface
+  bind:open={tagsMenuOpen}
+  anchor={tagsAnchor}
+  label="Project tags"
+  mobileTitle="Tags"
+  testId="proj-tags-surface"
+>
+  <div class="surface-stack">
+    {#if engineClient}
+      <form class="surface-tag-form" onsubmit={(e) => void createAndAttachTag(e)}>
+        <input
+          type="text"
+          placeholder="Add #tag…"
+          bind:value={newTagDraft}
+          aria-label="New project tag"
+        />
+        <button type="submit" class="btn-primary tag-go-btn" disabled={!newTagDraft.trim()}>
+          Add
+        </button>
+      </form>
+    {/if}
+    {#if tags.length === 0}
+      <p class="surface-empty">No tags yet.</p>
+    {:else}
+      {#each tags as tag (tag.id)}
+        {@const attached = activeProject?.tag_ids.includes(tag.id) ?? false}
+        <button
+          type="button"
+          class="surface-action-row"
+          onclick={() => void toggleProjectTag(tag.id)}
+        >
+          <span class="surface-action-lead">
+            <Icon name="tag" size={14} />
+            <span>#{tag.name}</span>
+          </span>
+          <span class="tag-check-mark">{attached ? '✓' : ''}</span>
+        </button>
+      {/each}
+    {/if}
+  </div>
+</FloatingSurface>
+
+<!-- Overflow (•••) FloatingSurface -->
+<FloatingSurface
+  bind:open={moreMenuOpen}
+  anchor={moreAnchor}
+  align="end"
+  label="Project actions"
+  mobileTitle="Project Actions"
+  testId="proj-more-menu"
+>
+  <div class="surface-stack">
+    <button
+      type="button"
+      class="surface-action-row"
+      data-testid="proj-menu-add-heading"
+      onclick={() => void openInlineHeadingCreator()}
+    >
+      <span class="surface-action-lead">
+        <Icon name="plus" size={15} />
+        <span>Add Heading</span>
+      </span>
+    </button>
+
+    <button
+      type="button"
+      class="surface-action-row"
+      data-testid="proj-menu-someday"
+      onclick={() =>
+        void applyPlanning(
+          isSomedayProject ? 'active' : 'someday',
+          isSomedayProject ? 'Activated project from Someday' : 'Parked project in Someday',
+        )}
+    >
+      <span class="surface-action-lead">
+        <Icon name="archive-box" size={15} />
+        <span>{isSomedayProject ? 'Activate from Someday' : 'Park Someday'}</span>
+      </span>
+    </button>
+
+    <button
+      type="button"
+      class="surface-action-row"
+      data-testid="proj-menu-duplicate"
+      onclick={() => void handleDuplicateProject()}
+    >
+      <span class="surface-action-lead">
+        <Icon name="layers" size={15} />
+        <span>Duplicate Project</span>
+      </span>
+    </button>
+
+    <div class="menu-sep" role="separator"></div>
+
+    <button
+      type="button"
+      class="surface-action-row accent-row"
+      data-testid="proj-menu-complete"
+      disabled={isCompletedProject}
+      onclick={requestCompleteProject}
+    >
+      <span class="surface-action-lead">
+        <Icon name="check-circle" size={15} />
+        <span>
+          {isCompletedProject
+            ? 'Project Completed'
+            : `Complete Project${openChildTasks.length > 0 ? ` (${openChildTasks.length} open)` : ''}`}
+        </span>
+      </span>
+    </button>
+
+    <button
+      type="button"
+      class="surface-action-row danger-row"
+      data-testid="proj-menu-trash"
+      onclick={() => void handleTrashProject()}
+    >
+      <span class="surface-action-lead">
+        <Icon name="trash" size={15} />
+        <span>Move to Trash</span>
+      </span>
+    </button>
+  </div>
+</FloatingSurface>
+
+<style>
+  .proj-page-head {
+    margin-bottom: 10px;
+  }
+
+  .proj-area-crumb {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 0 4px;
+    font-size: 12px;
+    font-weight: 560;
+    color: var(--muted);
+  }
+
+  .proj-area-crumb:hover {
+    color: var(--accent);
+    background: transparent;
+  }
+
+  .proj-title-row {
+    align-items: center;
+  }
+
+  .proj-title-btn {
+    padding: 0;
+    font: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    letter-spacing: inherit;
+    color: var(--ink);
+    border-radius: 6px;
+  }
+
+  .proj-title-btn:hover {
+    background: var(--row-hover);
+  }
+
+  .proj-title-btn.is-done {
+    color: var(--muted);
+    text-decoration: line-through;
+  }
+
+  .proj-title-form {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .proj-title-input {
+    flex: 1;
+    min-width: 0;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    padding: 2px 6px;
+  }
+
+  /* v57 Single-row 27px metadata bar */
+  .proj-meta-bar {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+    height: 27px;
+    min-height: 27px;
+    margin: 9px 0 8px;
+    padding: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .proj-meta-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .proj-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 27px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink-soft);
+    font-size: 12px;
+    font-weight: 540;
+    line-height: 1;
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .proj-pill:hover {
+    border-color: var(--card-border);
+    background: var(--row-hover);
+    color: var(--ink);
+  }
+
+  .proj-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--select-border);
+    color: var(--accent);
+  }
+
+  .proj-pill.overdue {
+    background: var(--danger-soft);
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .proj-effort-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 27px;
+    padding: 0 8px;
+    border-radius: 7px;
+    background: var(--line-soft);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 540;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .proj-more-wrap {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 27px;
+    flex: none;
+  }
+
+  .proj-more-btn {
+    width: 27px;
+    height: 27px;
+    padding: 0;
+    display: inline-grid;
+    place-items: center;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--muted);
+    flex: none;
+  }
+
+  .proj-more-btn:hover,
+  .proj-more-btn.is-open {
+    border-color: var(--card-border);
+    color: var(--ink);
+    background: var(--row-hover);
+  }
+
+  .inline-confirm-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    margin: 6px 0 8px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    border: 1px solid var(--select-border);
+    font-size: 13px;
+    color: var(--ink);
+  }
+
+  .confirm-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .confirm-ok-btn {
+    font-size: 12px;
+    padding: 5px 11px;
+  }
+
+  .confirm-cancel-btn {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 5px 9px;
+  }
+
+  .proj-completed-banner {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    margin: 4px 0 6px;
+    border-radius: 8px;
+    background: var(--mint-soft);
+    color: var(--mint);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .inline-heading-card {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    margin: 8px 0 12px;
+    border-radius: 10px;
+    background: var(--card);
+    border: 1px solid var(--select-border);
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+  }
+
+  .heading-glyph {
+    color: var(--accent);
+    font-weight: 700;
+    font-size: 14px;
+  }
+
+  .inline-heading-input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    padding: 3px 4px;
+    font-size: 13.5px;
+  }
+
+  .inline-heading-input:focus {
+    outline: none;
+  }
+
+  .heading-submit-btn {
+    font-size: 12px;
+    padding: 4px 10px;
+    white-space: nowrap;
+  }
+
+  .heading-cancel-btn {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 4px 8px;
+  }
+
+  .sec-head {
+    margin: 20px 0 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .project-heading {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 650;
+    color: var(--accent);
+  }
+
+  .heading-title-btn {
+    padding: 0;
+    font: inherit;
+    color: var(--accent);
+    border-radius: 4px;
+  }
+
+  .heading-title-btn:hover {
+    background: var(--accent-soft);
+  }
+
+  .rename-heading-form {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .rename-heading-input {
+    flex: 1;
+    min-width: 0;
+    font-size: 13.5px;
+    padding: 3px 7px;
+  }
+
+  .rename-save-btn {
+    font-size: 11.5px;
+    padding: 3px 9px;
+  }
+
+  .archive-heading-btn {
+    font-size: 12px;
+    font-weight: 540;
+    color: var(--muted);
+    padding: 2px 7px;
+    border-radius: 6px;
+    opacity: 0;
+    transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+  }
+
+  .proj-sec-head:hover .archive-heading-btn,
+  .proj-sec-head:focus-within .archive-heading-btn,
+  .archive-heading-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .archive-heading-btn:hover {
+    color: var(--danger);
+    background: var(--danger-soft);
+  }
+
+  .disclosure-wrap {
+    margin-top: 14px;
+  }
+
+  .disclosure-btn {
+    font-size: 12.5px;
+    font-weight: 560;
+    color: var(--muted);
+    padding: 4px 8px;
+  }
+
+  .disclosure-btn:hover {
+    color: var(--ink);
+  }
+
+  .quiet-hint {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin: 4px 0 8px;
+  }
+
+  .empty-state {
+    padding: 28px 16px;
+    text-align: center;
+    font-size: 13.5px;
+    color: var(--muted);
+    border: 1px dashed var(--line);
+    border-radius: 12px;
+    margin-top: 8px;
+  }
+
+  .surface-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .surface-nl-form input {
+    width: 100%;
+    font-size: 13px;
+  }
+
+  .surface-tag-form {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 4px;
+  }
+
+  .surface-tag-form input {
+    flex: 1;
+    min-width: 0;
+    font-size: 13px;
+  }
+
+  .tag-go-btn {
+    font-size: 12px;
+    padding: 5px 9px;
+  }
+
+  .surface-empty {
+    margin: 4px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  .tag-check-mark {
+    color: var(--accent);
+    font-weight: 700;
+    font-size: 12px;
+  }
+
+  .menu-sep {
+    height: 1px;
+    background: var(--line);
+    margin: 3px 0;
+  }
+
+  .accent-row {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .danger-row {
+    color: var(--danger);
+  }
+
+  @media (max-width: 780px) {
+    .proj-meta-bar {
+      height: auto;
+      min-height: 34px;
+    }
+
+    .proj-pill,
+    .proj-effort-pill,
+    .proj-more-btn {
+      height: 32px;
+    }
+
+    .archive-heading-btn {
+      display: none;
+    }
+  }
+</style>

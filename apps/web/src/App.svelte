@@ -1,5 +1,11 @@
 <script lang="ts">
   import { onMount, tick, type Snippet } from 'svelte';
+  import {
+    extractChecklistItems,
+    TaskRowWithPeek,
+    type ChecklistItemEntity,
+  } from './features/checklists';
+  import { AreaView, ProjectView } from './features/projects';
   import { Sidebar, type SidebarDropTarget } from './features/sidebar';
   import {
     AnytimeView,
@@ -34,6 +40,7 @@
     localTodayIso,
     type Area,
     type EngineClient,
+    type OrderEntry,
     type PlanningBucket,
     type Project,
     type Snapshot,
@@ -105,7 +112,7 @@
   let shortcutsAnchor = $state<HTMLElement | null>(null);
   let captureInputEl = $state<HTMLInputElement | null>(null);
 
-  let engineClient: EngineClient | null = null;
+  let engineClient = $state<EngineClient | null>(null);
   let engineReady = $state(false);
   let engineError = $state<string | null>(null);
   let engineUserId = $state('');
@@ -120,6 +127,8 @@
   let allAreas = $state<Area[]>([]);
   let allTags = $state<TagEntity[]>([]);
   let allHeadings = $state<HeadingEntity[]>([]);
+  let allChecklistItems = $state<ChecklistItemEntity[]>([]);
+  let allOrderEntries = $state<OrderEntry[]>([]);
   let allRepeatTemplates = $state<RepeatTemplateEntity[]>([]);
   let engineCounts = $state<ViewCounts>({
     inbox: 0,
@@ -238,6 +247,8 @@
     allAreas = full.areas;
     allTags = extractTags(full.tags);
     allHeadings = extractHeadings(full.headings);
+    allChecklistItems = extractChecklistItems(full.checklist_items);
+    allOrderEntries = full.order_entries;
     allRepeatTemplates = extractRepeatTemplates(full.repeat_templates);
     engineCounts = viewSnap.counts;
   }
@@ -1082,6 +1093,20 @@
           </form>
         {/if}
 
+        {#snippet checklistPeekRow(ctx: TaskRowContext)}
+          <TaskRowWithPeek
+            context={ctx}
+            checklistItems={allChecklistItems}
+            orderEntries={allOrderEntries}
+            {engineClient}
+            onMutated={refreshSnapshot}
+            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onOpenProject={(id) => viewRouter.openProject(id)}
+            onOpenArea={(id) => viewRouter.openArea(id)}
+          />
+        {/snippet}
+
         {#if activeRoute.kind === 'inbox'}
           <InboxView
             tasks={allTasks}
@@ -1144,7 +1169,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? checklistPeekRow}
           />
         {:else if activeRoute.kind === 'anytime'}
           <AnytimeView
@@ -1159,7 +1184,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? checklistPeekRow}
           />
         {:else if activeRoute.kind === 'someday'}
           <SomedayView
@@ -1174,7 +1199,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? checklistPeekRow}
           />
         {:else if activeRoute.kind === 'logbook'}
           <LogbookView
@@ -1205,6 +1230,48 @@
             onOpenArea={(id) => viewRouter.openArea(id)}
             {taskRow}
           />
+        {:else if activeRoute.kind === 'project'}
+          <ProjectView
+            project={projectById.get(activeRoute.id)}
+            tasks={allTasks}
+            plans={allPlans}
+            projects={allProjects}
+            areas={allAreas}
+            tags={allTags}
+            headings={allHeadings}
+            checklistItems={allChecklistItems}
+            orderEntries={allOrderEntries}
+            {todayIso}
+            userId={engineUserId || undefined}
+            {engineClient}
+            onMutated={refreshSnapshot}
+            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onOpenProject={(id) => viewRouter.openProject(id)}
+            onOpenArea={(id) => viewRouter.openArea(id)}
+            onNavigateAfterTrash={() => selectBuiltIn('today')}
+            {taskRow}
+          />
+        {:else if activeRoute.kind === 'area'}
+          <AreaView
+            area={areaById.get(activeRoute.id)}
+            tasks={allTasks}
+            plans={allPlans}
+            projects={allProjects}
+            areas={allAreas}
+            tags={allTags}
+            checklistItems={allChecklistItems}
+            orderEntries={allOrderEntries}
+            {todayIso}
+            userId={engineUserId || undefined}
+            {engineClient}
+            onMutated={refreshSnapshot}
+            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onOpenProject={(id) => viewRouter.openProject(id)}
+            onOpenArea={(id) => viewRouter.openArea(id)}
+            {taskRow}
+          />
         {:else}
           <SpecialViews
             route={activeRoute}
@@ -1223,7 +1290,7 @@
             onSelectTag={(tag) => viewRouter.openTag(tag)}
             onOpenProject={(id) => viewRouter.openProject(id)}
             onOpenArea={(id) => viewRouter.openArea(id)}
-            {taskRow}
+            taskRow={taskRow ?? checklistPeekRow}
           />
         {/if}
       </div>
