@@ -942,6 +942,22 @@ impl WorkspaceRepo for PostgresRepository {
             .bind(&id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "DELETE FROM resource_shares WHERE resource_type = 'area' AND resource_id = $1",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM share_invites WHERE resource_type = 'area' AND resource_id = $1")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM order_entries WHERE (context_kind = 'area' AND context_id = $1) OR item_id = $1",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM areas WHERE id = $1")
             .bind(&id)
             .execute(&mut *tx)
@@ -1056,6 +1072,28 @@ impl WorkspaceRepo for PostgresRepository {
             .bind(&id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "DELETE FROM resource_shares WHERE resource_type = 'project' AND resource_id = $1",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM share_invites WHERE resource_type = 'project' AND resource_id = $1",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM order_entries
+             WHERE (context_kind = 'project' AND context_id = $1)
+                OR item_id = $1
+                OR (context_kind = 'heading' AND context_id IN (SELECT id FROM headings WHERE project_id = $1))
+                OR item_id IN (SELECT id FROM headings WHERE project_id = $1)",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM projects WHERE id = $1")
             .bind(&id)
             .execute(&mut *tx)
@@ -1104,10 +1142,19 @@ impl WorkspaceRepo for PostgresRepository {
     }
 
     async fn delete_heading(&self, heading_id: HeadingId) -> DbResult<bool> {
+        let id = heading_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM order_entries WHERE (context_kind = 'heading' AND context_id = $1) OR item_id = $1",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM headings WHERE id = $1")
-            .bind(heading_id.to_string())
-            .execute(&self.pool)
+            .bind(&id)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -1296,6 +1343,12 @@ impl WorkspaceRepo for PostgresRepository {
             .bind(&id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "DELETE FROM order_entries WHERE (context_kind = 'checklist' AND context_id = $1) OR item_id = $1",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM tasks WHERE id = $1")
             .bind(&id)
             .execute(&mut *tx)
@@ -1541,10 +1594,21 @@ impl WorkspaceRepo for PostgresRepository {
     }
 
     async fn delete_repeat_template(&self, template_id: RepeatTemplateId) -> DbResult<bool> {
+        let id = template_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE tasks
+             SET repeat_template_id = NULL, occurrence_date = NULL
+             WHERE repeat_template_id = $1",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM repeat_templates WHERE id = $1")
-            .bind(template_id.to_string())
-            .execute(&self.pool)
+            .bind(&id)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -2100,7 +2164,7 @@ impl SyncOpRepo for PostgresRepository {
         entity_id: &str,
     ) -> DbResult<Vec<FieldClock>> {
         let rows = sqlx::query(
-            "SELECT * FROM field_clocks WHERE entity_type = $1 AND entity_id = $2 ORDER BY field_name ASC",
+            "SELECT * FROM entity_field_clocks WHERE entity_type = $1 AND entity_id = $2 ORDER BY field_name ASC",
         )
         .bind(entity_type)
         .bind(entity_id)
@@ -2116,17 +2180,17 @@ impl SyncOpRepo for PostgresRepository {
         let mut tx = self.pool.begin().await?;
         for clock in clocks {
             sqlx::query(
-                "INSERT INTO field_clocks (entity_type, entity_id, field_name, hlc_timestamp, actor_id, op_id)
+                "INSERT INTO entity_field_clocks (entity_type, entity_id, field_name, hlc_timestamp, actor_id, op_id)
                  VALUES ($1, $2, $3, $4, $5, $6)
                  ON CONFLICT (entity_type, entity_id, field_name) DO UPDATE SET
                      hlc_timestamp = EXCLUDED.hlc_timestamp,
                      actor_id = EXCLUDED.actor_id,
                      op_id = EXCLUDED.op_id
-                 WHERE EXCLUDED.hlc_timestamp > field_clocks.hlc_timestamp
-                    OR (EXCLUDED.hlc_timestamp = field_clocks.hlc_timestamp
-                        AND (EXCLUDED.actor_id > field_clocks.actor_id
-                             OR (EXCLUDED.actor_id = field_clocks.actor_id
-                                 AND EXCLUDED.op_id > field_clocks.op_id)))",
+                 WHERE EXCLUDED.hlc_timestamp > entity_field_clocks.hlc_timestamp
+                    OR (EXCLUDED.hlc_timestamp = entity_field_clocks.hlc_timestamp
+                        AND (EXCLUDED.actor_id > entity_field_clocks.actor_id
+                             OR (EXCLUDED.actor_id = entity_field_clocks.actor_id
+                                 AND EXCLUDED.op_id > entity_field_clocks.op_id)))",
             )
             .bind(&clock.entity_type)
             .bind(&clock.entity_id)

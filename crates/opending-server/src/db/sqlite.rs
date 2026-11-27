@@ -986,6 +986,21 @@ impl WorkspaceRepo for SqliteRepository {
             .bind(&id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM resource_shares WHERE resource_type = 'area' AND resource_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM share_invites WHERE resource_type = 'area' AND resource_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM order_entries WHERE (context_kind = 'area' AND context_id = ?) OR item_id = ?",
+        )
+        .bind(&id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM areas WHERE id = ?")
             .bind(&id)
             .execute(&mut *tx)
@@ -1100,6 +1115,31 @@ impl WorkspaceRepo for SqliteRepository {
             .bind(&id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "DELETE FROM resource_shares WHERE resource_type = 'project' AND resource_id = ?",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM share_invites WHERE resource_type = 'project' AND resource_id = ?",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM order_entries
+             WHERE (context_kind = 'project' AND context_id = ?)
+                OR item_id = ?
+                OR (context_kind = 'heading' AND context_id IN (SELECT id FROM headings WHERE project_id = ?))
+                OR item_id IN (SELECT id FROM headings WHERE project_id = ?)",
+        )
+        .bind(&id)
+        .bind(&id)
+        .bind(&id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM projects WHERE id = ?")
             .bind(&id)
             .execute(&mut *tx)
@@ -1148,10 +1188,20 @@ impl WorkspaceRepo for SqliteRepository {
     }
 
     async fn delete_heading(&self, heading_id: HeadingId) -> DbResult<bool> {
+        let id = heading_id.to_string();
+        let mut tx = self.writer.begin().await?;
+        sqlx::query(
+            "DELETE FROM order_entries WHERE (context_kind = 'heading' AND context_id = ?) OR item_id = ?",
+        )
+        .bind(&id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM headings WHERE id = ?")
-            .bind(heading_id.to_string())
-            .execute(&self.writer)
+            .bind(&id)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -1316,6 +1366,13 @@ impl WorkspaceRepo for SqliteRepository {
             .bind(&id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "DELETE FROM order_entries WHERE (context_kind = 'checklist' AND context_id = ?) OR item_id = ?",
+        )
+        .bind(&id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM tasks WHERE id = ?")
             .bind(&id)
             .execute(&mut *tx)
@@ -1561,10 +1618,21 @@ impl WorkspaceRepo for SqliteRepository {
     }
 
     async fn delete_repeat_template(&self, template_id: RepeatTemplateId) -> DbResult<bool> {
+        let id = template_id.to_string();
+        let mut tx = self.writer.begin().await?;
+        sqlx::query(
+            "UPDATE tasks
+             SET repeat_template_id = NULL, occurrence_date = NULL
+             WHERE repeat_template_id = ?",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM repeat_templates WHERE id = ?")
-            .bind(template_id.to_string())
-            .execute(&self.writer)
+            .bind(&id)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -2119,7 +2187,7 @@ impl SyncOpRepo for SqliteRepository {
         entity_id: &str,
     ) -> DbResult<Vec<FieldClock>> {
         let rows = sqlx::query(
-            "SELECT * FROM field_clocks WHERE entity_type = ? AND entity_id = ? ORDER BY field_name ASC",
+            "SELECT * FROM entity_field_clocks WHERE entity_type = ? AND entity_id = ? ORDER BY field_name ASC",
         )
         .bind(entity_type)
         .bind(entity_id)
@@ -2135,17 +2203,17 @@ impl SyncOpRepo for SqliteRepository {
         let mut tx = self.writer.begin().await?;
         for clock in clocks {
             sqlx::query(
-                "INSERT INTO field_clocks (entity_type, entity_id, field_name, hlc_timestamp, actor_id, op_id)
+                "INSERT INTO entity_field_clocks (entity_type, entity_id, field_name, hlc_timestamp, actor_id, op_id)
                  VALUES (?, ?, ?, ?, ?, ?)
                  ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
                      hlc_timestamp = excluded.hlc_timestamp,
                      actor_id = excluded.actor_id,
                      op_id = excluded.op_id
-                 WHERE excluded.hlc_timestamp > field_clocks.hlc_timestamp
-                    OR (excluded.hlc_timestamp = field_clocks.hlc_timestamp
-                        AND (excluded.actor_id > field_clocks.actor_id
-                             OR (excluded.actor_id = field_clocks.actor_id
-                                 AND excluded.op_id > field_clocks.op_id)))",
+                 WHERE excluded.hlc_timestamp > entity_field_clocks.hlc_timestamp
+                    OR (excluded.hlc_timestamp = entity_field_clocks.hlc_timestamp
+                        AND (excluded.actor_id > entity_field_clocks.actor_id
+                             OR (excluded.actor_id = entity_field_clocks.actor_id
+                                 AND excluded.op_id > entity_field_clocks.op_id)))",
             )
             .bind(&clock.entity_type)
             .bind(&clock.entity_id)

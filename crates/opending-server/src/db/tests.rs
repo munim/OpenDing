@@ -87,6 +87,7 @@ async fn run_repository_contract_suite(repo: &dyn Repository) {
     repo.health_check().await.expect("health_check should pass");
     contract_user_auth_lifecycle(repo).await;
     contract_workspace_crud_and_dates(repo).await;
+    contract_delete_cleanup_and_repeat_template_detachment(repo).await;
     contract_sharing_and_personal_today_isolation(repo).await;
     contract_fts_search_and_visibility(repo).await;
     contract_sync_ops_idempotency_rollback_clocks_watermarks(repo).await;
@@ -549,6 +550,272 @@ async fn contract_workspace_crud_and_dates(repo: &dyn Repository) {
         repo.delete_order_entry(user.id, OrderContext::Inbox, e_u1.item_id)
             .await
             .expect("delete order entry")
+    );
+}
+
+async fn contract_delete_cleanup_and_repeat_template_detachment(repo: &dyn Repository) {
+    let owner = make_user("cleanup_owner", UserRole::Member);
+    let member = make_user("cleanup_member", UserRole::Member);
+    repo.create_user(&owner).await.unwrap();
+    repo.create_user(&member).await.unwrap();
+
+    let tag = Tag {
+        id: TagId::new(),
+        name: "CleanupTag".to_string(),
+        parent_id: None,
+        shortcut_slot: None,
+        created_at: ts(100),
+        updated_at: ts(100),
+    };
+    repo.upsert_tag(owner.id, &tag).await.unwrap();
+
+    let area = Area {
+        id: AreaId::new(),
+        name: "Cleanup Area".to_string(),
+        tag_ids: vec![tag.id],
+        created_by: owner.id,
+        updated_by: owner.id,
+        created_at: ts(100),
+        updated_at: ts(100),
+    };
+    repo.upsert_area(owner.id, &area).await.unwrap();
+
+    let project = Project {
+        id: ProjectId::new(),
+        title: "Cleanup Project".to_string(),
+        notes: String::new(),
+        area_id: Some(area.id),
+        planning: PlanningBucket::Active,
+        deadline: None,
+        evening_intent: false,
+        lifecycle: LifecycleState::Open,
+        logged_at: None,
+        trashed_at: None,
+        tag_ids: vec![tag.id],
+        created_by: owner.id,
+        updated_by: owner.id,
+        created_at: ts(101),
+        updated_at: ts(101),
+    };
+    repo.upsert_project(owner.id, &project).await.unwrap();
+
+    let heading = Heading {
+        id: HeadingId::new(),
+        project_id: project.id,
+        title: "Cleanup Section".to_string(),
+        archived_at: None,
+        created_at: ts(102),
+        updated_at: ts(102),
+    };
+    repo.upsert_heading(&heading).await.unwrap();
+
+    let template = RepeatTemplate {
+        id: RepeatTemplateId::new(),
+        target_kind: RepeatTargetKind::Task,
+        title: "Recurring patrol".to_string(),
+        notes: String::new(),
+        parent: Some(TaskParent::Project {
+            project_id: project.id,
+            heading_id: Some(heading.id),
+        }),
+        mode: RepeatMode::FixedSchedule,
+        cadence: RepeatCadence::Daily { interval: 1 },
+        deadline_offset_days: None,
+        reminder_time: None,
+        end_date: None,
+        paused: false,
+        stopped_at: None,
+        created_by: owner.id,
+        updated_at: ts(103),
+    };
+    repo.upsert_repeat_template(owner.id, &template)
+        .await
+        .unwrap();
+
+    let mut spawned_task = make_task(
+        owner.id,
+        "DetachedOccurrenceToken",
+        "Materialized from repeat template",
+    );
+    spawned_task.parent = Some(TaskParent::Project {
+        project_id: project.id,
+        heading_id: Some(heading.id),
+    });
+    spawned_task.repeat_occurrence = Some(OccurrenceMeta {
+        template_id: template.id,
+        occurrence_date: CalendarDate::new(2026, 12, 10).unwrap(),
+    });
+    spawned_task.tag_ids = vec![tag.id];
+    repo.upsert_task(owner.id, &spawned_task).await.unwrap();
+
+    // Deleting a repeat template must null both repeat_template_id and occurrence_date on tasks
+    assert!(repo.delete_repeat_template(template.id).await.unwrap());
+    let detached = repo
+        .get_task(spawned_task.id)
+        .await
+        .expect("reading spawned task after template deletion must succeed")
+        .expect("spawned task must still exist");
+    assert_eq!(detached.repeat_occurrence, None);
+
+    let fts_hits = repo
+        .search_tasks_fts(owner.id, "DetachedOccurrenceToken", false, 10)
+        .await
+        .expect("FTS search on spawned task after template deletion must succeed");
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].task.repeat_occurrence, None);
+
+    // Populate polymorphic shares, invites, and order_entries across area/project/heading/task
+    for scope in [ShareScope::Area(area.id), ShareScope::Project(project.id)] {
+        repo.upsert_share(&ShareGrant {
+            scope,
+            user_id: member.id,
+            role: ShareRole::Editor,
+            granted_by: owner.id,
+            created_at: ts(110),
+            updated_at: ts(110),
+        })
+        .await
+        .unwrap();
+        repo.create_share_invite(&ShareInvite {
+            id: Uuid::now_v7(),
+            scope,
+            role: ShareRole::Viewer,
+            token_hash: format!("cleanup-inv-{}", Uuid::now_v7()),
+            created_by: owner.id,
+            max_uses: Some(5),
+            use_count: 0,
+            expires_at: None,
+            revoked_at: None,
+            created_at: ts(111),
+        })
+        .await
+        .unwrap();
+    }
+
+    let step = ChecklistItem {
+        id: ChecklistItemId::new(),
+        task_id: spawned_task.id,
+        text: "Step 1".to_string(),
+        completed: false,
+        created_at: ts(112),
+        updated_at: ts(112),
+    };
+    repo.upsert_checklist_item(&step).await.unwrap();
+
+    for entry in [
+        OrderEntry {
+            context: OrderContext::Checklist(spawned_task.id),
+            item_id: step.id.as_uuid(),
+            position: OrderKey::new("a0").unwrap(),
+            updated_at: ts(120),
+        },
+        OrderEntry {
+            context: OrderContext::Inbox,
+            item_id: spawned_task.id.as_uuid(),
+            position: OrderKey::new("a1").unwrap(),
+            updated_at: ts(120),
+        },
+        OrderEntry {
+            context: OrderContext::Heading(heading.id),
+            item_id: spawned_task.id.as_uuid(),
+            position: OrderKey::new("a2").unwrap(),
+            updated_at: ts(120),
+        },
+        OrderEntry {
+            context: OrderContext::Project(project.id),
+            item_id: heading.id.as_uuid(),
+            position: OrderKey::new("a3").unwrap(),
+            updated_at: ts(120),
+        },
+        OrderEntry {
+            context: OrderContext::Area(area.id),
+            item_id: project.id.as_uuid(),
+            position: OrderKey::new("a4").unwrap(),
+            updated_at: ts(120),
+        },
+    ] {
+        repo.upsert_order_entry(owner.id, &entry).await.unwrap();
+    }
+
+    // Delete task -> removes item_tags, checklist order entries, and task order entries
+    assert!(repo.delete_task(spawned_task.id).await.unwrap());
+    assert!(
+        repo.list_item_tags(TaggedItemType::Task, spawned_task.id.as_uuid())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_order_entries(owner.id, OrderContext::Checklist(spawned_task.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_order_entries(owner.id, OrderContext::Inbox)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Delete project -> removes project item_tags, resource_shares, share_invites, project & heading order_entries
+    assert!(repo.delete_project(project.id).await.unwrap());
+    assert!(
+        repo.list_item_tags(TaggedItemType::Project, project.id.as_uuid())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_resource_shares(ShareScope::Project(project.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_share_invites(ShareScope::Project(project.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_order_entries(owner.id, OrderContext::Project(project.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_order_entries(owner.id, OrderContext::Heading(heading.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_order_entries(owner.id, OrderContext::Area(area.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Delete area -> removes area item_tags, resource_shares, share_invites, and area order_entries
+    assert!(repo.delete_area(area.id).await.unwrap());
+    assert!(
+        repo.list_item_tags(TaggedItemType::Area, area.id.as_uuid())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_resource_shares(ShareScope::Area(area.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_share_invites(ShareScope::Area(area.id))
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -1277,6 +1544,15 @@ async fn sqlite_zero_config_file_boot_under_100ms_and_wal_pragmas() {
     let cfg = ServerConfig::with_database_url(url).expect("valid config");
     let dyn_repo = connect_repository(&cfg).await.expect("idempotent reopen");
     dyn_repo.health_check().await.expect("health check");
+
+    // Verify required entity_field_clocks table name exists
+    let (clocks_table,): (String,) = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'entity_field_clocks'",
+    )
+    .fetch_one(repo.reader_pool())
+    .await
+    .expect("entity_field_clocks table must exist");
+    assert_eq!(clocks_table, "entity_field_clocks");
 
     // Verify calendar dates are persisted strictly as TEXT ISO YYYY-MM-DD (never epoch seconds)
     let user = make_user("iso_date", UserRole::Member);

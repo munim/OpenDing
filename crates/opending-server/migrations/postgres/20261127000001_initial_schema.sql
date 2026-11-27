@@ -321,7 +321,7 @@ CREATE INDEX IF NOT EXISTS idx_sync_ops_scope_seq
 CREATE INDEX IF NOT EXISTS idx_sync_ops_entity
     ON sync_ops (entity_type, entity_id);
 
-CREATE TABLE IF NOT EXISTS field_clocks (
+CREATE TABLE IF NOT EXISTS entity_field_clocks (
     entity_type TEXT NOT NULL,
     entity_id TEXT NOT NULL,
     field_name TEXT NOT NULL,
