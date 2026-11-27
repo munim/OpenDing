@@ -2,11 +2,34 @@
   "name": "web",
   "private": true,
   "version": "0.1.0",
+  "type": "module",
   "scripts": {
-    "dev": "node -e \"console.log('web dev stub')\"",
-    "build": "node -e \"console.log('web build stub')\"",
-    "test": "node -e \"console.log('web test stub')\"",
-    "lint": "node -e \"console.log('web lint stub')\"",
-    "typecheck": "node -e \"console.log('web typecheck stub')\""
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "eslint .",
+    "typecheck": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "vitest run --reporter=dot",
+    "test:unit": "vitest run --reporter=dot",
+    "test:e2e": "playwright test --reporter=list"
+  },
+  "dependencies": {
+    "svelte": "^5.25.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@playwright/test": "^1.51.0",
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/svelte": "^5.2.7",
+    "eslint": "^9.22.0",
+    "eslint-plugin-svelte": "^3.2.0",
+    "globals": "^16.0.0",
+    "jsdom": "^26.0.0",
+    "svelte-check": "^4.1.5",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vite": "^6.2.2",
+    "vitest": "^3.0.9"
   }
 }
