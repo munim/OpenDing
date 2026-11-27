@@ -613,6 +613,133 @@ mod tests {
     }
 
     #[test]
+    fn resolves_multilevel_project_area_overlap_and_missing_area_dedup() {
+        let t_shared = make_tag("Shared", None, None);
+        let t_area = make_tag("AreaOnly", None, None);
+        let t_proj = make_tag("ProjectOnly", None, None);
+        let t_direct = make_tag("DirectOnly", None, None);
+        let t_overlap = make_tag("DirectAndArea", None, None);
+
+        let area = make_area(vec![t_shared.id, t_area.id, t_overlap.id, t_shared.id]);
+        let project = make_project(Some(area.id), vec![t_shared.id, t_proj.id, t_area.id]);
+        let task = make_task(
+            Some(TaskParent::Project {
+                project_id: project.id,
+                heading_id: Some(crate::model::HeadingId::new()),
+            }),
+            vec![t_direct.id, t_overlap.id, t_proj.id, t_direct.id],
+        );
+        let original_direct = task.tag_ids.clone();
+
+        let resolved = resolve_item_tags(
+            &task,
+            std::slice::from_ref(&project),
+            std::slice::from_ref(&area),
+        );
+        assert_eq!(task.tag_ids, original_direct);
+        assert_eq!(resolved.direct, vec![t_direct.id, t_overlap.id, t_proj.id]);
+        assert_eq!(
+            resolved.inherited,
+            vec![t_shared.id, t_area.id, t_overlap.id, t_proj.id]
+        );
+        assert_eq!(
+            resolved.effective(),
+            vec![t_direct.id, t_overlap.id, t_proj.id, t_shared.id, t_area.id]
+        );
+
+        // Project pointing at a missing area still passes its own project tags down to the task.
+        let project_missing_area = make_project(Some(AreaId::new()), vec![t_proj.id, t_proj.id]);
+        let task_in_missing_area_proj = make_task(
+            Some(TaskParent::Project {
+                project_id: project_missing_area.id,
+                heading_id: None,
+            }),
+            vec![t_direct.id],
+        );
+        let resolved_missing_area = resolve_item_tags(
+            &task_in_missing_area_proj,
+            std::slice::from_ref(&project_missing_area),
+            &[],
+        );
+        assert_eq!(resolved_missing_area.direct, vec![t_direct.id]);
+        assert_eq!(resolved_missing_area.inherited, vec![t_proj.id]);
+        assert_eq!(
+            resolved_missing_area.effective(),
+            vec![t_direct.id, t_proj.id]
+        );
+    }
+
+    #[test]
+    fn handles_depth_three_corrupted_cycle_and_branching_descendants() {
+        let id_a = TagId::new();
+        let id_b = TagId::new();
+        let id_c = TagId::new();
+        let id_d = TagId::new();
+        let corrupted = vec![
+            Tag {
+                id: id_a,
+                name: "A".to_string(),
+                parent_id: Some(id_c),
+                shortcut_slot: None,
+                created_at: ts(),
+                updated_at: ts(),
+            },
+            Tag {
+                id: id_b,
+                name: "B".to_string(),
+                parent_id: Some(id_a),
+                shortcut_slot: None,
+                created_at: ts(),
+                updated_at: ts(),
+            },
+            Tag {
+                id: id_c,
+                name: "C".to_string(),
+                parent_id: Some(id_b),
+                shortcut_slot: None,
+                created_at: ts(),
+                updated_at: ts(),
+            },
+            Tag {
+                id: id_d,
+                name: "D".to_string(),
+                parent_id: None,
+                shortcut_slot: None,
+                created_at: ts(),
+                updated_at: ts(),
+            },
+        ];
+
+        assert!(!would_create_tag_cycle(&corrupted, id_d, Some(id_a)));
+        assert!(would_create_tag_cycle(&corrupted, id_a, Some(id_b)));
+        assert_eq!(
+            expand_tag_descendants(&corrupted, id_a),
+            vec![id_a, id_b, id_c]
+        );
+
+        // Clean 4-level branching hierarchy: root -> {b1 -> {g1 -> gg1}, b2}.
+        let root = make_tag("Work", None, Some(1));
+        let b1 = make_tag("Eng", Some(root.id), None);
+        let b2 = make_tag("Ops", Some(root.id), None);
+        let g1 = make_tag("Rust", Some(b1.id), None);
+        let gg1 = make_tag("Wasm", Some(g1.id), None);
+        let tree = vec![
+            root.clone(),
+            b1.clone(),
+            b2.clone(),
+            g1.clone(),
+            gg1.clone(),
+        ];
+
+        assert!(would_create_tag_cycle(&tree, root.id, Some(gg1.id)));
+        assert!(validate_tag_parent(&tree, root.id, Some(gg1.id)).is_err());
+        assert_eq!(
+            expand_tag_descendants(&tree, root.id),
+            vec![root.id, b1.id, b2.id, g1.id, gg1.id]
+        );
+    }
+
+    #[test]
     fn conformance_vector_02_tag_cases() {
         let suite: ConformanceSuite<TagsAndSearchInput, TagsAndSearchExpected> =
             serde_json::from_str(VECTOR_02_JSON).expect("vector 02 JSON should deserialize");

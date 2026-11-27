@@ -896,6 +896,58 @@ mod tests {
         assert_eq!(tag_tok.raw, "#日本語");
         assert_eq!(tag_tok.span.byte_start, "🎉 Café ".len());
         assert_eq!(tag_tok.span.char_start, "🎉 Café ".chars().count());
+
+        // Multibyte UTF-8 immediately before and after `#tag`, including ideographic whitespace
+        // terminator (`\u{3000}`) and non-whitespace adjacency checks.
+        let surrounded = "日本語 #タグ\u{3000}完了 🚀 #core/rust 🎉 ";
+        let res_surrounded = absorb_capture_tokens(surrounded, today, &[]);
+        assert_spans_consistent(surrounded, &res_surrounded);
+        assert_eq!(res_surrounded.clean_title, "日本語 完了 🚀 🎉");
+        assert_eq!(res_surrounded.tags, vec!["タグ", "core/rust"]);
+
+        let attached = "🎉#notatag #tag🎉 #rust日本語 ";
+        let res_attached = absorb_capture_tokens(attached, today, &[]);
+        assert_spans_consistent(attached, &res_attached);
+        assert_eq!(res_attached.clean_title, "🎉#notatag #tag🎉");
+        assert_eq!(res_attached.tags, vec!["rust日本語"]);
+    }
+
+    #[test]
+    fn preserves_complex_urls_with_query_hash_and_absorbs_leap_deadlines_and_efforts() {
+        let today = d(2024, 2, 29);
+        let projects = sample_projects();
+
+        // URLs with credentials, query strings, anchors, and capture-like substrings stay verbatim.
+        let complex_url_input = "Inspect https://user@backend.dev/v1/search?when=tomorrow&eff=~15m#anchor-1 \
+            www.example.com/docs?a=1&b=2#sec \
+            obsidian://open?vault=notes&file=today#heading \
+            !feb 29 #Rust #rust ~1h ";
+        let res = absorb_capture_tokens(complex_url_input, today, &projects);
+        assert_spans_consistent(complex_url_input, &res);
+        assert_eq!(
+            res.clean_title,
+            "Inspect https://user@backend.dev/v1/search?when=tomorrow&eff=~15m#anchor-1 \
+            www.example.com/docs?a=1&b=2#sec \
+            obsidian://open?vault=notes&file=today#heading"
+        );
+        assert_eq!(res.deadline, Some(d(2024, 2, 29)));
+        assert_eq!(res.tags, vec!["Rust"]);
+        assert_eq!(res.effort_minutes, Some(60));
+        assert_eq!(res.project_id, None);
+        assert_eq!(res.when, None);
+
+        // Finalize mode rejects invalid non-leap Feb 29 deadline and handles effort boundaries.
+        let fin_invalid = finalize_capture_tokens("Check !2025-02-29 ~0m ~1092h16m", today, &[]);
+        assert_spans_consistent("Check !2025-02-29 ~0m ~1092h16m", &fin_invalid);
+        assert_eq!(fin_invalid.clean_title, "Check !2025-02-29 ~0m ~1092h16m");
+        assert_eq!(fin_invalid.deadline, None);
+        assert_eq!(fin_invalid.effort_minutes, None);
+
+        let fin_max = finalize_capture_tokens("Big task ~1092h15m !2024-02-29", today, &[]);
+        assert_spans_consistent("Big task ~1092h15m !2024-02-29", &fin_max);
+        assert_eq!(fin_max.clean_title, "Big task");
+        assert_eq!(fin_max.effort_minutes, Some(u16::MAX));
+        assert_eq!(fin_max.deadline, Some(d(2024, 2, 29)));
     }
 
     #[test]

@@ -826,4 +826,65 @@ mod tests {
         assert_eq!(parse_natural_date("today 9:5am", today), None);
         assert_eq!(parse_natural_date("tomorrow extra", today), None);
     }
+
+    #[test]
+    fn handles_leap_year_feb_29_boundaries_and_explicit_years() {
+        // On leap day itself, `feb 29` resolves to today; the next day rolls to +4 years.
+        assert_eq!(
+            parse_natural_calendar_date("feb 29", d(2024, 2, 29)),
+            Some(d(2024, 2, 29))
+        );
+        assert_eq!(
+            parse_natural_calendar_date("29th february", d(2024, 2, 29)),
+            Some(d(2024, 2, 29))
+        );
+        assert_eq!(
+            parse_natural_calendar_date("feb 29", d(2024, 3, 1)),
+            Some(d(2028, 2, 29))
+        );
+
+        // Explicit leap years (including 400-year century rule) vs non-leap years.
+        assert_eq!(
+            parse_natural_calendar_date("feb 29 2024", d(2026, 11, 27)),
+            Some(d(2024, 2, 29))
+        );
+        assert_eq!(
+            parse_natural_calendar_date("29 feb 2000", d(2026, 11, 27)),
+            Some(d(2000, 2, 29))
+        );
+        assert_eq!(
+            parse_natural_calendar_date("2024-02-29", d(2026, 11, 27)),
+            Some(d(2024, 2, 29))
+        );
+        assert_eq!(
+            parse_natural_calendar_date("feb 29 2025", d(2026, 11, 27)),
+            None
+        );
+        assert_eq!(
+            parse_natural_calendar_date("feb 29 2100", d(2026, 11, 27)),
+            None
+        );
+        assert_eq!(
+            parse_natural_calendar_date("29 feb 2026", d(2026, 11, 27)),
+            None
+        );
+
+        // Clamped month arithmetic into and out of Feb 29.
+        assert_eq!(
+            parse_natural_calendar_date("next month", d(2024, 1, 30)),
+            Some(d(2024, 2, 29))
+        );
+        assert_eq!(
+            parse_natural_calendar_date("next month", d(2025, 1, 30)),
+            Some(d(2025, 2, 28))
+        );
+        assert_eq!(
+            parse_natural_calendar_date("+12m", d(2024, 2, 29)),
+            Some(d(2025, 2, 28))
+        );
+        assert_eq!(
+            parse_natural_calendar_date("eom", d(2024, 2, 29)),
+            Some(d(2024, 2, 29))
+        );
+    }
 }

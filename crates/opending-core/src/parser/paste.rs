@@ -134,5 +134,19 @@ mod tests {
             split_paste_lines("• 🎉 Celebrate café\n☐ 日本語タスク"),
             vec!["🎉 Celebrate café", "日本語タスク"]
         );
+        assert_eq!(
+            split_paste_lines(
+                "+ Plus bullet\n◦ Hollow bullet\n▪ Square bullet\n[] Empty box\n☑ Checked box\n✓ Checkmark\n1. [x] Numbered checkbox"
+            ),
+            vec![
+                "Plus bullet",
+                "Hollow bullet",
+                "Square bullet",
+                "Empty box",
+                "Checked box",
+                "Checkmark",
+                "Numbered checkbox",
+            ]
+        );
     }
 }
