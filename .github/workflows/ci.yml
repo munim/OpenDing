@@ -51,11 +51,22 @@ jobs:
           cargo check -p opending-wasm --target wasm32-unknown-unknown
 
   workspace:
-    name: Workspace lint, typecheck & tests
+    name: Workspace WASM, lint, typecheck & tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (WASM target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -71,8 +82,15 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Lint, typecheck, and unit tests
-        run: pnpm lint && pnpm typecheck && pnpm test
+      - name: Build WASM package & check size budget
+        run: |
+          pnpm --filter web build:wasm
+          GZIP_BYTES=$(gzip -c apps/web/src/lib/wasm-pkg/opending_wasm_bg.wasm | wc -c)
+          echo "Gzipped WASM size: ${GZIP_BYTES} bytes (budget: 358400)"
+          test "${GZIP_BYTES}" -lt 358400
+
+      - name: Lint, typecheck, build, and unit tests
+        run: pnpm lint && pnpm typecheck && pnpm build && pnpm test
 
       - name: Lint OpenAPI contract
         run: npx --yes @redocly/cli lint contracts/openapi.yaml
