@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import { buildServiceWorkerSource } from './src/features/pwa/swSource';
 
 const STATIC_PRECACHE_URLS = [
   '/',
@@ -41,6 +42,11 @@ function opendingPwaPrecachePlugin(): Plugin {
           ),
         );
       });
+      server.middlewares.use('/sw.js', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(buildServiceWorkerSource('dev', STATIC_PRECACHE_URLS));
+      });
     },
     generateBundle(_options, bundle) {
       const emittedFiles = Object.keys(bundle)
@@ -55,6 +61,15 @@ function opendingPwaPrecachePlugin(): Plugin {
         type: 'asset',
         fileName: 'sw-precache.json',
         source: `${JSON.stringify({ version, urls }, null, 2)}\n`,
+      });
+
+      // Emit byte-distinct sw.js embedding build version + precache list so
+      // browsers trigger `updatefound` on every new build and each SW instance
+      // operates strictly against its own CACHE_NAME.
+      this.emitFile({
+        type: 'asset',
+        fileName: 'sw.js',
+        source: buildServiceWorkerSource(version, urls),
       });
     },
   };

@@ -91,11 +91,27 @@ function makeRichSnapshot(): Snapshot {
         project_id: 'proj-launch',
         title: 'Release QA',
         archived_at: null,
+        created_at: 1000,
+        updated_at: 1000,
       },
     ],
     tags: [
-      { id: 'tag-urgent', name: 'urgent', parent_id: null, shortcut_slot: 1 },
-      { id: 'tag-deep', name: 'deep', parent_id: null, shortcut_slot: 2 },
+      {
+        id: 'tag-urgent',
+        name: 'urgent',
+        parent_id: null,
+        shortcut_slot: 1,
+        created_at: 1000,
+        updated_at: 1000,
+      },
+      {
+        id: 'tag-deep',
+        name: 'deep',
+        parent_id: null,
+        shortcut_slot: 2,
+        created_at: 1000,
+        updated_at: 1000,
+      },
     ],
     tasks: [
       makeTask('t-inbox', { title: 'Capture inbox thought', processing: 'inbox' }),
@@ -251,6 +267,54 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
         }),
       );
       expect(dupTasks.ok).toBe(false);
+    });
+
+    it('rejects incomplete tasks, projects, areas, headings, tags, and checklist items upfront', () => {
+      const base = makeRichSnapshot();
+
+      const taskMissingAudit = { ...base.tasks[0] } as Record<string, unknown>;
+      delete taskMissingAudit.created_by;
+      const rTask = validateBackupJson(JSON.stringify({ ...base, tasks: [taskMissingAudit] }));
+      expect(rTask.ok).toBe(false);
+      if (!rTask.ok) expect(rTask.error).toMatch(/created_by/);
+
+      const projectMissingEvening = { ...base.projects[0] } as Record<string, unknown>;
+      delete projectMissingEvening.evening_intent;
+      const rProjEvening = validateBackupJson(
+        JSON.stringify({ ...base, projects: [projectMissingEvening] }),
+      );
+      expect(rProjEvening.ok).toBe(false);
+      if (!rProjEvening.ok) expect(rProjEvening.error).toMatch(/evening_intent/);
+
+      const projectMissingUpdatedBy = { ...base.projects[0] } as Record<string, unknown>;
+      delete projectMissingUpdatedBy.updated_by;
+      const rProjAudit = validateBackupJson(
+        JSON.stringify({ ...base, projects: [projectMissingUpdatedBy] }),
+      );
+      expect(rProjAudit.ok).toBe(false);
+      if (!rProjAudit.ok) expect(rProjAudit.error).toMatch(/updated_by/);
+
+      const areaMissingCreatedBy = { ...base.areas[0] } as Record<string, unknown>;
+      delete areaMissingCreatedBy.created_by;
+      const rArea = validateBackupJson(
+        JSON.stringify({ ...base, areas: [areaMissingCreatedBy] }),
+      );
+      expect(rArea.ok).toBe(false);
+      if (!rArea.ok) expect(rArea.error).toMatch(/created_by/);
+
+      const headingMissingTs = { ...base.headings[0] } as Record<string, unknown>;
+      delete headingMissingTs.created_at;
+      const rHeading = validateBackupJson(
+        JSON.stringify({ ...base, headings: [headingMissingTs] }),
+      );
+      expect(rHeading.ok).toBe(false);
+
+      const checklistMissingCompleted = { ...base.checklist_items[0] } as Record<string, unknown>;
+      delete checklistMissingCompleted.completed;
+      const rChecklist = validateBackupJson(
+        JSON.stringify({ ...base, checklist_items: [checklistMissingCompleted] }),
+      );
+      expect(rChecklist.ok).toBe(false);
     });
   });
 

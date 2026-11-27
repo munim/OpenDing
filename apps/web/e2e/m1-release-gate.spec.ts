@@ -306,24 +306,21 @@ test.describe('Milestone 1 Exit Gate', () => {
       await expect(page.getByTestId('task-editor-card')).toBeVisible();
     }
 
-    // Add Markdown notes inside editor
+    // Add Markdown notes inside editor unconditionally
     const notesEl = page.getByTestId('task-editor-notes');
-    if (await notesEl.isVisible().catch(() => false)) {
-      await notesEl.click();
-      const notesInput = page.locator('[data-testid="task-editor-notes"] textarea');
-      if (await notesInput.isVisible().catch(() => false)) {
-        await notesInput.fill('**Export** check with `JSON` & `.md`');
-        await notesInput.blur();
-      }
-    }
+    await expect(notesEl).toBeVisible();
+    await notesEl.click();
+    const notesInput = page.locator('[data-testid="task-editor-notes"] textarea');
+    await expect(notesInput).toBeVisible();
+    await notesInput.fill('**Export** check with `JSON` & `.md`');
+    await notesInput.blur();
 
-    // Add a checklist item inside editor
+    // Add a checklist item inside editor unconditionally
     const checklistInput = page.getByTestId('checklist-add-input');
-    if (await checklistInput.isVisible().catch(() => false)) {
-      await checklistInput.fill('Confirm JSON round-trip');
-      await checklistInput.press('Enter');
-      await expect(page.getByTestId('checklist-progress-count')).toContainText('0/1');
-    }
+    await expect(checklistInput).toBeVisible();
+    await checklistInput.fill('Confirm JSON round-trip');
+    await checklistInput.press('Enter');
+    await expect(page.getByTestId('checklist-progress-count')).toContainText('0/1');
 
     // Close editor
     if (isPhone) {

@@ -118,6 +118,21 @@ function validateTask(raw: unknown, index: number): string | null {
   if (!isNullableNumber(raw.trashed_at)) {
     return `tasks[${index}].trashed_at must be number or null`;
   }
+  if (!isNullableString(raw.assignee_id)) {
+    return `tasks[${index}].assignee_id must be string or null`;
+  }
+  if (!isNonEmptyString(raw.created_by)) {
+    return `tasks[${index}].created_by must be a non-empty string`;
+  }
+  if (!isNonEmptyString(raw.updated_by)) {
+    return `tasks[${index}].updated_by must be a non-empty string`;
+  }
+  if (!isNullableString(raw.completed_by)) {
+    return `tasks[${index}].completed_by must be string or null`;
+  }
+  if (!isNullableString(raw.source_url)) {
+    return `tasks[${index}].source_url must be string or null`;
+  }
   if (!isStringArray(raw.tag_ids)) return `tasks[${index}].tag_ids must be an array of strings`;
   if (!isFiniteNumber(raw.created_at)) return `tasks[${index}].created_at must be a finite number`;
   if (!isFiniteNumber(raw.updated_at)) return `tasks[${index}].updated_at must be a finite number`;
@@ -132,8 +147,23 @@ function validateProject(raw: unknown, index: number): string | null {
   if (!isNullableString(raw.area_id)) return `projects[${index}].area_id must be string or null`;
   if (!isValidPlanningBucket(raw.planning)) return `projects[${index}].planning is invalid`;
   if (!isNullableString(raw.deadline)) return `projects[${index}].deadline must be string or null`;
+  if (typeof raw.evening_intent !== 'boolean') {
+    return `projects[${index}].evening_intent must be a boolean`;
+  }
   if (!isValidLifecycleState(raw.lifecycle)) return `projects[${index}].lifecycle is invalid`;
+  if (!isNullableNumber(raw.logged_at)) {
+    return `projects[${index}].logged_at must be number or null`;
+  }
+  if (!isNullableNumber(raw.trashed_at)) {
+    return `projects[${index}].trashed_at must be number or null`;
+  }
   if (!isStringArray(raw.tag_ids)) return `projects[${index}].tag_ids must be an array of strings`;
+  if (!isNonEmptyString(raw.created_by)) {
+    return `projects[${index}].created_by must be a non-empty string`;
+  }
+  if (!isNonEmptyString(raw.updated_by)) {
+    return `projects[${index}].updated_by must be a non-empty string`;
+  }
   if (!isFiniteNumber(raw.created_at)) {
     return `projects[${index}].created_at must be a finite number`;
   }
@@ -148,6 +178,12 @@ function validateArea(raw: unknown, index: number): string | null {
   if (!isNonEmptyString(raw.id)) return `areas[${index}].id must be a non-empty string`;
   if (typeof raw.name !== 'string') return `areas[${index}].name must be a string`;
   if (!isStringArray(raw.tag_ids)) return `areas[${index}].tag_ids must be an array of strings`;
+  if (!isNonEmptyString(raw.created_by)) {
+    return `areas[${index}].created_by must be a non-empty string`;
+  }
+  if (!isNonEmptyString(raw.updated_by)) {
+    return `areas[${index}].updated_by must be a non-empty string`;
+  }
   if (!isFiniteNumber(raw.created_at)) return `areas[${index}].created_at must be a finite number`;
   if (!isFiniteNumber(raw.updated_at)) return `areas[${index}].updated_at must be a finite number`;
   return null;
@@ -167,6 +203,9 @@ function validateUserPlan(raw: unknown, index: number): string | null {
   if (typeof raw.evening_intent !== 'boolean') {
     return `user_task_plans[${index}].evening_intent must be a boolean`;
   }
+  if (!isNullableString(raw.today_order)) {
+    return `user_task_plans[${index}].today_order must be string or null`;
+  }
   if (!isFiniteNumber(raw.updated_at)) {
     return `user_task_plans[${index}].updated_at must be a finite number`;
   }
@@ -177,6 +216,12 @@ function validateTag(raw: unknown, index: number): string | null {
   if (!isPlainObject(raw)) return `tags[${index}] must be an object`;
   if (!isNonEmptyString(raw.id)) return `tags[${index}].id must be a non-empty string`;
   if (typeof raw.name !== 'string') return `tags[${index}].name must be a string`;
+  if (!isNullableString(raw.parent_id)) return `tags[${index}].parent_id must be string or null`;
+  if (!isNullableNumber(raw.shortcut_slot)) {
+    return `tags[${index}].shortcut_slot must be number or null`;
+  }
+  if (!isFiniteNumber(raw.created_at)) return `tags[${index}].created_at must be a finite number`;
+  if (!isFiniteNumber(raw.updated_at)) return `tags[${index}].updated_at must be a finite number`;
   return null;
 }
 
@@ -187,6 +232,15 @@ function validateHeading(raw: unknown, index: number): string | null {
     return `headings[${index}].project_id must be a non-empty string`;
   }
   if (typeof raw.title !== 'string') return `headings[${index}].title must be a string`;
+  if (!isNullableNumber(raw.archived_at)) {
+    return `headings[${index}].archived_at must be number or null`;
+  }
+  if (!isFiniteNumber(raw.created_at)) {
+    return `headings[${index}].created_at must be a finite number`;
+  }
+  if (!isFiniteNumber(raw.updated_at)) {
+    return `headings[${index}].updated_at must be a finite number`;
+  }
   return null;
 }
 
@@ -197,6 +251,15 @@ function validateChecklistItem(raw: unknown, index: number): string | null {
     return `checklist_items[${index}].task_id must be a non-empty string`;
   }
   if (typeof raw.text !== 'string') return `checklist_items[${index}].text must be a string`;
+  if (typeof raw.completed !== 'boolean') {
+    return `checklist_items[${index}].completed must be a boolean`;
+  }
+  if (!isFiniteNumber(raw.created_at)) {
+    return `checklist_items[${index}].created_at must be a finite number`;
+  }
+  if (!isFiniteNumber(raw.updated_at)) {
+    return `checklist_items[${index}].updated_at must be a finite number`;
+  }
   return null;
 }
 
