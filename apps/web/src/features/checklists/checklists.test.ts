@@ -334,6 +334,36 @@ describe('ChecklistEditor', () => {
     });
   });
 
+  it('splits multi-line paste inside an existing step input right below it', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [makeStep('c1', 'First', false, 't1', 1), makeStep('c2', 'Last', false, 't1', 2)];
+
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const firstInput = screen.getByTestId('checklist-step-input-c1');
+    await fireEvent.paste(firstInput, {
+      clipboardData: {
+        getData: () => '- Middle A\n- Middle B',
+      },
+    });
+
+    const inputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(inputs.map((i) => i.value)).toEqual(['First', 'Middle A', 'Middle B', 'Last']);
+
+    await waitFor(() => {
+      const upserts = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
+      );
+      expect(upserts).toHaveLength(3); // current + 2 inserted steps
+    });
+  });
+
   it('reorders steps via Alt+ArrowUp/Down and dispatches reorder_item', async () => {
     const { client, dispatched } = makeMockEngine();
     const initial = [

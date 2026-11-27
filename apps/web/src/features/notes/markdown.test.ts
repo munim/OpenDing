@@ -76,7 +76,11 @@ describe('markdown parser & XSS safety', () => {
   it('prevents XSS payloads in rendered MarkdownNotes DOM without using {@html}', () => {
     const xssPayload = [
       '<img src=x onerror=alert(1)>',
+      '<img onerror=alert(1)>',
+      '**<img onerror=alert(1)>**',
       '<script>alert(1)</script>',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
       '[x](javascript:alert(1))',
       '[y](data:text/html,<script>alert(1)</script>)',
       '[z](vbscript:msgbox(1))',
@@ -103,7 +107,9 @@ describe('markdown parser & XSS safety', () => {
 
     // Malicious markup is escaped safely as literal text
     expect(container.textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(container.textContent).toContain('<img onerror=alert(1)>');
     expect(container.textContent).toContain('<script>alert(1)</script>');
+    expect(container.querySelector('strong')?.textContent).toBe('<img onerror=alert(1)>');
 
     // Zero Craft formatting toolbar
     expect(container.querySelector('[data-rich-cmd]')).toBeNull();

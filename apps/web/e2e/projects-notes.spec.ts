@@ -116,6 +116,10 @@ for (const themeId of THEMES) {
     await renameInput.press('Enter');
     await expect(page.locator('[data-testid^="heading-title-"]').first()).toHaveText('Ship Gates');
 
+    // Archive heading (persisted via WASM/snapshot) and verify it disappears cleanly
+    await page.locator('[data-testid^="archive-heading-"]').first().click();
+    await expect(page.locator('[data-testid^="project-heading-section-"]')).toHaveCount(0);
+
     // 4. Live Markdown Notes: XSS-safe rendering + spine alignment (delta <= 1px) + zero Craft toolbar
     const notesInput = page.getByTestId('proj-notes-input');
     await notesInput.click();
@@ -211,8 +215,51 @@ for (const themeId of THEMES) {
     await badge.click();
     await expect(page.getByTestId(`inline-chk-peek-${taskId}`)).toBeVisible();
 
+    // Verify InlineChecklistPeek open/toggle/add across another view (Anytime)
+    const projectId = await page.getByTestId('special-view-project').getAttribute('data-project-id');
+    expect(projectId).toBeTruthy();
+
+    await page.getByTestId('nav-anytime').click();
+    await expect(page.getByTestId('anytime-view')).toBeVisible();
+    const anytimeBadge = page.getByTestId(`inline-chk-btn-${taskId}`);
+    await expect(anytimeBadge).toContainText('1/3');
+    await anytimeBadge.click();
+    await expect(page.getByTestId('task-editor-card')).toHaveCount(0);
+    await expect(page.getByTestId(`inline-chk-peek-${taskId}`)).toBeVisible();
+
+    await page
+      .getByTestId(`inline-chk-peek-${taskId}`)
+      .locator('input[type="checkbox"]')
+      .nth(1)
+      .click();
+    await expect(anytimeBadge).toContainText('2/3');
+
+    const anytimeInlineAdd = page.getByTestId(`inline-chk-add-${taskId}`);
+    await anytimeInlineAdd.fill('Verify telemetry');
+    await anytimeInlineAdd.press('Enter');
+    await expect(anytimeBadge).toContainText('2/4');
+    const crossViewSteps = await page
+      .getByTestId(`inline-chk-peek-${taskId}`)
+      .locator('.inline-chk-text')
+      .allTextContents();
+    expect(crossViewSteps).toEqual([
+      'Draft changelog',
+      'Tag v1.0 release',
+      'Publish release notes',
+      'Verify telemetry',
+    ]);
+
+    // Return to Calm Release project and confirm cross-view checklist state persisted
+    await page.getByTestId(`nav-project-${projectId}`).click();
+    await expect(page.getByTestId('special-view-project')).toContainText('Calm Release');
+    await expect(page.getByTestId(`inline-chk-btn-${taskId}`)).toContainText('2/4');
+
     // Complete 1 task in Calm Release so progress is 1/3 (33%)
-    await firstTaskRow.locator('button.chk').click();
+    const returnTaskRow = page
+      .getByTestId('project-unheaded-list')
+      .getByTestId('engine-task-row')
+      .first();
+    await returnTaskRow.locator('button.chk').click();
 
     // 6. Navigate back to Area view and verify Project Health Cards (ProgressPie + ↳ Next: + %) + Someday card
     await page.getByTestId('proj-area-crumb').click();
@@ -228,6 +275,22 @@ for (const themeId of THEMES) {
     const somedayGrid = page.getByTestId('area-someday-projects-grid');
     await expect(somedayGrid).toContainText('Backlog Ideas');
     await expect(somedayGrid).toContainText('Someday');
+
+    // 7. Reopen project from Area health card and verify completion cascade + Undo toast in WASM
+    await page.getByTestId(`proj-card-${projectId}`).click();
+    await expect(page.getByTestId('special-view-project')).toContainText('Calm Release');
+    await page.getByTestId('proj-more-btn').click();
+    await page.getByTestId('proj-menu-complete').click();
+    await expect(page.getByTestId('proj-complete-confirm')).toContainText('2 open tasks');
+    await page.getByTestId('proj-complete-confirm-btn').click();
+    await expect(page.getByTestId('proj-completed-banner')).toBeVisible();
+    await expect(page.getByTestId('proj-effort-sum')).toContainText('0m');
+
+    const undoBtn = page.getByTestId('toast').getByRole('button', { name: 'Undo' });
+    await expect(undoBtn).toBeVisible();
+    await undoBtn.click();
+    await expect(page.getByTestId('proj-completed-banner')).toHaveCount(0);
+    await expect(page.getByTestId('proj-effort-sum')).toContainText('15m');
 
     // Zero overflow & zero <dialog> & zero errors
     const layoutMetrics = await page.evaluate(() => ({
