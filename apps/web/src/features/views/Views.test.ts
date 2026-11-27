@@ -1,0 +1,409 @@
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { describe, expect, it, vi } from 'vitest';
+import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
+import AnytimeView from './AnytimeView.svelte';
+import InboxView from './InboxView.svelte';
+import LogbookView from './LogbookView.svelte';
+import SpecialViews from './SpecialViews.svelte';
+import TodayView from './TodayView.svelte';
+import TrashView from './TrashView.svelte';
+import UpcomingView from './UpcomingView.svelte';
+import type { RepeatTemplateEntity, TagEntity } from './model';
+
+const TODAY = '2026-11-27';
+
+function makeTask(overrides: Partial<Task> & { id: string; title: string }): Task {
+  return {
+    notes: '',
+    processing: 'processed',
+    parent: null,
+    deadline: null,
+    effort_minutes: null,
+    lifecycle: { status: 'open' },
+    logged_at: null,
+    trashed_at: null,
+    assignee_id: null,
+    created_by: 'u1',
+    updated_by: 'u1',
+    completed_by: null,
+    repeat_occurrence: null,
+    source_url: null,
+    tag_ids: [],
+    created_at: 1,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+function makePlan(
+  task_id: string,
+  planning: UserTaskPlan['planning'],
+  evening_intent = false,
+): UserTaskPlan {
+  return {
+    user_id: 'u1',
+    task_id,
+    planning,
+    evening_intent,
+    today_order: null,
+    updated_at: 1,
+  };
+}
+
+const areas: Area[] = [
+  {
+    id: 'a-work',
+    name: 'Work',
+    tag_ids: [],
+    created_by: 'u1',
+    updated_by: 'u1',
+    created_at: 1,
+    updated_at: 1,
+  },
+];
+
+const projects: Project[] = [
+  {
+    id: 'p-web',
+    title: 'Web App',
+    notes: '',
+    area_id: 'a-work',
+    planning: 'active',
+    deadline: null,
+    evening_intent: false,
+    lifecycle: { status: 'open' },
+    logged_at: null,
+    trashed_at: null,
+    tag_ids: [],
+    created_by: 'u1',
+    updated_by: 'u1',
+    created_at: 1,
+    updated_at: 1,
+  },
+];
+
+const tags: TagEntity[] = [
+  { id: 'tag-design', name: 'design', parent_id: null, shortcut_slot: 1 },
+  { id: 'tag-focus', name: 'focus', parent_id: null, shortcut_slot: 2 },
+];
+
+describe('InboxView', () => {
+  it('supports inline natural-date scheduling and displays temporary processed banner', async () => {
+    const onScheduleTask = vi.fn();
+    const onDismissProcessed = vi.fn();
+    const inboxTask = makeTask({
+      id: 'in-1',
+      title: 'Triage design feedback',
+      processing: 'inbox',
+    });
+
+    render(InboxView, {
+      props: {
+        tasks: [inboxTask],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+        processedItems: [{ id: 'in-0', title: 'Book dentist' }],
+        onScheduleTask,
+        onDismissProcessed,
+      },
+    });
+
+    expect(screen.getByTestId('inbox-processed-banner')).toHaveTextContent('Processed 1 item');
+    await fireEvent.click(screen.getByTestId('dismiss-inbox-banner'));
+    expect(onDismissProcessed).toHaveBeenCalledTimes(1);
+
+    // Softened hover/focus natural-date pill
+    await fireEvent.click(screen.getByTestId('inbox-date-pill-in-1'));
+    const input = screen.getByTestId('inbox-date-input-in-1');
+    await fireEvent.input(input, { target: { value: 'tonight' } });
+    await fireEvent.click(screen.getByTestId('inbox-date-apply-in-1'));
+
+    expect(onScheduleTask).toHaveBeenCalledWith(
+      'in-1',
+      { scheduled: TODAY },
+      true,
+      expect.stringContaining('This Evening'),
+    );
+  });
+});
+
+describe('TodayView & ThisEveningSection', () => {
+  it('toggles flat/grouped view, tag AND-filter, manual log sweep bar, and This Evening pull/add', async () => {
+    const onMoveToEvening = vi.fn();
+    const onCreateEveningTask = vi.fn();
+    const onLogCompleted = vi.fn();
+
+    const dayTask1 = makeTask({
+      id: 'td-1',
+      title: 'Refine spacing rhythm',
+      parent: { project: { project_id: 'p-web', heading_id: null } },
+      effort_minutes: 30,
+      tag_ids: ['tag-design', 'tag-focus'],
+    });
+    const dayTask2 = makeTask({
+      id: 'td-2',
+      title: 'Reply to Sarah',
+      effort_minutes: 15,
+      tag_ids: ['tag-design'],
+    });
+    const eveningTask = makeTask({
+      id: 'ev-1',
+      title: 'Read design chapter',
+      effort_minutes: 45,
+    });
+    const completedUnlogged = makeTask({
+      id: 'done-1',
+      title: 'Morning standup',
+      lifecycle: { status: 'completed', at: new Date('2026-11-27T09:30:00').getTime() },
+    });
+
+    const plans = [
+      makePlan('td-1', { scheduled: TODAY }, false),
+      makePlan('td-2', { scheduled: TODAY }, false),
+      makePlan('ev-1', { scheduled: TODAY }, true),
+      makePlan('done-1', { scheduled: TODAY }, false),
+    ];
+
+    render(TodayView, {
+      props: {
+        tasks: [dayTask1, dayTask2, eveningTask, completedUnlogged],
+        plans,
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+        onMoveToEvening,
+        onCreateEveningTask,
+        onLogCompleted,
+      },
+    });
+
+    // No heavy Pulse meter or Review Ritual (v62 cutline)
+    expect(screen.queryByTestId('today-pulse')).not.toBeInTheDocument();
+    expect(screen.queryByText(/review ritual/i)).not.toBeInTheDocument();
+
+    // Subtle inline status strip
+    expect(screen.getByTestId('today-status-strip')).toHaveTextContent('1/4 done');
+    expect(screen.getByTestId('today-status-strip')).toHaveTextContent('3 left');
+    expect(screen.getByTestId('today-status-strip')).toHaveTextContent('~1h 30m planned');
+
+    // Manual-logging sweep bar
+    expect(screen.getByTestId('manual-log-sweep-bar')).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId('log-completed-btn'));
+    expect(onLogCompleted).toHaveBeenCalledWith(['done-1']);
+
+    // Flat vs grouped toggle
+    expect(screen.getByTestId('today-flat-list')).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId('today-group-toggle'));
+    expect(screen.getByTestId('today-grouped-list')).toBeInTheDocument();
+    expect(screen.getByTestId('today-group-project-p-web')).toBeInTheDocument();
+
+    // Collapsible tag filter + emerald-teal AND banner
+    await fireEvent.click(screen.getByTestId('tag-filter-toggle'));
+    await fireEvent.click(screen.getByTestId('tag-chip-tag-design'));
+    await fireEvent.click(screen.getByTestId('tag-chip-tag-focus'));
+    expect(screen.getByTestId('active-tag-banner')).toHaveTextContent('#design');
+    expect(screen.getByTestId('active-tag-banner')).toHaveTextContent('#focus');
+    expect(screen.getByTestId('active-tag-banner')).toHaveTextContent('1 item');
+    await fireEvent.click(screen.getByTestId('clear-tag-filters'));
+
+    // This Evening section: effort sum, Pull from Daytime chip tray, inline add
+    expect(screen.getByTestId('this-evening-section')).toHaveAttribute('data-drop-evening', '1');
+    expect(screen.getByTestId('evening-effort-sum')).toHaveTextContent('~45m');
+
+    await fireEvent.click(screen.getByTestId('toggle-evening-pull'));
+    expect(screen.getByTestId('evening-pull-tray')).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId('pull-evening-td-2'));
+    expect(onMoveToEvening).toHaveBeenCalledWith('td-2');
+
+    const eveInput = screen.getByTestId('evening-inline-input');
+    await fireEvent.input(eveInput, { target: { value: 'Prep bag for gym' } });
+    await fireEvent.submit(screen.getByTestId('evening-inline-form'));
+    expect(onCreateEveningTask).toHaveBeenCalledWith('Prep bag for gym');
+  });
+});
+
+describe('UpcomingView', () => {
+  it('folds empty days inline as · Clear, shows deadlines, repeating forecasts, and horizon cards', async () => {
+    const onPlanOnDate = vi.fn();
+
+    const tmrTask = makeTask({ id: 'up-1', title: 'Ship beta build' });
+    const dueTask = makeTask({
+      id: 'due-1',
+      title: 'File quarterly taxes',
+      deadline: '2026-11-29',
+    });
+    const horizonTask = makeTask({ id: 'hor-1', title: 'Renew passport' });
+    const repeatTemplates: RepeatTemplateEntity[] = [
+      {
+        id: 'rep-1',
+        title: 'Weekly review',
+        target_kind: 'task',
+        cadence: { daily: { interval: 3 } },
+        mode: 'fixed',
+        paused: false,
+        stopped_at: null,
+        parent: null,
+      },
+    ];
+
+    const plans = [
+      makePlan('up-1', { scheduled: '2026-11-28' }),
+      makePlan('hor-1', { scheduled: '2026-12-20' }),
+    ];
+
+    render(UpcomingView, {
+      props: {
+        tasks: [tmrTask, dueTask, horizonTask],
+        plans,
+        projects,
+        areas,
+        tags,
+        repeatTemplates,
+        todayIso: TODAY,
+        onPlanOnDate,
+      },
+    });
+
+    // Day 1 (2026-11-28) has task -> not clear
+    expect(screen.getByTestId('upcoming-day-1')).toHaveAttribute('data-clear', 'false');
+    // Day 2 (2026-11-29) has deadline -> crimson callout
+    expect(screen.getByTestId('upcoming-deadline-due-1')).toHaveTextContent('Due · File quarterly taxes');
+    // Day 3 (2026-11-30) has repeating forecast
+    expect(screen.getByTestId('upcoming-forecast-rep-1')).toHaveTextContent('Weekly review');
+    // Day 4 (2026-12-01) is empty -> folded inline with · Clear
+    expect(screen.getByTestId('upcoming-day-4')).toHaveAttribute('data-clear', 'true');
+    expect(screen.getByTestId('upcoming-clear-4')).toHaveTextContent('· Clear');
+
+    // Horizon card for December 2026
+    expect(screen.getByTestId('upcoming-month-card')).toHaveTextContent('Renew passport');
+
+    // + Plan here inline submission
+    await fireEvent.click(screen.getByTestId('upcoming-plan-here-4'));
+    await fireEvent.input(screen.getByTestId('upcoming-plan-input-4'), {
+      target: { value: 'Dentist follow-up' },
+    });
+    await fireEvent.submit(screen.getByTestId('upcoming-plan-form-4'));
+    expect(onPlanOnDate).toHaveBeenCalledWith('2026-12-01', 'Dentist follow-up');
+  });
+});
+
+describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
+  it('renders Anytime loose tasks first, grouped projects, and yellow-star Today marker', () => {
+    const looseToday = makeTask({ id: 'any-1', title: 'Call Alex' });
+    const projTask = makeTask({
+      id: 'any-2',
+      title: 'Audit layout',
+      parent: { project: { project_id: 'p-web', heading_id: null } },
+    });
+
+    render(AnytimeView, {
+      props: {
+        tasks: [looseToday, projTask],
+        plans: [makePlan('any-1', { scheduled: TODAY })],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+      },
+    });
+
+    expect(screen.getByTestId('anytime-loose-list')).toHaveTextContent('Call Alex');
+    expect(screen.getByTestId('today-star-marker')).toBeInTheDocument();
+    expect(screen.getByTestId('anytime-group-project-p-web')).toHaveTextContent('Audit layout');
+  });
+
+  it('filters Logbook by All / Completed / Canceled', async () => {
+    const loggedDone = makeTask({
+      id: 'log-1',
+      title: 'Finished report',
+      lifecycle: { status: 'completed', at: Date.now() },
+      logged_at: Date.now(),
+    });
+    const loggedCanceled = makeTask({
+      id: 'log-2',
+      title: 'Dropped spike',
+      lifecycle: { status: 'canceled', at: Date.now() },
+      logged_at: Date.now(),
+    });
+
+    render(LogbookView, {
+      props: {
+        tasks: [loggedDone, loggedCanceled],
+        plans: [],
+        projects,
+        areas,
+        tags,
+      },
+    });
+
+    expect(screen.getByText('Finished report')).toBeInTheDocument();
+    expect(screen.getByText('Dropped spike')).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByTestId('logbook-filter-completed'));
+    expect(screen.getByText('Finished report')).toBeInTheDocument();
+    expect(screen.queryByText('Dropped spike')).not.toBeInTheDocument();
+
+    await fireEvent.click(screen.getByTestId('logbook-filter-canceled'));
+    expect(screen.queryByText('Finished report')).not.toBeInTheDocument();
+    expect(screen.getByText('Dropped spike')).toBeInTheDocument();
+  });
+
+  it('supports Restore and inline Empty Trash confirmation without modal dialogs', async () => {
+    const onRestoreTask = vi.fn();
+    const onEmptyTrash = vi.fn();
+    const trashed = makeTask({
+      id: 'tr-1',
+      title: 'Old draft',
+      trashed_at: Date.now(),
+    });
+
+    render(TrashView, {
+      props: {
+        tasks: [trashed],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        onRestoreTask,
+        onEmptyTrash,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('restore-task-tr-1'));
+    expect(onRestoreTask).toHaveBeenCalledWith('tr-1');
+
+    await fireEvent.click(screen.getByTestId('empty-trash-trigger'));
+    expect(screen.getByTestId('empty-trash-confirm')).toBeInTheDocument();
+    expect(document.querySelector('dialog')).toBeNull();
+
+    await fireEvent.click(screen.getByTestId('confirm-empty-trash'));
+    expect(onEmptyTrash).toHaveBeenCalledWith(['tr-1']);
+  });
+
+  it('renders SpecialViews global-tag and all-projects cleanly', () => {
+    const tagged = makeTask({
+      id: 'gt-1',
+      title: 'Audit contrast',
+      tag_ids: ['tag-design'],
+    });
+
+    render(SpecialViews, {
+      props: {
+        route: { kind: 'global-tag', tag: 'design' },
+        tasks: [tagged],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+      },
+    });
+
+    expect(screen.getByTestId('special-view-global-tag')).toHaveTextContent('#design');
+    expect(screen.getByTestId('global-tag-list')).toHaveTextContent('Audit contrast');
+  });
+});
