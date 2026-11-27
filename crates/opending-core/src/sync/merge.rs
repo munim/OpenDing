@@ -1,0 +1,2818 @@
+//! Deterministic field-level LWW merge engine, tombstones, RBAC enforcement,
+//! Personal Today Overlay isolation, and idempotent remote op-log application.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::action::{
+    ActionMetadata, ActorCapabilities, DomainAction, FieldPatch, PurgeTarget, TagTarget,
+};
+use crate::calendar::CalendarDate;
+use crate::error::DomainError;
+use crate::model::{
+    Area, AreaId, ChecklistItem, ChecklistItemId, ExternalRef, Heading, HeadingId, LifecycleState,
+    OpId, OrderContext, OrderEntry, PlanningBucket, ProcessingState, Project, ProjectId, Reminder,
+    ReminderState, RepeatTemplate, ShareRole, ShareScope, Snapshot, Tag, Task, TaskId, TaskParent,
+    Timestamp, UserId, UserTaskPlan,
+};
+use crate::reducer::{LoggingPolicy, WorkspaceState};
+use crate::sync::hlc::{FieldStamp, HlcClock, HlcTimestamp};
+use crate::sync::notes_merge::NoteMergeState;
+use crate::wire::{ApiError, OpEnvelope, PROTOCOL_VERSION, PushOpStatus, SyncPushAck};
+
+/// Default tombstone retention window in days before compaction may drop purged tombstones.
+pub const DEFAULT_TOMBSTONE_RETENTION_DAYS: u32 = 90;
+
+/// Milliseconds in a single UTC day (`24 * 60 * 60 * 1000`).
+pub const MS_PER_DAY: i64 = 86_400_000;
+
+/// Fixed UUIDv5 namespace for deriving composite sync entity keys (`UserTaskPlan`, `OrderEntry`).
+const OPENDING_SYNC_NAMESPACE: Uuid = Uuid::from_bytes([
+    0x6f, 0x70, 0x65, 0x6e, 0x64, 0x69, 0x6e, 0x67, 0x80, 0x04, 0x73, 0x79, 0x6e, 0x63, 0x00, 0x01,
+]);
+
+/// Domain entity kind tracked in per-field LWW clocks, tombstones, and note merge state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    /// [`Task`] entity.
+    Task,
+    /// [`Project`] entity.
+    Project,
+    /// [`Area`] entity.
+    Area,
+    /// [`Heading`] entity.
+    Heading,
+    /// [`ChecklistItem`] entity.
+    ChecklistItem,
+    /// [`Tag`] entity.
+    Tag,
+    /// [`Reminder`] entity.
+    Reminder,
+    /// [`RepeatTemplate`] entity.
+    RepeatTemplate,
+    /// Per-user [`UserTaskPlan`] overlay entity.
+    UserTaskPlan,
+    /// Manual [`OrderEntry`] entity.
+    OrderEntry,
+    /// External integration [`ExternalRef`] entity.
+    ExternalRef,
+}
+
+impl EntityKind {
+    /// Returns the canonical snake_case label for diagnostics and error payloads.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Project => "project",
+            Self::Area => "area",
+            Self::Heading => "heading",
+            Self::ChecklistItem => "checklist_item",
+            Self::Tag => "tag",
+            Self::Reminder => "reminder",
+            Self::RepeatTemplate => "repeat_template",
+            Self::UserTaskPlan => "user_task_plan",
+            Self::OrderEntry => "order_entry",
+            Self::ExternalRef => "external_ref",
+        }
+    }
+}
+
+/// Fine-grained field identifier for deterministic per-field Last-Write-Wins (LWW) merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldKey {
+    /// Entity title (`Task`, `Project`, `Heading`, `RepeatTemplate`).
+    Title,
+    /// Entity name (`Area`, `Tag`).
+    Name,
+    /// Checklist item text.
+    Text,
+    /// Markdown notes (`Task`, `Project`, `RepeatTemplate`).
+    Notes,
+    /// Hard calendar deadline (`Task`, `Project`).
+    Deadline,
+    /// Effort estimate in minutes (`Task`).
+    EffortMinutes,
+    /// Task assignee (`Task`).
+    AssigneeId,
+    /// Structural parent (`Task`, `RepeatTemplate`).
+    Parent,
+    /// Owning area (`Project`).
+    AreaId,
+    /// Owning project (`Heading`).
+    ProjectId,
+    /// Inbox vs Processed state (`Task`).
+    Processing,
+    /// Lifecycle state (`Open`, `Completed`, `Canceled`) and coupled `completed_by`.
+    Lifecycle,
+    /// Checklist item completion flag.
+    Completed,
+    /// Logbook archival timestamp (`Task`, `Project`).
+    LoggedAt,
+    /// Soft-trash timestamp (`Task`, `Project`).
+    TrashedAt,
+    /// Heading archive timestamp (`Heading`).
+    ArchivedAt,
+    /// Planning bucket (`Project`, `UserTaskPlan`).
+    Planning,
+    /// "This Evening" intent flag (`Project`, `UserTaskPlan`).
+    EveningIntent,
+    /// Personal Today ordering key (`UserTaskPlan`).
+    TodayOrder,
+    /// Source URL (`Task`).
+    SourceUrl,
+    /// Direct tag list (`Task`, `Project`, `Area`).
+    TagIds,
+    /// Parent tag (`Tag`).
+    ParentId,
+    /// Keyboard shortcut slot (`Tag`).
+    ShortcutSlot,
+    /// Lexorank ordering position (`OrderEntry`).
+    Position,
+    /// Reminder local wall-clock time (`Reminder`).
+    Time,
+    /// Reminder IANA timezone (`Reminder`).
+    Timezone,
+    /// Reminder state (`Pending`, `Dismissed`, `Snoozed`).
+    ReminderState,
+    /// Repeat template target kind.
+    TargetKind,
+    /// Repeat template scheduling mode.
+    Mode,
+    /// Repeat template cadence.
+    Cadence,
+    /// Repeat template deadline offset days.
+    DeadlineOffsetDays,
+    /// Repeat template reminder time.
+    ReminderTime,
+    /// Repeat template end date.
+    EndDate,
+    /// Repeat template paused flag.
+    Paused,
+    /// Repeat template stopped timestamp.
+    StoppedAt,
+    /// External reference provider key.
+    Provider,
+    /// External reference provider entity ID.
+    ExternalId,
+    /// External reference canonical URL.
+    ExternalUrl,
+    /// External reference remote status.
+    RemoteStatus,
+    /// External reference sync mode.
+    SyncMode,
+    /// External reference last synced timestamp.
+    LastSyncedAt,
+    /// Deletion marker for hard-deletable sub-items (`ChecklistItem`).
+    Deleted,
+    /// Entity-level audit metadata (`updated_at` / `updated_by`).
+    UpdatedMeta,
+}
+
+/// Soft-trash and permanent purge tombstone record preventing zombie resurrection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TombstoneRecord {
+    /// Timestamp when the entity was moved to recoverable Trash, if any.
+    pub trashed_at: Option<Timestamp>,
+    /// Timestamp when the entity was permanently purged (irreversible).
+    pub purged_at: Option<Timestamp>,
+    /// HLC timestamp of the tombstone transition.
+    pub tombstone_hlc: HlcTimestamp,
+}
+
+impl TombstoneRecord {
+    /// Returns `true` once the entity has been permanently purged.
+    #[must_use]
+    pub const fn is_purged(&self) -> bool {
+        self.purged_at.is_some()
+    }
+}
+
+/// Execution policy and context evaluated during [`apply_remote_ops`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncApplyContext {
+    /// Capability flags for privileged operations (e.g., agent permanent purge).
+    pub capabilities: ActorCapabilities,
+    /// Optional local calendar "today" date for strict `evening_intent` validation.
+    pub today: Option<CalendarDate>,
+    /// When `true`, rejects all [`DomainAction::PurgeTrashed`] permanent purges with `permission_denied`.
+    pub forbid_hard_delete: bool,
+    /// Optional local physical wall-clock time (UTC epoch ms) for enforcing HLC drift guards.
+    pub now_ms: Option<u64>,
+}
+
+/// Result of applying a single [`OpEnvelope`] to [`SyncState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpApplyResult {
+    /// Echoed operation idempotency key from [`OpEnvelope::op_id`].
+    pub op_id: OpId,
+    /// Assigned server cursor sequence (`0` when rejected before sequencing).
+    pub server_seq: u64,
+    /// Application outcome (`applied`, `duplicate`, or `rejected`).
+    pub status: PushOpStatus,
+    /// Structured error payload when `status == PushOpStatus::Rejected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiError>,
+    /// Whether a 3-way Markdown note merge encountered overlapping conflicting lines.
+    pub note_had_conflict: bool,
+}
+
+impl OpApplyResult {
+    /// Converts this sync result into a wire-level [`SyncPushAck`].
+    #[must_use]
+    pub fn to_push_ack(&self) -> SyncPushAck {
+        SyncPushAck {
+            op_id: self.op_id,
+            server_seq: self.server_seq,
+            status: self.status,
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// Full deterministic sync replica state wrapping [`WorkspaceState`] together with per-field
+/// LWW clocks, idempotent op deduplication, tombstones, and commutative Markdown note states.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncState {
+    /// Materialized domain state.
+    pub workspace: WorkspaceState,
+    /// Per-field LWW version stamps keyed by `(EntityKind, entity_uuid, FieldKey)`.
+    pub field_clocks: BTreeMap<(EntityKind, Uuid, FieldKey), FieldStamp>,
+    /// Deduplication map recording applied `op_id` -> assigned `server_seq`.
+    pub applied_ops: BTreeMap<OpId, u64>,
+    /// Monotonic server cursor sequence counter.
+    pub server_cursor: u64,
+    /// Per-entity soft-trash and permanent purge tombstones.
+    pub tombstones: BTreeMap<(EntityKind, Uuid), TombstoneRecord>,
+    /// Per-task and per-project Markdown note ancestor & concurrent revision states.
+    pub note_states: BTreeMap<(EntityKind, Uuid), NoteMergeState>,
+    /// Local Hybrid Logical Clock.
+    pub hlc: HlcClock,
+}
+
+impl SyncState {
+    /// Creates an empty [`SyncState`] with default HLC and zero cursor.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Hydrates a [`SyncState`] from a serialized [`Snapshot`], seeding per-field LWW clocks,
+    /// Markdown note base states, and soft-trash tombstone records.
+    #[must_use]
+    pub fn from_snapshot(snapshot: Snapshot) -> Self {
+        Self::from_workspace(WorkspaceState::from_snapshot(snapshot))
+    }
+
+    /// Hydrates a [`SyncState`] from an existing [`WorkspaceState`].
+    #[must_use]
+    pub fn from_workspace(workspace: WorkspaceState) -> Self {
+        let mut state = Self {
+            workspace,
+            ..Self::default()
+        };
+        state.seed_metadata_from_workspace();
+        state
+    }
+
+    /// Sets the starting `server_cursor` (useful for continuing a cursor sequence across batches).
+    #[must_use]
+    pub const fn with_server_cursor(mut self, server_cursor: u64) -> Self {
+        self.server_cursor = server_cursor;
+        self
+    }
+
+    /// Configures this replica's [`HlcClock`].
+    #[must_use]
+    pub fn with_hlc(mut self, hlc: HlcClock) -> Self {
+        self.hlc = hlc;
+        self
+    }
+
+    /// Explicitly sets the common ancestor Markdown note for a task or project.
+    pub fn set_note_base(&mut self, kind: EntityKind, entity_id: Uuid, base_note: String) {
+        self.note_states
+            .entry((kind, entity_id))
+            .and_modify(|s| s.set_base(base_note.clone()))
+            .or_insert_with(|| NoteMergeState::new(base_note));
+    }
+
+    /// Returns `true` if `op_id` has already been applied to this sync state.
+    #[must_use]
+    pub fn is_op_applied(&self, op_id: OpId) -> bool {
+        self.applied_ops.contains_key(&op_id)
+    }
+
+    /// Returns `true` if `(kind, entity_id)` has a permanent purge tombstone.
+    #[must_use]
+    pub fn is_purged(&self, kind: EntityKind, entity_id: Uuid) -> bool {
+        self.tombstones
+            .get(&(kind, entity_id))
+            .is_some_and(TombstoneRecord::is_purged)
+    }
+
+    /// Returns all [`OrderEntry`] records for `context` sorted deterministically by
+    /// `(position, item_id)` so lexorank ties always break identically across replicas.
+    #[must_use]
+    pub fn ordered_entries(&self, context: OrderContext) -> Vec<OrderEntry> {
+        let mut entries: Vec<OrderEntry> = self
+            .workspace
+            .order_entries
+            .values()
+            .filter(|e| e.context == context)
+            .cloned()
+            .collect();
+        entries.sort_by(compare_order_entries);
+        entries
+    }
+
+    /// Compacts permanent purge tombstones older than `retention_days` relative to `now_ms`.
+    ///
+    /// Soft-trashed entities (`purged_at == None`) are never compacted. Returns the number
+    /// of expired permanent tombstones removed.
+    pub fn compact_tombstones(&mut self, now_ms: Timestamp, retention_days: u32) -> usize {
+        let retention_ms = i64::from(retention_days).saturating_mul(MS_PER_DAY);
+        let expired: Vec<(EntityKind, Uuid)> = self
+            .tombstones
+            .iter()
+            .filter_map(|(&key, rec)| {
+                let purged_at = rec.purged_at?;
+                let age_ms = now_ms.as_millis().saturating_sub(purged_at.as_millis());
+                if age_ms >= retention_ms {
+                    Some(key)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let count = expired.len();
+        for (kind, id) in expired {
+            self.tombstones.remove(&(kind, id));
+            self.note_states.remove(&(kind, id));
+            self.field_clocks
+                .retain(|&(k, eid, _), _| !(k == kind && eid == id));
+        }
+        count
+    }
+
+    /// Exports the current materialized state as a deterministic [`Snapshot`].
+    #[must_use]
+    pub fn to_snapshot(&self) -> Snapshot {
+        self.workspace.to_snapshot()
+    }
+
+    fn seed_metadata_from_workspace(&mut self) {
+        let tasks: Vec<Task> = self.workspace.tasks.values().cloned().collect();
+        for task in tasks {
+            let id = Uuid::from(task.id);
+            let stamp = FieldStamp::initial(task.updated_at);
+            self.seed_task_clocks(id, stamp);
+            self.note_states
+                .insert((EntityKind::Task, id), NoteMergeState::new(task.notes));
+            if let Some(trashed_at) = task.trashed_at {
+                self.tombstones.insert(
+                    (EntityKind::Task, id),
+                    TombstoneRecord {
+                        trashed_at: Some(trashed_at),
+                        purged_at: None,
+                        tombstone_hlc: HlcTimestamp::from_timestamp(trashed_at, 0, 0),
+                    },
+                );
+            }
+        }
+
+        let projects: Vec<Project> = self.workspace.projects.values().cloned().collect();
+        for project in projects {
+            let id = Uuid::from(project.id);
+            let stamp = FieldStamp::initial(project.updated_at);
+            self.seed_project_clocks(id, stamp);
+            self.note_states.insert(
+                (EntityKind::Project, id),
+                NoteMergeState::new(project.notes),
+            );
+            if let Some(trashed_at) = project.trashed_at {
+                self.tombstones.insert(
+                    (EntityKind::Project, id),
+                    TombstoneRecord {
+                        trashed_at: Some(trashed_at),
+                        purged_at: None,
+                        tombstone_hlc: HlcTimestamp::from_timestamp(trashed_at, 0, 0),
+                    },
+                );
+            }
+        }
+
+        let areas: Vec<Area> = self.workspace.areas.values().cloned().collect();
+        for area in areas {
+            let id = Uuid::from(area.id);
+            let stamp = FieldStamp::initial(area.updated_at);
+            for field in [FieldKey::Name, FieldKey::TagIds, FieldKey::UpdatedMeta] {
+                self.field_clocks
+                    .insert((EntityKind::Area, id, field), stamp);
+            }
+        }
+
+        let headings: Vec<Heading> = self.workspace.headings.values().cloned().collect();
+        for heading in headings {
+            let id = Uuid::from(heading.id);
+            let stamp = FieldStamp::initial(heading.updated_at);
+            for field in [
+                FieldKey::ProjectId,
+                FieldKey::Title,
+                FieldKey::ArchivedAt,
+                FieldKey::UpdatedMeta,
+            ] {
+                self.field_clocks
+                    .insert((EntityKind::Heading, id, field), stamp);
+            }
+        }
+
+        let checklists: Vec<ChecklistItem> =
+            self.workspace.checklist_items.values().cloned().collect();
+        for item in checklists {
+            let id = Uuid::from(item.id);
+            let stamp = FieldStamp::initial(item.updated_at);
+            for field in [
+                FieldKey::Text,
+                FieldKey::Completed,
+                FieldKey::Deleted,
+                FieldKey::UpdatedMeta,
+            ] {
+                self.field_clocks
+                    .insert((EntityKind::ChecklistItem, id, field), stamp);
+            }
+        }
+
+        let tags: Vec<Tag> = self.workspace.tags.values().cloned().collect();
+        for tag in tags {
+            let id = Uuid::from(tag.id);
+            let stamp = FieldStamp::initial(tag.updated_at);
+            for field in [
+                FieldKey::Name,
+                FieldKey::ParentId,
+                FieldKey::ShortcutSlot,
+                FieldKey::UpdatedMeta,
+            ] {
+                self.field_clocks
+                    .insert((EntityKind::Tag, id, field), stamp);
+            }
+        }
+
+        let reminders: Vec<Reminder> = self.workspace.reminders.values().cloned().collect();
+        for rem in reminders {
+            let id = Uuid::from(rem.id);
+            let stamp = FieldStamp::initial(rem.updated_at);
+            for field in [
+                FieldKey::Time,
+                FieldKey::Timezone,
+                FieldKey::ReminderState,
+                FieldKey::UpdatedMeta,
+            ] {
+                self.field_clocks
+                    .insert((EntityKind::Reminder, id, field), stamp);
+            }
+        }
+
+        let templates: Vec<RepeatTemplate> =
+            self.workspace.repeat_templates.values().cloned().collect();
+        for tpl in templates {
+            let id = Uuid::from(tpl.id);
+            let stamp = FieldStamp::initial(tpl.updated_at);
+            self.seed_repeat_template_clocks(id, stamp);
+        }
+
+        let plans: Vec<UserTaskPlan> = self.workspace.user_task_plans.values().cloned().collect();
+        for plan in plans {
+            let id = plan_entity_uuid(plan.user_id, plan.task_id);
+            let stamp = FieldStamp::initial(plan.updated_at);
+            for field in [
+                FieldKey::Planning,
+                FieldKey::EveningIntent,
+                FieldKey::TodayOrder,
+                FieldKey::UpdatedMeta,
+            ] {
+                self.field_clocks
+                    .insert((EntityKind::UserTaskPlan, id, field), stamp);
+            }
+        }
+
+        let orders: Vec<OrderEntry> = self.workspace.order_entries.values().cloned().collect();
+        for entry in orders {
+            let id = order_entity_uuid(entry.context, entry.item_id);
+            let stamp = FieldStamp::initial(entry.updated_at);
+            for field in [FieldKey::Position, FieldKey::UpdatedMeta] {
+                self.field_clocks
+                    .insert((EntityKind::OrderEntry, id, field), stamp);
+            }
+        }
+
+        let ext_refs: Vec<ExternalRef> = self.workspace.external_refs.values().cloned().collect();
+        for ext in ext_refs {
+            let id = Uuid::from(ext.id);
+            let ts = ext.last_synced_at.unwrap_or_default();
+            let stamp = FieldStamp::initial(ts);
+            for field in [
+                FieldKey::Provider,
+                FieldKey::ExternalId,
+                FieldKey::ExternalUrl,
+                FieldKey::RemoteStatus,
+                FieldKey::SyncMode,
+                FieldKey::LastSyncedAt,
+            ] {
+                self.field_clocks
+                    .insert((EntityKind::ExternalRef, id, field), stamp);
+            }
+        }
+    }
+
+    fn seed_task_clocks(&mut self, id: Uuid, stamp: FieldStamp) {
+        for field in [
+            FieldKey::Title,
+            FieldKey::Notes,
+            FieldKey::Processing,
+            FieldKey::Parent,
+            FieldKey::Deadline,
+            FieldKey::EffortMinutes,
+            FieldKey::Lifecycle,
+            FieldKey::LoggedAt,
+            FieldKey::TrashedAt,
+            FieldKey::AssigneeId,
+            FieldKey::SourceUrl,
+            FieldKey::TagIds,
+            FieldKey::UpdatedMeta,
+        ] {
+            self.field_clocks
+                .insert((EntityKind::Task, id, field), stamp);
+        }
+    }
+
+    fn seed_project_clocks(&mut self, id: Uuid, stamp: FieldStamp) {
+        for field in [
+            FieldKey::Title,
+            FieldKey::Notes,
+            FieldKey::AreaId,
+            FieldKey::Planning,
+            FieldKey::Deadline,
+            FieldKey::EveningIntent,
+            FieldKey::Lifecycle,
+            FieldKey::LoggedAt,
+            FieldKey::TrashedAt,
+            FieldKey::TagIds,
+            FieldKey::UpdatedMeta,
+        ] {
+            self.field_clocks
+                .insert((EntityKind::Project, id, field), stamp);
+        }
+    }
+
+    fn seed_repeat_template_clocks(&mut self, id: Uuid, stamp: FieldStamp) {
+        for field in [
+            FieldKey::TargetKind,
+            FieldKey::Title,
+            FieldKey::Notes,
+            FieldKey::Parent,
+            FieldKey::Mode,
+            FieldKey::Cadence,
+            FieldKey::DeadlineOffsetDays,
+            FieldKey::ReminderTime,
+            FieldKey::EndDate,
+            FieldKey::Paused,
+            FieldKey::StoppedAt,
+            FieldKey::UpdatedMeta,
+        ] {
+            self.field_clocks
+                .insert((EntityKind::RepeatTemplate, id, field), stamp);
+        }
+    }
+
+    fn lww_wins(
+        &mut self,
+        kind: EntityKind,
+        entity_id: Uuid,
+        field: FieldKey,
+        stamp: FieldStamp,
+    ) -> bool {
+        let key = (kind, entity_id, field);
+        match self.field_clocks.get(&key) {
+            Some(&existing) if stamp <= existing => false,
+            _ => {
+                self.field_clocks.insert(key, stamp);
+                true
+            }
+        }
+    }
+
+    fn current_stamp(
+        &self,
+        kind: EntityKind,
+        entity_id: Uuid,
+        field: FieldKey,
+    ) -> Option<FieldStamp> {
+        self.field_clocks.get(&(kind, entity_id, field)).copied()
+    }
+
+    fn check_not_purged(&self, kind: EntityKind, entity_id: Uuid) -> Result<(), ApiError> {
+        if self.is_purged(kind, entity_id) {
+            let (message, details) = match kind {
+                EntityKind::Task => (
+                    "cannot mutate permanently purged task".to_string(),
+                    json!({ "task_id": entity_id.to_string() }),
+                ),
+                EntityKind::Project => (
+                    "cannot mutate permanently purged project".to_string(),
+                    json!({ "project_id": entity_id.to_string() }),
+                ),
+                other => (
+                    format!("cannot mutate permanently purged {}", other.as_str()),
+                    json!({ "entity_id": entity_id.to_string() }),
+                ),
+            };
+            return Err(ApiError::with_details(
+                "tombstone_conflict",
+                message,
+                details,
+            ));
+        }
+        Ok(())
+    }
+
+    fn effective_area_role(
+        &self,
+        area_id: AreaId,
+        user_id: UserId,
+    ) -> Option<Result<ShareRole, ApiError>> {
+        let scope = ShareScope::Area(area_id);
+        let has_any_grant = self.workspace.share_grants.keys().any(|(s, _)| *s == scope);
+        if !has_any_grant {
+            return None;
+        }
+        match self.workspace.share_grants.get(&(scope, user_id)) {
+            Some(grant) => Some(Ok(grant.role)),
+            None => Some(Err(ApiError::new(
+                "permission_denied",
+                "actor does not have access to shared area",
+            ))),
+        }
+    }
+
+    fn effective_project_role(
+        &self,
+        project_id: ProjectId,
+        user_id: UserId,
+    ) -> Option<Result<ShareRole, ApiError>> {
+        let project_scope = ShareScope::Project(project_id);
+        let area_scope = self
+            .workspace
+            .projects
+            .get(&project_id)
+            .and_then(|p| p.area_id)
+            .map(ShareScope::Area);
+
+        let has_any_grant = self
+            .workspace
+            .share_grants
+            .keys()
+            .any(|(s, _)| *s == project_scope || area_scope.is_some_and(|ascp| *s == ascp));
+        if !has_any_grant {
+            return None;
+        }
+
+        let mut best: Option<ShareRole> = None;
+        if let Some(grant) = self.workspace.share_grants.get(&(project_scope, user_id)) {
+            best = Some(max_role(best, grant.role));
+        }
+        if let Some(ascp) = area_scope
+            && let Some(grant) = self.workspace.share_grants.get(&(ascp, user_id))
+        {
+            best = Some(max_role(best, grant.role));
+        }
+
+        match best {
+            Some(role) => Some(Ok(role)),
+            None => Some(Err(ApiError::new(
+                "permission_denied",
+                "actor does not have access to shared project",
+            ))),
+        }
+    }
+
+    fn effective_parent_role(
+        &self,
+        parent: Option<TaskParent>,
+        user_id: UserId,
+    ) -> Option<Result<ShareRole, ApiError>> {
+        match parent {
+            Some(TaskParent::Project { project_id, .. }) => {
+                self.effective_project_role(project_id, user_id)
+            }
+            Some(TaskParent::Area(area_id)) => self.effective_area_role(area_id, user_id),
+            None => None,
+        }
+    }
+
+    fn check_parent_read_access(
+        &self,
+        parent: Option<TaskParent>,
+        user_id: UserId,
+    ) -> Result<(), ApiError> {
+        match self.effective_parent_role(parent, user_id) {
+            None | Some(Ok(_)) => Ok(()),
+            Some(Err(err)) => Err(err),
+        }
+    }
+
+    fn check_parent_write_access(
+        &self,
+        parent: Option<TaskParent>,
+        user_id: UserId,
+        viewer_message: &str,
+    ) -> Result<(), ApiError> {
+        match self.effective_parent_role(parent, user_id) {
+            None | Some(Ok(ShareRole::Owner | ShareRole::Editor)) => Ok(()),
+            Some(Ok(ShareRole::Viewer)) => Err(ApiError::new("permission_denied", viewer_message)),
+            Some(Err(err)) => Err(err),
+        }
+    }
+
+    fn check_project_write_access(
+        &self,
+        project_id: ProjectId,
+        user_id: UserId,
+    ) -> Result<(), ApiError> {
+        match self.effective_project_role(project_id, user_id) {
+            None | Some(Ok(ShareRole::Owner | ShareRole::Editor)) => Ok(()),
+            Some(Ok(ShareRole::Viewer)) => Err(ApiError::new(
+                "permission_denied",
+                "viewer role cannot mutate shared project",
+            )),
+            Some(Err(err)) => Err(err),
+        }
+    }
+
+    fn check_area_write_access(&self, area_id: AreaId, user_id: UserId) -> Result<(), ApiError> {
+        match self.effective_area_role(area_id, user_id) {
+            None | Some(Ok(ShareRole::Owner | ShareRole::Editor)) => Ok(()),
+            Some(Ok(ShareRole::Viewer)) => Err(ApiError::new(
+                "permission_denied",
+                "viewer role cannot mutate shared area",
+            )),
+            Some(Err(err)) => Err(err),
+        }
+    }
+
+    fn check_order_context_access(
+        &self,
+        context: OrderContext,
+        actor_user_id: UserId,
+    ) -> Result<(), ApiError> {
+        match context {
+            OrderContext::PersonalToday(uid) => {
+                if uid != actor_user_id {
+                    return Err(ApiError::new(
+                        "permission_denied",
+                        "cannot modify another user's personal Today order",
+                    ));
+                }
+                Ok(())
+            }
+            OrderContext::Project(pid) => {
+                self.check_not_purged(EntityKind::Project, Uuid::from(pid))?;
+                self.check_project_write_access(pid, actor_user_id)
+            }
+            OrderContext::Heading(hid) => {
+                if let Some(heading) = self.workspace.headings.get(&hid) {
+                    self.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
+                    self.check_project_write_access(heading.project_id, actor_user_id)?;
+                }
+                Ok(())
+            }
+            OrderContext::Area(aid) => self.check_area_write_access(aid, actor_user_id),
+            OrderContext::Checklist(tid) => {
+                self.check_not_purged(EntityKind::Task, Uuid::from(tid))?;
+                if let Some(task) = self.workspace.tasks.get(&tid) {
+                    self.check_parent_write_access(
+                        task.parent,
+                        actor_user_id,
+                        "viewer role cannot reorder shared checklist items",
+                    )?;
+                }
+                Ok(())
+            }
+            OrderContext::Inbox | OrderContext::Tags => Ok(()),
+        }
+    }
+
+    fn validate_parent_exists(&self, parent: Option<TaskParent>) -> Result<(), ApiError> {
+        match parent {
+            None => Ok(()),
+            Some(TaskParent::Area(area_id)) => {
+                if !self.workspace.areas.contains_key(&area_id) {
+                    return Err(not_found_err("area", area_id));
+                }
+                Ok(())
+            }
+            Some(TaskParent::Project {
+                project_id,
+                heading_id,
+            }) => {
+                self.check_not_purged(EntityKind::Project, Uuid::from(project_id))?;
+                if !self.workspace.projects.contains_key(&project_id) {
+                    return Err(not_found_err("project", project_id));
+                }
+                if let Some(hid) = heading_id {
+                    let Some(heading) = self.workspace.headings.get(&hid) else {
+                        return Err(not_found_err("heading", hid));
+                    };
+                    if heading.project_id != project_id {
+                        return Err(ApiError::new(
+                            "invalid_transition",
+                            format!(
+                                "heading {hid} belongs to project {}, not {project_id}",
+                                heading.project_id
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_task_updated_meta(&mut self, task: &mut Task, stamp: FieldStamp, actor: UserId) {
+        if self.lww_wins(
+            EntityKind::Task,
+            Uuid::from(task.id),
+            FieldKey::UpdatedMeta,
+            stamp,
+        ) {
+            task.updated_at = stamp.timestamp_ms;
+            task.updated_by = actor;
+        }
+    }
+
+    fn apply_project_updated_meta(
+        &mut self,
+        project: &mut Project,
+        stamp: FieldStamp,
+        actor: UserId,
+    ) {
+        if self.lww_wins(
+            EntityKind::Project,
+            Uuid::from(project.id),
+            FieldKey::UpdatedMeta,
+            stamp,
+        ) {
+            project.updated_at = stamp.timestamp_ms;
+            project.updated_by = actor;
+        }
+    }
+
+    fn apply_order_entry_lww(
+        &mut self,
+        context: OrderContext,
+        item_id: Uuid,
+        position: Option<crate::model::OrderKey>,
+        stamp: FieldStamp,
+    ) {
+        let oid = order_entity_uuid(context, item_id);
+        if self.lww_wins(EntityKind::OrderEntry, oid, FieldKey::Position, stamp) {
+            match position {
+                Some(pos) => {
+                    let updated_at =
+                        if self.lww_wins(EntityKind::OrderEntry, oid, FieldKey::UpdatedMeta, stamp)
+                        {
+                            stamp.timestamp_ms
+                        } else {
+                            self.workspace
+                                .order_entries
+                                .get(&(context, item_id))
+                                .map_or(stamp.timestamp_ms, |e| e.updated_at)
+                        };
+                    self.workspace.order_entries.insert(
+                        (context, item_id),
+                        OrderEntry {
+                            context,
+                            item_id,
+                            position: pos,
+                            updated_at,
+                        },
+                    );
+                }
+                None => {
+                    self.workspace.order_entries.remove(&(context, item_id));
+                    let _ =
+                        self.lww_wins(EntityKind::OrderEntry, oid, FieldKey::UpdatedMeta, stamp);
+                }
+            }
+        }
+    }
+
+    fn purge_task_cascade(&mut self, task_id: TaskId) {
+        self.workspace.tasks.remove(&task_id);
+        self.workspace
+            .user_task_plans
+            .retain(|&(_, tid), _| tid != task_id);
+        self.workspace
+            .checklist_items
+            .retain(|_, item| item.task_id != task_id);
+        self.workspace
+            .reminders
+            .retain(|_, rem| rem.task_id != task_id);
+        self.workspace
+            .external_refs
+            .retain(|_, ext| ext.task_id != task_id);
+        let task_uuid = Uuid::from(task_id);
+        self.workspace.order_entries.retain(|&(ctx, item_id), _| {
+            item_id != task_uuid && ctx != OrderContext::Checklist(task_id)
+        });
+        for links in self.workspace.project_trash_links.values_mut() {
+            links.retain(|&id| id != task_id);
+        }
+        self.workspace
+            .project_trash_links
+            .retain(|_, ids| !ids.is_empty());
+    }
+}
+
+/// Deterministic comparator for [`OrderEntry`] sorting by `(position, item_id)`.
+#[must_use]
+pub fn compare_order_entries(a: &OrderEntry, b: &OrderEntry) -> Ordering {
+    (&a.position, a.item_id).cmp(&(&b.position, b.item_id))
+}
+
+/// Applies a batch of remote [`OpEnvelope`] operations idempotently to `sync_state`.
+///
+/// - Duplicate `op_id`s return [`PushOpStatus::Duplicate`] with their original `server_seq`
+///   and perform zero state mutations.
+/// - Unauthorized, invalid, or tombstone-conflicting operations return
+///   [`PushOpStatus::Rejected`] with `server_seq == 0` and leave state unchanged.
+/// - Accepted operations advance `sync_state.server_cursor` by 1 and merge deterministically
+///   at the field level (with commutative 3-way Markdown note merging for `notes`).
+#[must_use]
+pub fn apply_remote_ops(
+    sync_state: &mut SyncState,
+    ops: &[OpEnvelope],
+    ctx: SyncApplyContext,
+) -> Vec<OpApplyResult> {
+    ops.iter()
+        .map(|envelope| apply_remote_op(sync_state, envelope, ctx))
+        .collect()
+}
+
+/// Applies a single remote [`OpEnvelope`] idempotently to `sync_state`.
+#[must_use]
+pub fn apply_remote_op(
+    sync_state: &mut SyncState,
+    envelope: &OpEnvelope,
+    ctx: SyncApplyContext,
+) -> OpApplyResult {
+    // 1. Strict idempotency: already-applied op_id is a no-op echoing original server_seq.
+    if let Some(&existing_seq) = sync_state.applied_ops.get(&envelope.op_id) {
+        return OpApplyResult {
+            op_id: envelope.op_id,
+            server_seq: existing_seq,
+            status: PushOpStatus::Duplicate,
+            error: None,
+            note_had_conflict: false,
+        };
+    }
+
+    // 2. Protocol version guard.
+    if envelope.protocol_version != PROTOCOL_VERSION {
+        return rejected(
+            envelope.op_id,
+            ApiError::new(
+                "invalid_protocol_version",
+                format!(
+                    "unsupported protocol_version {}, expected {PROTOCOL_VERSION}",
+                    envelope.protocol_version
+                ),
+            ),
+        );
+    }
+
+    let meta = ActionMetadata {
+        op_id: envelope.op_id,
+        actor_id: envelope.actor_id,
+        actor_type: envelope.actor_type,
+        timestamp_ms: envelope.timestamp_ms,
+    };
+    let stamp = FieldStamp::from_envelope(envelope);
+
+    // 3. Optional HLC drift guard when local physical wall-clock `now_ms` is provided.
+    if let Some(now_ms) = ctx.now_ms
+        && let Err(err) = sync_state.hlc.receive(stamp.hlc(), now_ms)
+    {
+        return rejected(
+            envelope.op_id,
+            ApiError::new("clock_drift_exceeded", err.to_string()),
+        );
+    }
+
+    // 4. Policy guard: forbid_hard_delete blocks PurgeTrashed before any mutation.
+    if ctx.forbid_hard_delete && matches!(envelope.action, DomainAction::PurgeTrashed { .. }) {
+        return rejected(
+            envelope.op_id,
+            ApiError::new(
+                "permission_denied",
+                "permanent purge is forbidden by workspace hard-delete policy",
+            ),
+        );
+    }
+
+    // 5. Action-level invariant and capability validation (matches action.rs error messages).
+    if let Err(err) = envelope.action.validate(&meta, ctx.capabilities) {
+        return rejected(envelope.op_id, domain_error_to_api_error(err));
+    }
+
+    // 6. Execute field-level merge atomically (all checks happen before state mutation).
+    match apply_action_field_merge(sync_state, &meta, stamp, &envelope.action, ctx) {
+        Ok(note_had_conflict) => {
+            if ctx.now_ms.is_none() {
+                sync_state.hlc.observe_deterministic(stamp.hlc());
+            }
+            sync_state.server_cursor += 1;
+            let seq = sync_state.server_cursor;
+            sync_state.applied_ops.insert(envelope.op_id, seq);
+            OpApplyResult {
+                op_id: envelope.op_id,
+                server_seq: seq,
+                status: PushOpStatus::Applied,
+                error: None,
+                note_had_conflict,
+            }
+        }
+        Err(api_err) => rejected(envelope.op_id, api_err),
+    }
+}
+
+fn apply_action_field_merge(
+    state: &mut SyncState,
+    meta: &ActionMetadata,
+    stamp: FieldStamp,
+    action: &DomainAction,
+    ctx: SyncApplyContext,
+) -> Result<bool, ApiError> {
+    let actor = UserId::from_uuid(meta.actor_id.as_uuid());
+
+    match action {
+        DomainAction::CreateTask {
+            task_id,
+            title,
+            notes,
+            processing,
+            parent,
+            deadline,
+            effort_minutes,
+            assignee_id,
+            source_url,
+            tag_ids,
+        } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::new(
+                    "invalid_input",
+                    "task title must not be empty",
+                ));
+            }
+            state.validate_parent_exists(*parent)?;
+            state.check_parent_write_access(
+                *parent,
+                actor,
+                "viewer role cannot create tasks in shared container",
+            )?;
+
+            if let Some(mut existing) = state.workspace.tasks.get(task_id).cloned() {
+                // Concurrent creation with identical UUID: merge fields deterministically.
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::Title, stamp) {
+                    existing.title = trimmed.to_string();
+                }
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::Processing, stamp) {
+                    existing.processing = *processing;
+                }
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::Parent, stamp) {
+                    existing.parent = *parent;
+                }
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::Deadline, stamp) {
+                    existing.deadline = *deadline;
+                }
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::EffortMinutes, stamp) {
+                    existing.effort_minutes = *effort_minutes;
+                }
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::AssigneeId, stamp) {
+                    existing.assignee_id = *assignee_id;
+                }
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::SourceUrl, stamp) {
+                    existing.source_url = source_url.clone();
+                }
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::TagIds, stamp) {
+                    existing.tag_ids = dedup_preserve_order(tag_ids);
+                }
+                let merge_res = state
+                    .note_states
+                    .entry((EntityKind::Task, tid))
+                    .or_insert_with(|| NoteMergeState::new(existing.notes.clone()))
+                    .record_edit(stamp, notes.clone());
+                existing.notes = merge_res.merged;
+                if meta.timestamp_ms < existing.created_at {
+                    existing.created_at = meta.timestamp_ms;
+                    existing.created_by = actor;
+                }
+                state.apply_task_updated_meta(&mut existing, stamp, actor);
+                state.workspace.tasks.insert(*task_id, existing);
+                return Ok(merge_res.had_conflict);
+            }
+
+            let task = Task {
+                id: *task_id,
+                title: trimmed.to_string(),
+                notes: notes.clone(),
+                processing: *processing,
+                parent: *parent,
+                deadline: *deadline,
+                effort_minutes: *effort_minutes,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                assignee_id: *assignee_id,
+                created_by: actor,
+                updated_by: actor,
+                completed_by: None,
+                repeat_occurrence: None,
+                source_url: source_url.clone(),
+                tag_ids: dedup_preserve_order(tag_ids),
+                created_at: meta.timestamp_ms,
+                updated_at: meta.timestamp_ms,
+            };
+            state.workspace.tasks.insert(*task_id, task);
+            state.seed_task_clocks(tid, stamp);
+            state
+                .note_states
+                .insert((EntityKind::Task, tid), NoteMergeState::new(notes.clone()));
+            Ok(false)
+        }
+
+        DomainAction::UpdateTaskContent {
+            task_id,
+            title,
+            notes,
+            assignee_id,
+            source_url,
+        } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot mutate shared project task content",
+            )?;
+
+            if let Some(new_title) = title {
+                let trimmed = new_title.trim();
+                if trimmed.is_empty() {
+                    return Err(ApiError::new(
+                        "invalid_input",
+                        "task title must not be empty",
+                    ));
+                }
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::Title, stamp) {
+                    task.title = trimmed.to_string();
+                }
+            }
+
+            let mut note_conflict = false;
+            if let Some(new_notes) = notes {
+                let merge_res = state
+                    .note_states
+                    .entry((EntityKind::Task, tid))
+                    .or_insert_with(|| NoteMergeState::new(task.notes.clone()))
+                    .record_edit(stamp, new_notes.clone());
+                task.notes = merge_res.merged;
+                note_conflict = merge_res.had_conflict;
+                let _ = state.lww_wins(EntityKind::Task, tid, FieldKey::Notes, stamp);
+            }
+
+            if !matches!(assignee_id, FieldPatch::Unchanged)
+                && state.lww_wins(EntityKind::Task, tid, FieldKey::AssigneeId, stamp)
+            {
+                apply_field_patch(&mut task.assignee_id, assignee_id.clone());
+            }
+
+            if !matches!(source_url, FieldPatch::Unchanged)
+                && state.lww_wins(EntityKind::Task, tid, FieldKey::SourceUrl, stamp)
+            {
+                apply_field_patch(&mut task.source_url, source_url.clone());
+            }
+
+            state.apply_task_updated_meta(&mut task, stamp, actor);
+            state.workspace.tasks.insert(*task_id, task);
+            Ok(note_conflict)
+        }
+
+        DomainAction::AssignPersonalPlan {
+            user_id,
+            task_id,
+            planning,
+            evening_intent,
+            today_order,
+        } => {
+            if *user_id != actor {
+                return Err(ApiError::new(
+                    "permission_denied",
+                    "cannot modify another user's personal task plan",
+                ));
+            }
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+
+            state.check_parent_read_access(task.parent, actor)?;
+
+            // Validate incoming plan invariants against local `today` when provided.
+            if let Some(today_date) = ctx.today {
+                let candidate = UserTaskPlan {
+                    user_id: *user_id,
+                    task_id: *task_id,
+                    planning: *planning,
+                    evening_intent: *evening_intent,
+                    today_order: None,
+                    updated_at: meta.timestamp_ms,
+                };
+                candidate
+                    .validate(today_date)
+                    .map_err(domain_error_to_api_error)?;
+            }
+
+            let pid = plan_entity_uuid(*user_id, *task_id);
+            let mut plan = state
+                .workspace
+                .user_task_plans
+                .get(&(*user_id, *task_id))
+                .cloned()
+                .unwrap_or(UserTaskPlan {
+                    user_id: *user_id,
+                    task_id: *task_id,
+                    planning: *planning,
+                    evening_intent: *evening_intent,
+                    today_order: None,
+                    updated_at: meta.timestamp_ms,
+                });
+
+            if state.lww_wins(EntityKind::UserTaskPlan, pid, FieldKey::Planning, stamp) {
+                plan.planning = *planning;
+                plan.evening_intent = *evening_intent;
+                state.field_clocks.insert(
+                    (EntityKind::UserTaskPlan, pid, FieldKey::EveningIntent),
+                    stamp,
+                );
+            }
+
+            match today_order {
+                FieldPatch::Set(pos) => {
+                    if state.lww_wins(EntityKind::UserTaskPlan, pid, FieldKey::TodayOrder, stamp) {
+                        plan.today_order = Some(pos.clone());
+                    }
+                    state.apply_order_entry_lww(
+                        OrderContext::PersonalToday(*user_id),
+                        tid,
+                        Some(pos.clone()),
+                        stamp,
+                    );
+                }
+                FieldPatch::Clear => {
+                    if state.lww_wins(EntityKind::UserTaskPlan, pid, FieldKey::TodayOrder, stamp) {
+                        plan.today_order = None;
+                    }
+                    state.apply_order_entry_lww(
+                        OrderContext::PersonalToday(*user_id),
+                        tid,
+                        None,
+                        stamp,
+                    );
+                }
+                FieldPatch::Unchanged => {}
+            }
+
+            if state.lww_wins(EntityKind::UserTaskPlan, pid, FieldKey::UpdatedMeta, stamp) {
+                plan.updated_at = stamp.timestamp_ms;
+            }
+            state
+                .workspace
+                .user_task_plans
+                .insert((*user_id, *task_id), plan);
+
+            // Setting a scheduled date or Someday transitions Inbox -> Processed when actor can write the task.
+            let can_write_task = state
+                .check_parent_write_access(task.parent, actor, "")
+                .is_ok();
+            if can_write_task
+                && task.processing == ProcessingState::Inbox
+                && matches!(
+                    planning,
+                    PlanningBucket::Scheduled(_) | PlanningBucket::Someday
+                )
+                && state.lww_wins(EntityKind::Task, tid, FieldKey::Processing, stamp)
+            {
+                task.processing = ProcessingState::Processed;
+                state.apply_task_updated_meta(&mut task, stamp, actor);
+                state.workspace.tasks.insert(*task_id, task);
+            }
+
+            Ok(false)
+        }
+
+        DomainAction::AssignDeadline { task_id, deadline } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot mutate shared task deadline",
+            )?;
+
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::Deadline, stamp) {
+                task.deadline = *deadline;
+            }
+            state.apply_task_updated_meta(&mut task, stamp, actor);
+            state.workspace.tasks.insert(*task_id, task);
+            Ok(false)
+        }
+
+        DomainAction::SetEffort {
+            task_id,
+            effort_minutes,
+        } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot mutate shared task effort",
+            )?;
+
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::EffortMinutes, stamp) {
+                task.effort_minutes = *effort_minutes;
+            }
+            state.apply_task_updated_meta(&mut task, stamp, actor);
+            state.workspace.tasks.insert(*task_id, task);
+            Ok(false)
+        }
+
+        DomainAction::MoveTask {
+            task_id,
+            parent,
+            processing,
+        } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot move shared task",
+            )?;
+            state.validate_parent_exists(*parent)?;
+            state.check_parent_write_access(
+                *parent,
+                actor,
+                "viewer role cannot move task into shared container",
+            )?;
+
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::Parent, stamp) {
+                task.parent = *parent;
+            }
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::Processing, stamp) {
+                task.processing = *processing;
+            }
+            state.apply_task_updated_meta(&mut task, stamp, actor);
+            state.workspace.tasks.insert(*task_id, task);
+            Ok(false)
+        }
+
+        DomainAction::CompleteTask {
+            task_id,
+            completed_by,
+        } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot complete shared task",
+            )?;
+
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::Lifecycle, stamp) {
+                task.lifecycle = LifecycleState::Completed {
+                    at: meta.timestamp_ms,
+                };
+                task.completed_by = Some(*completed_by);
+            }
+            if state.workspace.logging_policy == LoggingPolicy::Immediate
+                && state.lww_wins(EntityKind::Task, tid, FieldKey::LoggedAt, stamp)
+            {
+                task.logged_at = Some(meta.timestamp_ms);
+            }
+            state.apply_task_updated_meta(&mut task, stamp, actor);
+            state.workspace.tasks.insert(*task_id, task);
+            Ok(false)
+        }
+
+        DomainAction::CancelTask { task_id } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot cancel shared task",
+            )?;
+
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::Lifecycle, stamp) {
+                task.lifecycle = LifecycleState::Canceled {
+                    at: meta.timestamp_ms,
+                };
+                task.completed_by = None;
+            }
+            if state.workspace.logging_policy == LoggingPolicy::Immediate
+                && state.lww_wins(EntityKind::Task, tid, FieldKey::LoggedAt, stamp)
+            {
+                task.logged_at = Some(meta.timestamp_ms);
+            }
+            state.apply_task_updated_meta(&mut task, stamp, actor);
+            state.workspace.tasks.insert(*task_id, task);
+            Ok(false)
+        }
+
+        DomainAction::ReopenTask { task_id } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot reopen shared task",
+            )?;
+
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::Lifecycle, stamp) {
+                task.lifecycle = LifecycleState::Open;
+                task.completed_by = None;
+            }
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::LoggedAt, stamp) {
+                task.logged_at = None;
+            }
+            state.apply_task_updated_meta(&mut task, stamp, actor);
+            state.workspace.tasks.insert(*task_id, task);
+            Ok(false)
+        }
+
+        DomainAction::LogCompleted {
+            task_ids,
+            project_ids,
+        } => {
+            let task_ids = dedup_preserve_order(task_ids);
+            let project_ids = dedup_preserve_order(project_ids);
+
+            for &task_id in &task_ids {
+                let tid = Uuid::from(task_id);
+                state.check_not_purged(EntityKind::Task, tid)?;
+                let task = state
+                    .workspace
+                    .tasks
+                    .get(&task_id)
+                    .ok_or_else(|| not_found_err("task", task_id))?;
+                state.check_parent_write_access(
+                    task.parent,
+                    actor,
+                    "viewer role cannot log shared task",
+                )?;
+                let superseded_lifecycle = state
+                    .current_stamp(EntityKind::Task, tid, FieldKey::Lifecycle)
+                    .is_some_and(|s| s > stamp);
+                if !task.lifecycle.is_terminal() && !superseded_lifecycle {
+                    return Err(ApiError::new(
+                        "invalid_transition",
+                        format!("cannot log open task: {task_id}"),
+                    ));
+                }
+            }
+            for &project_id in &project_ids {
+                let pid = Uuid::from(project_id);
+                state.check_not_purged(EntityKind::Project, pid)?;
+                let project = state
+                    .workspace
+                    .projects
+                    .get(&project_id)
+                    .ok_or_else(|| not_found_err("project", project_id))?;
+                state.check_project_write_access(project_id, actor)?;
+                let superseded_lifecycle = state
+                    .current_stamp(EntityKind::Project, pid, FieldKey::Lifecycle)
+                    .is_some_and(|s| s > stamp);
+                if !project.lifecycle.is_terminal() && !superseded_lifecycle {
+                    return Err(ApiError::new(
+                        "invalid_transition",
+                        format!("cannot log open project: {project_id}"),
+                    ));
+                }
+            }
+
+            for task_id in task_ids {
+                let tid = Uuid::from(task_id);
+                let mut task = state.workspace.tasks[&task_id].clone();
+                if state.lww_wins(EntityKind::Task, tid, FieldKey::LoggedAt, stamp) {
+                    task.logged_at = Some(meta.timestamp_ms);
+                }
+                state.apply_task_updated_meta(&mut task, stamp, actor);
+                state.workspace.tasks.insert(task_id, task);
+            }
+            for project_id in project_ids {
+                let pid = Uuid::from(project_id);
+                let mut project = state.workspace.projects[&project_id].clone();
+                if state.lww_wins(EntityKind::Project, pid, FieldKey::LoggedAt, stamp) {
+                    project.logged_at = Some(meta.timestamp_ms);
+                }
+                state.apply_project_updated_meta(&mut project, stamp, actor);
+                state.workspace.projects.insert(project_id, project);
+            }
+            Ok(false)
+        }
+
+        DomainAction::TrashTask { task_id } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot trash shared task",
+            )?;
+
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::TrashedAt, stamp) {
+                task.trashed_at = Some(meta.timestamp_ms);
+                state.tombstones.insert(
+                    (EntityKind::Task, tid),
+                    TombstoneRecord {
+                        trashed_at: Some(meta.timestamp_ms),
+                        purged_at: None,
+                        tombstone_hlc: stamp.hlc(),
+                    },
+                );
+            }
+            state.apply_task_updated_meta(&mut task, stamp, actor);
+            state.workspace.tasks.insert(*task_id, task);
+            Ok(false)
+        }
+
+        DomainAction::RestoreTask { task_id } => {
+            let tid = Uuid::from(*task_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let mut task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot restore shared task",
+            )?;
+
+            if state.lww_wins(EntityKind::Task, tid, FieldKey::TrashedAt, stamp) {
+                task.trashed_at = None;
+                state.tombstones.remove(&(EntityKind::Task, tid));
+            }
+            state.apply_task_updated_meta(&mut task, stamp, actor);
+            state.workspace.tasks.insert(*task_id, task);
+            Ok(false)
+        }
+
+        DomainAction::PurgeTrashed { target } => match *target {
+            PurgeTarget::Task(task_id) => {
+                let tid = Uuid::from(task_id);
+                if let Some(existing) = state.tombstones.get_mut(&(EntityKind::Task, tid))
+                    && existing.is_purged()
+                {
+                    // Idempotent concurrent purge from another device: keep permanent tombstone.
+                    if stamp.hlc() > existing.tombstone_hlc {
+                        existing.tombstone_hlc = stamp.hlc();
+                    }
+                    return Ok(false);
+                }
+
+                let task = state
+                    .workspace
+                    .tasks
+                    .get(&task_id)
+                    .cloned()
+                    .ok_or_else(|| not_found_err("task", task_id))?;
+                state.check_parent_write_access(
+                    task.parent,
+                    actor,
+                    "viewer role cannot purge shared task",
+                )?;
+                DomainAction::validate_purge_trashed(meta, ctx.capabilities, task.trashed_at)
+                    .map_err(domain_error_to_api_error)?;
+
+                state.purge_task_cascade(task_id);
+                state.tombstones.insert(
+                    (EntityKind::Task, tid),
+                    TombstoneRecord {
+                        trashed_at: task.trashed_at,
+                        purged_at: Some(meta.timestamp_ms),
+                        tombstone_hlc: stamp.hlc(),
+                    },
+                );
+                Ok(false)
+            }
+            PurgeTarget::Project(project_id) => {
+                let pid = Uuid::from(project_id);
+                if let Some(existing) = state.tombstones.get_mut(&(EntityKind::Project, pid))
+                    && existing.is_purged()
+                {
+                    if stamp.hlc() > existing.tombstone_hlc {
+                        existing.tombstone_hlc = stamp.hlc();
+                    }
+                    return Ok(false);
+                }
+
+                let project = state
+                    .workspace
+                    .projects
+                    .get(&project_id)
+                    .cloned()
+                    .ok_or_else(|| not_found_err("project", project_id))?;
+                state.check_project_write_access(project_id, actor)?;
+                DomainAction::validate_purge_trashed(meta, ctx.capabilities, project.trashed_at)
+                    .map_err(domain_error_to_api_error)?;
+
+                let heading_ids: Vec<HeadingId> = state
+                    .workspace
+                    .headings
+                    .values()
+                    .filter(|h| h.project_id == project_id)
+                    .map(|h| h.id)
+                    .collect();
+                for hid in &heading_ids {
+                    state.workspace.headings.remove(hid);
+                    let hu = Uuid::from(*hid);
+                    state.workspace.order_entries.retain(|&(ctx, item_id), _| {
+                        item_id != hu && ctx != OrderContext::Heading(*hid)
+                    });
+                }
+
+                let child_tasks: Vec<(TaskId, bool)> = state
+                    .workspace
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        matches!(t.parent, Some(TaskParent::Project { project_id: p, .. }) if p == project_id)
+                    })
+                    .map(|t| (t.id, t.is_trashed()))
+                    .collect();
+                for (child_id, is_trashed) in child_tasks {
+                    if is_trashed {
+                        let trashed_at = state.workspace.tasks[&child_id].trashed_at;
+                        state.purge_task_cascade(child_id);
+                        state.tombstones.insert(
+                            (EntityKind::Task, Uuid::from(child_id)),
+                            TombstoneRecord {
+                                trashed_at,
+                                purged_at: Some(meta.timestamp_ms),
+                                tombstone_hlc: stamp.hlc(),
+                            },
+                        );
+                    } else if let Some(mut child) = state.workspace.tasks.get(&child_id).cloned() {
+                        let cid = Uuid::from(child_id);
+                        if state.lww_wins(EntityKind::Task, cid, FieldKey::Parent, stamp) {
+                            child.parent = None;
+                        }
+                        state.apply_task_updated_meta(&mut child, stamp, actor);
+                        state.workspace.tasks.insert(child_id, child);
+                    }
+                }
+
+                state.workspace.projects.remove(&project_id);
+                state.workspace.project_trash_links.remove(&project_id);
+                state.workspace.order_entries.retain(|&(ctx, item_id), _| {
+                    item_id != pid && ctx != OrderContext::Project(project_id)
+                });
+                state.tombstones.insert(
+                    (EntityKind::Project, pid),
+                    TombstoneRecord {
+                        trashed_at: project.trashed_at,
+                        purged_at: Some(meta.timestamp_ms),
+                        tombstone_hlc: stamp.hlc(),
+                    },
+                );
+                Ok(false)
+            }
+        },
+
+        DomainAction::ConvertTaskToProject {
+            task_id,
+            new_project_id,
+            area_id,
+        } => {
+            let tid = Uuid::from(*task_id);
+            let pid = Uuid::from(*new_project_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            state.check_not_purged(EntityKind::Project, pid)?;
+            let task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot convert shared task to project",
+            )?;
+            if let Some(aid) = area_id {
+                if !state.workspace.areas.contains_key(aid) {
+                    return Err(not_found_err("area", aid));
+                }
+                state.check_area_write_access(*aid, actor)?;
+            }
+
+            let project = Project {
+                id: *new_project_id,
+                title: task.title.clone(),
+                notes: task.notes.clone(),
+                area_id: *area_id,
+                planning: PlanningBucket::Active,
+                deadline: task.deadline,
+                evening_intent: false,
+                lifecycle: task.lifecycle,
+                logged_at: task.logged_at,
+                trashed_at: task.trashed_at,
+                tag_ids: task.tag_ids.clone(),
+                created_by: actor,
+                updated_by: actor,
+                created_at: meta.timestamp_ms,
+                updated_at: meta.timestamp_ms,
+            };
+            state.workspace.projects.insert(*new_project_id, project);
+            state.seed_project_clocks(pid, stamp);
+            state.note_states.insert(
+                (EntityKind::Project, pid),
+                NoteMergeState::new(task.notes.clone()),
+            );
+            state.purge_task_cascade(*task_id);
+            Ok(false)
+        }
+
+        DomainAction::CreateProject {
+            project_id,
+            title,
+            notes,
+            area_id,
+            planning,
+            deadline,
+            tag_ids,
+        } => {
+            let pid = Uuid::from(*project_id);
+            state.check_not_purged(EntityKind::Project, pid)?;
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::new(
+                    "invalid_input",
+                    "project title must not be empty",
+                ));
+            }
+            if let Some(aid) = area_id {
+                if !state.workspace.areas.contains_key(aid) {
+                    return Err(not_found_err("area", aid));
+                }
+                state.check_area_write_access(*aid, actor)?;
+            }
+
+            let project = Project {
+                id: *project_id,
+                title: trimmed.to_string(),
+                notes: notes.clone(),
+                area_id: *area_id,
+                planning: *planning,
+                deadline: *deadline,
+                evening_intent: false,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                tag_ids: dedup_preserve_order(tag_ids),
+                created_by: actor,
+                updated_by: actor,
+                created_at: meta.timestamp_ms,
+                updated_at: meta.timestamp_ms,
+            };
+            state.workspace.projects.insert(*project_id, project);
+            state.seed_project_clocks(pid, stamp);
+            state.note_states.insert(
+                (EntityKind::Project, pid),
+                NoteMergeState::new(notes.clone()),
+            );
+            Ok(false)
+        }
+
+        DomainAction::UpdateProject {
+            project_id,
+            title,
+            notes,
+            area_id,
+            planning,
+            deadline,
+            evening_intent,
+        } => {
+            let pid = Uuid::from(*project_id);
+            state.check_not_purged(EntityKind::Project, pid)?;
+            let mut project = state
+                .workspace
+                .projects
+                .get(project_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("project", project_id))?;
+            state.check_project_write_access(*project_id, actor)?;
+
+            if let FieldPatch::Set(aid) = area_id {
+                if !state.workspace.areas.contains_key(aid) {
+                    return Err(not_found_err("area", aid));
+                }
+                state.check_area_write_access(*aid, actor)?;
+            }
+
+            if let Some(new_title) = title {
+                let trimmed = new_title.trim();
+                if trimmed.is_empty() {
+                    return Err(ApiError::new(
+                        "invalid_input",
+                        "project title must not be empty",
+                    ));
+                }
+                if state.lww_wins(EntityKind::Project, pid, FieldKey::Title, stamp) {
+                    project.title = trimmed.to_string();
+                }
+            }
+
+            let mut note_conflict = false;
+            if let Some(new_notes) = notes {
+                let merge_res = state
+                    .note_states
+                    .entry((EntityKind::Project, pid))
+                    .or_insert_with(|| NoteMergeState::new(project.notes.clone()))
+                    .record_edit(stamp, new_notes.clone());
+                project.notes = merge_res.merged;
+                note_conflict = merge_res.had_conflict;
+                let _ = state.lww_wins(EntityKind::Project, pid, FieldKey::Notes, stamp);
+            }
+
+            if !matches!(area_id, FieldPatch::Unchanged)
+                && state.lww_wins(EntityKind::Project, pid, FieldKey::AreaId, stamp)
+            {
+                apply_field_patch(&mut project.area_id, area_id.clone());
+            }
+            if let Some(new_planning) = planning
+                && state.lww_wins(EntityKind::Project, pid, FieldKey::Planning, stamp)
+            {
+                project.planning = *new_planning;
+            }
+            if !matches!(deadline, FieldPatch::Unchanged)
+                && state.lww_wins(EntityKind::Project, pid, FieldKey::Deadline, stamp)
+            {
+                apply_field_patch(&mut project.deadline, deadline.clone());
+            }
+            if let Some(new_evening) = evening_intent
+                && state.lww_wins(EntityKind::Project, pid, FieldKey::EveningIntent, stamp)
+            {
+                project.evening_intent = *new_evening;
+            }
+
+            state.apply_project_updated_meta(&mut project, stamp, actor);
+            state.workspace.projects.insert(*project_id, project);
+            Ok(note_conflict)
+        }
+
+        DomainAction::CompleteProject { project_id } => {
+            let pid = Uuid::from(*project_id);
+            state.check_not_purged(EntityKind::Project, pid)?;
+            let mut project = state
+                .workspace
+                .projects
+                .get(project_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("project", project_id))?;
+            state.check_project_write_access(*project_id, actor)?;
+
+            if state.lww_wins(EntityKind::Project, pid, FieldKey::Lifecycle, stamp) {
+                project.lifecycle = LifecycleState::Completed {
+                    at: meta.timestamp_ms,
+                };
+            }
+            if state.workspace.logging_policy == LoggingPolicy::Immediate
+                && state.lww_wins(EntityKind::Project, pid, FieldKey::LoggedAt, stamp)
+            {
+                project.logged_at = Some(meta.timestamp_ms);
+            }
+            state.apply_project_updated_meta(&mut project, stamp, actor);
+            state.workspace.projects.insert(*project_id, project);
+            Ok(false)
+        }
+
+        DomainAction::CreateArea {
+            area_id,
+            name,
+            tag_ids,
+        } => {
+            let aid = Uuid::from(*area_id);
+            let area = Area {
+                id: *area_id,
+                name: name.trim().to_string(),
+                tag_ids: dedup_preserve_order(tag_ids),
+                created_by: actor,
+                updated_by: actor,
+                created_at: meta.timestamp_ms,
+                updated_at: meta.timestamp_ms,
+            };
+            state.workspace.areas.insert(*area_id, area);
+            for field in [FieldKey::Name, FieldKey::TagIds, FieldKey::UpdatedMeta] {
+                state
+                    .field_clocks
+                    .insert((EntityKind::Area, aid, field), stamp);
+            }
+            Ok(false)
+        }
+
+        DomainAction::UpdateArea { area_id, name } => {
+            let aid = Uuid::from(*area_id);
+            let mut area = state
+                .workspace
+                .areas
+                .get(area_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("area", area_id))?;
+            state.check_area_write_access(*area_id, actor)?;
+
+            if state.lww_wins(EntityKind::Area, aid, FieldKey::Name, stamp) {
+                area.name = name.trim().to_string();
+            }
+            if state.lww_wins(EntityKind::Area, aid, FieldKey::UpdatedMeta, stamp) {
+                area.updated_at = stamp.timestamp_ms;
+                area.updated_by = actor;
+            }
+            state.workspace.areas.insert(*area_id, area);
+            Ok(false)
+        }
+
+        DomainAction::CreateHeading {
+            heading_id,
+            project_id,
+            title,
+        } => {
+            let pid = Uuid::from(*project_id);
+            state.check_not_purged(EntityKind::Project, pid)?;
+            if !state.workspace.projects.contains_key(project_id) {
+                return Err(not_found_err("project", project_id));
+            }
+            state.check_project_write_access(*project_id, actor)?;
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::new(
+                    "invalid_input",
+                    "heading title must not be empty",
+                ));
+            }
+
+            let hid = Uuid::from(*heading_id);
+            let heading = Heading {
+                id: *heading_id,
+                project_id: *project_id,
+                title: trimmed.to_string(),
+                archived_at: None,
+                created_at: meta.timestamp_ms,
+                updated_at: meta.timestamp_ms,
+            };
+            state.workspace.headings.insert(*heading_id, heading);
+            for field in [
+                FieldKey::ProjectId,
+                FieldKey::Title,
+                FieldKey::ArchivedAt,
+                FieldKey::UpdatedMeta,
+            ] {
+                state
+                    .field_clocks
+                    .insert((EntityKind::Heading, hid, field), stamp);
+            }
+            Ok(false)
+        }
+
+        DomainAction::RenameHeading { heading_id, title } => {
+            let hid = Uuid::from(*heading_id);
+            let mut heading = state
+                .workspace
+                .headings
+                .get(heading_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("heading", heading_id))?;
+            state.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
+            state.check_project_write_access(heading.project_id, actor)?;
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::new(
+                    "invalid_input",
+                    "heading title must not be empty",
+                ));
+            }
+
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::Title, stamp) {
+                heading.title = trimmed.to_string();
+            }
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::UpdatedMeta, stamp) {
+                heading.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.headings.insert(*heading_id, heading);
+            Ok(false)
+        }
+
+        DomainAction::ArchiveHeading { heading_id } => {
+            let hid = Uuid::from(*heading_id);
+            let mut heading = state
+                .workspace
+                .headings
+                .get(heading_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("heading", heading_id))?;
+            state.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
+            state.check_project_write_access(heading.project_id, actor)?;
+
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::ArchivedAt, stamp) {
+                heading.archived_at = Some(meta.timestamp_ms);
+            }
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::UpdatedMeta, stamp) {
+                heading.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.headings.insert(*heading_id, heading);
+            Ok(false)
+        }
+
+        DomainAction::UpsertChecklistItem {
+            item_id,
+            task_id,
+            text,
+            completed,
+        } => {
+            let tid = Uuid::from(*task_id);
+            let cid = Uuid::from(*item_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot modify shared checklist items",
+            )?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::new(
+                    "invalid_input",
+                    "checklist item text must not be empty",
+                ));
+            }
+
+            // If a newer DeleteChecklistItem already won, do not resurrect.
+            if state
+                .tombstones
+                .get(&(EntityKind::ChecklistItem, cid))
+                .is_some_and(|rec| {
+                    rec.is_purged()
+                        && state
+                            .current_stamp(EntityKind::ChecklistItem, cid, FieldKey::Deleted)
+                            .is_some_and(|del_stamp| del_stamp > stamp)
+                })
+            {
+                return Ok(false);
+            }
+
+            let mut item = state
+                .workspace
+                .checklist_items
+                .get(item_id)
+                .cloned()
+                .unwrap_or_else(|| ChecklistItem {
+                    id: *item_id,
+                    task_id: *task_id,
+                    text: trimmed.to_string(),
+                    completed: *completed,
+                    created_at: meta.timestamp_ms,
+                    updated_at: meta.timestamp_ms,
+                });
+
+            if state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::Text, stamp) {
+                item.text = trimmed.to_string();
+            }
+            if state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::Completed, stamp) {
+                item.completed = *completed;
+            }
+            if state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::UpdatedMeta, stamp) {
+                item.updated_at = stamp.timestamp_ms;
+            }
+            if meta.timestamp_ms < item.created_at {
+                item.created_at = meta.timestamp_ms;
+            }
+            state.workspace.checklist_items.insert(*item_id, item);
+            Ok(false)
+        }
+
+        DomainAction::ToggleChecklistItem { item_id, completed } => {
+            let cid = Uuid::from(*item_id);
+            let mut item = state
+                .workspace
+                .checklist_items
+                .get(item_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("checklist_item", item_id))?;
+            state.check_not_purged(EntityKind::Task, Uuid::from(item.task_id))?;
+            if let Some(task) = state.workspace.tasks.get(&item.task_id) {
+                state.check_parent_write_access(
+                    task.parent,
+                    actor,
+                    "viewer role cannot toggle shared checklist items",
+                )?;
+            }
+
+            if state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::Completed, stamp) {
+                item.completed = *completed;
+            }
+            if state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::UpdatedMeta, stamp) {
+                item.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.checklist_items.insert(*item_id, item);
+            Ok(false)
+        }
+
+        DomainAction::DeleteChecklistItem { item_id } => {
+            let cid = Uuid::from(*item_id);
+            if let Some(item) = state.workspace.checklist_items.get(item_id).cloned() {
+                state.check_not_purged(EntityKind::Task, Uuid::from(item.task_id))?;
+                if let Some(task) = state.workspace.tasks.get(&item.task_id) {
+                    state.check_parent_write_access(
+                        task.parent,
+                        actor,
+                        "viewer role cannot delete shared checklist items",
+                    )?;
+                }
+                if state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::Deleted, stamp) {
+                    state.workspace.checklist_items.remove(item_id);
+                    state
+                        .workspace
+                        .order_entries
+                        .remove(&(OrderContext::Checklist(item.task_id), cid));
+                    state.tombstones.insert(
+                        (EntityKind::ChecklistItem, cid),
+                        TombstoneRecord {
+                            trashed_at: None,
+                            purged_at: Some(meta.timestamp_ms),
+                            tombstone_hlc: stamp.hlc(),
+                        },
+                    );
+                }
+                Ok(false)
+            } else if state.is_purged(EntityKind::ChecklistItem, cid) {
+                Ok(false)
+            } else {
+                Err(not_found_err("checklist_item", item_id))
+            }
+        }
+
+        DomainAction::UpsertTag {
+            tag_id,
+            name,
+            parent_id,
+            shortcut_slot,
+        } => {
+            let id = Uuid::from(*tag_id);
+            let mut tag = state
+                .workspace
+                .tags
+                .get(tag_id)
+                .cloned()
+                .unwrap_or_else(|| Tag {
+                    id: *tag_id,
+                    name: name.trim().to_string(),
+                    parent_id: *parent_id,
+                    shortcut_slot: *shortcut_slot,
+                    created_at: meta.timestamp_ms,
+                    updated_at: meta.timestamp_ms,
+                });
+            if state.lww_wins(EntityKind::Tag, id, FieldKey::Name, stamp) {
+                tag.name = name.trim().to_string();
+            }
+            if state.lww_wins(EntityKind::Tag, id, FieldKey::ParentId, stamp) {
+                tag.parent_id = *parent_id;
+            }
+            if state.lww_wins(EntityKind::Tag, id, FieldKey::ShortcutSlot, stamp) {
+                tag.shortcut_slot = *shortcut_slot;
+            }
+            if state.lww_wins(EntityKind::Tag, id, FieldKey::UpdatedMeta, stamp) {
+                tag.updated_at = stamp.timestamp_ms;
+            }
+            if meta.timestamp_ms < tag.created_at {
+                tag.created_at = meta.timestamp_ms;
+            }
+            state.workspace.tags.insert(*tag_id, tag);
+            Ok(false)
+        }
+
+        DomainAction::SetItemTags { target, tag_ids } => {
+            let deduped = dedup_preserve_order(tag_ids);
+            match *target {
+                TagTarget::Task(task_id) => {
+                    let tid = Uuid::from(task_id);
+                    state.check_not_purged(EntityKind::Task, tid)?;
+                    let mut task = state
+                        .workspace
+                        .tasks
+                        .get(&task_id)
+                        .cloned()
+                        .ok_or_else(|| not_found_err("task", task_id))?;
+                    state.check_parent_write_access(
+                        task.parent,
+                        actor,
+                        "viewer role cannot modify shared task tags",
+                    )?;
+                    if state.lww_wins(EntityKind::Task, tid, FieldKey::TagIds, stamp) {
+                        task.tag_ids = deduped;
+                    }
+                    state.apply_task_updated_meta(&mut task, stamp, actor);
+                    state.workspace.tasks.insert(task_id, task);
+                }
+                TagTarget::Project(project_id) => {
+                    let pid = Uuid::from(project_id);
+                    state.check_not_purged(EntityKind::Project, pid)?;
+                    let mut project = state
+                        .workspace
+                        .projects
+                        .get(&project_id)
+                        .cloned()
+                        .ok_or_else(|| not_found_err("project", project_id))?;
+                    state.check_project_write_access(project_id, actor)?;
+                    if state.lww_wins(EntityKind::Project, pid, FieldKey::TagIds, stamp) {
+                        project.tag_ids = deduped;
+                    }
+                    state.apply_project_updated_meta(&mut project, stamp, actor);
+                    state.workspace.projects.insert(project_id, project);
+                }
+                TagTarget::Area(area_id) => {
+                    let aid = Uuid::from(area_id);
+                    let mut area = state
+                        .workspace
+                        .areas
+                        .get(&area_id)
+                        .cloned()
+                        .ok_or_else(|| not_found_err("area", area_id))?;
+                    state.check_area_write_access(area_id, actor)?;
+                    if state.lww_wins(EntityKind::Area, aid, FieldKey::TagIds, stamp) {
+                        area.tag_ids = deduped;
+                    }
+                    if state.lww_wins(EntityKind::Area, aid, FieldKey::UpdatedMeta, stamp) {
+                        area.updated_at = stamp.timestamp_ms;
+                        area.updated_by = actor;
+                    }
+                    state.workspace.areas.insert(area_id, area);
+                }
+            }
+            Ok(false)
+        }
+
+        DomainAction::ReorderItem {
+            context,
+            item_id,
+            position,
+        } => {
+            state.check_order_context_access(*context, actor)?;
+            if let OrderContext::Checklist(task_id) = *context {
+                let cid = ChecklistItemId::from_uuid(*item_id);
+                let item = state
+                    .workspace
+                    .checklist_items
+                    .get(&cid)
+                    .ok_or_else(|| not_found_err("checklist_item", cid))?;
+                if item.task_id != task_id {
+                    return Err(ApiError::new(
+                        "invalid_transition",
+                        format!(
+                            "checklist item {cid} belongs to task {}, not {task_id}",
+                            item.task_id
+                        ),
+                    ));
+                }
+            }
+
+            state.apply_order_entry_lww(*context, *item_id, Some(position.clone()), stamp);
+
+            if let OrderContext::PersonalToday(user_id) = *context {
+                let task_id = TaskId::from_uuid(*item_id);
+                if state.workspace.tasks.contains_key(&task_id) {
+                    let pid = plan_entity_uuid(user_id, task_id);
+                    let mut plan = state
+                        .workspace
+                        .user_task_plans
+                        .get(&(user_id, task_id))
+                        .cloned()
+                        .unwrap_or_else(|| UserTaskPlan {
+                            user_id,
+                            task_id,
+                            planning: PlanningBucket::Active,
+                            evening_intent: false,
+                            today_order: Some(position.clone()),
+                            updated_at: meta.timestamp_ms,
+                        });
+                    if state.lww_wins(EntityKind::UserTaskPlan, pid, FieldKey::TodayOrder, stamp) {
+                        plan.today_order = Some(position.clone());
+                    }
+                    if state.lww_wins(EntityKind::UserTaskPlan, pid, FieldKey::UpdatedMeta, stamp) {
+                        plan.updated_at = stamp.timestamp_ms;
+                    }
+                    state
+                        .workspace
+                        .user_task_plans
+                        .insert((user_id, task_id), plan);
+                }
+            }
+            Ok(false)
+        }
+
+        DomainAction::UpsertReminder {
+            reminder_id,
+            task_id,
+            time,
+            timezone,
+        } => {
+            let tid = Uuid::from(*task_id);
+            let rid = Uuid::from(*reminder_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot attach reminder to shared task",
+            )?;
+
+            let mut rem = state
+                .workspace
+                .reminders
+                .get(reminder_id)
+                .cloned()
+                .unwrap_or_else(|| Reminder {
+                    id: *reminder_id,
+                    task_id: *task_id,
+                    time: *time,
+                    timezone: timezone.clone(),
+                    state: ReminderState::Pending,
+                    updated_at: meta.timestamp_ms,
+                });
+            if state.lww_wins(EntityKind::Reminder, rid, FieldKey::Time, stamp) {
+                rem.time = *time;
+            }
+            if state.lww_wins(EntityKind::Reminder, rid, FieldKey::Timezone, stamp) {
+                rem.timezone = timezone.clone();
+            }
+            if state.lww_wins(EntityKind::Reminder, rid, FieldKey::ReminderState, stamp) {
+                rem.state = ReminderState::Pending;
+            }
+            if state.lww_wins(EntityKind::Reminder, rid, FieldKey::UpdatedMeta, stamp) {
+                rem.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.reminders.insert(*reminder_id, rem);
+            Ok(false)
+        }
+
+        DomainAction::DismissReminder { reminder_id } => {
+            let rid = Uuid::from(*reminder_id);
+            let mut rem = state
+                .workspace
+                .reminders
+                .get(reminder_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("reminder", reminder_id))?;
+            state.check_not_purged(EntityKind::Task, Uuid::from(rem.task_id))?;
+            if let Some(task) = state.workspace.tasks.get(&rem.task_id) {
+                state.check_parent_write_access(
+                    task.parent,
+                    actor,
+                    "viewer role cannot dismiss shared task reminder",
+                )?;
+            }
+
+            if state.lww_wins(EntityKind::Reminder, rid, FieldKey::ReminderState, stamp) {
+                rem.state = ReminderState::Dismissed {
+                    at: meta.timestamp_ms,
+                };
+            }
+            if state.lww_wins(EntityKind::Reminder, rid, FieldKey::UpdatedMeta, stamp) {
+                rem.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.reminders.insert(*reminder_id, rem);
+            Ok(false)
+        }
+
+        DomainAction::SnoozeReminder { reminder_id, until } => {
+            let rid = Uuid::from(*reminder_id);
+            let mut rem = state
+                .workspace
+                .reminders
+                .get(reminder_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("reminder", reminder_id))?;
+            state.check_not_purged(EntityKind::Task, Uuid::from(rem.task_id))?;
+            if let Some(task) = state.workspace.tasks.get(&rem.task_id) {
+                state.check_parent_write_access(
+                    task.parent,
+                    actor,
+                    "viewer role cannot snooze shared task reminder",
+                )?;
+            }
+
+            if state.lww_wins(EntityKind::Reminder, rid, FieldKey::ReminderState, stamp) {
+                rem.state = ReminderState::Snoozed { until: *until };
+            }
+            if state.lww_wins(EntityKind::Reminder, rid, FieldKey::UpdatedMeta, stamp) {
+                rem.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.reminders.insert(*reminder_id, rem);
+            Ok(false)
+        }
+
+        DomainAction::UpsertRepeatTemplate {
+            template_id,
+            target_kind,
+            title,
+            notes,
+            parent,
+            mode,
+            cadence,
+            deadline_offset_days,
+            reminder_time,
+            end_date,
+        } => {
+            let id = Uuid::from(*template_id);
+            state.validate_parent_exists(*parent)?;
+            state.check_parent_write_access(
+                *parent,
+                actor,
+                "viewer role cannot modify repeat template in shared container",
+            )?;
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::new(
+                    "invalid_input",
+                    "repeat template title must not be empty",
+                ));
+            }
+
+            let mut tpl = state
+                .workspace
+                .repeat_templates
+                .get(template_id)
+                .cloned()
+                .unwrap_or_else(|| RepeatTemplate {
+                    id: *template_id,
+                    target_kind: *target_kind,
+                    title: trimmed.to_string(),
+                    notes: notes.clone(),
+                    parent: *parent,
+                    mode: *mode,
+                    cadence: cadence.clone(),
+                    deadline_offset_days: *deadline_offset_days,
+                    reminder_time: *reminder_time,
+                    end_date: *end_date,
+                    paused: false,
+                    stopped_at: None,
+                    created_by: actor,
+                    updated_at: meta.timestamp_ms,
+                });
+
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::TargetKind, stamp) {
+                tpl.target_kind = *target_kind;
+            }
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::Title, stamp) {
+                tpl.title = trimmed.to_string();
+            }
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::Notes, stamp) {
+                tpl.notes = notes.clone();
+            }
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::Parent, stamp) {
+                tpl.parent = *parent;
+            }
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::Mode, stamp) {
+                tpl.mode = *mode;
+            }
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::Cadence, stamp) {
+                tpl.cadence = cadence.clone();
+            }
+            if state.lww_wins(
+                EntityKind::RepeatTemplate,
+                id,
+                FieldKey::DeadlineOffsetDays,
+                stamp,
+            ) {
+                tpl.deadline_offset_days = *deadline_offset_days;
+            }
+            if state.lww_wins(
+                EntityKind::RepeatTemplate,
+                id,
+                FieldKey::ReminderTime,
+                stamp,
+            ) {
+                tpl.reminder_time = *reminder_time;
+            }
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::EndDate, stamp) {
+                tpl.end_date = *end_date;
+            }
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::UpdatedMeta, stamp) {
+                tpl.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.repeat_templates.insert(*template_id, tpl);
+            Ok(false)
+        }
+
+        DomainAction::PauseRepeatTemplate {
+            template_id,
+            paused,
+        } => {
+            let id = Uuid::from(*template_id);
+            let mut tpl = state
+                .workspace
+                .repeat_templates
+                .get(template_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("repeat_template", template_id))?;
+            state.check_parent_write_access(
+                tpl.parent,
+                actor,
+                "viewer role cannot pause shared repeat template",
+            )?;
+
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::Paused, stamp) {
+                tpl.paused = *paused;
+            }
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::UpdatedMeta, stamp) {
+                tpl.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.repeat_templates.insert(*template_id, tpl);
+            Ok(false)
+        }
+
+        DomainAction::StopRepeatTemplate { template_id } => {
+            let id = Uuid::from(*template_id);
+            let mut tpl = state
+                .workspace
+                .repeat_templates
+                .get(template_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("repeat_template", template_id))?;
+            state.check_parent_write_access(
+                tpl.parent,
+                actor,
+                "viewer role cannot stop shared repeat template",
+            )?;
+
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::StoppedAt, stamp) {
+                tpl.stopped_at = Some(meta.timestamp_ms);
+            }
+            if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::UpdatedMeta, stamp) {
+                tpl.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.repeat_templates.insert(*template_id, tpl);
+            Ok(false)
+        }
+
+        DomainAction::UpsertExternalRef {
+            external_ref_id,
+            task_id,
+            provider,
+            external_id,
+            external_url,
+            remote_status,
+            sync_mode,
+        } => {
+            let tid = Uuid::from(*task_id);
+            let eid = Uuid::from(*external_ref_id);
+            state.check_not_purged(EntityKind::Task, tid)?;
+            let task = state
+                .workspace
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("task", task_id))?;
+            state.check_parent_write_access(
+                task.parent,
+                actor,
+                "viewer role cannot attach external ref to shared task",
+            )?;
+
+            let mut ext = state
+                .workspace
+                .external_refs
+                .get(external_ref_id)
+                .cloned()
+                .unwrap_or_else(|| ExternalRef {
+                    id: *external_ref_id,
+                    task_id: *task_id,
+                    provider: provider.clone(),
+                    external_id: external_id.clone(),
+                    external_url: external_url.clone(),
+                    remote_status: remote_status.clone(),
+                    sync_mode: *sync_mode,
+                    last_synced_at: Some(meta.timestamp_ms),
+                });
+            if state.lww_wins(EntityKind::ExternalRef, eid, FieldKey::Provider, stamp) {
+                ext.provider = provider.clone();
+            }
+            if state.lww_wins(EntityKind::ExternalRef, eid, FieldKey::ExternalId, stamp) {
+                ext.external_id = external_id.clone();
+            }
+            if state.lww_wins(EntityKind::ExternalRef, eid, FieldKey::ExternalUrl, stamp) {
+                ext.external_url = external_url.clone();
+            }
+            if state.lww_wins(EntityKind::ExternalRef, eid, FieldKey::RemoteStatus, stamp) {
+                ext.remote_status = remote_status.clone();
+            }
+            if state.lww_wins(EntityKind::ExternalRef, eid, FieldKey::SyncMode, stamp) {
+                ext.sync_mode = *sync_mode;
+            }
+            if state.lww_wins(EntityKind::ExternalRef, eid, FieldKey::LastSyncedAt, stamp) {
+                ext.last_synced_at = Some(meta.timestamp_ms);
+            }
+            state.workspace.external_refs.insert(*external_ref_id, ext);
+            Ok(false)
+        }
+    }
+}
+
+/// Derives a deterministic composite UUID for keying [`UserTaskPlan`] clocks.
+#[must_use]
+pub fn plan_entity_uuid(user_id: UserId, task_id: TaskId) -> Uuid {
+    let mut bytes = [0u8; 36];
+    bytes[0..4].copy_from_slice(b"plan");
+    bytes[4..20].copy_from_slice(user_id.as_uuid().as_bytes());
+    bytes[20..36].copy_from_slice(task_id.as_uuid().as_bytes());
+    Uuid::new_v5(&OPENDING_SYNC_NAMESPACE, &bytes)
+}
+
+/// Derives a deterministic composite UUID for keying [`OrderEntry`] clocks.
+#[must_use]
+pub fn order_entity_uuid(context: OrderContext, item_id: Uuid) -> Uuid {
+    let mut bytes = [0u8; 37];
+    bytes[0..4].copy_from_slice(b"ordr");
+    match context {
+        OrderContext::Inbox => {
+            bytes[4] = 1;
+        }
+        OrderContext::Area(aid) => {
+            bytes[4] = 2;
+            bytes[5..21].copy_from_slice(aid.as_uuid().as_bytes());
+        }
+        OrderContext::Project(pid) => {
+            bytes[4] = 3;
+            bytes[5..21].copy_from_slice(pid.as_uuid().as_bytes());
+        }
+        OrderContext::Heading(hid) => {
+            bytes[4] = 4;
+            bytes[5..21].copy_from_slice(hid.as_uuid().as_bytes());
+        }
+        OrderContext::Checklist(tid) => {
+            bytes[4] = 5;
+            bytes[5..21].copy_from_slice(tid.as_uuid().as_bytes());
+        }
+        OrderContext::Tags => {
+            bytes[4] = 6;
+        }
+        OrderContext::PersonalToday(uid) => {
+            bytes[4] = 7;
+            bytes[5..21].copy_from_slice(uid.as_uuid().as_bytes());
+        }
+    }
+    bytes[21..37].copy_from_slice(item_id.as_bytes());
+    Uuid::new_v5(&OPENDING_SYNC_NAMESPACE, &bytes)
+}
+
+fn max_role(current: Option<ShareRole>, candidate: ShareRole) -> ShareRole {
+    match (current, candidate) {
+        (Some(ShareRole::Owner), _) | (_, ShareRole::Owner) => ShareRole::Owner,
+        (Some(ShareRole::Editor), _) | (_, ShareRole::Editor) => ShareRole::Editor,
+        _ => ShareRole::Viewer,
+    }
+}
+
+fn rejected(op_id: OpId, error: ApiError) -> OpApplyResult {
+    OpApplyResult {
+        op_id,
+        server_seq: 0,
+        status: PushOpStatus::Rejected,
+        error: Some(error),
+        note_had_conflict: false,
+    }
+}
+
+fn not_found_err(entity: &str, id: impl std::fmt::Display) -> ApiError {
+    ApiError::new("not_found", format!("{entity} not found: {id}"))
+}
+
+fn domain_error_to_api_error(err: DomainError) -> ApiError {
+    match err {
+        DomainError::PermissionDenied(msg) => ApiError::new("permission_denied", msg),
+        DomainError::InvalidTransition(msg) => ApiError::new("invalid_transition", msg),
+        DomainError::NotFound { entity, id } => not_found_err(entity, id),
+        DomainError::InvalidInput(msg)
+        | DomainError::InvalidDateFormat(msg)
+        | DomainError::InvalidTimeFormat(msg)
+        | DomainError::InvalidTimezone(msg)
+        | DomainError::InvalidId(msg) => ApiError::new("invalid_input", msg),
+        other => ApiError::new("invalid_input", other.to_string()),
+    }
+}
+
+fn apply_field_patch<T>(target: &mut Option<T>, patch: FieldPatch<T>) {
+    match patch {
+        FieldPatch::Unchanged => {}
+        FieldPatch::Set(v) => *target = Some(v),
+        FieldPatch::Clear => *target = None,
+    }
+}
+
+fn dedup_preserve_order<T: Copy + Eq + std::hash::Hash>(items: &[T]) -> Vec<T> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for &item in items {
+        if seen.insert(item) {
+            out.push(item);
+        }
+    }
+    out
+}

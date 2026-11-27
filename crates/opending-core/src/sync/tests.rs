@@ -1,0 +1,963 @@
+use std::path::PathBuf;
+
+use uuid::Uuid;
+
+use super::*;
+use crate::action::{ActorCapabilities, DomainAction, FieldPatch, PurgeTarget, TagTarget};
+use crate::calendar::CalendarDate;
+use crate::model::{
+    ActorId, ActorType, Area, AreaId, LifecycleState, OpId, OrderContext, OrderEntry, OrderKey,
+    PlanningBucket, ProcessingState, Project, ProjectId, TagId, Task, TaskId, TaskParent,
+    Timestamp, UserId,
+};
+use crate::query::{ViewKind, ViewQuery, ViewResult, evaluate_view};
+use crate::wire::{OpEnvelope, PROTOCOL_VERSION, PushOpStatus, SyncAndSharingSuite};
+
+fn contracts_sync_vector_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("contracts")
+        .join("vectors")
+        .join("04-sync-and-sharing.json")
+}
+
+/// Deterministic xorshift64* PRNG for zero-dependency reproducible property tests.
+#[derive(Debug, Clone)]
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+
+    fn next_uuid(&mut self) -> Uuid {
+        let hi = self.next_u64();
+        let lo = self.next_u64();
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&hi.to_be_bytes());
+        bytes[8..16].copy_from_slice(&lo.to_be_bytes());
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(bytes)
+    }
+
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = self.next_usize(i + 1);
+            slice.swap(i, j);
+        }
+    }
+}
+
+fn make_envelope(
+    op_id: OpId,
+    actor_id: ActorId,
+    actor_type: ActorType,
+    timestamp_ms: i64,
+    client_seq: u64,
+    action: DomainAction,
+) -> OpEnvelope {
+    OpEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        op_id,
+        actor_id,
+        actor_type,
+        timestamp_ms: Timestamp::from_millis(timestamp_ms),
+        client_seq,
+        action,
+    }
+}
+
+// ============================================================================
+// 1. Hybrid Logical Clock & FieldStamp tests
+// ============================================================================
+
+#[test]
+fn hlc_total_ordering_and_monotonic_tick() {
+    assert!(HlcTimestamp::new(100, 0, 1) < HlcTimestamp::new(100, 0, 2));
+    assert!(HlcTimestamp::new(100, 0, 99) < HlcTimestamp::new(100, 1, 0));
+    assert!(HlcTimestamp::new(100, 65535, 99) < HlcTimestamp::new(101, 0, 0));
+
+    let mut clock = HlcClock::new(7);
+    let t1 = clock.tick(1_000).unwrap();
+    assert_eq!(t1, HlcTimestamp::new(1_000, 0, 7));
+
+    // Same millisecond increments logical counter.
+    let t2 = clock.tick(1_000).unwrap();
+    assert_eq!(t2, HlcTimestamp::new(1_000, 1, 7));
+
+    // Backwards wall clock never regresses HLC.
+    let t3 = clock.tick(900).unwrap();
+    assert_eq!(t3, HlcTimestamp::new(1_000, 2, 7));
+    assert!(t1 < t2 && t2 < t3);
+
+    // Advancing wall clock resets logical counter to 0.
+    let t4 = clock.tick(1_005).unwrap();
+    assert_eq!(t4, HlcTimestamp::new(1_005, 0, 7));
+    assert!(t3 < t4);
+}
+
+#[test]
+fn hlc_receive_causality_and_drift_guard() {
+    let mut clock = HlcClock::with_max_drift(1, DEFAULT_MAX_DRIFT_MS);
+    let local = clock.tick(10_000).unwrap();
+
+    // Remote within drift bound advances clock past both local and remote.
+    let remote = HlcTimestamp::new(10_000 + DEFAULT_MAX_DRIFT_MS, 5, 2);
+    let merged = clock.receive(remote, 10_000).unwrap();
+    assert!(merged > local);
+    assert_eq!(merged.wall_ms, 10_000 + DEFAULT_MAX_DRIFT_MS);
+    assert_eq!(merged.logical, 6);
+    assert_eq!(merged.node_id, 1);
+
+    // Remote exceeding max_drift_ms is rejected without mutating clock state.
+    let before_err = clock.last();
+    let too_far = HlcTimestamp::new(10_000 + DEFAULT_MAX_DRIFT_MS + 1, 0, 3);
+    let err = clock.receive(too_far, 10_000).unwrap_err();
+    assert_eq!(
+        err,
+        HlcError::ClockDriftExceeded {
+            remote_wall_ms: too_far.wall_ms,
+            local_now_ms: 10_000,
+            drift_ms: DEFAULT_MAX_DRIFT_MS + 1,
+            max_drift_ms: DEFAULT_MAX_DRIFT_MS,
+        }
+    );
+    assert_eq!(clock.last(), before_err);
+
+    // Logical overflow guard.
+    let mut overflow_clock = HlcClock::from_state(HlcTimestamp::new(50_000, u16::MAX, 1), 60_000);
+    assert_eq!(
+        overflow_clock.tick(50_000),
+        Err(HlcError::LogicalOverflow { wall_ms: 50_000 })
+    );
+}
+
+#[test]
+fn field_stamp_deterministic_tie_breaking() {
+    let a1 = ActorId::from_uuid(Uuid::from_u128(1));
+    let a2 = ActorId::from_uuid(Uuid::from_u128(2));
+    let o1 = OpId::from_uuid(Uuid::from_u128(10));
+    let o2 = OpId::from_uuid(Uuid::from_u128(20));
+
+    let s1 = FieldStamp::new(Timestamp::from_millis(100), 0, a1, o1);
+    let s2 = FieldStamp::new(Timestamp::from_millis(100), 0, a1, o2);
+    let s3 = FieldStamp::new(Timestamp::from_millis(100), 0, a2, o1);
+    let s4 = FieldStamp::new(Timestamp::from_millis(100), 1, a1, o1);
+    let s5 = FieldStamp::new(Timestamp::from_millis(101), 0, a1, o1);
+
+    assert!(s1 < s2);
+    assert!(s2 < s3);
+    assert!(s3 < s4);
+    assert!(s4 < s5);
+
+    let hlc_stamp = FieldStamp::from_hlc(HlcTimestamp::new(200, 3, 9), a2, o2);
+    assert_eq!(hlc_stamp.hlc(), HlcTimestamp::new(200, 3, 9));
+}
+
+// ============================================================================
+// 2. Pure-Rust SHA-256 & 3-Way Markdown Note Merge tests
+// ============================================================================
+
+#[test]
+fn sha256_note_hash_matches_nist_vectors() {
+    assert_eq!(
+        note_hash_hex(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        note_hash_hex("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        note_hash_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    assert_eq!(note_hash("abc").len(), 32);
+}
+
+#[test]
+fn merge_notes_3way_non_overlapping_and_commutative_conflicts() {
+    // Clean non-overlapping edits on separate lines.
+    let base = "# Plan\n- Item A\n\n# Notes\n- Note 1\n";
+    let ours = "# Plan\n- Item A\n- Item B\n\n# Notes\n- Note 1\n";
+    let theirs = "# Plan\n- Item A\n\n# Notes\n- Note 1\n- Note 2\n";
+
+    let ab = merge_notes_3way(base, ours, theirs);
+    let ba = merge_notes_3way(base, theirs, ours);
+    assert_eq!(ab, ba);
+    assert!(!ab.had_conflict);
+    assert_eq!(
+        ab.merged,
+        "# Plan\n- Item A\n- Item B\n\n# Notes\n- Note 1\n- Note 2\n"
+    );
+
+    // Overlapping conflicting edit on the same line preserves both without data loss
+    // and converges identically regardless of argument order.
+    let base_c = "Line 1\nShared line\nLine 3";
+    let edit_a = "Line 1\nAlice rewrite\nLine 3";
+    let edit_b = "Line 1\nBob rewrite\nLine 3";
+
+    let c_ab = merge_notes_3way(base_c, edit_a, edit_b);
+    let c_ba = merge_notes_3way(base_c, edit_b, edit_a);
+    assert_eq!(c_ab, c_ba);
+    assert!(c_ab.had_conflict);
+    assert!(c_ab.merged.contains("Alice rewrite"));
+    assert!(c_ab.merged.contains("Bob rewrite"));
+    assert!(c_ab.merged.contains(CONFLICT_START_MARKER));
+    assert!(c_ab.merged.contains(CONFLICT_SEPARATOR_MARKER));
+    assert!(c_ab.merged.contains(CONFLICT_END_MARKER));
+
+    // Identical concurrent edits converge cleanly with no conflict.
+    let same = merge_notes_3way(base_c, edit_a, edit_a);
+    assert!(!same.had_conflict);
+    assert_eq!(same.merged, edit_a);
+
+    // Delete vs edit preserves edited line in deterministic commutative conflict block.
+    let del_a = "Line 1\nLine 3";
+    let d_ab = merge_notes_3way(base_c, del_a, edit_b);
+    let d_ba = merge_notes_3way(base_c, edit_b, del_a);
+    assert_eq!(d_ab, d_ba);
+    assert!(d_ab.had_conflict);
+    assert!(d_ab.merged.contains("Bob rewrite"));
+
+    // Empty base with two concurrent additions preserves both commutatively.
+    let e_ab = merge_notes_3way("", "First thought", "Second thought");
+    let e_ba = merge_notes_3way("", "Second thought", "First thought");
+    assert_eq!(e_ab, e_ba);
+    assert!(e_ab.had_conflict);
+    assert!(e_ab.merged.contains("First thought"));
+    assert!(e_ab.merged.contains("Second thought"));
+}
+
+// ============================================================================
+// 3. Conformance Suite 04: contracts/vectors/04-sync-and-sharing.json (ss-01..ss-05)
+// ============================================================================
+
+#[test]
+fn conformance_suite_04_sync_and_sharing_all_five_cases() {
+    let raw = std::fs::read_to_string(contracts_sync_vector_path())
+        .expect("read contracts/vectors/04-sync-and-sharing.json");
+    let suite: SyncAndSharingSuite = serde_json::from_str(&raw).expect("parse SyncAndSharingSuite");
+    assert_eq!(suite.suite_id, "04-sync-and-sharing");
+    assert_eq!(suite.cases.len(), 5);
+
+    let mut running_cursor = 0u64;
+
+    for case in &suite.cases {
+        let mut sync_state = SyncState::from_snapshot(case.input.initial_state.clone())
+            .with_server_cursor(running_cursor);
+
+        // If fixture provides an explicit common ancestor `base_note`, anchor initial task(s).
+        if let Some(base_note) = &case.input.base_note {
+            for &task_id in sync_state
+                .workspace
+                .tasks
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+                .iter()
+            {
+                sync_state.set_note_base(EntityKind::Task, Uuid::from(task_id), base_note.clone());
+            }
+        }
+
+        let ctx = SyncApplyContext {
+            capabilities: ActorCapabilities::default(),
+            today: Some(case.input.today),
+            forbid_hard_delete: false,
+            now_ms: None,
+        };
+
+        let results = apply_remote_ops(&mut sync_state, &case.input.concurrent_ops, ctx);
+        let actual_acks: Vec<_> = results.iter().map(OpApplyResult::to_push_ack).collect();
+        assert_eq!(
+            actual_acks, case.expected.acks,
+            "ack mismatch in conformance case {}",
+            case.id
+        );
+        running_cursor = sync_state.server_cursor;
+
+        // ss-01: LWW resolved_title + reverse-order permutation invariance.
+        if let Some(expected_title) = &case.expected.resolved_title {
+            let task = sync_state
+                .workspace
+                .tasks
+                .values()
+                .next()
+                .expect("expected task in state");
+            assert_eq!(
+                &task.title, expected_title,
+                "resolved_title mismatch in {}",
+                case.id
+            );
+
+            // Verify reverse permutation converges to the exact same title.
+            let mut rev_state = SyncState::from_snapshot(case.input.initial_state.clone());
+            let mut rev_ops = case.input.concurrent_ops.clone();
+            rev_ops.reverse();
+            let _ = apply_remote_ops(&mut rev_state, &rev_ops, ctx);
+            let rev_task = rev_state.workspace.tasks.values().next().unwrap();
+            assert_eq!(&rev_task.title, expected_title);
+        }
+
+        // ss-02: 3-way Markdown note merge + reverse-order permutation invariance.
+        if let Some(expected_notes) = &case.expected.resolved_notes {
+            let task = sync_state
+                .workspace
+                .tasks
+                .values()
+                .next()
+                .expect("expected task in state");
+            assert_eq!(
+                &task.notes, expected_notes,
+                "resolved_notes mismatch in {}",
+                case.id
+            );
+
+            // Verify reverse permutation converges to the exact same notes.
+            let mut rev_state = SyncState::from_snapshot(case.input.initial_state.clone());
+            if let Some(base_note) = &case.input.base_note {
+                for task_id in rev_state
+                    .workspace
+                    .tasks
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>()
+                {
+                    rev_state.set_note_base(
+                        EntityKind::Task,
+                        Uuid::from(task_id),
+                        base_note.clone(),
+                    );
+                }
+            }
+            let mut rev_ops = case.input.concurrent_ops.clone();
+            rev_ops.reverse();
+            let _ = apply_remote_ops(&mut rev_state, &rev_ops, ctx);
+            let rev_task = rev_state.workspace.tasks.values().next().unwrap();
+            assert_eq!(&rev_task.notes, expected_notes);
+        }
+
+        // ss-03: deterministic lexorank ordering + reverse-order permutation invariance.
+        if !case.expected.expected_order.is_empty() {
+            let order_ctx = case.expected.expected_order[0].context;
+            let actual_order = sync_state.ordered_entries(order_ctx);
+            assert_eq!(
+                actual_order, case.expected.expected_order,
+                "expected_order mismatch in {}",
+                case.id
+            );
+
+            let mut rev_state = SyncState::from_snapshot(case.input.initial_state.clone());
+            let mut rev_ops = case.input.concurrent_ops.clone();
+            rev_ops.reverse();
+            let _ = apply_remote_ops(&mut rev_state, &rev_ops, ctx);
+            assert_eq!(
+                rev_state.ordered_entries(order_ctx),
+                case.expected.expected_order
+            );
+        }
+
+        // ss-04: tombstone resurrection protection.
+        if let Some(true) = case.expected.tombstone_preserved {
+            for initial_task in &case.input.initial_state.tasks {
+                assert!(
+                    !sync_state.workspace.tasks.contains_key(&initial_task.id),
+                    "purged task must not be resurrected in {}",
+                    case.id
+                );
+                assert!(
+                    sync_state.is_purged(EntityKind::Task, Uuid::from(initial_task.id)),
+                    "tombstone must be preserved in {}",
+                    case.id
+                );
+            }
+        }
+
+        // ss-05: per-user Personal Today Overlay isolation across Owner/Editor/Viewer.
+        for expected_view in &case.expected.user_today_views {
+            let view = evaluate_view(
+                &sync_state.workspace,
+                expected_view.user_id,
+                ViewQuery::new(ViewKind::Today),
+                case.input.today,
+            );
+            let ViewResult::Today(today_view) = view else {
+                panic!("expected ViewResult::Today");
+            };
+            assert_eq!(
+                today_view.all_task_ids(),
+                expected_view.today_task_ids,
+                "today_task_ids mismatch for {:?} in {}",
+                expected_view.role,
+                case.id
+            );
+            assert_eq!(
+                today_view.evening_task_ids(),
+                expected_view.evening_task_ids,
+                "evening_task_ids mismatch for {:?} in {}",
+                expected_view.role,
+                case.id
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 4. Tombstone Compaction, Hard-Delete Policy, Order Ties & Drift Guard tests
+// ============================================================================
+
+#[test]
+fn tombstone_compaction_forbid_hard_delete_and_order_tie_breaking() {
+    let user = ActorId::from_uuid(Uuid::from_u128(100));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(101));
+    let soft_trashed_id = TaskId::from_uuid(Uuid::from_u128(102));
+
+    let mut state = SyncState::new();
+    let create_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(1)),
+            user,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateTask {
+                task_id,
+                title: "To purge".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(2)),
+            user,
+            ActorType::Human,
+            1_100,
+            2,
+            DomainAction::TrashTask { task_id },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(3)),
+            user,
+            ActorType::Human,
+            1_200,
+            3,
+            DomainAction::CreateTask {
+                task_id: soft_trashed_id,
+                title: "Soft trashed only".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(4)),
+            user,
+            ActorType::Human,
+            1_300,
+            4,
+            DomainAction::TrashTask {
+                task_id: soft_trashed_id,
+            },
+        ),
+    ];
+    let res = apply_remote_ops(&mut state, &create_ops, SyncApplyContext::default());
+    assert!(res.iter().all(|r| r.status == PushOpStatus::Applied));
+
+    // forbid_hard_delete rejects even Human PurgeTrashed.
+    let purge_op = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(5)),
+        user,
+        ActorType::Human,
+        2_000,
+        5,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Task(task_id),
+        },
+    );
+    let blocked = apply_remote_op(
+        &mut state,
+        &purge_op,
+        SyncApplyContext {
+            forbid_hard_delete: true,
+            ..SyncApplyContext::default()
+        },
+    );
+    assert_eq!(blocked.status, PushOpStatus::Rejected);
+    assert_eq!(blocked.error.unwrap().code, "permission_denied");
+    assert!(state.workspace.tasks.contains_key(&task_id));
+
+    // Allowing purge succeeds and creates permanent tombstone.
+    let purged = apply_remote_op(&mut state, &purge_op, SyncApplyContext::default());
+    assert_eq!(purged.status, PushOpStatus::Applied);
+    assert!(state.is_purged(EntityKind::Task, Uuid::from(task_id)));
+
+    // CreateTask with the same purged ID must NOT zombie-resurrect.
+    let zombie_op = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(6)),
+        user,
+        ActorType::Human,
+        3_000,
+        6,
+        DomainAction::CreateTask {
+            task_id,
+            title: "Zombie".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Inbox,
+            parent: None,
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+    );
+    let zombie_res = apply_remote_op(&mut state, &zombie_op, SyncApplyContext::default());
+    assert_eq!(zombie_res.status, PushOpStatus::Rejected);
+    assert_eq!(zombie_res.error.unwrap().code, "tombstone_conflict");
+    assert!(!state.workspace.tasks.contains_key(&task_id));
+
+    // Tombstone retention window (90 days): retained at day 89, compacted at day 90.
+    let day_89 = Timestamp::from_millis(2_000 + 89 * MS_PER_DAY);
+    assert_eq!(
+        state.compact_tombstones(day_89, DEFAULT_TOMBSTONE_RETENTION_DAYS),
+        0
+    );
+    assert!(state.is_purged(EntityKind::Task, Uuid::from(task_id)));
+
+    let day_90 = Timestamp::from_millis(2_000 + 90 * MS_PER_DAY);
+    assert_eq!(
+        state.compact_tombstones(day_90, DEFAULT_TOMBSTONE_RETENTION_DAYS),
+        1
+    );
+    assert!(!state.is_purged(EntityKind::Task, Uuid::from(task_id)));
+    // Soft-trashed (non-purged) tombstone record is preserved.
+    assert!(
+        state
+            .tombstones
+            .contains_key(&(EntityKind::Task, Uuid::from(soft_trashed_id)))
+    );
+
+    // OrderKey exact tie breaks deterministically by (position, item_id).
+    let ctx_proj = OrderContext::Project(ProjectId::from_uuid(Uuid::from_u128(500)));
+    let id_lo = Uuid::from_u128(10);
+    let id_hi = Uuid::from_u128(20);
+    let tie_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(7)),
+            user,
+            ActorType::Human,
+            4_000,
+            7,
+            DomainAction::ReorderItem {
+                context: ctx_proj,
+                item_id: id_hi,
+                position: OrderKey::new("a1").unwrap(),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(8)),
+            user,
+            ActorType::Human,
+            4_001,
+            8,
+            DomainAction::ReorderItem {
+                context: ctx_proj,
+                item_id: id_lo,
+                position: OrderKey::new("a1").unwrap(),
+            },
+        ),
+    ];
+    let _ = apply_remote_ops(&mut state, &tie_ops, SyncApplyContext::default());
+    let ordered = state.ordered_entries(ctx_proj);
+    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered[0].item_id, id_lo);
+    assert_eq!(ordered[1].item_id, id_hi);
+
+    // Drift guard rejects far-future ops when `now_ms` is set.
+    let drift_op = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9)),
+        user,
+        ActorType::Human,
+        10_000 + DEFAULT_MAX_DRIFT_MS as i64 + 5_000,
+        9,
+        DomainAction::TrashTask {
+            task_id: soft_trashed_id,
+        },
+    );
+    let drift_res = apply_remote_op(
+        &mut state,
+        &drift_op,
+        SyncApplyContext {
+            now_ms: Some(10_000),
+            ..SyncApplyContext::default()
+        },
+    );
+    assert_eq!(drift_res.status, PushOpStatus::Rejected);
+    assert_eq!(drift_res.error.unwrap().code, "clock_drift_exceeded");
+}
+
+// ============================================================================
+// 5. 500-Case Randomized Permutation Convergence & Idempotency Property Tests
+// ============================================================================
+
+#[test]
+fn property_500_randomized_permutations_converge_idempotently_without_note_loss() {
+    let mut rng = Rng::new(0x0000_0000_0004_2026);
+    let today = CalendarDate::new(2026, 11, 27).unwrap();
+    let ctx = SyncApplyContext {
+        capabilities: ActorCapabilities::default(),
+        today: Some(today),
+        forbid_hard_delete: false,
+        now_ms: None,
+    };
+
+    for case_idx in 0..500u64 {
+        let base_ts = 1_764_201_600_000i64 + (case_idx as i64) * 100_000;
+        let actor_a = ActorId::from_uuid(rng.next_uuid());
+        let actor_b = ActorId::from_uuid(rng.next_uuid());
+        let actor_c = ActorId::from_uuid(rng.next_uuid());
+        let actors = [actor_a, actor_b, actor_c];
+        let users = [
+            UserId::from_uuid(actor_a.as_uuid()),
+            UserId::from_uuid(actor_b.as_uuid()),
+            UserId::from_uuid(actor_c.as_uuid()),
+        ];
+
+        let area_id = AreaId::from_uuid(rng.next_uuid());
+        let project_id = ProjectId::from_uuid(rng.next_uuid());
+        let task_main = TaskId::from_uuid(rng.next_uuid());
+        let task_trashable = TaskId::from_uuid(rng.next_uuid());
+        let tag_a = TagId::from_uuid(rng.next_uuid());
+        let tag_b = TagId::from_uuid(rng.next_uuid());
+
+        let base_note =
+            "## Section 1\nbase-line-1\n\n## Section 2\nbase-line-2\n\n## Section 3\nbase-line-3"
+                .to_string();
+
+        let mut initial_ws = crate::reducer::WorkspaceState::new();
+        initial_ws.areas.insert(
+            area_id,
+            Area {
+                id: area_id,
+                name: "Initial Area".to_string(),
+                tag_ids: vec![],
+                created_by: users[0],
+                updated_by: users[0],
+                created_at: Timestamp::from_millis(base_ts),
+                updated_at: Timestamp::from_millis(base_ts),
+            },
+        );
+        initial_ws.projects.insert(
+            project_id,
+            Project {
+                id: project_id,
+                title: "Initial Project".to_string(),
+                notes: "proj-line-1\nproj-line-2".to_string(),
+                area_id: Some(area_id),
+                planning: PlanningBucket::Active,
+                deadline: None,
+                evening_intent: false,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                tag_ids: vec![],
+                created_by: users[0],
+                updated_by: users[0],
+                created_at: Timestamp::from_millis(base_ts),
+                updated_at: Timestamp::from_millis(base_ts),
+            },
+        );
+        initial_ws.tasks.insert(
+            task_main,
+            Task {
+                id: task_main,
+                title: "Initial Task".to_string(),
+                notes: base_note.clone(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: None,
+                }),
+                deadline: None,
+                effort_minutes: Some(30),
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                assignee_id: None,
+                created_by: users[0],
+                updated_by: users[0],
+                completed_by: None,
+                repeat_occurrence: None,
+                source_url: None,
+                tag_ids: vec![],
+                created_at: Timestamp::from_millis(base_ts),
+                updated_at: Timestamp::from_millis(base_ts),
+            },
+        );
+        initial_ws.tasks.insert(
+            task_trashable,
+            Task {
+                id: task_trashable,
+                title: "Trashable Task".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: Some(Timestamp::from_millis(base_ts)),
+                assignee_id: None,
+                created_by: users[0],
+                updated_by: users[0],
+                completed_by: None,
+                repeat_occurrence: None,
+                source_url: None,
+                tag_ids: vec![],
+                created_at: Timestamp::from_millis(base_ts),
+                updated_at: Timestamp::from_millis(base_ts),
+            },
+        );
+        initial_ws.order_entries.insert(
+            (OrderContext::Project(project_id), Uuid::from(task_main)),
+            OrderEntry {
+                context: OrderContext::Project(project_id),
+                item_id: Uuid::from(task_main),
+                position: OrderKey::new("a0").unwrap(),
+                updated_at: Timestamp::from_millis(base_ts),
+            },
+        );
+
+        // Generate 6..=11 concurrent operations across scalars, notes, order, plans, and tombstones.
+        let op_count = 6 + rng.next_usize(6);
+        let mut ops = Vec::with_capacity(op_count);
+        let mut note_tokens: Vec<String> = Vec::new();
+
+        for idx in 0..op_count {
+            let actor = actors[rng.next_usize(actors.len())];
+            let user = UserId::from_uuid(actor.as_uuid());
+            let op_id = OpId::from_uuid(rng.next_uuid());
+            // Deliberately introduce timestamp ties as well as distinct timestamps.
+            let ts = base_ts + 1_000 + ((rng.next_u64() % 5) as i64) * 500;
+
+            let action = match idx {
+                // Guarantee at least two concurrent note edits per case to test zero silent loss.
+                0 => {
+                    let token = format!("note-tok-{case_idx}-A");
+                    let edited = base_note.replace("base-line-1", &format!("base-line-1\n{token}"));
+                    note_tokens.push(token);
+                    DomainAction::UpdateTaskContent {
+                        task_id: task_main,
+                        title: Some(format!("Title-A-{case_idx}")),
+                        notes: Some(edited),
+                        assignee_id: FieldPatch::Set(users[0]),
+                        source_url: FieldPatch::Unchanged,
+                    }
+                }
+                1 => {
+                    let token = format!("note-tok-{case_idx}-B");
+                    let overlapping = rng.next_usize(2) == 0;
+                    let edited = if overlapping {
+                        base_note.replace("base-line-1", &format!("base-line-1\n{token}"))
+                    } else {
+                        base_note.replace("base-line-3", &format!("base-line-3\n{token}"))
+                    };
+                    note_tokens.push(token);
+                    DomainAction::UpdateTaskContent {
+                        task_id: task_main,
+                        title: Some(format!("Title-B-{case_idx}")),
+                        notes: Some(edited),
+                        assignee_id: FieldPatch::Set(users[1]),
+                        source_url: FieldPatch::Set(format!("https://example.test/{case_idx}")),
+                    }
+                }
+                _ => match rng.next_usize(15) {
+                    0 => DomainAction::AssignDeadline {
+                        task_id: task_main,
+                        deadline: if rng.next_usize(2) == 0 {
+                            Some(today.add_days((1 + rng.next_usize(15)) as i32).unwrap())
+                        } else {
+                            None
+                        },
+                    },
+                    1 => DomainAction::SetEffort {
+                        task_id: task_main,
+                        effort_minutes: Some((15 * (1 + rng.next_usize(6))) as u16),
+                    },
+                    2 => DomainAction::CompleteTask {
+                        task_id: task_main,
+                        completed_by: user,
+                    },
+                    3 => DomainAction::CancelTask { task_id: task_main },
+                    4 => DomainAction::ReopenTask { task_id: task_main },
+                    5 => DomainAction::SetItemTags {
+                        target: TagTarget::Task(task_main),
+                        tag_ids: if rng.next_usize(2) == 0 {
+                            vec![tag_a]
+                        } else {
+                            vec![tag_b, tag_a]
+                        },
+                    },
+                    6 => {
+                        let scheduled = rng.next_usize(2) == 0;
+                        DomainAction::AssignPersonalPlan {
+                            user_id: user,
+                            task_id: task_main,
+                            planning: if scheduled {
+                                PlanningBucket::Scheduled(today)
+                            } else {
+                                PlanningBucket::Active
+                            },
+                            evening_intent: scheduled && rng.next_usize(2) == 0,
+                            today_order: if rng.next_usize(3) == 0 {
+                                FieldPatch::Clear
+                            } else {
+                                FieldPatch::Set(
+                                    OrderKey::new(format!("a{}", 1 + rng.next_usize(8))).unwrap(),
+                                )
+                            },
+                        }
+                    }
+                    7 => DomainAction::ReorderItem {
+                        context: OrderContext::PersonalToday(user),
+                        item_id: Uuid::from(task_main),
+                        position: OrderKey::new(format!("b{}", 1 + rng.next_usize(8))).unwrap(),
+                    },
+                    8 => DomainAction::ReorderItem {
+                        context: OrderContext::Project(project_id),
+                        item_id: Uuid::from(task_main),
+                        position: OrderKey::new(format!("a{}K", 1 + rng.next_usize(7))).unwrap(),
+                    },
+                    9 => DomainAction::UpdateProject {
+                        project_id,
+                        title: Some(format!("Proj-{case_idx}-{idx}")),
+                        notes: Some(format!(
+                            "proj-line-1\nproj-edit-{case_idx}-{idx}\nproj-line-2"
+                        )),
+                        area_id: FieldPatch::Unchanged,
+                        planning: Some(PlanningBucket::Active),
+                        deadline: FieldPatch::Unchanged,
+                        evening_intent: Some(false),
+                    },
+                    10 => DomainAction::MoveTask {
+                        task_id: task_main,
+                        parent: if rng.next_usize(2) == 0 {
+                            Some(TaskParent::Project {
+                                project_id,
+                                heading_id: None,
+                            })
+                        } else {
+                            Some(TaskParent::Area(area_id))
+                        },
+                        processing: ProcessingState::Processed,
+                    },
+                    11 => DomainAction::TrashTask { task_id: task_main },
+                    12 => DomainAction::RestoreTask { task_id: task_main },
+                    13 => DomainAction::PurgeTrashed {
+                        target: PurgeTarget::Task(task_trashable),
+                    },
+                    _ => DomainAction::UpdateTaskContent {
+                        task_id: task_trashable,
+                        title: Some(format!("Stale-{case_idx}-{idx}")),
+                        notes: None,
+                        assignee_id: FieldPatch::Unchanged,
+                        source_url: FieldPatch::Unchanged,
+                    },
+                },
+            };
+
+            ops.push(make_envelope(
+                op_id,
+                actor,
+                ActorType::Human,
+                ts,
+                (idx + 1) as u64,
+                action,
+            ));
+        }
+
+        // Run baseline order + reverse + 2 random shuffles and assert byte-identical converged state.
+        let mut baseline_state = SyncState::from_workspace(initial_ws.clone());
+        let baseline_results = apply_remote_ops(&mut baseline_state, &ops, ctx);
+        let baseline_json =
+            serde_json::to_string(&baseline_state.to_snapshot()).expect("serialize snapshot");
+
+        // Zero silent loss on concurrent Markdown note edits.
+        let converged_notes = &baseline_state.workspace.tasks[&task_main].notes;
+        for token in &note_tokens {
+            assert!(
+                converged_notes.contains(token),
+                "case {case_idx}: lost concurrent note token `{token}` in:\n{converged_notes}"
+            );
+        }
+
+        // Idempotency: replaying every op produces zero state change and Duplicate for all applied ops.
+        let state_before_replay = baseline_state.clone();
+        let replay_results = apply_remote_ops(&mut baseline_state, &ops, ctx);
+        for (orig, replay) in baseline_results.iter().zip(replay_results.iter()) {
+            if orig.status == PushOpStatus::Applied {
+                assert_eq!(replay.status, PushOpStatus::Duplicate);
+                assert_eq!(replay.server_seq, orig.server_seq);
+            }
+        }
+        assert_eq!(
+            baseline_state, state_before_replay,
+            "case {case_idx}: replaying ops mutated SyncState"
+        );
+
+        // Compare against reversed and shuffled permutations.
+        for perm_idx in 0..3 {
+            let mut perm_ops = ops.clone();
+            if perm_idx == 0 {
+                perm_ops.reverse();
+            } else {
+                rng.shuffle(&mut perm_ops);
+            }
+
+            let mut perm_state = SyncState::from_workspace(initial_ws.clone());
+            let _ = apply_remote_ops(&mut perm_state, &perm_ops, ctx);
+            let perm_json =
+                serde_json::to_string(&perm_state.to_snapshot()).expect("serialize snapshot");
+            assert_eq!(
+                perm_json, baseline_json,
+                "case {case_idx} perm {perm_idx}: converged snapshot JSON diverged"
+            );
+            assert_eq!(
+                perm_state.workspace, baseline_state.workspace,
+                "case {case_idx} perm {perm_idx}: converged WorkspaceState diverged"
+            );
+            assert_eq!(
+                perm_state.tombstones.keys().collect::<Vec<_>>(),
+                baseline_state.tombstones.keys().collect::<Vec<_>>(),
+                "case {case_idx} perm {perm_idx}: tombstone keys diverged"
+            );
+        }
+    }
+}
