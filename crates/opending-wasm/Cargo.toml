@@ -9,8 +9,18 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+console_error_panic_hook = "0.1"
 opending-core.workspace = true
+serde.workspace = true
+serde-wasm-bindgen = "0.6"
+serde_json.workspace = true
 wasm-bindgen.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+opending-core = { workspace = true, features = ["wasm"] }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals"]
 
 [lints]
 workspace = true

@@ -1,5 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import {
+    createEngineClient,
+    type EngineClient,
+    type Task as EngineTask,
+    type ViewCounts,
+  } from './lib/engine';
   import Icon from './lib/icons/Icon.svelte';
   import type { IconName } from './lib/icons/icons';
   import { createKeyboardRouter } from './lib/keyboard/router';
@@ -73,6 +79,23 @@
   let optionsAnchor = $state<HTMLElement | null>(null);
   let nestedThemeAnchor = $state<HTMLButtonElement | null>(null);
   let scheduleAnchor = $state<HTMLElement | null>(null);
+  let captureInputEl = $state<HTMLInputElement | null>(null);
+
+  let engineClient: EngineClient | null = null;
+  let engineReady = $state(false);
+  let engineError = $state<string | null>(null);
+  let captureTitle = $state('');
+  let captureBusy = $state(false);
+  let engineTasks = $state<EngineTask[]>([]);
+  let engineCounts = $state<ViewCounts>({
+    inbox: 0,
+    today: 0,
+    upcoming: 0,
+    anytime: 0,
+    someday: 0,
+    logbook: 0,
+    trash: 0,
+  });
 
   let tasks = $state<SampleTask[]>([
     {
@@ -132,6 +155,98 @@
   function selectView(view: ViewId): void {
     activeView = view;
     drawerOpen = false;
+    void refreshEngineView(view);
+  }
+
+  async function refreshEngineView(view: ViewId = activeView): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const snapshot = await engineClient.queryView({ view });
+    engineTasks = snapshot.tasks;
+    engineCounts = snapshot.counts;
+  }
+
+  function focusQuickCapture(): void {
+    captureInputEl?.focus();
+  }
+
+  async function handleQuickCapture(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const raw = captureTitle.trim();
+    if (!raw || !engineClient || !engineReady || captureBusy) return;
+
+    captureBusy = true;
+    try {
+      const parsed = await engineClient.parseQuickEntry(raw);
+      const taskId = crypto.randomUUID();
+      const title = parsed.title.trim() || raw;
+
+      await engineClient.dispatch({
+        type: 'create_task',
+        task_id: taskId,
+        title,
+        notes: '',
+        processing: 'inbox',
+        parent: null,
+        deadline: parsed.deadline,
+        effort_minutes: parsed.effort_minutes,
+        assignee_id: null,
+        source_url: null,
+        tag_ids: [],
+      });
+
+      if (parsed.planning !== null) {
+        await engineClient.dispatch({
+          type: 'assign_personal_plan',
+          user_id: engineClient.getUserId(),
+          task_id: taskId,
+          planning: parsed.planning,
+          evening_intent: parsed.evening_intent,
+          today_order: 'unchanged',
+        });
+      }
+
+      captureTitle = '';
+      if (parsed.planning === null && activeView !== 'inbox') {
+        activeView = 'inbox';
+      }
+      await refreshEngineView(activeView);
+      toast.show(`Captured "${title}"`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      engineError = msg;
+      toast.show(`Save failed: ${msg}`);
+    } finally {
+      captureBusy = false;
+    }
+  }
+
+  async function toggleEngineTask(task: EngineTask): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const isCompleted = task.lifecycle.status === 'completed';
+    try {
+      if (isCompleted) {
+        await engineClient.dispatch({ type: 'reopen_task', task_id: task.id });
+      } else {
+        await engineClient.dispatch({
+          type: 'complete_task',
+          task_id: task.id,
+          completed_by: engineClient.getUserId(),
+        });
+      }
+      await refreshEngineView(activeView);
+      toast.show(isCompleted ? `Reopened "${task.title}"` : `Completed "${task.title}"`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.show(`Update failed: ${msg}`);
+    }
+  }
+
+  function navBadgeCount(item: NavItem): number | undefined {
+    if (engineReady) {
+      const live = engineCounts[item.id];
+      if (live > 0) return live;
+    }
+    return item.count;
   }
 
   function toggleFocusMode(): void {
@@ -229,13 +344,49 @@
     });
 
     const detach = router.attach(window);
+
+    let disposed = false;
+    let unsubscribeEngine: (() => void) | null = null;
+    const client = createEngineClient();
+    engineClient = client;
+
+    void (async () => {
+      try {
+        await client.init();
+        if (disposed) {
+          await client.close();
+          return;
+        }
+        engineReady = true;
+        engineError = null;
+        unsubscribeEngine = client.subscribe(() => {
+          void refreshEngineView(activeView);
+        });
+        await refreshEngineView(activeView);
+      } catch (err) {
+        if (!disposed) {
+          engineError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    })();
+
     return () => {
+      disposed = true;
       detach();
+      unsubscribeEngine?.();
+      void client.close();
+      engineClient = null;
     };
   });
 </script>
 
-<div class="shell" class:focus-mode={focusMode} class:drawer-open={drawerOpen} data-testid="shell">
+<div
+  class="shell"
+  class:focus-mode={focusMode}
+  class:drawer-open={drawerOpen}
+  data-testid="shell"
+  data-engine-ready={engineReady ? 'true' : 'false'}
+>
   <button
     type="button"
     class="drawer-backdrop"
@@ -277,8 +428,8 @@
         >
           <Icon name={item.icon} size={17} />
           <span class="label">{item.label}</span>
-          {#if item.count !== undefined}
-            <span class="nav-count">{item.count}</span>
+          {#if navBadgeCount(item) !== undefined}
+            <span class="nav-count">{navBadgeCount(item)}</span>
           {/if}
         </button>
       {/each}
@@ -418,7 +569,7 @@
         class="focus-pill"
         data-testid="quick-entry-trigger"
         title="Quick Entry"
-        onclick={() => toast.show('Borderless Quick Entry ready for M1')}
+        onclick={focusQuickCapture}
       >
         <Icon name="bolt" size={16} />
         <span>Quick Entry</span>
@@ -485,13 +636,81 @@
           </button>
         </div>
 
+        <form class="quick-capture" onsubmit={handleQuickCapture} aria-label="Quick capture to Inbox">
+          <input
+            bind:this={captureInputEl}
+            type="text"
+            class="quick-capture-input"
+            data-testid="quick-capture-input"
+            placeholder="Add a task to Inbox..."
+            bind:value={captureTitle}
+            disabled={!engineReady || captureBusy}
+            aria-label="New task title"
+          />
+          <button
+            type="submit"
+            class="meta-pill quick-capture-submit"
+            data-testid="quick-capture-submit"
+            disabled={!engineReady || captureBusy || !captureTitle.trim()}
+          >
+            <Icon name="plus" size={14} />
+            <span>Add</span>
+          </button>
+        </form>
+
+        {#if engineError}
+          <p class="engine-error" role="alert" data-testid="engine-error">{engineError}</p>
+        {/if}
+
         <section class="spine-section" aria-label="Tasks">
           <div class="spine-head">
             <span>Focus Queue</span>
-            <span>{completedCount}/{tasks.length}</span>
+            <span>{completedCount}/{tasks.length + engineTasks.length}</span>
           </div>
 
-          <ul class="spine-list">
+          <ul class="spine-list" data-testid="task-list">
+            {#each engineTasks as task (task.id)}
+              {@const isDone = task.lifecycle.status === 'completed'}
+              <li class="spine-row" class:completed={isDone} data-testid="engine-task-row">
+                <div class="spine-check">
+                  <button
+                    type="button"
+                    class="chk"
+                    class:checked={isDone}
+                    aria-pressed={isDone}
+                    aria-label={isDone ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
+                    onclick={() => void toggleEngineTask(task)}
+                  >
+                    {#if isDone}
+                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="m2.5 6.2 2.3 2.3 4.7-5" />
+                      </svg>
+                    {/if}
+                  </button>
+                </div>
+
+                <div class="spine-content">
+                  <span class="spine-title">{task.title}</span>
+                  <div class="spine-meta">
+                    {#if task.deadline}
+                      <span class="spine-meta-item">
+                        <Icon name="flag" size={13} />
+                        <span>{task.deadline}</span>
+                      </span>
+                    {/if}
+                    {#if task.effort_minutes}
+                      <span class="spine-meta-item">
+                        <Icon name="clock" size={13} />
+                        <span>{task.effort_minutes}m</span>
+                      </span>
+                    {/if}
+                  </div>
+                </div>
+
+                <div class="spine-trailing"></div>
+              </li>
+            {/each}
+
             {#each dayTasks as task (task.id)}
               <li class="spine-row" class:completed={task.completed}>
                 <div class="spine-check">
@@ -628,7 +847,7 @@
 
     <div class="dock-wrap">
       <div class="dock" role="toolbar" aria-label="Quick actions">
-        <button type="button" onclick={() => toast.show('New task composer arrives in M1')}>
+        <button type="button" onclick={focusQuickCapture}>
           <Icon name="plus" size={16} />
           <span>New</span>
         </button>
@@ -682,7 +901,7 @@
         class="mtab-add-btn"
         data-testid="mtab-add"
         aria-label="New task"
-        onclick={() => toast.show('Quick capture ready')}
+        onclick={focusQuickCapture}
       >
         <Icon name="plus" size={20} strokeWidth={1.8} />
       </button>
@@ -932,5 +1151,41 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+
+  .quick-capture {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    margin-bottom: 14px;
+  }
+
+  .quick-capture-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--pill-bg);
+    color: var(--ink);
+    font: inherit;
+    font-size: 14px;
+  }
+
+  .quick-capture-input::placeholder {
+    color: var(--ink-3);
+  }
+
+  .quick-capture-submit {
+    flex: 0 0 auto;
+  }
+
+  .engine-error {
+    margin: 0 0 12px;
+    font-size: 13px;
+    color: var(--danger, #c43d3d);
   }
 </style>

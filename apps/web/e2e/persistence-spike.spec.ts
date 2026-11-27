@@ -1,0 +1,80 @@
+import { expect, test } from '@playwright/test';
+
+test('persists WASM + IndexedDB tasks across full browser reload with zero external network calls', async ({
+  page,
+}, testInfo) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const unexpectedRequests: string[] = [];
+  const isolationHeaders: string[] = [];
+
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text());
+    }
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+  page.on('request', (req) => {
+    const url = new URL(req.url());
+    const isLocalOrigin = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
+    const isApiCall = url.pathname.startsWith('/api') || url.pathname.startsWith('/v1');
+    if (!isLocalOrigin || isApiCall) {
+      unexpectedRequests.push(req.url());
+    }
+  });
+  page.on('response', (res) => {
+    const headers = res.headers();
+    if (headers['cross-origin-opener-policy'] || headers['cross-origin-embedder-policy']) {
+      isolationHeaders.push(res.url());
+    }
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+  expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(false);
+
+  const taskTitle = 'Persist across browser reload';
+  const input = page.getByTestId('quick-capture-input');
+  await expect(input).toBeEnabled();
+  await input.fill(`${taskTitle} ~20m !2026-12-15`);
+  await page.getByTestId('quick-capture-submit').click();
+
+  // Task created via opending-wasm + committed durably to IndexedDB appears in Inbox.
+  const persistedRow = page.getByTestId('engine-task-row').filter({ hasText: taskTitle });
+  await expect(persistedRow).toBeVisible();
+  await expect(persistedRow).toContainText('20m');
+  await expect(persistedRow).toContainText('2026-12-15');
+
+  // Full browser reload — must hydrate from IndexedDB without any backend/network API.
+  await page.reload();
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+  const inboxNav =
+    testInfo.project.name === 'desktop'
+      ? page.getByTestId('nav-inbox')
+      : page.getByTestId('mtab-inbox');
+  await inboxNav.click();
+
+  const reloadedRow = page.getByTestId('engine-task-row').filter({ hasText: taskTitle });
+  await expect(reloadedRow).toBeVisible();
+  await expect(reloadedRow).toContainText('20m');
+  await expect(reloadedRow).toContainText('2026-12-15');
+
+  // Complete task, reload again, and confirm completion persists in IndexedDB.
+  await reloadedRow.locator('button.chk').click();
+  await expect(reloadedRow).toHaveClass(/completed/);
+
+  await page.reload();
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+  await inboxNav.click();
+  await expect(page.getByTestId('engine-task-row').filter({ hasText: taskTitle })).toHaveClass(
+    /completed/,
+  );
+
+  expect(unexpectedRequests).toEqual([]);
+  expect(isolationHeaders).toEqual([]);
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
