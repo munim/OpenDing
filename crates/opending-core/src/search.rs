@@ -1628,6 +1628,8 @@ mod tests {
         let results = quick_find(&state, "telemetry", CommandPaletteTab::All);
         let elapsed = start.elapsed();
 
+        println!("perf(5000 tasks, 200 projects): QuickFind={:?}", elapsed);
+
         assert_eq!(results.matched_task_ids().len(), 10);
         #[cfg(not(debug_assertions))]
         assert!(
@@ -1641,5 +1643,152 @@ mod tests {
             "QuickFind debug timing unexpectedly slow: {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn qa_stage2_checklist_snippet_archived_heading_and_trashed_project() {
+        let (mut state, task_id, project_id, _, _, _) = sample_state();
+        let user = UserId::new();
+
+        // Checklist item with >120 chars to exercise Stage 2 MatchSource::ChecklistItem & snippet truncation.
+        let checklist_id = ChecklistItemId::new();
+        let long_text = format!("Verify canary-token-77 {}", "x".repeat(130));
+        state.checklist_items.insert(
+            checklist_id,
+            crate::model::ChecklistItem {
+                id: checklist_id,
+                task_id,
+                text: long_text,
+                completed: false,
+                created_at: ts(101),
+                updated_at: ts(101),
+            },
+        );
+
+        // Archived heading must never appear in Stage 1 or Stage 2.
+        let archived_heading_id = HeadingId::new();
+        state.headings.insert(
+            archived_heading_id,
+            Heading {
+                id: archived_heading_id,
+                project_id,
+                title: "ArchivedSecretHeading".to_string(),
+                archived_at: Some(ts(102)),
+                created_at: ts(100),
+                updated_at: ts(102),
+            },
+        );
+
+        // Trashed project must never appear in Stage 1 or Stage 2.
+        let trashed_project_id = ProjectId::new();
+        state.projects.insert(
+            trashed_project_id,
+            Project {
+                id: trashed_project_id,
+                title: "TrashedSecretProject".to_string(),
+                notes: "trashed-project-note".to_string(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                evening_intent: false,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: Some(ts(103)),
+                tag_ids: vec![],
+                created_by: user,
+                updated_by: user,
+                created_at: ts(100),
+                updated_at: ts(103),
+            },
+        );
+
+        // Logged project with notes searchable in Stage 2 under ListsAndProjects.
+        let logged_project_id = ProjectId::new();
+        state.projects.insert(
+            logged_project_id,
+            Project {
+                id: logged_project_id,
+                title: "Shipped Archive".to_string(),
+                notes: "Postmortem notes for archived-proj-needle".to_string(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                evening_intent: false,
+                lifecycle: LifecycleState::Completed { at: ts(104) },
+                logged_at: Some(ts(105)),
+                trashed_at: None,
+                tag_ids: vec![],
+                created_by: user,
+                updated_by: user,
+                created_at: ts(100),
+                updated_at: ts(105),
+            },
+        );
+
+        // Whitespace-only query without tag filter yields empty hits and cannot continue search.
+        let blank = quick_find(&state, "   ", CommandPaletteTab::All);
+        assert!(blank.hits.is_empty());
+        assert!(!blank.can_continue_search);
+
+        // Stage 1 skips checklist text; Stage 2 returns ChecklistItem match with truncated snippet.
+        assert!(
+            quick_find(&state, "canary-token-77", CommandPaletteTab::Todos)
+                .hits
+                .is_empty()
+        );
+        let deep_check = continue_search(&state, "canary-token-77", CommandPaletteTab::Todos);
+        assert_eq!(deep_check.matched_task_ids(), vec![task_id]);
+        assert_eq!(
+            deep_check.hits[0].match_source,
+            MatchSource::ChecklistItem {
+                item_id: checklist_id
+            }
+        );
+        let snippet = deep_check.hits[0]
+            .snippet
+            .as_deref()
+            .expect("checklist snippet present");
+        assert!(snippet.ends_with('…'));
+        assert_eq!(snippet.chars().count(), 120);
+
+        // Archived heading and trashed project excluded in both stages.
+        assert!(
+            continue_search(&state, "ArchivedSecretHeading", CommandPaletteTab::All)
+                .hits
+                .is_empty()
+        );
+        assert!(
+            continue_search(&state, "TrashedSecretProject", CommandPaletteTab::All)
+                .hits
+                .is_empty()
+        );
+        assert!(
+            continue_search(&state, "trashed-project-note", CommandPaletteTab::All)
+                .hits
+                .is_empty()
+        );
+
+        // Stage 2 ListsAndProjects finds logged project notes and marks Logbook source.
+        assert!(
+            quick_find(
+                &state,
+                "archived-proj-needle",
+                CommandPaletteTab::ListsAndProjects
+            )
+            .hits
+            .is_empty()
+        );
+        let deep_logged_proj = continue_search(
+            &state,
+            "archived-proj-needle",
+            CommandPaletteTab::ListsAndProjects,
+        );
+        assert_eq!(
+            deep_logged_proj.matched_project_ids(),
+            vec![logged_project_id]
+        );
+        assert!(deep_logged_proj.hits[0].is_logged);
+        assert_eq!(deep_logged_proj.hits[0].match_source, MatchSource::Logbook);
+        assert!(deep_logged_proj.matched_task_ids().is_empty());
     }
 }

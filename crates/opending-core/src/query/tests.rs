@@ -1647,6 +1647,11 @@ fn perf_5000_tasks_200_projects_under_5ms() {
     let search_elapsed = t3.elapsed();
     assert_eq!(search_res.matched_task_ids().len(), 20);
 
+    println!(
+        "perf(5000 tasks, 200 projects): Today={:?} Anytime={:?} Upcoming={:?} QuickFind={:?}",
+        today_elapsed, anytime_elapsed, upcoming_elapsed, search_elapsed
+    );
+
     #[cfg(not(debug_assertions))]
     {
         assert!(
@@ -1694,4 +1699,168 @@ fn perf_5000_tasks_200_projects_under_5ms() {
             search_elapsed
         );
     }
+}
+
+#[test]
+fn qa_edge_cases_multi_user_isolation_pre_rollover_evening_and_utc_offset() {
+    let user_a = UserId::new();
+    let user_b = UserId::new();
+    let today = date(2026, 11, 27);
+    let yesterday = date(2026, 11, 26);
+    let today_00_utc_ms = today.days_since(date(1970, 1, 1)) * 86_400_000;
+    let mut state = WorkspaceState::new();
+
+    // 1. Multi-user UserTaskPlan isolation + pre-rollover overdue evening_intent.
+    let shared = make_task(user_a, "Shared task", ProcessingState::Processed, None);
+    let shared_id = shared.id;
+    state.tasks.insert(shared_id, shared);
+    state.user_task_plans.insert(
+        (user_a, shared_id),
+        make_plan(
+            user_a,
+            shared_id,
+            PlanningBucket::Scheduled(yesterday),
+            true,
+        ),
+    );
+    state.user_task_plans.insert(
+        (user_b, shared_id),
+        make_plan(user_b, shared_id, PlanningBucket::Someday, false),
+    );
+
+    // Pre-rollover: overdue evening item renders in daytime Today (not evening) for user_a.
+    let ViewResult::Today(a_today_before) =
+        evaluate_view(&state, user_a, ViewQuery::new(ViewKind::Today), today)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        a_today_before
+            .daytime
+            .iter()
+            .map(|t| t.task_id)
+            .collect::<Vec<_>>(),
+        vec![shared_id]
+    );
+    assert!(a_today_before.evening.is_empty());
+    assert!(!a_today_before.daytime[0].evening_intent);
+    assert!(!crate::query::is_visible_in_this_evening(
+        &state,
+        &state.tasks[&shared_id],
+        state.user_task_plans.get(&(user_a, shared_id)),
+        today,
+        0
+    ));
+
+    // For user_b, same task is Someday (not Today, not Anytime).
+    let ViewResult::Today(b_today) =
+        evaluate_view(&state, user_b, ViewQuery::new(ViewKind::Today), today)
+    else {
+        unreachable!()
+    };
+    let ViewResult::Anytime(b_anytime) =
+        evaluate_view(&state, user_b, ViewQuery::new(ViewKind::Anytime), today)
+    else {
+        unreachable!()
+    };
+    let ViewResult::Someday(b_someday) =
+        evaluate_view(&state, user_b, ViewQuery::new(ViewKind::Someday), today)
+    else {
+        unreachable!()
+    };
+    assert!(b_today.all_task_ids().is_empty());
+    assert!(b_anytime.all_task_ids().is_empty());
+    assert_eq!(b_someday.task_ids(), vec![shared_id]);
+
+    // Rollover for user_a clears user_a's overdue task + overdue project evening_intent,
+    // while leaving user_b's overdue evening plan untouched.
+    let mut overdue_proj = make_project(
+        user_a,
+        "Overdue evening project",
+        None,
+        PlanningBucket::Scheduled(yesterday),
+    );
+    overdue_proj.evening_intent = true;
+    let overdue_proj_id = overdue_proj.id;
+    state.projects.insert(overdue_proj_id, overdue_proj);
+
+    let b_overdue = make_task(user_b, "User B overdue", ProcessingState::Processed, None);
+    let b_overdue_id = b_overdue.id;
+    state.tasks.insert(b_overdue_id, b_overdue);
+    state.user_task_plans.insert(
+        (user_b, b_overdue_id),
+        make_plan(
+            user_b,
+            b_overdue_id,
+            PlanningBucket::Scheduled(yesterday),
+            true,
+        ),
+    );
+
+    let rolled = midnight_rollover_check(&mut state, user_a, today, ts(today_00_utc_ms));
+    assert_eq!(rolled.len(), 1);
+    assert_eq!(rolled[0].task_id, shared_id);
+    assert!(!rolled[0].evening_intent);
+    assert_eq!(rolled[0].planning, PlanningBucket::Scheduled(yesterday));
+    assert!(!state.projects[&overdue_proj_id].evening_intent);
+    assert!(state.user_task_plans[&(user_b, b_overdue_id)].evening_intent);
+
+    // 2. Manual-logging completed/canceled expiry respects non-zero utc_offset_minutes.
+    let mut t_early_utc = make_task(
+        user_a,
+        "Completed 01:00 UTC",
+        ProcessingState::Processed,
+        None,
+    );
+    t_early_utc.lifecycle = LifecycleState::Completed {
+        at: ts(today_00_utc_ms + 3_600_000),
+    };
+    let mut t_late_prev_utc = make_task(
+        user_a,
+        "Canceled 23:30 prev UTC",
+        ProcessingState::Processed,
+        None,
+    );
+    t_late_prev_utc.lifecycle = LifecycleState::Canceled {
+        at: ts(today_00_utc_ms - 1_800_000),
+    };
+    let early_id = t_early_utc.id;
+    let late_prev_id = t_late_prev_utc.id;
+    state.tasks.insert(early_id, t_early_utc);
+    state.tasks.insert(late_prev_id, t_late_prev_utc);
+
+    let ViewResult::Today(utc_view) = evaluate_view(
+        &state,
+        user_a,
+        ViewQuery::new(ViewKind::Today).with_utc_offset_minutes(0),
+        today,
+    ) else {
+        unreachable!()
+    };
+    assert!(utc_view.all_task_ids().contains(&early_id));
+    assert!(!utc_view.all_task_ids().contains(&late_prev_id));
+
+    // At UTC-5 (-300m), 2026-11-27T01:00Z is 2026-11-26 20:00 -> expired from Today.
+    let ViewResult::Today(utc_minus_5) = evaluate_view(
+        &state,
+        user_a,
+        ViewQuery::new(ViewKind::Today).with_utc_offset_minutes(-300),
+        today,
+    ) else {
+        unreachable!()
+    };
+    assert!(!utc_minus_5.all_task_ids().contains(&early_id));
+    assert!(!utc_minus_5.all_task_ids().contains(&late_prev_id));
+
+    // At UTC+2 (+120m), 2026-11-26T23:30Z is 2026-11-27 01:30 -> retained in Today.
+    let ViewResult::Today(utc_plus_2) = evaluate_view(
+        &state,
+        user_a,
+        ViewQuery::new(ViewKind::Today).with_utc_offset_minutes(120),
+        today,
+    ) else {
+        unreachable!()
+    };
+    assert!(utc_plus_2.all_task_ids().contains(&early_id));
+    assert!(utc_plus_2.all_task_ids().contains(&late_prev_id));
 }
