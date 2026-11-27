@@ -2354,4 +2354,470 @@ mod tests {
         .unwrap();
         assert_eq!(y0_res.spawns.len(), 3);
     }
+
+    #[test]
+    fn invalid_cadence_variants_and_entry_points_rejected() {
+        let bad_cadences = [
+            RepeatCadence::Daily { interval: 0 },
+            RepeatCadence::Weekly {
+                interval: 0,
+                weekdays: vec![Weekday::Mon],
+            },
+            RepeatCadence::Weekly {
+                interval: 2,
+                weekdays: vec![],
+            },
+            RepeatCadence::Monthly {
+                interval: 0,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 15 },
+            },
+            RepeatCadence::Monthly {
+                interval: 1,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 32 },
+            },
+            RepeatCadence::Monthly {
+                interval: 1,
+                day_rule: MonthlyDayRule::NthWeekday {
+                    weekday: Weekday::Fri,
+                    nth: 0,
+                },
+            },
+            RepeatCadence::Yearly {
+                interval: 0,
+                month: 2,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 29 },
+            },
+            RepeatCadence::Yearly {
+                interval: 1,
+                month: 0,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 1 },
+            },
+        ];
+
+        for cadence in bad_cadences {
+            assert!(matches!(
+                first_occurrence_on_or_after(&cadence, d("2026-11-01")),
+                Err(DomainError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                next_occurrence_after(&cadence, d("2026-11-01")),
+                Err(DomainError::InvalidInput(_))
+            ));
+            let tpl = base_template(RepeatMode::FixedSchedule, cadence.clone());
+            assert!(matches!(
+                spawn_initial_occurrence(&tpl, d("2026-11-01")),
+                Err(DomainError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                advance_fixed_template(&tpl, d("2026-11-01"), &HashSet::new(), d("2026-11-10"), 10),
+                Err(DomainError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                create_next_copy(&tpl, d("2026-11-01"), &[], &[]),
+                Err(DomainError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                forecast_upcoming(&tpl, d("2026-11-01"), d("2026-11-10")),
+                Err(DomainError::InvalidInput(_))
+            ));
+            let after_tpl = base_template(RepeatMode::AfterCompletion, cadence);
+            assert!(matches!(
+                spawn_after_completion(&after_tpl, d("2026-11-01")),
+                Err(DomainError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn year_rollover_century_leap_years_and_upper_date_bounds() {
+        // Daily rollover across Dec -> Jan.
+        assert_eq!(
+            next_occurrence_after(&RepeatCadence::Daily { interval: 5 }, d("2026-12-30")).unwrap(),
+            Some(d("2027-01-04"))
+        );
+
+        // Weekly multi-weekday rollover across Dec -> Jan with interval = 2.
+        let biweekly = RepeatCadence::Weekly {
+            interval: 2,
+            weekdays: vec![Weekday::Mon, Weekday::Wed, Weekday::Fri],
+        };
+        assert_eq!(
+            next_occurrence_after(&biweekly, d("2026-12-30")).unwrap(),
+            Some(d("2027-01-01"))
+        );
+        assert_eq!(
+            next_occurrence_after(&biweekly, d("2027-01-01")).unwrap(),
+            Some(d("2027-01-11"))
+        );
+
+        // Monthly rollover Dec 31 -> Jan 31 -> Feb 28 (non-leap) and Nov 30 + 3mo -> Feb 29 (leap).
+        let monthly_31 = RepeatCadence::Monthly {
+            interval: 1,
+            day_rule: MonthlyDayRule::DayOfMonth { day: 31 },
+        };
+        assert_eq!(
+            next_occurrence_after(&monthly_31, d("2026-12-31")).unwrap(),
+            Some(d("2027-01-31"))
+        );
+        assert_eq!(
+            next_occurrence_after(&monthly_31, d("2027-01-31")).unwrap(),
+            Some(d("2027-02-28"))
+        );
+        let quarterly_31 = RepeatCadence::Monthly {
+            interval: 3,
+            day_rule: MonthlyDayRule::DayOfMonth { day: 31 },
+        };
+        assert_eq!(
+            next_occurrence_after(&quarterly_31, d("2027-11-30")).unwrap(),
+            Some(d("2028-02-29"))
+        );
+
+        // Yearly Feb 29 across century boundaries: 2000 is leap, 2100 is non-leap.
+        let yearly_feb29 = RepeatCadence::Yearly {
+            interval: 4,
+            month: 2,
+            day_rule: MonthlyDayRule::DayOfMonth { day: 29 },
+        };
+        assert_eq!(
+            next_occurrence_after(&yearly_feb29, d("1996-02-29")).unwrap(),
+            Some(d("2000-02-29"))
+        );
+        assert_eq!(
+            next_occurrence_after(&yearly_feb29, d("2096-02-29")).unwrap(),
+            Some(d("2100-02-28"))
+        );
+        assert_eq!(
+            next_occurrence_after(&yearly_feb29, d("2100-02-28")).unwrap(),
+            Some(d("2104-02-29"))
+        );
+
+        // Year 9999 upper boundary returns Ok(None) cleanly across all cadences.
+        let max_date = d("9999-12-31");
+        assert_eq!(
+            next_occurrence_after(&RepeatCadence::Daily { interval: 1 }, max_date).unwrap(),
+            None
+        );
+        assert_eq!(
+            next_occurrence_after(
+                &RepeatCadence::Weekly {
+                    interval: 1,
+                    weekdays: vec![Weekday::Mon],
+                },
+                max_date
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            first_occurrence_on_or_after(
+                &RepeatCadence::Weekly {
+                    interval: 1,
+                    weekdays: vec![Weekday::Mon],
+                },
+                max_date
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(next_occurrence_after(&monthly_31, max_date).unwrap(), None);
+        assert_eq!(
+            first_occurrence_on_or_after(
+                &RepeatCadence::Monthly {
+                    interval: 1,
+                    day_rule: MonthlyDayRule::DayOfMonth { day: 15 },
+                },
+                max_date
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            next_occurrence_after(&yearly_feb29, max_date).unwrap(),
+            None
+        );
+        assert_eq!(
+            first_occurrence_on_or_after(&yearly_feb29, max_date).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn catchup_cap_zero_and_weekly_fast_forward_non_monday_anchor() {
+        // Non-Monday anchor (Fri 2020-01-10) with Tue/Fri interval=3 matches naive stepping
+        // both for cap > 0 and cap == 0 across fast-forward boundary.
+        let weekly = base_template(
+            RepeatMode::FixedSchedule,
+            RepeatCadence::Weekly {
+                interval: 3,
+                weekdays: vec![Weekday::Tue, Weekday::Fri],
+            },
+        );
+        let anchor = d("2020-01-10");
+        let today = d("2026-11-27");
+
+        let mut all = Vec::new();
+        let mut cursor = first_occurrence_on_or_after(&weekly.cadence, anchor)
+            .unwrap()
+            .unwrap();
+        while cursor <= today {
+            all.push(cursor);
+            cursor = next_occurrence_after(&weekly.cadence, cursor)
+                .unwrap()
+                .unwrap();
+        }
+
+        let capped = advance_fixed_template(&weekly, anchor, &HashSet::new(), today, 7).unwrap();
+        let actual_dates: Vec<CalendarDate> =
+            capped.spawns.iter().map(|s| s.occurrence_date).collect();
+        assert_eq!(actual_dates, all[all.len() - 7..]);
+        assert_eq!(capped.skipped_by_catchup_cap, all.len() - 7);
+
+        let zero_weekly =
+            advance_fixed_template(&weekly, anchor, &HashSet::new(), today, 0).unwrap();
+        assert!(zero_weekly.spawns.is_empty());
+        assert_eq!(zero_weekly.skipped_by_catchup_cap, all.len());
+
+        // catchup_cap = 0 on Monthly and Yearly cadences.
+        let monthly = base_template(
+            RepeatMode::FixedSchedule,
+            RepeatCadence::Monthly {
+                interval: 1,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 31 },
+            },
+        );
+        let zero_monthly = advance_fixed_template(
+            &monthly,
+            d("2025-01-31"),
+            &HashSet::new(),
+            d("2025-04-30"),
+            0,
+        )
+        .unwrap();
+        assert!(zero_monthly.spawns.is_empty());
+        assert_eq!(zero_monthly.skipped_by_catchup_cap, 4);
+
+        let mut yearly = base_template(
+            RepeatMode::FixedSchedule,
+            RepeatCadence::Yearly {
+                interval: 1,
+                month: 2,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 29 },
+            },
+        );
+        yearly.end_date = Some(d("2026-02-28"));
+        let zero_yearly = advance_fixed_template(
+            &yearly,
+            d("2024-02-29"),
+            &HashSet::new(),
+            d("2028-03-01"),
+            0,
+        )
+        .unwrap();
+        assert!(zero_yearly.spawns.is_empty());
+        assert_eq!(zero_yearly.skipped_by_catchup_cap, 3);
+        assert!(zero_yearly.stopped_after_end_date);
+    }
+
+    #[test]
+    fn forecast_window_boundaries_and_project_forecasts() {
+        let mut tpl = base_template(
+            RepeatMode::FixedSchedule,
+            RepeatCadence::Weekly {
+                interval: 1,
+                weekdays: vec![Weekday::Mon, Weekday::Fri],
+            },
+        );
+
+        // Inverted window (from > until) returns empty.
+        assert!(
+            forecast_upcoming(&tpl, d("2026-11-10"), d("2026-11-05"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Single-day window hit (Mon 2026-11-02) vs miss (Tue 2026-11-03).
+        let hit = forecast_upcoming(&tpl, d("2026-11-02"), d("2026-11-02")).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].occurrence_date, d("2026-11-02"));
+        assert!(
+            forecast_upcoming(&tpl, d("2026-11-03"), d("2026-11-03"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Anchor past window end returns empty.
+        assert!(
+            forecast_upcoming_from_anchor(&tpl, d("2026-12-01"), d("2026-11-01"), d("2026-11-30"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // end_date before window start returns empty; end_date == from is inclusive.
+        tpl.end_date = Some(d("2026-11-01"));
+        assert!(
+            forecast_upcoming(&tpl, d("2026-11-02"), d("2026-11-30"))
+                .unwrap()
+                .is_empty()
+        );
+        tpl.end_date = Some(d("2026-11-02"));
+        let on_from = forecast_upcoming(&tpl, d("2026-11-02"), d("2026-11-30")).unwrap();
+        assert_eq!(on_from.len(), 1);
+        assert_eq!(on_from[0].occurrence_date, d("2026-11-02"));
+
+        // Project-targeted template forecasts deterministic Project entity IDs.
+        tpl.end_date = None;
+        tpl.target_kind = RepeatTargetKind::Project;
+        let proj_forecasts = forecast_upcoming(&tpl, d("2026-11-02"), d("2026-11-06")).unwrap();
+        assert_eq!(proj_forecasts.len(), 2);
+        assert_eq!(
+            proj_forecasts[0].entity_id,
+            OccurrenceEntityId::Project(project_occurrence_id(tpl.id, d("2026-11-02")))
+        );
+
+        // Unbounded daily window is bounded by MAX_FORECAST_ENTRIES safety guard.
+        let daily = base_template(
+            RepeatMode::FixedSchedule,
+            RepeatCadence::Daily { interval: 1 },
+        );
+        let bounded = forecast_upcoming(&daily, d("2020-01-01"), d("2060-01-01")).unwrap();
+        assert_eq!(bounded.len(), MAX_FORECAST_ENTRIES);
+    }
+
+    #[test]
+    fn lifecycle_transition_and_conversion_error_paths() {
+        let now = Timestamp::from_millis(1_764_201_600_000);
+        let user = UserId::new();
+        let fixed_tpl = base_template(
+            RepeatMode::FixedSchedule,
+            RepeatCadence::Daily { interval: 1 },
+        );
+        let mut other_tpl = base_template(
+            RepeatMode::AfterCompletion,
+            RepeatCadence::Daily { interval: 3 },
+        );
+        other_tpl.id = RepeatTemplateId::new();
+
+        let spawn = spawn_initial_occurrence(&fixed_tpl, d("2026-11-01"))
+            .unwrap()
+            .unwrap();
+        let occ_task = spawn.to_task(user, now).unwrap();
+
+        // Completing or reopening a FixedSchedule occurrence does not auto-spawn.
+        assert!(
+            on_occurrence_lifecycle_transition(
+                &fixed_tpl,
+                &occ_task,
+                LifecycleState::Completed { at: now },
+                d("2026-11-01"),
+                std::slice::from_ref(&occ_task),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            on_occurrence_lifecycle_transition(
+                &fixed_tpl,
+                &occ_task,
+                LifecycleState::Open,
+                d("2026-11-01"),
+                std::slice::from_ref(&occ_task),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Mismatched template ID and non-occurrence tasks are rejected.
+        assert!(matches!(
+            on_occurrence_lifecycle_transition(
+                &other_tpl,
+                &occ_task,
+                LifecycleState::Completed { at: now },
+                d("2026-11-01"),
+                &[],
+            ),
+            Err(DomainError::InvalidTransition(_))
+        ));
+
+        let mut plain_task = occ_task.clone();
+        plain_task.repeat_occurrence = None;
+        assert!(matches!(
+            on_occurrence_lifecycle_transition(
+                &fixed_tpl,
+                &plain_task,
+                LifecycleState::Completed { at: now },
+                d("2026-11-01"),
+                &[],
+            ),
+            Err(DomainError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            apply_occurrence_edit(&plain_task, None, None, FieldPatch::Unchanged, user, now),
+            Err(DomainError::InvalidTransition(_))
+        ));
+
+        // FieldPatch::Clear removes deadline on occurrence edit while keeping provenance.
+        let with_deadline = apply_occurrence_edit(
+            &occ_task,
+            None,
+            None,
+            FieldPatch::Set(d("2026-11-10")),
+            user,
+            now,
+        )
+        .unwrap();
+        let cleared =
+            apply_occurrence_edit(&with_deadline, None, None, FieldPatch::Clear, user, now)
+                .unwrap();
+        assert_eq!(cleared.deadline, None);
+        assert_eq!(cleared.repeat_occurrence, occ_task.repeat_occurrence);
+
+        // spawn_after_completion rejects FixedSchedule templates.
+        assert!(matches!(
+            spawn_after_completion(&fixed_tpl, d("2026-11-01")),
+            Err(DomainError::InvalidTransition(_))
+        ));
+
+        // Cross-kind OccurrenceSpawn conversion guards.
+        assert!(matches!(
+            spawn.to_project(user, now),
+            Err(DomainError::InvalidTransition(_))
+        ));
+        let mut proj_tpl = fixed_tpl.clone();
+        proj_tpl.target_kind = RepeatTargetKind::Project;
+        let proj_spawn = spawn_initial_occurrence(&proj_tpl, d("2026-11-01"))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            proj_spawn.to_task(user, now),
+            Err(DomainError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            proj_spawn.to_user_task_plan(user, now),
+            Err(DomainError::InvalidTransition(_))
+        ));
+        assert!(matches!(
+            proj_spawn.to_expected_occurrence(),
+            Err(DomainError::InvalidTransition(_))
+        ));
+
+        // stop_template called twice preserves original stopped_at timestamp.
+        let t1 = Timestamp::from_millis(1_764_201_610_000);
+        let t2 = Timestamp::from_millis(1_764_201_620_000);
+        let s1 = stop_template(&fixed_tpl, t1).unwrap();
+        let s2 = stop_template(&s1.template, t2).unwrap();
+        assert_eq!(s2.template.stopped_at, Some(t1));
+
+        // Tasks under a heading inside a repeating project are also rejected.
+        let rep_proj = ProjectId::new();
+        assert!(matches!(
+            validate_task_not_in_repeating_project(
+                Some(TaskParent::Project {
+                    project_id: rep_proj,
+                    heading_id: Some(crate::model::HeadingId::new()),
+                }),
+                &[rep_proj],
+            ),
+            Err(DomainError::InvalidTransition(_))
+        ));
+    }
 }
