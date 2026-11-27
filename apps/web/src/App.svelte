@@ -39,7 +39,21 @@
     QuickEntryTagOption,
   } from './features/quick-entry';
   import { MarkdownNotes } from './features/notes';
+  import {
+    formatBackupFilename,
+    PreferencesView,
+    triggerFileDownload,
+    validateBackupJson,
+  } from './features/preferences';
   import { AreaView, ProjectView } from './features/projects';
+  import {
+    OfflineStatusBadge,
+    pwaStore,
+    registerServiceWorker,
+    StorageQuotaBanner,
+    wrapEngineWithQuotaMonitor,
+    type SwController,
+  } from './features/pwa';
   import { Sidebar, type SidebarDropTarget } from './features/sidebar';
   import {
     buildRepeatCadence,
@@ -205,6 +219,8 @@
   let tagsSurfaceOpen = $state(false);
   let tagManagerOpen = $state(false);
   let shortcutsHubOpen = $state(false);
+  let preferencesOpen = $state(false);
+  let quotaExportBusy = $state(false);
 
   let optionsAnchor = $state<HTMLElement | null>(null);
   let nestedThemeAnchor = $state<HTMLElement | null>(null);
@@ -258,9 +274,38 @@
     trash: 0,
   });
 
+  function readStoredLogMode(): LogMode {
+    if (typeof window === 'undefined') return 'manual';
+    try {
+      const saved = window.localStorage.getItem('opending-log-mode');
+      if (saved === 'manual' || saved === 'immediate') return saved;
+    } catch {
+      // Ignore restricted storage
+    }
+    return 'manual';
+  }
+
+  function setLogMode(next: LogMode): void {
+    logMode = next;
+    try {
+      window.localStorage.setItem('opending-log-mode', next);
+    } catch {
+      // Ignore restricted storage
+    }
+  }
+
   let groupTodayByProject = $state(false);
-  let logMode = $state<LogMode>('manual');
+  let logMode = $state<LogMode>(readStoredLogMode());
   let calendarVisible = $state(true);
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('opending-log-mode', logMode);
+    } catch {
+      // Ignore restricted storage
+    }
+  });
   let processedInboxItems = $state<ProcessedInboxItem[]>([]);
 
   const todayIso = $derived(localTodayIso());
@@ -492,6 +537,13 @@
       run: () => toggleTagsSurface(),
     },
     {
+      id: 'open-preferences',
+      label: 'Preferences & Local Backup',
+      meta: 'Data',
+      icon: 'sliders',
+      run: () => openPreferencesView(),
+    },
+    {
       id: 'log-completed',
       label: 'Log Completed Items',
       meta: 'Logbook',
@@ -558,6 +610,7 @@
   const showQuickCapture = $derived(
     !tagManagerOpen &&
       !shortcutsHubOpen &&
+      !preferencesOpen &&
       viewRouter.current.kind !== 'logbook' &&
       viewRouter.current.kind !== 'trash',
   );
@@ -891,6 +944,7 @@
   function navigateTo(route: AppRoute): void {
     tagManagerOpen = false;
     shortcutsHubOpen = false;
+    preferencesOpen = false;
     mobileSwipeWhenTaskId = null;
     cancelEditingTask();
     selectionStore.clear();
@@ -2523,6 +2577,7 @@
   function openTagManager(): void {
     cancelEditingTask();
     shortcutsHubOpen = false;
+    preferencesOpen = false;
     drawerOpen = false;
     tagManagerOpen = true;
   }
@@ -2530,9 +2585,40 @@
   function openShortcutsHub(): void {
     cancelEditingTask();
     tagManagerOpen = false;
+    preferencesOpen = false;
     drawerOpen = false;
     mobileShell.closeDrawer();
     shortcutsHubOpen = true;
+  }
+
+  function openPreferencesView(): void {
+    cancelEditingTask();
+    tagManagerOpen = false;
+    shortcutsHubOpen = false;
+    optionsOpen = false;
+    nestedThemeOpen = false;
+    drawerOpen = false;
+    mobileShell.closeDrawer();
+    preferencesOpen = true;
+  }
+
+  async function handleEmergencyBackupExport(): Promise<void> {
+    if (!engineClient || quotaExportBusy) return;
+    quotaExportBusy = true;
+    try {
+      const raw = await engineClient.exportJson();
+      const validated = validateBackupJson(raw);
+      if (!validated.ok) {
+        throw new Error(validated.error);
+      }
+      const filename = formatBackupFilename(todayIso);
+      triggerFileDownload(filename, validated.normalizedJson, 'application/json;charset=utf-8');
+      toast.show(`Exported ${filename}`);
+    } catch (err) {
+      toast.show(`Backup export failed: ${formatError(err)}`);
+    } finally {
+      quotaExportBusy = false;
+    }
   }
 
   async function openSidebarCreator(kind: 'project' | 'area'): Promise<void> {
@@ -2688,6 +2774,12 @@
     });
 
     keyboard.register({
+      id: 'open-preferences-view',
+      keys: 'Mod+,',
+      handler: () => openPreferencesView(),
+    });
+
+    keyboard.register({
       id: 'select-all-visible',
       keys: 'Mod+a',
       when: () =>
@@ -2696,6 +2788,7 @@
         !editingTaskId &&
         !tagManagerOpen &&
         !shortcutsHubOpen &&
+        !preferencesOpen &&
         getSurfaceStackSize() === 0,
       handler: () => {
         const visible = getVisibleTaskIds();
@@ -2712,10 +2805,12 @@
         !quickFindOpen &&
         !editingTaskId &&
         getSurfaceStackSize() === 0 &&
-        (selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen),
+        (selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen || preferencesOpen),
       handler: () => {
         if (selectionStore.hasSelection) {
           selectionStore.clear();
+        } else if (preferencesOpen) {
+          preferencesOpen = false;
         } else if (shortcutsHubOpen) {
           shortcutsHubOpen = false;
         } else if (tagManagerOpen) {
@@ -2743,6 +2838,7 @@
           } else {
             tagManagerOpen = false;
             shortcutsHubOpen = false;
+            preferencesOpen = false;
             viewRouter.openTag(cleanTagName(matched.name));
           }
         },
@@ -2777,6 +2873,7 @@
             Boolean(editingTaskId) ||
             tagManagerOpen ||
             shortcutsHubOpen ||
+            preferencesOpen ||
             getSurfaceStackSize() > 0,
         })
       ) {
@@ -2787,9 +2884,33 @@
     };
     window.addEventListener('keydown', handleTypeToSearch);
 
+    const stopOnlineSync = pwaStore.syncOnlineStatus();
+    let swController: SwController | null = null;
+    void registerServiceWorker({
+      onOfflineReady: () => {
+        pwaStore.markOfflineReady();
+      },
+      onUpdateReady: (applyUpdate) => {
+        pwaStore.markUpdateAvailable(applyUpdate);
+        toast.show('Update ready — Reload', {
+          duration: 0,
+          action: {
+            label: 'Reload',
+            onClick: () => pwaStore.applyUpdate(),
+          },
+        });
+      },
+    }).then((controller) => {
+      if (disposed) {
+        controller?.dispose();
+      } else {
+        swController = controller;
+      }
+    });
+
     let disposed = false;
     let unsubscribeEngine: (() => void) | null = null;
-    const client = createEngineClient();
+    const client = wrapEngineWithQuotaMonitor(createEngineClient());
     engineClient = client;
 
     void (async () => {
@@ -2815,6 +2936,8 @@
 
     return () => {
       disposed = true;
+      stopOnlineSync();
+      swController?.dispose();
       window.removeEventListener('keydown', handleTypeToSearch);
       detach();
       unsubscribeEngine?.();
@@ -2949,7 +3072,7 @@
       onOpenManageTags={() => toggleTagsSurface()}
       onToggleTheme={toggleThemeMode}
       onOpenShortcuts={() => openShortcutsHub()}
-      onOpenPreferences={() => toggleOptions()}
+      onOpenPreferences={() => openPreferencesView()}
     />
   {:else}
     <button
@@ -3031,6 +3154,7 @@
         </button>
 
         <span class="top-spacer"></span>
+        <OfflineStatusBadge offline={pwaStore.isOffline} />
       </header>
     {/if}
 
@@ -3049,33 +3173,50 @@
           onDropHeading: handleDropHeading,
         }}
       >
+        <StorageQuotaBanner
+          visible={pwaStore.quotaExceeded}
+          message={pwaStore.quotaMessage}
+          exportBusy={quotaExportBusy}
+          onExportBackup={handleEmergencyBackupExport}
+          onOpenPreferences={openPreferencesView}
+          onDismiss={() => pwaStore.dismissQuotaWarning()}
+        />
+
+        {#if viewport.isMobile && pwaStore.isOffline}
+          <div class="mob-offline-row">
+            <OfflineStatusBadge offline={pwaStore.isOffline} />
+          </div>
+        {/if}
+
         {#if engineError}
           <p class="engine-error" role="alert" data-testid="engine-error">{engineError}</p>
         {/if}
 
         {#if viewport.isMobile}
-          <MobileCompactHeader
-            bind:headerEl={mobileHeaderEl}
-            title={activeTitle}
-            icon={activeIcon}
-            progressRatio={mobileHeaderStats.ratio}
-            completedCount={mobileHeaderStats.completed}
-            totalCount={mobileHeaderStats.total}
-            project={activeMobileProject}
-            tags={mobileTagItems}
-            tagsOpen={mobileShell.tagsStripOpen}
-            activeTag={mobileShell.activeTag}
-            {calendarVisible}
-            onOpenSchedule={(anchor) => toggleSchedule(anchor)}
-            onSelectTag={(tag) => {
-              cancelEditingTask();
-              mobileShell.selectTag(tag);
-            }}
-            onProjectNotesChange={(notes) => void handleProjectNotesChange(notes)}
-            onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
-          />
+          {#if !preferencesOpen}
+            <MobileCompactHeader
+              bind:headerEl={mobileHeaderEl}
+              title={activeTitle}
+              icon={activeIcon}
+              progressRatio={mobileHeaderStats.ratio}
+              completedCount={mobileHeaderStats.completed}
+              totalCount={mobileHeaderStats.total}
+              project={activeMobileProject}
+              tags={mobileTagItems}
+              tagsOpen={mobileShell.tagsStripOpen}
+              activeTag={mobileShell.activeTag}
+              {calendarVisible}
+              onOpenSchedule={(anchor) => toggleSchedule(anchor)}
+              onSelectTag={(tag) => {
+                cancelEditingTask();
+                mobileShell.selectTag(tag);
+              }}
+              onProjectNotesChange={(notes) => void handleProjectNotesChange(notes)}
+              onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
+            />
+          {/if}
 
-          {#if mobileShell.viewOptions.selectMode}
+          {#if mobileShell.viewOptions.selectMode && !preferencesOpen}
             <MobileSelectBanner
               selectedCount={mobileSelectedIds.length}
               onDone={exitMobileSelectMode}
@@ -3083,7 +3224,7 @@
             />
           {/if}
 
-          {#if activeRoute.kind === 'upcoming'}
+          {#if activeRoute.kind === 'upcoming' && !preferencesOpen}
             <MobileUpcomingStrip
               {todayIso}
               tasks={viewTasks}
@@ -3218,7 +3359,25 @@
           {/if}
         {/snippet}
 
-        {#if shortcutsHubOpen}
+        {#if preferencesOpen}
+          <PreferencesView
+            backLabel={`Back to ${activeTitle}`}
+            {engineClient}
+            {todayIso}
+            {logMode}
+            taskCount={allTasks.filter((t) => !t.trashed_at).length}
+            projectCount={allProjects.filter((p) => !p.trashed_at).length}
+            areaCount={allAreas.length}
+            tagCount={allTags.length}
+            isOffline={pwaStore.isOffline}
+            offlineReady={pwaStore.offlineReady}
+            updateAvailable={pwaStore.updateAvailable}
+            onBack={() => (preferencesOpen = false)}
+            onChangeLogMode={(next) => setLogMode(next)}
+            onImported={refreshSnapshot}
+            onApplyUpdate={() => pwaStore.applyUpdate()}
+          />
+        {:else if shortcutsHubOpen}
           <ShortcutsHub
             backLabel={`Back to ${activeTitle}`}
             onBack={() => (shortcutsHubOpen = false)}
@@ -3641,7 +3800,7 @@
       toast.show(groupTodayByProject ? 'Grouped Today by project' : 'Flat Today order');
     }}
     onToggleLogMode={() => {
-      logMode = logMode === 'manual' ? 'immediate' : 'manual';
+      setLogMode(logMode === 'manual' ? 'immediate' : 'manual');
       toast.show(
         logMode === 'manual' ? 'Manual Logging enabled' : 'Log Completed immediately',
       );
@@ -3718,7 +3877,7 @@
         type="button"
         class="surface-action-row"
         onclick={() => {
-          logMode = logMode === 'manual' ? 'immediate' : 'manual';
+          setLogMode(logMode === 'manual' ? 'immediate' : 'manual');
           toast.show(
             logMode === 'manual' ? 'Logging set to Manual' : 'Logging set to Immediate',
           );
@@ -3727,6 +3886,17 @@
         <span class="surface-action-lead">
           <Icon name="check-circle" size={16} />
           <span>Logging: {logMode === 'manual' ? 'Manual' : 'Immediate'}</span>
+        </span>
+      </button>
+      <button
+        type="button"
+        class="surface-action-row"
+        data-testid="open-preferences-view"
+        onclick={() => openPreferencesView()}
+      >
+        <span class="surface-action-lead">
+          <Icon name="sliders" size={16} />
+          <span>Preferences &amp; Backups…</span>
         </span>
       </button>
     </div>
@@ -3919,6 +4089,12 @@
   .mobile-sheet-body :global(.tag-filter-bar),
   .mobile-sheet-body :global([data-archive-heading]) {
     display: none;
+  }
+
+  .mob-offline-row {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 8px;
   }
 
   .mob-footer-capture {
