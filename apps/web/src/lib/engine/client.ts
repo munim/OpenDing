@@ -1,0 +1,431 @@
+/**
+ * Runtime-agnostic OpenDing engine contract and domain types.
+ *
+ * Shared by the WebAssembly + IndexedDB adapter (browser) and the Tauri IPC
+ * adapter (desktop, M3-1).
+ */
+
+export type ProcessingState = 'inbox' | 'processed';
+
+export type TaskParent =
+  | { area: string }
+  | {
+      project: {
+        project_id: string;
+        heading_id: string | null;
+      };
+    };
+
+export type LifecycleState =
+  | { status: 'open' }
+  | { status: 'completed'; at: number }
+  | { status: 'canceled'; at: number };
+
+export type PlanningBucket = 'active' | { scheduled: string } | 'someday';
+
+export type FieldPatch<T> = 'unchanged' | { set: T } | 'clear';
+
+export type ActorType = 'human' | 'agent' | 'integration';
+
+export type TagTarget = { task: string } | { project: string } | { area: string };
+
+export type PurgeTarget = { task: string } | { project: string };
+
+export type OrderContext =
+  | 'inbox'
+  | { area: string }
+  | { project: string }
+  | { heading: string }
+  | { checklist: string }
+  | 'tags'
+  | { personal_today: string };
+
+export interface OccurrenceMeta {
+  template_id: string;
+  occurrence_date: string;
+}
+
+export interface Task {
+  id: string;
+  title: string;
+  notes: string;
+  processing: ProcessingState;
+  parent: TaskParent | null;
+  deadline: string | null;
+  effort_minutes: number | null;
+  lifecycle: LifecycleState;
+  logged_at: number | null;
+  trashed_at: number | null;
+  assignee_id: string | null;
+  created_by: string;
+  updated_by: string;
+  completed_by: string | null;
+  repeat_occurrence: OccurrenceMeta | null;
+  source_url: string | null;
+  tag_ids: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UserTaskPlan {
+  user_id: string;
+  task_id: string;
+  planning: PlanningBucket;
+  evening_intent: boolean;
+  today_order: string | null;
+  updated_at: number;
+}
+
+export interface Project {
+  id: string;
+  title: string;
+  notes: string;
+  area_id: string | null;
+  planning: PlanningBucket;
+  deadline: string | null;
+  evening_intent: boolean;
+  lifecycle: LifecycleState;
+  logged_at: number | null;
+  trashed_at: number | null;
+  tag_ids: string[];
+  created_by: string;
+  updated_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Area {
+  id: string;
+  name: string;
+  tag_ids: string[];
+  created_by: string;
+  updated_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface OrderEntry {
+  context: OrderContext;
+  item_id: string;
+  position: string;
+  updated_at: number;
+}
+
+export interface Snapshot {
+  tasks: Task[];
+  user_task_plans: UserTaskPlan[];
+  projects: Project[];
+  areas: Area[];
+  headings: Array<Record<string, unknown>>;
+  checklist_items: Array<Record<string, unknown>>;
+  tags: Array<Record<string, unknown>>;
+  reminders: Array<Record<string, unknown>>;
+  repeat_templates: Array<Record<string, unknown>>;
+  order_entries: OrderEntry[];
+  external_refs: Array<Record<string, unknown>>;
+  share_grants: Array<Record<string, unknown>>;
+}
+
+export function createEmptySnapshot(): Snapshot {
+  return {
+    tasks: [],
+    user_task_plans: [],
+    projects: [],
+    areas: [],
+    headings: [],
+    checklist_items: [],
+    tags: [],
+    reminders: [],
+    repeat_templates: [],
+    order_entries: [],
+    external_refs: [],
+    share_grants: [],
+  };
+}
+
+export interface ActionMetadata {
+  op_id: string;
+  actor_id: string;
+  actor_type: ActorType;
+  timestamp_ms: number;
+}
+
+export interface ActorCapabilities {
+  allow_permanent_purge: boolean;
+}
+
+export type DomainAction =
+  | {
+      type: 'create_task';
+      task_id: string;
+      title: string;
+      notes: string;
+      processing: ProcessingState;
+      parent: TaskParent | null;
+      deadline: string | null;
+      effort_minutes: number | null;
+      assignee_id: string | null;
+      source_url: string | null;
+      tag_ids: string[];
+    }
+  | {
+      type: 'update_task_content';
+      task_id: string;
+      title: string | null;
+      notes: string | null;
+      assignee_id: FieldPatch<string>;
+      source_url: FieldPatch<string>;
+    }
+  | {
+      type: 'assign_personal_plan';
+      user_id: string;
+      task_id: string;
+      planning: PlanningBucket;
+      evening_intent: boolean;
+      today_order: FieldPatch<string>;
+    }
+  | {
+      type: 'assign_deadline';
+      task_id: string;
+      deadline: string | null;
+    }
+  | {
+      type: 'set_effort';
+      task_id: string;
+      effort_minutes: number | null;
+    }
+  | {
+      type: 'move_task';
+      task_id: string;
+      parent: TaskParent | null;
+      processing: ProcessingState;
+    }
+  | {
+      type: 'complete_task';
+      task_id: string;
+      completed_by: string;
+    }
+  | {
+      type: 'cancel_task';
+      task_id: string;
+    }
+  | {
+      type: 'reopen_task';
+      task_id: string;
+    }
+  | {
+      type: 'log_completed';
+      task_ids: string[];
+      project_ids: string[];
+    }
+  | {
+      type: 'trash_task';
+      task_id: string;
+    }
+  | {
+      type: 'restore_task';
+      task_id: string;
+    }
+  | {
+      type: 'purge_trashed';
+      target: PurgeTarget;
+    }
+  | {
+      type: 'create_project';
+      project_id: string;
+      title: string;
+      notes: string;
+      area_id: string | null;
+      planning: PlanningBucket;
+      deadline: string | null;
+      tag_ids: string[];
+    }
+  | {
+      type: 'update_project';
+      project_id: string;
+      title: string | null;
+      notes: string | null;
+      area_id: FieldPatch<string>;
+      planning: PlanningBucket | null;
+      deadline: FieldPatch<string>;
+      evening_intent: boolean | null;
+    }
+  | {
+      type: 'complete_project';
+      project_id: string;
+    }
+  | {
+      type: 'create_area';
+      area_id: string;
+      name: string;
+      tag_ids: string[];
+    }
+  | {
+      type: 'update_area';
+      area_id: string;
+      name: string;
+    }
+  | {
+      type: 'upsert_tag';
+      tag_id: string;
+      name: string;
+      parent_id: string | null;
+      shortcut_slot: number | null;
+    }
+  | {
+      type: 'set_item_tags';
+      target: TagTarget;
+      tag_ids: string[];
+    }
+  | {
+      type: 'reorder_item';
+      context: OrderContext;
+      item_id: string;
+      position: string;
+    };
+
+export interface OpLogEntry {
+  meta: ActionMetadata;
+  action: DomainAction;
+  synced: boolean;
+}
+
+export interface EntityRecord {
+  kind: string;
+  id: string;
+  data: Record<string, unknown>;
+}
+
+export interface EntityKey {
+  kind: string;
+  id: string;
+}
+
+export interface UserPlanKey {
+  user_id: string;
+  task_id: string;
+}
+
+export interface OrderContextRecord {
+  context_key: string;
+  context: OrderContext;
+  entries: OrderEntry[];
+}
+
+export interface EntityDeltas {
+  upserted_entities: EntityRecord[];
+  deleted_entities: EntityKey[];
+  upserted_user_plans: UserTaskPlan[];
+  deleted_user_plans: UserPlanKey[];
+  upserted_orders: OrderContextRecord[];
+  deleted_order_keys: string[];
+}
+
+export interface DispatchResult {
+  op: OpLogEntry;
+  affected_ids: string[];
+  snapshot_json: string;
+  entity_deltas: EntityDeltas;
+}
+
+export type ViewKind =
+  | 'inbox'
+  | 'today'
+  | 'upcoming'
+  | 'anytime'
+  | 'someday'
+  | 'logbook'
+  | 'trash'
+  | 'all';
+
+export interface ViewQuery {
+  view: ViewKind;
+  today?: string;
+  user_id?: string;
+}
+
+export interface ViewCounts {
+  inbox: number;
+  today: number;
+  upcoming: number;
+  anytime: number;
+  someday: number;
+  logbook: number;
+  trash: number;
+}
+
+export interface ViewSnapshot {
+  view: ViewKind;
+  tasks: Task[];
+  user_task_plans: UserTaskPlan[];
+  projects: Project[];
+  areas: Area[];
+  counts: ViewCounts;
+}
+
+export interface ImportSummary {
+  tasks: number;
+  user_task_plans: number;
+  projects: number;
+  areas: number;
+  headings: number;
+  checklist_items: number;
+  tags: number;
+  reminders: number;
+  repeat_templates: number;
+  order_entries: number;
+  external_refs: number;
+  share_grants: number;
+}
+
+export interface QuickEntryParsed {
+  title: string;
+  tags: string[];
+  deadline: string | null;
+  effort_minutes: number | null;
+  planning: PlanningBucket | null;
+  evening_intent: boolean;
+}
+
+export interface EngineInitConfig {
+  /** Override IndexedDB database name (defaults to `opending_v1`). */
+  dbName?: string;
+  /** Optional explicit user/actor UUID for single-user or multi-user attribution. */
+  userId?: string;
+  /** Optional actor type (defaults to `'human'`). */
+  actorType?: ActorType;
+}
+
+export interface DispatchOptions {
+  opId?: string;
+  actorId?: string;
+  actorType?: ActorType;
+  timestampMs?: number;
+  capabilities?: ActorCapabilities;
+  today?: string;
+}
+
+export type EngineEvent =
+  | { type: 'initialized' }
+  | { type: 'mutation_committed'; result: DispatchResult }
+  | { type: 'snapshot_imported'; summary: ImportSummary };
+
+export interface EngineClient {
+  init(config?: EngineInitConfig): Promise<void>;
+  dispatch(action: DomainAction, options?: DispatchOptions): Promise<DispatchResult>;
+  queryView(view: ViewQuery): Promise<ViewSnapshot>;
+  subscribe(listener: (event: EngineEvent) => void): () => void;
+  exportJson(): Promise<string>;
+  importJson(payload: string): Promise<ImportSummary>;
+  parseQuickEntry(input: string, todayIso?: string): Promise<QuickEntryParsed>;
+  getUserId(): string;
+  close(): Promise<void>;
+}
+
+/** Formats local wall-clock calendar date as `YYYY-MM-DD` (never UTC timestamp). */
+export function localTodayIso(now: Date = new Date()): string {
+  const year = now.getFullYear().toString().padStart(4, '0');
+  const month = (now.getMonth() + 1).toString().padStart(2, '0');
+  const day = now.getDate().toString().padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}

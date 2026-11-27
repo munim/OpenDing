@@ -1,0 +1,212 @@
+/**
+ * Browser EngineClient implementation pairing `opending-wasm` with IndexedDB.
+ *
+ * Durability invariant:
+ * - Every mutation commits durably in IndexedDB (`tx.oncomplete`) BEFORE
+ *   `dispatch()` resolves or notifies subscribers.
+ * - If IndexedDB fails (e.g. StorageQuotaError, StorageBlockedError, duplicate op),
+ *   in-memory WASM state is rolled back to the pre-mutation snapshot and no event
+ *   is emitted.
+ */
+
+import { IndexedDbStorage } from '../storage/indexeddb';
+import {
+  localTodayIso,
+  type ActorType,
+  type DispatchOptions,
+  type DispatchResult,
+  type DomainAction,
+  type EngineClient,
+  type EngineEvent,
+  type EngineInitConfig,
+  type ImportSummary,
+  type QuickEntryParsed,
+  type Snapshot,
+  type ViewQuery,
+  type ViewSnapshot,
+} from './client';
+import {
+  createBrowserWasmRuntime,
+  type WasmEngineInstance,
+  type WasmRuntimeAdapter,
+} from './wasm-loader';
+
+export interface WasmEngineClientOptions {
+  storage?: IndexedDbStorage;
+  wasmRuntime?: WasmRuntimeAdapter;
+}
+
+function generateUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  // RFC 4122 v4 fallback for environments without crypto.randomUUID.
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+export class WasmEngineClient implements EngineClient {
+  private storage: IndexedDbStorage | null;
+  private readonly wasmRuntime: WasmRuntimeAdapter;
+  private engine: WasmEngineInstance | null = null;
+  private readonly listeners = new Set<(event: EngineEvent) => void>();
+  private userId = '';
+  private actorType: ActorType = 'human';
+  private initialized = false;
+  private mutationQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(options: WasmEngineClientOptions = {}) {
+    this.storage = options.storage ?? null;
+    this.wasmRuntime = options.wasmRuntime ?? createBrowserWasmRuntime();
+  }
+
+  async init(config: EngineInitConfig = {}): Promise<void> {
+    if (this.initialized) {
+      return;
+    }
+
+    if (!this.storage) {
+      this.storage = new IndexedDbStorage({ dbName: config.dbName });
+    }
+
+    await this.storage.open();
+    const persistedSnapshot = await this.storage.loadSnapshot();
+
+    const storedUserId = await this.storage.getMeta<string>('user_id');
+    this.userId = config.userId ?? storedUserId ?? generateUuid();
+    this.actorType = config.actorType ?? 'human';
+
+    if (!storedUserId || (config.userId && config.userId !== storedUserId)) {
+      await this.storage.setMeta('user_id', this.userId);
+    }
+
+    this.engine = await this.wasmRuntime.createEngine(JSON.stringify(persistedSnapshot));
+    this.initialized = true;
+    this.emit({ type: 'initialized' });
+  }
+
+  getUserId(): string {
+    return this.userId;
+  }
+
+  subscribe(listener: (event: EngineEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  async dispatch(action: DomainAction, options: DispatchOptions = {}): Promise<DispatchResult> {
+    const run = async (): Promise<DispatchResult> => {
+      const { engine, storage } = this.requireReady();
+
+      const previousSnapshotJson = engine.export_snapshot_json();
+      const envelope = {
+        action,
+        meta: {
+          op_id: options.opId ?? generateUuid(),
+          actor_id: options.actorId ?? this.userId,
+          actor_type: options.actorType ?? this.actorType,
+          timestamp_ms: options.timestampMs ?? Date.now(),
+        },
+        capabilities: options.capabilities ?? { allow_permanent_purge: false },
+        today: options.today ?? localTodayIso(),
+      };
+
+      const result = engine.apply_action(JSON.stringify(envelope)) as DispatchResult;
+
+      try {
+        await storage.commitMutation({
+          op: result.op,
+          deltas: result.entity_deltas,
+        });
+      } catch (storageErr) {
+        // Roll back in-memory WASM state so it never diverges from durable IndexedDB.
+        engine.import_snapshot_json(previousSnapshotJson);
+        throw storageErr;
+      }
+
+      this.emit({ type: 'mutation_committed', result });
+      return result;
+    };
+
+    const next = this.mutationQueue.then(run, run);
+    this.mutationQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async queryView(view: ViewQuery): Promise<ViewSnapshot> {
+    const { engine } = this.requireReady();
+    const query = {
+      view: view.view,
+      today: view.today ?? localTodayIso(),
+      user_id: view.user_id ?? this.userId,
+    };
+    return engine.query_view(JSON.stringify(query)) as ViewSnapshot;
+  }
+
+  async exportJson(): Promise<string> {
+    const { engine } = this.requireReady();
+    return engine.export_snapshot_json();
+  }
+
+  async importJson(payload: string): Promise<ImportSummary> {
+    const run = async (): Promise<ImportSummary> => {
+      const { engine, storage } = this.requireReady();
+      const previousSnapshotJson = engine.export_snapshot_json();
+      const summary = engine.import_snapshot_json(payload) as ImportSummary;
+      const normalizedSnapshot = JSON.parse(engine.export_snapshot_json()) as Snapshot;
+
+      try {
+        await storage.replaceSnapshot(normalizedSnapshot);
+      } catch (storageErr) {
+        engine.import_snapshot_json(previousSnapshotJson);
+        throw storageErr;
+      }
+
+      this.emit({ type: 'snapshot_imported', summary });
+      return summary;
+    };
+
+    const next = this.mutationQueue.then(run, run);
+    this.mutationQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async parseQuickEntry(input: string, todayIso?: string): Promise<QuickEntryParsed> {
+    const { engine } = this.requireReady();
+    return engine.parse_quick_entry(input, todayIso ?? localTodayIso()) as QuickEntryParsed;
+  }
+
+  async close(): Promise<void> {
+    if (this.engine?.free) {
+      this.engine.free();
+    }
+    this.engine = null;
+    this.storage?.close();
+    this.initialized = false;
+    this.listeners.clear();
+  }
+
+  private requireReady(): { engine: WasmEngineInstance; storage: IndexedDbStorage } {
+    if (!this.initialized || !this.engine || !this.storage) {
+      throw new Error('WasmEngineClient has not been initialized; call init() first');
+    }
+    return { engine: this.engine, storage: this.storage };
+  }
+
+  private emit(event: EngineEvent): void {
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+}
