@@ -361,11 +361,25 @@ pub(crate) fn decode_json<T: DeserializeOwned>(raw: &str, field: &str) -> DbResu
         .map_err(|err| DbError::Query(format!("failed to deserialize {field}: {err}")))
 }
 
+/// Strips NUL bytes and surrounding whitespace from a free-text search query.
+///
+/// Prevents C-string truncation in SQLite FTS5 and `0x00` UTF-8 errors in PostgreSQL.
+pub(crate) fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let cleaned = raw.replace('\0', " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Converts a free-text search query into a safe SQLite FTS5 `MATCH` expression.
 ///
-/// Each whitespace-separated term is quoted to prevent FTS5 syntax errors on user punctuation.
+/// Strips NUL bytes and quotes each whitespace-separated term to prevent FTS5 syntax errors.
 pub(crate) fn fts5_match_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
+    let cleaned = sanitize_fts_query(raw)?;
+    let tokens: Vec<String> = cleaned
         .split_whitespace()
         .filter(|t| !t.is_empty())
         .map(|token| {

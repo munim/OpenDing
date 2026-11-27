@@ -23,6 +23,7 @@ use crate::db::codec::{
     encode_reminder_state, encode_repeat_mode, encode_repeat_target, encode_share_role,
     encode_share_scope, encode_task_parent, parse_date, parse_iana_tz, parse_id, parse_opt_date,
     parse_opt_id, parse_opt_order_key, parse_opt_wall_time, parse_order_key, parse_wall_time,
+    sanitize_fts_query,
 };
 use crate::db::error::{DbError, DbResult};
 use crate::db::models::{
@@ -1389,10 +1390,17 @@ impl WorkspaceRepo for PostgresRepository {
     }
 
     async fn delete_checklist_item(&self, item_id: ChecklistItemId) -> DbResult<bool> {
-        let res = sqlx::query("DELETE FROM checklist_items WHERE id = $1")
-            .bind(item_id.to_string())
-            .execute(&self.pool)
+        let id = item_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM order_entries WHERE item_id = $1")
+            .bind(&id)
+            .execute(&mut *tx)
             .await?;
+        let res = sqlx::query("DELETE FROM checklist_items WHERE id = $1")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -1436,10 +1444,17 @@ impl WorkspaceRepo for PostgresRepository {
     }
 
     async fn delete_tag(&self, tag_id: TagId) -> DbResult<bool> {
-        let res = sqlx::query("DELETE FROM tags WHERE id = $1")
-            .bind(tag_id.to_string())
-            .execute(&self.pool)
+        let id = tag_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM order_entries WHERE item_id = $1")
+            .bind(&id)
+            .execute(&mut *tx)
             .await?;
+        let res = sqlx::query("DELETE FROM tags WHERE id = $1")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -1749,10 +1764,12 @@ impl WorkspaceRepo for PostgresRepository {
         include_trashed: bool,
         limit: u32,
     ) -> DbResult<Vec<TaskSearchHit>> {
-        let trimmed = query.trim();
-        if limit == 0 || trimmed.is_empty() {
+        if limit == 0 {
             return Ok(Vec::new());
         }
+        let Some(sanitized) = sanitize_fts_query(query) else {
+            return Ok(Vec::new());
+        };
 
         let uid = user_id.to_string();
         let trashed_clause = if include_trashed {
@@ -1785,7 +1802,7 @@ impl WorkspaceRepo for PostgresRepository {
         );
 
         let rows = sqlx::query(&sql)
-            .bind(trimmed)
+            .bind(&sanitized)
             .bind(&uid)
             .bind(i64::from(limit))
             .fetch_all(&self.pool)

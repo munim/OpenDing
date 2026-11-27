@@ -1413,10 +1413,17 @@ impl WorkspaceRepo for SqliteRepository {
     }
 
     async fn delete_checklist_item(&self, item_id: ChecklistItemId) -> DbResult<bool> {
-        let res = sqlx::query("DELETE FROM checklist_items WHERE id = ?")
-            .bind(item_id.to_string())
-            .execute(&self.writer)
+        let id = item_id.to_string();
+        let mut tx = self.writer.begin().await?;
+        sqlx::query("DELETE FROM order_entries WHERE item_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
             .await?;
+        let res = sqlx::query("DELETE FROM checklist_items WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -1460,10 +1467,17 @@ impl WorkspaceRepo for SqliteRepository {
     }
 
     async fn delete_tag(&self, tag_id: TagId) -> DbResult<bool> {
-        let res = sqlx::query("DELETE FROM tags WHERE id = ?")
-            .bind(tag_id.to_string())
-            .execute(&self.writer)
+        let id = tag_id.to_string();
+        let mut tx = self.writer.begin().await?;
+        sqlx::query("DELETE FROM order_entries WHERE item_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
             .await?;
+        let res = sqlx::query("DELETE FROM tags WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
