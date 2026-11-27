@@ -32,7 +32,8 @@ use crate::db::{Repository, UserSession};
 
 pub use error::{ApiErrorBody, AuthError as Error};
 pub use extractor::{
-    AuthContext, RequireScope, SESSION_COOKIE_NAME, ScopeGuardState, require_scope_middleware,
+    AuthContext, ClientIp, RequireScope, SESSION_COOKIE_NAME, ScopeGuardState,
+    require_scope_middleware,
 };
 pub use routes::{auth_router, router, tokens_router};
 pub use scopes::{Scope, ScopeSet};
@@ -182,7 +183,8 @@ impl AuthConfig {
                     )
                 })?;
             let slug = lookup("OPENDING_OIDC_PROVIDER")
-                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "oidc".to_string());
             let display_name = lookup("OPENDING_OIDC_DISPLAY_NAME")
                 .filter(|v| !v.trim().is_empty())

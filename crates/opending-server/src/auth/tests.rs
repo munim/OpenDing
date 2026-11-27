@@ -1,10 +1,11 @@
 //! Security and end-to-end integration tests for authentication, MFA, passkeys, OIDC PKCE, and PATs.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{Form, State as AxumState};
+use axum::extract::{ConnectInfo, Form, State as AxumState};
 use axum::http::header::{
     AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, REFERER, SET_COOKIE,
 };
@@ -34,7 +35,7 @@ use crate::auth::extractor::{
 };
 use crate::auth::mfa::{TotpAlgorithm, compute_totp_code, verify_totp_code};
 use crate::auth::oidc::{
-    DiscoveryDocument, JwkKey, JwksDocument, OidcProviderConfig, pkce_s256_challenge,
+    DiscoveryDocument, JwkKey, JwksDocument, OidcProviderConfig, OidcService, pkce_s256_challenge,
 };
 use crate::auth::rate_limit::{LoginRateLimiter, RateLimitConfig};
 use crate::auth::routes::{
@@ -1509,4 +1510,418 @@ fn totp_supports_rfc6238_sha1_and_sha256_vectors() {
     let sha256_secret = data_encoding::BASE32_NOPAD.encode(b"12345678901234567890123456789012");
     let code_sha256 = compute_totp_code(&sha256_secret, 59, TotpAlgorithm::Sha256, 8, 30).unwrap();
     assert_eq!(code_sha256, "46119246");
+}
+
+async fn send_json_with_peer(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    headers: Vec<(&str, String)>,
+    peer_ip: Option<IpAddr>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    let mut req = match body {
+        Some(val) => builder
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(val.to_string()))
+            .expect("request should build"),
+        None => builder.body(Body::empty()).expect("request should build"),
+    };
+    if let Some(ip) = peer_ip {
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 45678)));
+    }
+    let resp = app.clone().oneshot(req).await.expect("oneshot failed");
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("body read failed");
+    let json_val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, resp_headers, json_val)
+}
+
+#[tokio::test]
+async fn rate_limiting_uses_peer_socket_and_rightmost_xff_and_throttles_passkey_login() {
+    // 1. Default trust_proxy_headers=false: uses peer SocketAddr, ignores spoofed XFF.
+    let repo = test_repo().await;
+    let mut cfg = fast_test_auth_config(SignupPolicy::Open);
+    cfg.trust_proxy_headers = false;
+    cfg.rate_limit.max_ip_attempts = 2;
+    cfg.rate_limit.max_account_attempts = 100;
+    let app = router(AuthState::new(repo, cfg).unwrap());
+
+    let peer_a: IpAddr = "198.51.100.10".parse().unwrap();
+    let peer_b: IpAddr = "198.51.100.11".parse().unwrap();
+
+    for i in 0..2 {
+        let (st, _, _) = send_json_with_peer(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({ "email": format!("nope{i}@example.com"), "password": "wrong-password" })),
+            vec![("x-forwarded-for", format!("10.0.0.{i}"))],
+            Some(peer_a),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    // 3rd attempt from peer_a must hit 429 even with a different spoofed X-Forwarded-For!
+    let (st_429, _, body_429) = send_json_with_peer(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({ "email": "another@example.com", "password": "wrong-password" })),
+        vec![("x-forwarded-for", "10.0.0.99".to_string())],
+        Some(peer_a),
+    )
+    .await;
+    assert_eq!(st_429, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body_429["code"], "rate_limited");
+
+    // Different peer IP is unaffected.
+    let (st_peer_b, _, _) = send_json_with_peer(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({ "email": "another@example.com", "password": "wrong-password" })),
+        vec![],
+        Some(peer_b),
+    )
+    .await;
+    assert_eq!(st_peer_b, StatusCode::UNAUTHORIZED);
+
+    // passkey_login_finish is also throttled per peer IP even when trust_proxy_headers=false.
+    let peer_c: IpAddr = "198.51.100.12".parse().unwrap();
+    for _ in 0..2 {
+        let (st, _, _) = send_json_with_peer(
+            &app,
+            Method::POST,
+            "/api/v1/auth/passkeys/login/finish",
+            Some(json!({
+                "challenge_id": "missing",
+                "credential_id": "missing",
+                "client_data_json": "e30",
+                "authenticator_data": "AA",
+                "signature": "AA"
+            })),
+            vec![],
+            Some(peer_c),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let (st_pk_429, _, _) = send_json_with_peer(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkeys/login/finish",
+        Some(json!({
+            "challenge_id": "missing",
+            "credential_id": "missing",
+            "client_data_json": "e30",
+            "authenticator_data": "AA",
+            "signature": "AA"
+        })),
+        vec![],
+        Some(peer_c),
+    )
+    .await;
+    assert_eq!(st_pk_429, StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. trust_proxy_headers=true: uses RIGHTMOST valid X-Forwarded-For hop so leftmost spoofing fails.
+    let repo2 = test_repo().await;
+    let mut cfg2 = fast_test_auth_config(SignupPolicy::Open);
+    cfg2.trust_proxy_headers = true;
+    cfg2.rate_limit.max_ip_attempts = 2;
+    cfg2.rate_limit.max_account_attempts = 100;
+    let app2 = router(AuthState::new(repo2, cfg2).unwrap());
+
+    for i in 0..2 {
+        let (st, _, _) = send_json(
+            &app2,
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({ "email": format!("u{i}@example.com"), "password": "wrong-password" })),
+            vec![("x-forwarded-for", format!("1.2.3.{i}, 203.0.113.77"))],
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st_xff_429, _, _) = send_json(
+        &app2,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({ "email": "u99@example.com", "password": "wrong-password" })),
+        vec![("x-forwarded-for", "9.9.9.9, 203.0.113.77".to_string())],
+    )
+    .await;
+    assert_eq!(st_xff_429, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn totp_setup_rejects_already_enabled_and_empty_totp_code_falls_back_to_recovery() {
+    let repo = test_repo().await;
+    let state = AuthState::new(repo, fast_test_auth_config(SignupPolicy::Open)).unwrap();
+    let app = router(state);
+
+    let (st, reg_hdr, _) = register_user(&app, "totp2@example.com", "TotpPass!1234", None).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (cookie1, _) = extract_session_cookie_from_response(&reg_hdr);
+
+    let (st_setup, _, setup_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/totp/setup",
+        None,
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie1}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_setup, StatusCode::OK);
+    let setup: TotpSetupResponse = serde_json::from_value(setup_body).unwrap();
+
+    let live_code =
+        compute_totp_code(&setup.secret, now_unix_secs(), TotpAlgorithm::Sha1, 6, 30).unwrap();
+    let (st_ver, ver_hdr, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/totp/verify",
+        Some(json!({ "code": live_code })),
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie1}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_ver, StatusCode::OK);
+    let (cookie2, _) = extract_session_cookie_from_response(&ver_hdr);
+
+    // Calling totp/setup again while TOTP is already enabled MUST return 409 Conflict!
+    let (st_conflict, _, body_conflict) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/totp/setup",
+        None,
+        vec![
+            (COOKIE.as_str(), format!("{SESSION_COOKIE_NAME}={cookie2}")),
+            (ORIGIN.as_str(), TEST_ORIGIN.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+    assert_eq!(body_conflict["code"], "totp_already_enabled");
+
+    // Empty/whitespace totp_code must fall back cleanly to recovery_code on login!
+    let (st_rec, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({
+            "email": "totp2@example.com",
+            "password": "TotpPass!1234",
+            "totp_code": "   ",
+            "recovery_code": setup.recovery_codes[0]
+        })),
+        vec![],
+    )
+    .await;
+    assert_eq!(st_rec, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn reserved_oidc_provider_slugs_are_rejected_after_normalization() {
+    let server = ServerConfig::default();
+    let repo = test_repo().await;
+
+    for reserved in [
+        "__opending_totp__",
+        "__opending_passkey__",
+        "  __OPENDING_TOTP__  ",
+        "__OpenDing_Passkey__",
+        "__OPENDING_future__",
+    ] {
+        let cfg = AuthConfig::from_lookup(&server, |k| match k {
+            "OPENDING_OIDC_ISSUER_URL" => Some("https://idp.example.com".to_string()),
+            "OPENDING_OIDC_CLIENT_ID" => Some("client-1".to_string()),
+            "OPENDING_OIDC_PROVIDER" => Some(reserved.to_string()),
+            _ => None,
+        })
+        .expect("from_lookup builds config");
+        assert_eq!(
+            cfg.oidc.as_ref().unwrap().slug,
+            reserved.trim().to_ascii_lowercase()
+        );
+        let err = AuthState::new(repo.clone(), cfg).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+
+        // Direct OidcService::new must also normalize and reject.
+        let direct_err = OidcService::new(OidcProviderConfig {
+            slug: reserved.to_string(),
+            display_name: "Bad".to_string(),
+            issuer_url: "https://idp.example.com".to_string(),
+            client_id: "client-1".to_string(),
+            client_secret: None,
+            redirect_uri: format!("{TEST_ORIGIN}/api/v1/auth/oidc/callback"),
+            scopes: vec!["openid".to_string()],
+        })
+        .unwrap_err();
+        assert_eq!(direct_err.status_code(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn oidc_rejects_discovery_issuer_mismatch_and_jwk_alg_mismatch_with_matching_kid() {
+    // 1. Discovery issuer mismatch (OIDC Discovery §4.3).
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let configured_issuer = format!("http://{addr1}");
+    let bad_idp = Router::new().route(
+        "/.well-known/openid-configuration",
+        get(|| async {
+            Json(DiscoveryDocument {
+                issuer: "https://evil-different-issuer.example".to_string(),
+                authorization_endpoint: "https://evil.example/authorize".to_string(),
+                token_endpoint: "https://evil.example/token".to_string(),
+                jwks_uri: "https://evil.example/jwks".to_string(),
+                userinfo_endpoint: None,
+            })
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener1, bad_idp).await.unwrap();
+    });
+
+    let repo = test_repo().await;
+    let mut cfg = fast_test_auth_config(SignupPolicy::Open);
+    cfg.oidc = Some(OidcProviderConfig {
+        slug: "bad-issuer".to_string(),
+        display_name: "Bad Issuer".to_string(),
+        issuer_url: configured_issuer,
+        client_id: "opending-client".to_string(),
+        client_secret: None,
+        redirect_uri: format!("{TEST_ORIGIN}/api/v1/auth/oidc/callback"),
+        scopes: vec!["openid".to_string()],
+    });
+    let app = router(AuthState::new(repo, cfg).unwrap());
+    let (st_iss, _, body_iss) =
+        send_json(&app, Method::GET, "/api/v1/auth/oidc/login", None, vec![]).await;
+    assert_eq!(st_iss, StatusCode::BAD_GATEWAY);
+    assert_eq!(body_iss["code"], "oidc_issuer_mismatch");
+
+    // 2. JWK alg mismatch even when kid matches (e.g., JWK advertises ES384 while JWT header says ES256).
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let issuer2 = format!("http://{addr2}");
+    let idp2 = MockOidcIdp {
+        issuer: issuer2.clone(),
+        kid: "alg-mismatch-kid".to_string(),
+        signing_key: SigningKey::random(&mut OsRng),
+        codes: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let alg_mismatch_router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(|AxumState(idp): AxumState<MockOidcIdp>| async move {
+                Json(DiscoveryDocument {
+                    issuer: idp.issuer.clone(),
+                    authorization_endpoint: format!("{}/authorize", idp.issuer),
+                    token_endpoint: format!("{}/token", idp.issuer),
+                    jwks_uri: format!("{}/jwks", idp.issuer),
+                    userinfo_endpoint: None,
+                })
+            }),
+        )
+        .route(
+            "/jwks",
+            get(|AxumState(idp): AxumState<MockOidcIdp>| async move {
+                let mut key = idp.jwk();
+                key.alg = Some("ES384".to_string()); // mismatches JWT header alg="ES256"
+                Json(JwksDocument { keys: vec![key] })
+            }),
+        )
+        .route(
+            "/token",
+            post(
+                |AxumState(idp): AxumState<MockOidcIdp>,
+                 Form(params): Form<HashMap<String, String>>| async move {
+                    let code = params.get("code").cloned().unwrap_or_default();
+                    let entry = idp.codes.lock().unwrap().remove(&code).unwrap();
+                    let claims = json!({
+                        "iss": idp.issuer,
+                        "sub": entry.sub,
+                        "aud": entry.client_id,
+                        "exp": now_unix_secs() + 300,
+                        "nonce": entry.nonce,
+                        "email": entry.email,
+                        "email_verified": true,
+                        "name": entry.name
+                    });
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "id_token": idp.sign_id_token(&claims) })),
+                    )
+                },
+            ),
+        )
+        .with_state(idp2.clone());
+    tokio::spawn(async move {
+        axum::serve(listener2, alg_mismatch_router).await.unwrap();
+    });
+
+    let repo2 = test_repo().await;
+    let mut cfg2 = fast_test_auth_config(SignupPolicy::Open);
+    cfg2.oidc = Some(OidcProviderConfig {
+        slug: "alg-check".to_string(),
+        display_name: "Alg Check".to_string(),
+        issuer_url: issuer2,
+        client_id: "opending-client".to_string(),
+        client_secret: None,
+        redirect_uri: format!("{TEST_ORIGIN}/api/v1/auth/oidc/callback"),
+        scopes: vec!["openid".to_string()],
+    });
+    let app2 = router(AuthState::new(repo2, cfg2).unwrap());
+
+    let (_, hdr, _) = send_json(&app2, Method::GET, "/api/v1/auth/oidc/login", None, vec![]).await;
+    let q: HashMap<String, String> = Url::parse(hdr.get(LOCATION).unwrap().to_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    idp2.codes.lock().unwrap().insert(
+        "code-alg".to_string(),
+        MockAuthCode {
+            code_challenge: q["code_challenge"].clone(),
+            nonce: q["nonce"].clone(),
+            sub: "sub-alg".to_string(),
+            email: "alg@example.com".to_string(),
+            email_verified: true,
+            name: "Alg".to_string(),
+            client_id: "opending-client".to_string(),
+        },
+    );
+    let (st_alg, _, body_alg) = send_json(
+        &app2,
+        Method::GET,
+        &format!(
+            "/api/v1/auth/oidc/callback?code=code-alg&state={}",
+            q["state"]
+        ),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(st_alg, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_alg["code"], "oidc_unknown_kid");
 }

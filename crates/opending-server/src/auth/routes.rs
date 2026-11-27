@@ -1,6 +1,7 @@
 //! Axum 0.8 HTTP routes for local auth, TOTP, WebAuthn passkeys, OIDC PKCE SSO, and PATs.
 
 use std::fmt;
+use std::net::IpAddr;
 
 use axum::Json;
 use axum::Router;
@@ -20,7 +21,7 @@ use crate::auth::crypto::{
 };
 use crate::auth::error::AuthError;
 use crate::auth::extractor::{
-    AuthContext, SESSION_COOKIE_NAME, build_clear_session_cookie_header,
+    AuthContext, OptionalPeerIp, SESSION_COOKIE_NAME, build_clear_session_cookie_header,
     build_session_cookie_header, extract_cookie_value,
 };
 use crate::auth::mfa::{
@@ -488,6 +489,7 @@ async fn get_providers(
 
 async fn register_local(
     State(state): State<AuthState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Response, AuthError> {
@@ -545,7 +547,7 @@ async fn register_local(
     state.repo.create_user(&user).await?;
     drop(_bootstrap_guard);
 
-    let (token, session) = issue_rotated_session(&state, &user, &headers, None).await?;
+    let (token, session) = issue_rotated_session(&state, &user, &headers, peer_ip, None).await?;
     let profile = build_user_profile(
         &state,
         &user,
@@ -574,6 +576,7 @@ async fn register_local(
 
 async fn login_local(
     State(state): State<AuthState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, AuthError> {
@@ -585,10 +588,11 @@ async fn login_local(
         ));
     }
 
-    let client_ip = extract_client_ip(&headers, state.config.trust_proxy_headers);
+    let client_ip = extract_client_ip(&headers, peer_ip, state.config.trust_proxy_headers);
+    let rate_limit_ip = client_ip.as_deref().unwrap_or("unknown");
     state
         .rate_limiter
-        .check(client_ip.as_deref(), Some(&identifier))?;
+        .check(Some(rate_limit_ip), Some(&identifier))?;
 
     let user_opt = if identifier.contains('@') {
         state.repo.get_user_by_email(&identifier).await?
@@ -599,7 +603,7 @@ async fn login_local(
     let Some(user) = user_opt else {
         state
             .rate_limiter
-            .record_failure(client_ip.as_deref(), Some(&identifier));
+            .record_failure(Some(rate_limit_ip), Some(&identifier));
         return Err(AuthError::unauthorized(
             "invalid_credentials",
             "invalid email or password",
@@ -609,7 +613,7 @@ async fn login_local(
     let Some(stored_hash) = user.password_hash.clone() else {
         state
             .rate_limiter
-            .record_failure(client_ip.as_deref(), Some(&identifier));
+            .record_failure(Some(rate_limit_ip), Some(&identifier));
         return Err(AuthError::unauthorized(
             "invalid_credentials",
             "invalid email or password",
@@ -627,7 +631,7 @@ async fn login_local(
     if !password_ok {
         state
             .rate_limiter
-            .record_failure(client_ip.as_deref(), Some(&identifier));
+            .record_failure(Some(rate_limit_ip), Some(&identifier));
         return Err(AuthError::unauthorized(
             "invalid_credentials",
             "invalid email or password",
@@ -647,25 +651,28 @@ async fn login_local(
         if let Some((record_id, mut totp)) = load_totp_record(state.repo.as_ref(), user.id).await?
             && totp.enabled
         {
-            let supplied_code = req
+            let totp_code = req
                 .totp_code
                 .as_deref()
-                .or(req.recovery_code.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let Some(code) = supplied_code else {
+            let recovery_code = req
+                .recovery_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(code) = totp_code.or(recovery_code) else {
                 return Err(AuthError::unauthorized(
                     "mfa_required",
                     "TOTP or recovery code is required to complete login",
                 ));
             };
 
-            let allow_recovery =
-                req.recovery_code.is_some() || code.contains('-') || code.len() >= 8;
+            let allow_recovery = recovery_code.is_some() || code.contains('-') || code.len() >= 8;
             if !verify_totp_or_recovery(&mut totp, code, now_unix_secs(), allow_recovery)? {
                 state
                     .rate_limiter
-                    .record_failure(client_ip.as_deref(), Some(&identifier));
+                    .record_failure(Some(rate_limit_ip), Some(&identifier));
                 return Err(AuthError::unauthorized(
                     "invalid_mfa_code",
                     "invalid TOTP or recovery code",
@@ -678,7 +685,7 @@ async fn login_local(
     state.rate_limiter.record_success(&identifier);
 
     // Rotate any existing session presented in the incoming cookie.
-    let (token, session) = issue_rotated_session(&state, &user, &headers, None).await?;
+    let (token, session) = issue_rotated_session(&state, &user, &headers, peer_ip, None).await?;
     let profile = build_user_profile(
         &state,
         &user,
@@ -751,6 +758,12 @@ async fn totp_setup(
 
     let _mfa_guard = state.mfa_lock.lock().await;
     let existing = load_totp_record(state.repo.as_ref(), user.id).await?;
+    if existing.as_ref().is_some_and(|(_, rec)| rec.enabled) {
+        return Err(AuthError::conflict(
+            "totp_already_enabled",
+            "TOTP is already enabled for this account",
+        ));
+    }
     let enrollment =
         create_totp_enrollment(&state.config.rp_name, &user.email, TotpAlgorithm::Sha1);
     save_totp_record(
@@ -771,6 +784,7 @@ async fn totp_setup(
 async fn totp_verify(
     State(state): State<AuthState>,
     auth: AuthContext,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<TotpVerifyRequest>,
 ) -> Result<Response, AuthError> {
@@ -813,7 +827,8 @@ async fn totp_verify(
             return Err(AuthError::unauthorized("user_not_found", "user not found"));
         };
         let (token, session) =
-            issue_rotated_session(&state, &user, &headers, Some(current_session_id)).await?;
+            issue_rotated_session(&state, &user, &headers, peer_ip, Some(current_session_id))
+                .await?;
         let cookie = build_session_cookie_header(
             &token,
             state.config.session_ttl_secs,
@@ -888,6 +903,7 @@ async fn passkey_register_start(
 async fn passkey_register_finish(
     State(state): State<AuthState>,
     auth: AuthContext,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<PasskeyRegisterFinishRequest>,
 ) -> Result<Response, AuthError> {
@@ -944,7 +960,8 @@ async fn passkey_register_finish(
             return Err(AuthError::unauthorized("user_not_found", "user not found"));
         };
         let (token, session) =
-            issue_rotated_session(&state, &user, &headers, Some(current_session_id)).await?;
+            issue_rotated_session(&state, &user, &headers, peer_ip, Some(current_session_id))
+                .await?;
         let cookie = build_session_cookie_header(
             &token,
             state.config.session_ttl_secs,
@@ -1009,16 +1026,25 @@ async fn passkey_login_start(
 
 async fn passkey_login_finish(
     State(state): State<AuthState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<PasskeyLoginFinishRequest>,
 ) -> Result<Response, AuthError> {
-    let client_ip = extract_client_ip(&headers, state.config.trust_proxy_headers);
-    state.rate_limiter.check(client_ip.as_deref(), None)?;
+    let client_ip = extract_client_ip(&headers, peer_ip, state.config.trust_proxy_headers);
+    let rate_limit_ip = client_ip.as_deref().unwrap_or("unknown");
+    state.rate_limiter.check(Some(rate_limit_ip), None)?;
 
-    let pending = state.passkey_challenges.take(&req.challenge_id)?;
+    let pending = match state.passkey_challenges.take(&req.challenge_id) {
+        Ok(entry) => entry,
+        Err(err) => {
+            state.rate_limiter.record_failure(Some(rate_limit_ip), None);
+            return Err(err);
+        }
+    };
     let expected_user_id = match pending.kind {
         PasskeyChallengeKind::Authentication { user_id } => user_id,
         PasskeyChallengeKind::Registration { .. } => {
+            state.rate_limiter.record_failure(Some(rate_limit_ip), None);
             return Err(AuthError::bad_request(
                 "invalid_passkey_challenge",
                 "challenge was issued for registration, not authentication",
@@ -1027,12 +1053,18 @@ async fn passkey_login_finish(
     };
 
     let allowed_origins = state.allowed_origins();
-    let client_data_hash = verify_client_data(
+    let client_data_hash = match verify_client_data(
         &req.client_data_json,
         "webauthn.get",
         &pending.challenge,
         &allowed_origins,
-    )?;
+    ) {
+        Ok(hash) => hash,
+        Err(err) => {
+            state.rate_limiter.record_failure(Some(rate_limit_ip), None);
+            return Err(err);
+        }
+    };
 
     let rp_id = rp_id_from_public_url(&state.config.public_url);
     let user_id = {
@@ -1040,9 +1072,7 @@ async fn passkey_login_finish(
         let Some((row_id, mut stored)) =
             get_passkey_by_credential_id(state.repo.as_ref(), &req.credential_id).await?
         else {
-            state
-                .rate_limiter
-                .record_failure(client_ip.as_deref(), None);
+            state.rate_limiter.record_failure(Some(rate_limit_ip), None);
             return Err(AuthError::unauthorized(
                 "unknown_passkey",
                 "unknown passkey credential",
@@ -1052,9 +1082,7 @@ async fn passkey_login_finish(
         if let Some(hint_uid) = expected_user_id
             && stored.user_id != hint_uid
         {
-            state
-                .rate_limiter
-                .record_failure(client_ip.as_deref(), None);
+            state.rate_limiter.record_failure(Some(rate_limit_ip), None);
             return Err(AuthError::unauthorized(
                 "passkey_user_mismatch",
                 "passkey does not belong to the requested account",
@@ -1070,9 +1098,7 @@ async fn passkey_login_finish(
         ) {
             Ok(cnt) => cnt,
             Err(err) => {
-                state
-                    .rate_limiter
-                    .record_failure(client_ip.as_deref(), None);
+                state.rate_limiter.record_failure(Some(rate_limit_ip), None);
                 return Err(err);
             }
         };
@@ -1093,7 +1119,7 @@ async fn passkey_login_finish(
         ));
     }
 
-    let (token, session) = issue_rotated_session(&state, &user, &headers, None).await?;
+    let (token, session) = issue_rotated_session(&state, &user, &headers, peer_ip, None).await?;
     let profile = build_user_profile(
         &state,
         &user,
@@ -1156,6 +1182,7 @@ async fn oidc_login(
 
 async fn oidc_callback(
     State(state): State<AuthState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Query(query): Query<OidcCallbackQuery>,
 ) -> Result<Response, AuthError> {
@@ -1169,7 +1196,7 @@ async fn oidc_callback(
     let claims = oidc.complete_callback(&query.code, &query.state).await?;
     let user = resolve_or_provision_oidc_user(&state, &claims).await?;
 
-    let (token, session) = issue_rotated_session(&state, &user, &headers, None).await?;
+    let (token, session) = issue_rotated_session(&state, &user, &headers, peer_ip, None).await?;
     let profile = build_user_profile(
         &state,
         &user,
@@ -1456,6 +1483,7 @@ async fn issue_rotated_session(
     state: &AuthState,
     user: &User,
     headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
     explicit_previous_session: Option<Uuid>,
 ) -> Result<(String, crate::db::UserSession), AuthError> {
     let previous_session_id = if let Some(sid) = explicit_previous_session {
@@ -1475,7 +1503,7 @@ async fn issue_rotated_session(
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.chars().take(256).collect::<String>());
-    let ip_address = extract_client_ip(headers, state.config.trust_proxy_headers);
+    let ip_address = extract_client_ip(headers, peer_ip, state.config.trust_proxy_headers);
 
     state
         .rotate_session(user.id, previous_session_id, user_agent, ip_address)
@@ -1608,25 +1636,30 @@ async fn derive_unique_username(state: &AuthState, seed: &str) -> Result<String,
     Ok(fallback)
 }
 
-fn extract_client_ip(headers: &HeaderMap, trust_proxy_headers: bool) -> Option<String> {
+fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    trust_proxy_headers: bool,
+) -> Option<String> {
     if trust_proxy_headers {
+        // Use the rightmost valid X-Forwarded-For hop (appended by our trusted reverse proxy)
+        // so clients cannot spoof arbitrary leftmost addresses to bypass per-IP rate limiting.
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = xff
-                .split(',')
-                .next()
+            && let Some(rightmost) = xff
+                .rsplit(',')
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .find_map(|entry| entry.parse::<IpAddr>().ok())
         {
-            return Some(first.to_string());
+            return Some(rightmost.to_string());
         }
         if let Some(real_ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(|entry| entry.parse::<IpAddr>().ok())
         {
             return Some(real_ip.to_string());
         }
     }
-    None
+    peer_ip.map(|ip| ip.to_string())
 }

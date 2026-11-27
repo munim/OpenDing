@@ -235,7 +235,8 @@ pub struct OidcService {
 
 impl OidcService {
     /// Creates a new [`OidcService`] from validated [`OidcProviderConfig`].
-    pub fn new(config: OidcProviderConfig) -> Result<Self, AuthError> {
+    pub fn new(mut config: OidcProviderConfig) -> Result<Self, AuthError> {
+        config.slug = config.slug.trim().to_ascii_lowercase();
         if config.slug.is_empty() || config.slug.starts_with("__opending_") {
             return Err(AuthError::bad_request(
                 "invalid_oidc_config",
@@ -295,6 +296,13 @@ impl OidcService {
                 format!("invalid OIDC discovery JSON: {err}"),
             )
         })?;
+
+        if doc.issuer.trim_end_matches('/') != self.config.issuer_url.trim_end_matches('/') {
+            return Err(AuthError::bad_gateway(
+                "oidc_issuer_mismatch",
+                "OIDC discovery document issuer does not match configured issuer_url",
+            ));
+        }
 
         *self.discovery_cache.write().await = Some(doc.clone());
         Ok(doc)
@@ -607,6 +615,7 @@ fn select_jwk<'a>(jwks: &'a JwksDocument, kid: Option<&str>, alg: &str) -> Optio
             k.kty == expected_kty
                 && k.kid.as_deref() == Some(target_kid)
                 && k.key_use.as_deref().is_none_or(|u| u == "sig")
+                && k.alg.as_deref().is_none_or(|a| a == alg)
         });
     }
     let matching: Vec<&JwkKey> = jwks

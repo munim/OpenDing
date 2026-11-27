@@ -1,6 +1,8 @@
 //! Axum [`AuthContext`] extractor, scope guards, session cookie parsing, and CSRF enforcement.
 
-use axum::extract::{FromRef, FromRequestParts, Request, State};
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::{ConnectInfo, FromRef, FromRequestParts, Request, State};
 use axum::http::header::{AUTHORIZATION, COOKIE, ORIGIN, REFERER};
 use axum::http::{HeaderMap, HeaderValue, Method, request::Parts};
 use axum::middleware::Next;
@@ -17,6 +19,31 @@ use crate::db::UserRole;
 
 /// Name of the HttpOnly session cookie (matches `contracts/openapi.yaml`).
 pub const SESSION_COOKIE_NAME: &str = "opending_session";
+
+/// Request extension holding a verified peer IP address (alternative to `ConnectInfo<SocketAddr>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientIp(pub IpAddr);
+
+/// Optional peer IP extracted from [`ClientIp`] or Axum's [`ConnectInfo<SocketAddr>`] extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptionalPeerIp(pub Option<IpAddr>);
+
+impl<S> FromRequestParts<S> for OptionalPeerIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts.extensions.get::<ClientIp>().map(|c| c.0).or_else(|| {
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0.ip())
+        });
+        Ok(Self(ip))
+    }
+}
 
 /// Resolved identity, authentication mechanism, and scope capabilities for an HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
