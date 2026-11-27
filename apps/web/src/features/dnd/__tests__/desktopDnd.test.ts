@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { OrderEntry, Task } from '../../../lib/engine/client';
 import {
   computeDropEdge,
+  computeReorderInversePositions,
   computeReorderPositions,
   desktopDnd,
   DND_MIME_TYPE,
@@ -135,6 +136,55 @@ describe('computeReorderPositions & sortTasksByOrderContext', () => {
     const sorted = sortTasksByOrderContext(tasks, entries, 'inbox');
     expect(sorted.map((t) => t.id)).toEqual(['t1', 't3', 't4', 't2']);
   });
+
+  it('synthesizes inverse reorder_item positions for initial reorder of unpositioned tasks', () => {
+    const orderedIds = ['t1', 't2', 't3'];
+    const emptyPositions = new Map<string, string>();
+    const updates = computeReorderPositions({
+      orderedIds,
+      draggedIds: ['t3'],
+      targetTaskId: 't1',
+      edge: 'above',
+      existingPositions: emptyPositions,
+    });
+    expect(updates.every((u) => u.previousPosition === null)).toBe(true);
+
+    // Synthesized inverse positions restore the exact pre-drop visual order ['t1', 't2', 't3']
+    const inverse = computeReorderInversePositions({ orderedIds, updates });
+    expect(inverse.map((inv) => inv.taskId)).toEqual(['t1', 't2', 't3']);
+    expect(inverse[0]!.position < inverse[1]!.position).toBe(true);
+    expect(inverse[1]!.position < inverse[2]!.position).toBe(true);
+
+    const tasks = [makeTask('t3', '3'), makeTask('t1', '1'), makeTask('t2', '2')];
+    const entries: OrderEntry[] = inverse.map((inv) => ({
+      context: 'inbox',
+      item_id: inv.taskId,
+      position: inv.position,
+      updated_at: 3,
+    }));
+    expect(sortTasksByOrderContext(tasks, entries, 'inbox').map((t) => t.id)).toEqual([
+      't1',
+      't2',
+      't3',
+    ]);
+
+    // When all updated items had prior positions, exact prior positions are restored
+    const existing = new Map<string, string>([
+      ['t1', 'B'],
+      ['t2', 'K'],
+      ['t3', 'T'],
+    ]);
+    const positionedUpdates = computeReorderPositions({
+      orderedIds,
+      draggedIds: ['t3'],
+      targetTaskId: 't1',
+      edge: 'above',
+      existingPositions: existing,
+    });
+    expect(
+      computeReorderInversePositions({ orderedIds, updates: positionedUpdates }),
+    ).toEqual([{ taskId: 't3', position: 'T' }]);
+  });
 });
 
 describe('desktopDnd helpers & DOM action', () => {
@@ -173,6 +223,7 @@ describe('desktopDnd helpers & DOM action', () => {
 
     const row1 = container.querySelector<HTMLElement>('[data-task-id="t1"]')!;
     const row2 = container.querySelector<HTMLElement>('[data-task-id="t2"]')!;
+    const eveningSection = container.querySelector<HTMLElement>('[data-drop-evening="1"]')!;
     const secHead = container.querySelector<HTMLElement>('.sec-head')!;
 
     row2.getBoundingClientRect = () =>
@@ -180,6 +231,8 @@ describe('desktopDnd helpers & DOM action', () => {
 
     const onReorderRow = vi.fn();
     const onDropHeading = vi.fn();
+    const onInnerSectionDrop = vi.fn();
+    eveningSection.addEventListener('drop', onInnerSectionDrop);
 
     const action = desktopDnd(container, {
       getSelectedIds: () => ['t1'],
@@ -213,7 +266,7 @@ describe('desktopDnd helpers & DOM action', () => {
     expect(row2.classList.contains('drop-below')).toBe(true);
     expect(row2.dataset.dropEdge).toBe('below');
 
-    // Drop on row2 -> emits onReorderRow with evening targetZone
+    // Capture-phase drop on row2 intercepts BEFORE inner eveningSection ondrop fires
     const dropEv = new MouseEvent('drop', { bubbles: true, cancelable: true, clientY: 132 });
     Object.defineProperty(dropEv, 'dataTransfer', { value: mockDt });
     row2.dispatchEvent(dropEv);
@@ -224,7 +277,17 @@ describe('desktopDnd helpers & DOM action', () => {
       orderedIds: ['t1', 't2'],
       targetZone: 'evening',
     });
+    expect(onInnerSectionDrop).not.toHaveBeenCalled();
     expect(row2.classList.contains('drop-below')).toBe(false);
+
+    // Non-row drop directly on eveningSection still flows through to inner container
+    const startSection = new Event('dragstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(startSection, 'dataTransfer', { value: mockDt });
+    row1.dispatchEvent(startSection);
+    const sectionDrop = new MouseEvent('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(sectionDrop, 'dataTransfer', { value: mockDt });
+    eveningSection.dispatchEvent(sectionDrop);
+    expect(onInnerSectionDrop).toHaveBeenCalledTimes(1);
 
     // Drag onto project heading section header
     const start2 = new Event('dragstart', { bubbles: true, cancelable: true });

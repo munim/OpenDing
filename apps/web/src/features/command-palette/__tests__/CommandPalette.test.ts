@@ -251,6 +251,39 @@ describe('command-palette search (Stage 1 & Stage 2 Deep Search)', () => {
     });
     expect(resolveTaskRoute(SAMPLE_TASKS[0]!, SAMPLE_PLANS[0], TODAY)).toEqual({ kind: 'today' });
     expect(resolveTaskRoute(SAMPLE_TASKS[2]!, undefined, TODAY)).toEqual({ kind: 'logbook' });
+    // Unlogged completed task stays in its active view (Today/Project), NOT Logbook
+    expect(
+      resolveTaskRoute(
+        makeTask({
+          id: 'unlogged-done',
+          title: 'Finished in place',
+          lifecycle: { status: 'completed', at: 1700000000000 },
+          logged_at: null,
+        }),
+        {
+          user_id: 'user-1',
+          task_id: 'unlogged-done',
+          planning: { scheduled: TODAY },
+          evening_intent: false,
+          today_order: null,
+          updated_at: 1,
+        },
+        TODAY,
+      ),
+    ).toEqual({ kind: 'today' });
+    expect(
+      resolveTaskRoute(
+        makeTask({
+          id: 'unlogged-proj-done',
+          title: 'Done in project',
+          parent: { project: { project_id: 'proj-apollo', heading_id: null } },
+          lifecycle: { status: 'completed', at: 1700000000000 },
+          logged_at: null,
+        }),
+        undefined,
+        TODAY,
+      ),
+    ).toEqual({ kind: 'project', id: 'proj-apollo' });
     expect(
       resolveTaskRoute(
         makeTask({ id: 's', title: 'S' }),

@@ -1,6 +1,7 @@
 export {
   BASE62_ALPHABET,
   buildOrderMapForContext,
+  computeReorderInversePositions,
   computeReorderPositions,
   generateKeyBetween,
   generateNKeysBetween,
@@ -8,6 +9,7 @@ export {
   orderContextKey,
   sortTasksByOrderContext,
   type ReorderComputation,
+  type ReorderInversePosition,
 } from './orderKey';
 
 export {

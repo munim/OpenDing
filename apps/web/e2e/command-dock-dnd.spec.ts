@@ -50,7 +50,7 @@ test('desktop Command Palette (⌘K v59), Continue Search Deep Search, type-to-s
   await briefRow.click();
   const card = page.getByTestId('task-editor-card');
   await expect(card).toBeVisible();
-  await card.getByTestId('task-editor-notes').fill('Calibrate quantum telemetry beacon');
+  await card.getByTestId('task-editor-notes-input').fill('Calibrate quantum telemetry beacon');
   await page.getByTestId('today-status-strip').click();
   await expect(card).toBeHidden();
 
@@ -248,6 +248,7 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
 
   // 4. Row-to-row fractional OrderKey reorder: drag 3rd row onto upper half of 1st row
   const reorderRows = page.getByTestId('today-flat-list').getByTestId('engine-task-row');
+  const firstTitleBefore = (await reorderRows.nth(0).locator('.spine-title').innerText()).trim();
   const thirdRow = reorderRows.nth(2);
   const topRow = reorderRows.nth(0);
   const thirdTitle = (await thirdRow.locator('.spine-title').innerText()).trim();
@@ -256,6 +257,10 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
     targetPosition: { x: Math.round(topBox.width / 2), y: 4 },
   });
   await expect(reorderRows.nth(0).locator('.spine-title')).toHaveText(thirdTitle);
+
+  // Single-step Undo reverts initial reorder of previously unpositioned tasks cleanly
+  await page.keyboard.press(`${modKey}+z`);
+  await expect(reorderRows.nth(0).locator('.spine-title')).toHaveText(firstTitleBefore);
 
   // Zero horizontal overflow & zero <dialog>
   const layout = await page.evaluate(() => ({

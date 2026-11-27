@@ -1,6 +1,13 @@
 <script lang="ts">
   import { onMount, tick, type Snippet } from 'svelte';
   import {
+    ChecklistEditor,
+    extractChecklistItems,
+    InlineChecklistPeek,
+    sortChecklistItems,
+    type ChecklistItemEntity,
+  } from './features/checklists';
+  import {
     MobileCompactHeader,
     MobileListsDrawer,
     MobileQuickEntrySheet,
@@ -15,21 +22,20 @@
     type MobileViewId,
     type SmartListId,
   } from './features/mobile-shell';
+  import { MarkdownNotes } from './features/notes';
+  import { AreaView, ProjectView } from './features/projects';
   import { Sidebar, type SidebarDropTarget } from './features/sidebar';
   import {
     buildRepeatCadence,
     cleanTagName,
     countTagUsage,
-    extractChecklistItems,
     extractReminders,
     getLocalTimezone,
-    groupChecklistByTask,
     indexRemindersByTask,
     TagManagerView,
     TaskEditorCard,
     TaskRow as EditorTaskRow,
     TaskUndoStack,
-    type ChecklistItemEntity,
     type ChecklistPeekSlotProps,
     type ChecklistSlotProps,
     type ExtendedDomainAction,
@@ -89,6 +95,7 @@
   } from './features/command-palette';
   import {
     buildOrderMapForContext,
+    computeReorderInversePositions,
     computeReorderPositions,
     desktopDnd,
     getActiveDragIds,
@@ -196,7 +203,7 @@
   let editingTaskId = $state<string | null>(null);
   let editingTaskDraft = $state('');
 
-  let engineClient: EngineClient | null = null;
+  let engineClient = $state<EngineClient | null>(null);
   let engineReady = $state(false);
   let engineError = $state<string | null>(null);
   let engineUserId = $state('');
@@ -212,9 +219,9 @@
   let allTags = $state<TagEntity[]>([]);
   let allHeadings = $state<HeadingEntity[]>([]);
   let allChecklistItems = $state<ChecklistItemEntity[]>([]);
+  let allOrderEntries = $state<OrderEntry[]>([]);
   let allReminders = $state<ReminderEntity[]>([]);
   let allRepeatTemplates = $state<RepeatTemplateEntity[]>([]);
-  let allOrderEntries = $state<OrderEntry[]>([]);
   let taskRepeatTemplateMap = $state<Record<string, string>>({});
   let newTagName = $state('');
   const undoStack = new TaskUndoStack();
@@ -456,7 +463,20 @@
       viewRouter.current.kind !== 'trash',
   );
 
-  const checklistByTask = $derived(groupChecklistByTask(allChecklistItems));
+  const checklistByTask = $derived.by(() => {
+    const grouped: Record<string, ChecklistItemEntity[]> = {};
+    const seenIds: Record<string, true> = {};
+    for (const item of allChecklistItems) {
+      if (seenIds[item.task_id]) continue;
+      seenIds[item.task_id] = true;
+      grouped[item.task_id] = sortChecklistItems(
+        item.task_id,
+        allChecklistItems,
+        allOrderEntries,
+      );
+    }
+    return grouped;
+  });
   const reminderByTask = $derived(indexRemindersByTask(allReminders));
   const repeatTemplateById = $derived(new Map(allRepeatTemplates.map((t) => [t.id, t])));
   const tagUsageCounts = $derived(countTagUsage(allTasks, allProjects, allAreas));
@@ -559,9 +579,9 @@
     allTags = extractTags(full.tags);
     allHeadings = extractHeadings(full.headings);
     allChecklistItems = extractChecklistItems(full.checklist_items);
+    allOrderEntries = full.order_entries ?? [];
     allReminders = extractReminders(full.reminders);
     allRepeatTemplates = extractRepeatTemplates(full.repeat_templates);
-    allOrderEntries = full.order_entries ?? [];
     engineCounts = viewSnap.counts;
     bumpUndo();
   }
@@ -1977,14 +1997,18 @@
             item_id: upd.taskId,
             position: upd.position,
           });
-          if (upd.previousPosition !== null) {
-            inverseActions.push({
-              type: 'reorder_item',
-              context: orderContext,
-              item_id: upd.taskId,
-              position: upd.previousPosition,
-            });
-          }
+        }
+        const inversePositions = computeReorderInversePositions({
+          orderedIds: payload.orderedIds,
+          updates,
+        });
+        for (const inv of inversePositions) {
+          inverseActions.push({
+            type: 'reorder_item',
+            context: orderContext,
+            item_id: inv.taskId,
+            position: inv.position,
+          });
         }
       }
 
@@ -2267,28 +2291,33 @@
 
   onMount(() => {
     const keyboard = createKeyboardRouter();
+    const noOverlayOpen = (): boolean => !quickFindOpen && getSurfaceStackSize() === 0;
 
     keyboard.register({
       id: 'toggle-focus',
       keys: 'f',
+      when: noOverlayOpen,
       handler: () => toggleFocusMode(),
     });
 
     keyboard.register({
       id: 'toggle-theme',
       keys: 't',
+      when: noOverlayOpen,
       handler: () => toggleThemeMode(),
     });
 
     keyboard.register({
       id: 'quick-find',
       keys: ['Mod+k', '/'],
+      when: (event) => event.metaKey || event.ctrlKey || noOverlayOpen(),
       handler: () => toggleQuickFind(),
     });
 
     keyboard.register({
       id: 'open-schedule',
       keys: 's',
+      when: noOverlayOpen,
       handler: () => toggleSchedule(),
     });
 
@@ -2308,6 +2337,7 @@
     keyboard.register({
       id: 'open-shortcuts-hub',
       keys: '?',
+      when: noOverlayOpen,
       handler: () => openShortcutsHub(),
     });
 
@@ -2385,6 +2415,7 @@
       keyboard.register({
         id: `nav-${kind}`,
         keys: String(index + 1),
+        when: noOverlayOpen,
         handler: () => selectBuiltIn(kind),
       });
     });
@@ -2713,6 +2744,39 @@
           </form>
         {/if}
 
+        {#snippet defaultChecklistPeek(slot: ChecklistPeekSlotProps)}
+          <InlineChecklistPeek
+            taskId={slot.task.id}
+            items={checklistByTask[slot.task.id] ?? []}
+            disabled={slot.task.lifecycle.status !== 'open'}
+            {engineClient}
+            onMutated={refreshSnapshot}
+          />
+        {/snippet}
+
+        {#snippet defaultChecklistSlot(slot: ChecklistSlotProps)}
+          <ChecklistEditor
+            taskId={slot.task.id}
+            items={checklistByTask[slot.task.id] ?? []}
+            {engineClient}
+            onMutated={refreshSnapshot}
+          />
+        {/snippet}
+
+        {#snippet defaultNotesSlot(slot: NotesSlotProps)}
+          <MarkdownNotes
+            value={slot.notes}
+            placeholder="Notes"
+            ariaLabel="Task notes"
+            testId="task-editor-notes"
+            onChange={slot.onChangeNotes}
+            onCommit={(next) => {
+              slot.onChangeNotes(next);
+              slot.onBlurNotes();
+            }}
+          />
+        {/snippet}
+
         {#snippet defaultTaskRow(ctx: TaskRowContext)}
           {#if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
             <TaskEditorCard
@@ -2723,7 +2787,7 @@
               projects={allProjects}
               areas={allAreas}
               headings={allHeadings}
-              checklistItems={checklistByTask.get(ctx.task.id) ?? []}
+              checklistItems={checklistByTask[ctx.task.id] ?? []}
               reminder={reminderByTask.get(ctx.task.id)}
               repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
               onSaveContent={handleSaveTaskContent}
@@ -2751,8 +2815,8 @@
                   editingTaskId = null;
                 }
               }}
-              {notesSlot}
-              {checklistSlot}
+              notesSlot={notesSlot ?? defaultNotesSlot}
+              checklistSlot={checklistSlot ?? defaultChecklistSlot}
             />
           {:else}
             <EditorTaskRow
@@ -2762,7 +2826,7 @@
               projects={allProjects}
               areas={allAreas}
               headings={allHeadings}
-              checklistItems={checklistByTask.get(ctx.task.id) ?? []}
+              checklistItems={checklistByTask[ctx.task.id] ?? []}
               reminder={reminderByTask.get(ctx.task.id)}
               repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
               isSelected={selectionStore.isSelected(ctx.task.id)}
@@ -2780,13 +2844,13 @@
               onMoveToDaytime={handleMoveToDaytime}
               onScheduleInboxTask={handleInboxSchedule}
               onRestoreTask={handleRestoreTask}
-              onSelectTag={(tag) => viewRouter.openTag(tag)}
-              onOpenProject={(id) => viewRouter.openProject(id)}
-              onOpenArea={(id) => viewRouter.openArea(id)}
+              onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
+              onOpenProject={(id) => navigateTo({ kind: 'project', id })}
+              onOpenArea={(id) => navigateTo({ kind: 'area', id })}
               onNavigateRow={handleNavigateRow}
               onQuickFind={() => toggleQuickFind()}
               onDragTaskStart={(id, e) => prepareTaskDragTransfer(id, selectionStore.ids, e)}
-              {checklistPeek}
+              checklistPeek={checklistPeek ?? defaultChecklistPeek}
             />
           {/if}
         {/snippet}
@@ -2928,6 +2992,48 @@
             userId={engineUserId || undefined}
             onRestoreTask={handleRestoreTask}
             onEmptyTrash={handleEmptyTrash}
+            onOpenProject={(id) => navigateTo({ kind: 'project', id })}
+            onOpenArea={(id) => navigateTo({ kind: 'area', id })}
+            taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
+          />
+        {:else if activeRoute.kind === 'project'}
+          <ProjectView
+            project={projectById[activeRoute.id]}
+            tasks={viewTasks}
+            plans={allPlans}
+            projects={allProjects}
+            areas={allAreas}
+            tags={allTags}
+            headings={allHeadings}
+            checklistItems={allChecklistItems}
+            orderEntries={allOrderEntries}
+            {todayIso}
+            userId={engineUserId || undefined}
+            {engineClient}
+            onMutated={refreshSnapshot}
+            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
+            onOpenProject={(id) => navigateTo({ kind: 'project', id })}
+            onOpenArea={(id) => navigateTo({ kind: 'area', id })}
+            onNavigateAfterTrash={() => selectBuiltIn('today')}
+            taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
+          />
+        {:else if activeRoute.kind === 'area'}
+          <AreaView
+            area={areaById[activeRoute.id]}
+            tasks={viewTasks}
+            plans={allPlans}
+            projects={allProjects}
+            areas={allAreas}
+            tags={allTags}
+            checklistItems={allChecklistItems}
+            orderEntries={allOrderEntries}
+            {todayIso}
+            userId={engineUserId || undefined}
+            {engineClient}
+            onMutated={refreshSnapshot}
+            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
@@ -3344,7 +3450,8 @@
     box-shadow: 0 2px 0 var(--accent);
   }
 
-  :global(.sec-head.drop-target-active) {
+  :global(.sec-head.drop-target-active),
+  :global(.proj-sec-head.drop-target-active) {
     background: var(--accent-soft);
     box-shadow: inset 0 0 0 1px var(--select-border);
     border-radius: 7px;

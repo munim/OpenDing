@@ -168,6 +168,11 @@ export function desktopDnd(
   }
 
   function findHeadingId(secHead: HTMLElement): string | null {
+    const groupEl = secHead.closest<HTMLElement>('[data-testid^="project-heading-section-"]');
+    const testId = groupEl?.dataset.testid;
+    if (testId && testId.startsWith('project-heading-section-')) {
+      return testId.slice('project-heading-section-'.length);
+    }
     const titleEl = secHead.querySelector<HTMLElement>('h2.project-heading');
     if (!titleEl) return null;
     const title = titleEl.textContent?.trim();
@@ -236,7 +241,7 @@ export function desktopDnd(
 
     clearRowIndicator();
 
-    const secHead = target.closest<HTMLElement>('.sec-head');
+    const secHead = target.closest<HTMLElement>('.sec-head, .proj-sec-head');
     if (secHead && options.onDropHeading && findHeadingId(secHead)) {
       event.preventDefault();
       if (event.dataTransfer) {
@@ -296,7 +301,7 @@ export function desktopDnd(
       }
     }
 
-    const secHead = target?.closest<HTMLElement>('.sec-head') ?? null;
+    const secHead = target?.closest<HTMLElement>('.sec-head, .proj-sec-head') ?? null;
     if (secHead && options.onDropHeading) {
       const headingId = findHeadingId(secHead);
       const draggedIds = parseTransferTaskIds(event.dataTransfer);
@@ -310,6 +315,8 @@ export function desktopDnd(
       }
     }
 
+    // Non-row/non-heading drop (e.g. empty Daytime zone, This Evening section, Upcoming day block):
+    // clean up row indicators without stopping propagation so the inner container handles it.
     clearDraggingVisuals();
   }
 
@@ -321,7 +328,9 @@ export function desktopDnd(
   node.addEventListener('dragstart', handleDragStart);
   node.addEventListener('dragover', handleDragOver);
   node.addEventListener('dragleave', handleDragLeave);
-  node.addEventListener('drop', handleDrop);
+  // Capture phase ensures row-to-row reorder intercepts drops BEFORE inner
+  // daytime-zone / this-evening-section / upcoming-day bubble handlers fire.
+  node.addEventListener('drop', handleDrop, { capture: true });
   if (typeof window !== 'undefined') {
     window.addEventListener('dragend', handleDragEnd);
   }
@@ -335,7 +344,7 @@ export function desktopDnd(
       node.removeEventListener('dragstart', handleDragStart);
       node.removeEventListener('dragover', handleDragOver);
       node.removeEventListener('dragleave', handleDragLeave);
-      node.removeEventListener('drop', handleDrop);
+      node.removeEventListener('drop', handleDrop, { capture: true });
       if (typeof window !== 'undefined') {
         window.removeEventListener('dragend', handleDragEnd);
       }

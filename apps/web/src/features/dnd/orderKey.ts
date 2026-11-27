@@ -249,3 +249,53 @@ export function computeReorderPositions(params: {
 
   return updates;
 }
+
+export interface ReorderInversePosition {
+  taskId: string;
+  position: string;
+}
+
+/**
+ * Computes inverse `reorder_item` positions to restore the pre-drop visual order
+ * (`orderedIds`). When all updated items already had explicit `previousPosition`
+ * keys, restores those exact keys; when any updated item was previously unpositioned
+ * (`previousPosition === null`), synthesizes strictly ascending baseline keys across
+ * `orderedIds` so single-step Undo cleanly restores the original visual order.
+ */
+export function computeReorderInversePositions(params: {
+  orderedIds: readonly string[];
+  updates: readonly ReorderComputation[];
+}): ReorderInversePosition[] {
+  const { orderedIds, updates } = params;
+  if (updates.length === 0) return [];
+
+  const allHadPrevious = updates.every((u) => u.previousPosition !== null);
+  if (allHadPrevious) {
+    return updates.map((u) => ({
+      taskId: u.taskId,
+      position: u.previousPosition!,
+    }));
+  }
+
+  const preOrder: string[] = [];
+  const seen = new Set<string>();
+  for (const id of orderedIds) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      preOrder.push(id);
+    }
+  }
+  for (const upd of updates) {
+    if (!seen.has(upd.taskId)) {
+      seen.add(upd.taskId);
+      preOrder.push(upd.taskId);
+    }
+  }
+
+  const baselineKeys = generateNKeysBetween(null, null, preOrder.length);
+  return preOrder.map((taskId, idx) => ({
+    taskId,
+    position: baselineKeys[idx]!,
+  }));
+}
+

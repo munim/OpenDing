@@ -1,0 +1,739 @@
+<script lang="ts">
+  import { tick, untrack } from 'svelte';
+  import type { EngineClient } from '../../lib/engine/client';
+  import {
+    buildSequenceOrderKeys,
+    dispatchDeleteChecklistItem,
+    dispatchReorderChecklistItem,
+    dispatchToggleChecklistItem,
+    dispatchUpsertChecklistItem,
+    generateChecklistId,
+    parsePastedChecklistLines,
+    type ChecklistItemEntity,
+  } from './model';
+
+  interface DraftStep {
+    id: string;
+    task_id: string;
+    text: string;
+    completed: boolean;
+    created_at: number;
+    updated_at: number;
+    persisted: boolean;
+  }
+
+  interface Props {
+    taskId: string;
+    items?: ChecklistItemEntity[];
+    engineClient?: EngineClient | null;
+    onMutated?: () => void | Promise<void>;
+    onChange?: (items: ChecklistItemEntity[]) => void;
+  }
+
+  let {
+    taskId,
+    items = $bindable([]),
+    engineClient = null,
+    onMutated,
+    onChange,
+  }: Props = $props();
+
+  let steps = $state<DraftStep[]>([]);
+  let newStepText = $state('');
+  let dragFromIndex = $state<number | null>(null);
+  let dragOverIndex = $state<number | null>(null);
+  const inputEls: Record<string, HTMLInputElement> = {};
+  const lastSavedText: Record<string, string> = {};
+  const committingIds: Record<string, boolean> = {};
+
+  function toDrafts(source: readonly ChecklistItemEntity[]): DraftStep[] {
+    return source.map((item) => {
+      lastSavedText[item.id] = item.text;
+      return {
+        ...item,
+        persisted: true,
+      };
+    });
+  }
+
+  function toEntities(source: readonly DraftStep[]): ChecklistItemEntity[] {
+    return source
+      .filter((s) => s.text.trim().length > 0)
+      .map(({ persisted: _persisted, ...rest }) => rest);
+  }
+
+  // Sync external items updates while keeping unsaved empty drafts if active
+  $effect(() => {
+    const incoming = toDrafts(items);
+    const incomingIds = new Set(incoming.map((i) => i.id));
+    const unsavedDrafts = untrack(() => steps).filter(
+      (s) => !s.persisted && !incomingIds.has(s.id),
+    );
+    if (unsavedDrafts.length === 0) {
+      steps = incoming;
+    }
+  });
+
+  const persistedCount = $derived(steps.filter((s) => s.text.trim().length > 0).length);
+  const completedCount = $derived(
+    steps.filter((s) => s.text.trim().length > 0 && s.completed).length,
+  );
+  const allChecked = $derived(persistedCount > 0 && completedCount === persistedCount);
+
+  function registerInput(node: HTMLInputElement, id: string) {
+    let currentId = id;
+    inputEls[currentId] = node;
+    return {
+      update(nextId: string) {
+        if (currentId !== nextId) {
+          if (inputEls[currentId] === node) {
+            delete inputEls[currentId];
+          }
+          currentId = nextId;
+          inputEls[currentId] = node;
+        }
+      },
+      destroy() {
+        if (inputEls[currentId] === node) {
+          delete inputEls[currentId];
+        }
+      },
+    };
+  }
+
+  async function focusStep(stepId: string, toEnd = true): Promise<void> {
+    await tick();
+    const el = inputEls[stepId];
+    if (!el) return;
+    el.focus();
+    if (toEnd) {
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    }
+  }
+
+  function emitLocal(): void {
+    const next = toEntities(steps);
+    items = next;
+    onChange?.(next);
+  }
+
+  async function persistOrder(orderedSteps: readonly DraftStep[]): Promise<boolean> {
+    const persistable = orderedSteps.filter((s) => s.persisted && s.text.trim().length > 0);
+    const keys = buildSequenceOrderKeys(persistable.length);
+    let anyDispatched = false;
+    for (let i = 0; i < persistable.length; i += 1) {
+      const res = await dispatchReorderChecklistItem(engineClient, {
+        taskId,
+        itemId: persistable[i]!.id,
+        position: keys[i]!,
+      });
+      if (res.dispatched) anyDispatched = true;
+    }
+    return anyDispatched;
+  }
+
+  async function commitStepText(step: DraftStep): Promise<void> {
+    if (committingIds[step.id]) return;
+    const trimmed = step.text.trim();
+    if (!trimmed) {
+      if (step.persisted) {
+        await removeStep(step.id, false);
+      } else {
+        // Prune empty unpersisted drafts on blur so prop sync is never blocked
+        steps = steps.filter((s) => s.id !== step.id);
+      }
+      return;
+    }
+    if (step.persisted && lastSavedText[step.id] === trimmed) {
+      step.text = trimmed;
+      return;
+    }
+
+    committingIds[step.id] = true;
+    try {
+      step.text = trimmed;
+      step.updated_at = Date.now();
+      const res = await dispatchUpsertChecklistItem(engineClient, {
+        itemId: step.id,
+        taskId,
+        text: trimmed,
+        completed: step.completed,
+      });
+      const wasNew = !step.persisted;
+      step.persisted = true;
+      lastSavedText[step.id] = trimmed;
+      emitLocal();
+      if (res.dispatched) {
+        if (wasNew) {
+          await persistOrder(steps);
+        }
+        await onMutated?.();
+      }
+    } finally {
+      delete committingIds[step.id];
+    }
+  }
+
+  async function toggleStep(step: DraftStep): Promise<void> {
+    step.completed = !step.completed;
+    step.updated_at = Date.now();
+    emitLocal();
+    if (!step.persisted || !step.text.trim()) return;
+    const res = await dispatchToggleChecklistItem(engineClient, {
+      itemId: step.id,
+      completed: step.completed,
+    });
+    if (res.dispatched) {
+      await onMutated?.();
+    }
+  }
+
+  async function insertStepBelow(index: number): Promise<void> {
+    const current = steps[index];
+    const now = Date.now();
+    const created: DraftStep = {
+      id: generateChecklistId(),
+      task_id: taskId,
+      text: '',
+      completed: false,
+      created_at: now,
+      updated_at: now,
+      persisted: false,
+    };
+    const next = [...steps];
+    next.splice(index + 1, 0, created);
+    steps = next;
+
+    // Commit current step once (if modified or newly created) before moving focus,
+    // so the subsequent blur triggered by `focusStep` becomes a clean no-op.
+    if (
+      current &&
+      current.text.trim() &&
+      (!current.persisted || lastSavedText[current.id] !== current.text.trim())
+    ) {
+      await commitStepText(current);
+    }
+    await focusStep(created.id);
+  }
+
+  async function removeStep(stepId: string, shouldFocusAdjacent = true): Promise<void> {
+    const idx = steps.findIndex((s) => s.id === stepId);
+    if (idx === -1) return;
+    const target = steps[idx]!;
+    const focusTargetId =
+      idx > 0 ? steps[idx - 1]?.id : steps[idx + 1]?.id;
+
+    steps = steps.filter((s) => s.id !== stepId);
+    emitLocal();
+
+    if (target.persisted) {
+      const res = await dispatchDeleteChecklistItem(engineClient, stepId);
+      if (res.dispatched) {
+        await onMutated?.();
+      }
+    }
+
+    if (shouldFocusAdjacent && focusTargetId) {
+      await focusStep(focusTargetId);
+    }
+  }
+
+  async function reorderSteps(fromIndex: number, toIndex: number): Promise<void> {
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= steps.length ||
+      toIndex >= steps.length
+    ) {
+      return;
+    }
+    const next = [...steps];
+    const [moved] = next.splice(fromIndex, 1);
+    if (!moved) return;
+    next.splice(toIndex, 0, moved);
+    steps = next;
+    emitLocal();
+
+    const dispatched = await persistOrder(steps);
+    if (dispatched) {
+      await onMutated?.();
+    }
+  }
+
+  async function insertPastedLinesAt(index: number, lines: string[]): Promise<void> {
+    if (lines.length === 0) return;
+    const now = Date.now();
+    const next = [...steps];
+    const current = next[index];
+    let insertStart = index + 1;
+    let remaining = lines;
+
+    if (current && current.text.trim() === '') {
+      current.text = lines[0]!;
+      current.updated_at = now;
+      remaining = lines.slice(1);
+    }
+
+    const created: DraftStep[] = remaining.map((text, offset) => ({
+      id: generateChecklistId(),
+      task_id: taskId,
+      text,
+      completed: false,
+      created_at: now + offset + 1,
+      updated_at: now + offset + 1,
+      persisted: false,
+    }));
+
+    if (created.length > 0) {
+      next.splice(insertStart, 0, ...created);
+    }
+    steps = next;
+
+    const toPersist = [
+      ...(current && current.text.trim() ? [current] : []),
+      ...created,
+    ];
+    let anyDispatched = false;
+    for (const step of toPersist) {
+      const res = await dispatchUpsertChecklistItem(engineClient, {
+        itemId: step.id,
+        taskId,
+        text: step.text.trim(),
+        completed: step.completed,
+      });
+      step.persisted = true;
+      if (res.dispatched) anyDispatched = true;
+    }
+
+    emitLocal();
+    if (anyDispatched) {
+      await persistOrder(steps);
+      await onMutated?.();
+    }
+
+    const lastTarget = created[created.length - 1] ?? current;
+    if (lastTarget) {
+      await focusStep(lastTarget.id);
+    }
+  }
+
+  async function appendStepsFromFooter(lines: string[]): Promise<void> {
+    const clean = lines.map((l) => l.trim()).filter(Boolean);
+    if (clean.length === 0) return;
+    const now = Date.now();
+    const created: DraftStep[] = clean.map((text, offset) => ({
+      id: generateChecklistId(),
+      task_id: taskId,
+      text,
+      completed: false,
+      created_at: now + offset,
+      updated_at: now + offset,
+      persisted: false,
+    }));
+
+    steps = [...steps, ...created];
+    newStepText = '';
+
+    let anyDispatched = false;
+    for (const step of created) {
+      const res = await dispatchUpsertChecklistItem(engineClient, {
+        itemId: step.id,
+        taskId,
+        text: step.text,
+        completed: false,
+      });
+      step.persisted = true;
+      if (res.dispatched) anyDispatched = true;
+    }
+
+    emitLocal();
+    if (anyDispatched) {
+      await persistOrder(steps);
+      await onMutated?.();
+    }
+  }
+
+  async function handleToggleAll(): Promise<void> {
+    const targetCompleted = !allChecked;
+    const changed: DraftStep[] = [];
+    for (const step of steps) {
+      if (step.text.trim().length > 0 && step.completed !== targetCompleted) {
+        step.completed = targetCompleted;
+        step.updated_at = Date.now();
+        changed.push(step);
+      }
+    }
+    if (changed.length === 0) return;
+    emitLocal();
+
+    let anyDispatched = false;
+    for (const step of changed) {
+      if (!step.persisted) continue;
+      const res = await dispatchToggleChecklistItem(engineClient, {
+        itemId: step.id,
+        completed: targetCompleted,
+      });
+      if (res.dispatched) anyDispatched = true;
+    }
+    if (anyDispatched) {
+      await onMutated?.();
+    }
+  }
+
+  function handleStepKeyDown(index: number, step: DraftStep, event: KeyboardEvent): void {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void insertStepBelow(index);
+      return;
+    }
+    if (event.key === 'Backspace' && step.text === '') {
+      event.preventDefault();
+      void removeStep(step.id, true);
+      return;
+    }
+    if (event.altKey && event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (index > 0) {
+        void reorderSteps(index, index - 1).then(() => focusStep(step.id));
+      }
+      return;
+    }
+    if (event.altKey && event.key === 'ArrowDown') {
+      event.preventDefault();
+      if (index < steps.length - 1) {
+        void reorderSteps(index, index + 1).then(() => focusStep(step.id));
+      }
+      return;
+    }
+    if (!event.altKey && event.key === 'ArrowUp' && index > 0) {
+      event.preventDefault();
+      const prev = steps[index - 1];
+      if (prev) void focusStep(prev.id);
+      return;
+    }
+    if (!event.altKey && event.key === 'ArrowDown' && index < steps.length - 1) {
+      event.preventDefault();
+      const next = steps[index + 1];
+      if (next) void focusStep(next.id);
+    }
+  }
+
+  function handleStepPaste(index: number, event: ClipboardEvent): void {
+    const raw = event.clipboardData?.getData('text/plain') ?? '';
+    if (!raw.includes('\n') && !raw.includes('\r')) return;
+    const lines = parsePastedChecklistLines(raw);
+    if (lines.length <= 1) return;
+    event.preventDefault();
+    void insertPastedLinesAt(index, lines);
+  }
+
+  function handleFooterKeyDown(event: KeyboardEvent): void {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void appendStepsFromFooter([newStepText]);
+    }
+  }
+
+  function handleFooterPaste(event: ClipboardEvent): void {
+    const raw = event.clipboardData?.getData('text/plain') ?? '';
+    if (!raw.includes('\n') && !raw.includes('\r')) return;
+    const lines = parsePastedChecklistLines(raw);
+    if (lines.length <= 1) return;
+    event.preventDefault();
+    void appendStepsFromFooter(lines);
+  }
+
+  function handleDragStart(index: number, event: DragEvent): void {
+    dragFromIndex = index;
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', String(index));
+    }
+  }
+
+  function handleDragOver(index: number, event: DragEvent): void {
+    event.preventDefault();
+    dragOverIndex = index;
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'move';
+    }
+  }
+
+  function handleDrop(index: number, event: DragEvent): void {
+    event.preventDefault();
+    const from = dragFromIndex;
+    dragFromIndex = null;
+    dragOverIndex = null;
+    if (from !== null && from !== index) {
+      void reorderSteps(from, index);
+    }
+  }
+
+  function handleDragEnd(): void {
+    dragFromIndex = null;
+    dragOverIndex = null;
+  }
+</script>
+
+<div class="checklist-editor" data-testid={`checklist-editor-${taskId}`}>
+  {#if persistedCount > 0}
+    <div class="checklist-head">
+      <span class="checklist-count" data-testid="checklist-progress-count">
+        Checklist · {completedCount}/{persistedCount}
+      </span>
+      <button
+        type="button"
+        class="checklist-toggle-all"
+        data-testid="checklist-toggle-all"
+        onclick={() => void handleToggleAll()}
+      >
+        {allChecked ? 'Uncheck all' : 'Check all'}
+      </button>
+    </div>
+  {/if}
+
+  <ul class="steps-list" role="list">
+    {#each steps as step, index (step.id)}
+      <li
+        class="step-row"
+        class:done={step.completed}
+        class:drag-over={dragOverIndex === index && dragFromIndex !== index}
+        data-testid={`checklist-step-${step.id}`}
+        draggable="true"
+        ondragstart={(e) => handleDragStart(index, e)}
+        ondragover={(e) => handleDragOver(index, e)}
+        ondrop={(e) => handleDrop(index, e)}
+        ondragend={handleDragEnd}
+      >
+        <span class="step-grip" aria-hidden="true" title="Drag or Alt+Up/Down to reorder">⋮⋮</span>
+
+        <input
+          type="checkbox"
+          class="step-checkbox"
+          checked={step.completed}
+          data-testid={`checklist-step-check-${step.id}`}
+          aria-label={step.completed ? `Uncheck "${step.text}"` : `Check "${step.text}"`}
+          onchange={() => void toggleStep(step)}
+        />
+
+        <input
+          use:registerInput={step.id}
+          type="text"
+          class="step-input"
+          data-testid={`checklist-step-input-${step.id}`}
+          placeholder="Step…"
+          aria-label={`Checklist step ${index + 1}`}
+          bind:value={step.text}
+          onblur={() => void commitStepText(step)}
+          onkeydown={(e) => handleStepKeyDown(index, step, e)}
+          onpaste={(e) => handleStepPaste(index, e)}
+        />
+
+        <div class="step-actions">
+          <button
+            type="button"
+            class="step-act-btn"
+            data-testid={`checklist-step-up-${step.id}`}
+            disabled={index === 0}
+            aria-label={`Move step ${index + 1} up`}
+            onclick={() => void reorderSteps(index, index - 1)}
+          >
+            ↑
+          </button>
+          <button
+            type="button"
+            class="step-act-btn"
+            data-testid={`checklist-step-down-${step.id}`}
+            disabled={index === steps.length - 1}
+            aria-label={`Move step ${index + 1} down`}
+            onclick={() => void reorderSteps(index, index + 1)}
+          >
+            ↓
+          </button>
+          <button
+            type="button"
+            class="step-act-btn step-del-btn"
+            data-testid={`checklist-step-delete-${step.id}`}
+            aria-label={`Delete step "${step.text}"`}
+            onclick={() => void removeStep(step.id, false)}
+          >
+            ×
+          </button>
+        </div>
+      </li>
+    {/each}
+  </ul>
+
+  <div class="step-add-row">
+    <input
+      type="text"
+      class="step-add-input"
+      data-testid="checklist-add-input"
+      placeholder="+ Add checklist step…"
+      autocomplete="off"
+      bind:value={newStepText}
+      onkeydown={handleFooterKeyDown}
+      onpaste={handleFooterPaste}
+      aria-label="Add new checklist step"
+    />
+  </div>
+</div>
+
+<style>
+  .checklist-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 4px 0 6px;
+  }
+
+  .checklist-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+
+  .checklist-count {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .checklist-toggle-all {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
+    padding: 2px 6px;
+    border-radius: 5px;
+  }
+
+  .checklist-toggle-all:hover {
+    background: var(--accent-soft);
+  }
+
+  .steps-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .step-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 4px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+  }
+
+  .step-row.drag-over {
+    border-top-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .step-grip {
+    font-size: 11px;
+    color: var(--muted-faint);
+    cursor: grab;
+    user-select: none;
+    letter-spacing: -1px;
+    opacity: 0.55;
+  }
+
+  .step-row:hover .step-grip {
+    opacity: 1;
+  }
+
+  .step-checkbox {
+    width: 14px;
+    height: 14px;
+    accent-color: var(--accent);
+    margin: 0;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .step-input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    border-bottom: 1px solid var(--line-soft);
+    border-radius: 0;
+    background: transparent;
+    padding: 3px 2px;
+    font-size: 13px;
+    color: var(--ink-soft);
+  }
+
+  .step-input:focus {
+    outline: none;
+    border-bottom-color: var(--accent);
+  }
+
+  .step-row.done .step-input {
+    color: var(--muted);
+    text-decoration: line-through;
+  }
+
+  .step-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    opacity: 0.35;
+    transition: opacity 0.12s ease;
+  }
+
+  .step-row:hover .step-actions,
+  .step-row:focus-within .step-actions {
+    opacity: 1;
+  }
+
+  .step-act-btn {
+    padding: 2px 5px;
+    font-size: 11.5px;
+    color: var(--muted);
+    border-radius: 4px;
+    line-height: 1;
+  }
+
+  .step-act-btn:hover:not(:disabled) {
+    color: var(--ink);
+    background: var(--line-soft);
+  }
+
+  .step-del-btn:hover:not(:disabled) {
+    color: var(--danger);
+    background: var(--danger-soft);
+  }
+
+  .step-add-row {
+    padding: 2px 4px 0 22px;
+  }
+
+  .step-add-input {
+    width: 100%;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    padding: 4px 2px;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+
+  .step-add-input:focus {
+    outline: none;
+    border-bottom: 1px solid var(--accent);
+  }
+
+  .step-add-input::placeholder {
+    color: var(--muted-faint);
+  }
+</style>

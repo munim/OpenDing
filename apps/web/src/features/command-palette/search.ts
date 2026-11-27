@@ -62,7 +62,7 @@ export function resolveTaskRoute(
   if (task.trashed_at !== null) {
     return { kind: 'trash' };
   }
-  if (task.logged_at !== null || isTaskClosed(task)) {
+  if (task.logged_at !== null) {
     return { kind: 'logbook' };
   }
   if (isTaskInInbox(task)) {
@@ -254,24 +254,27 @@ export function buildPaletteEntries(input: PaletteSearchInput): {
       if (!titleHit && !tagHit && !deepHit) continue;
 
       const plan = planByTask.get(task.id);
-      const closedOrLogged = isTaskClosed(task) || task.logged_at !== null;
-      const evening = !closedOrLogged && isTaskEvening(task, plan, input.todayIso);
+      const isLogged = task.logged_at !== null;
+      const closed = isTaskClosed(task);
+      const evening = !closed && !isLogged && isTaskEvening(task, plan, input.todayIso);
       const projId = getTaskProjectId(task);
       const parentTitle = projId ? projectById.get(projId)?.title : undefined;
 
-      const meta = closedOrLogged
+      const meta = isLogged
         ? 'Logbook'
-        : evening
-          ? 'This Evening'
-          : parentTitle ?? (isTaskInInbox(task) ? 'Inbox' : 'To-Do');
+        : closed
+          ? 'Completed'
+          : evening
+            ? 'This Evening'
+            : parentTitle ?? (isTaskInInbox(task) ? 'Inbox' : 'To-Do');
 
       entries.push({
         id: `task:${task.id}`,
         group: 'To-Dos',
         title: task.title,
         meta,
-        icon: closedOrLogged ? 'check-circle' : evening ? 'moon' : 'star',
-        iconTone: closedOrLogged ? 'logbook' : evening ? 'evening' : 'default',
+        icon: isLogged || closed ? 'check-circle' : evening ? 'moon' : 'star',
+        iconTone: isLogged || closed ? 'logbook' : evening ? 'evening' : 'default',
         taskId: task.id,
         matchHint: !titleHit ? matchHint : undefined,
       });
