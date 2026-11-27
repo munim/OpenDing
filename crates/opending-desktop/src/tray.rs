@@ -59,19 +59,28 @@ pub fn init_tray(app: &App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Handles `main` window close requests by hiding to the system tray when tray residency is enabled.
+/// Handles window close requests:
+/// - `"main"`: hides to the system tray when tray residency is enabled.
+/// - `"quick-entry"`: always hides instead of destroying the pre-warmed overlay window.
 pub fn handle_window_event(window: &Window, event: &WindowEvent) {
-    if window.label() == "main"
-        && let WindowEvent::CloseRequested { api, .. } = event
-    {
-        let tray_residency = window
-            .app_handle()
-            .try_state::<DesktopState>()
-            .map(|state| state.tray_residency_enabled())
-            .unwrap_or(true);
-        if tray_residency {
-            api.prevent_close();
-            let _ = window.hide();
+    if let WindowEvent::CloseRequested { api, .. } = event {
+        match window.label() {
+            "main" => {
+                let tray_residency = window
+                    .app_handle()
+                    .try_state::<DesktopState>()
+                    .map(|state| state.tray_residency_enabled())
+                    .unwrap_or(true);
+                if tray_residency {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            "quick-entry" => {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            _ => {}
         }
     }
 }

@@ -845,7 +845,10 @@ impl StorageTransaction for SqliteTransaction<'_> {
 
     async fn commit(self) -> Result<(), DomainError> {
         let conn = self.take_conn()?;
-        conn.execute_batch("COMMIT;").map_err(map_sql_err)?;
+        if let Err(err) = conn.execute_batch("COMMIT;") {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(map_sql_err(err));
+        }
         Ok(())
     }
 
