@@ -5,6 +5,7 @@ import type { TagEntity, TaskRowContext } from '../../views/model';
 import MobileBatchDock from '../MobileBatchDock.svelte';
 import MobileSearchSheet from '../MobileSearchSheet.svelte';
 import MobileSelectBanner from '../MobileSelectBanner.svelte';
+import MobileTaskEditor from '../MobileTaskEditor.svelte';
 import MobileTaskRow from '../MobileTaskRow.svelte';
 import MobileUpcomingStrip from '../MobileUpcomingStrip.svelte';
 import SwipeWhenStrip from '../SwipeWhenStrip.svelte';
@@ -325,11 +326,91 @@ describe('M1-11 Mobile Interactions components', () => {
     });
 
     await fireEvent.pointerDown(wrap, { pointerId: 5, clientX: 120, clientY: 100, pointerType: 'touch' });
+    // Before 350ms long-press activates, touchmove is NOT prevented so native scrolling works
+    const beforeDragMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    window.dispatchEvent(beforeDragMove);
+    expect(beforeDragMove.defaultPrevented).toBe(false);
+
     vi.advanceTimersByTime(360);
     expect(document.querySelector('.touch-drag-ghost')).not.toBeNull();
+
+    // While actively dragging, non-passive touchmove MUST call preventDefault()
+    const duringDragMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    window.dispatchEvent(duringDragMove);
+    expect(duringDragMove.defaultPrevented).toBe(true);
+
     await fireEvent.pointerMove(window, { pointerId: 5, clientX: 120, clientY: 300, pointerType: 'touch' });
     await fireEvent.pointerUp(window, { pointerId: 5, clientX: 120, clientY: 300, pointerType: 'touch' });
     expect(onTouchDrop).toHaveBeenCalledWith('t-mob', { kind: 'evening' });
     expect(document.querySelector('.touch-drag-ghost')).toBeNull();
+
+    // After drag ends, touchmove listener is cleaned up and no longer prevents default
+    const afterDragMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    window.dispatchEvent(afterDragMove);
+    expect(afterDragMove.defaultPrevented).toBe(false);
+  });
+
+  it('MobileTaskEditor flushes debounced content before executing Task Actions sheet mutations', async () => {
+    const task = makeTask({ id: 't-ed', title: 'Initial title', notes: 'Initial notes' });
+    const callOrder: string[] = [];
+    const onSaveContent = vi.fn(async () => {
+      callOrder.push('save');
+    });
+    const onDuplicate = vi.fn(async () => {
+      callOrder.push('duplicate');
+    });
+    const onConvertToProject = vi.fn(async () => {
+      callOrder.push('convert');
+    });
+    const onToggleCancel = vi.fn(async () => {
+      callOrder.push('cancel');
+    });
+
+    render(MobileTaskEditor, {
+      props: {
+        task,
+        todayIso: TODAY,
+        allTags: [],
+        projects: [],
+        areas: [],
+        headings: [],
+        debounceMs: 5000,
+        onSaveContent,
+        onToggleComplete: vi.fn(),
+        onSelectWhen: vi.fn(),
+        onClearWhen: vi.fn(),
+        onSelectDeadline: vi.fn(),
+        onMoveTask: vi.fn(),
+        onCreateProjectAndMove: vi.fn(),
+        onToggleTag: vi.fn(),
+        onCreateAndAttachTag: vi.fn(),
+        onSetEffort: vi.fn(),
+        onSetReminder: vi.fn(),
+        onSaveRepeat: vi.fn(),
+        onDuplicate,
+        onConvertToProject,
+        onToggleCancel,
+        onTrash: vi.fn(),
+        onClose: vi.fn(),
+      },
+    });
+
+    // Edit title without blurring (debounced save has not fired yet)
+    const input = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.input(input, { target: { value: 'Updated before duplicate' } });
+    expect(onSaveContent).not.toHaveBeenCalled();
+
+    // Open ••• Task Actions and tap Duplicate To-Do
+    await fireEvent.click(screen.getByTestId('mob-task-actions-trigger'));
+    await fireEvent.click(screen.getByTestId('mob-act-duplicate'));
+
+    await vi.waitFor(() => {
+      expect(onSaveContent).toHaveBeenCalledWith('t-ed', {
+        title: 'Updated before duplicate',
+        notes: 'Initial notes',
+      });
+      expect(onDuplicate).toHaveBeenCalledWith('t-ed');
+    });
+    expect(callOrder).toEqual(['save', 'duplicate']);
   });
 });

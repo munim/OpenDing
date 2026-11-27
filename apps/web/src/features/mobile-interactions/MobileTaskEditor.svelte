@@ -445,9 +445,10 @@
         type="button"
         class="surface-action-row"
         data-testid="mob-act-evening"
-        onclick={() => {
+        onclick={async () => {
           actionsSheetOpen = false;
-          void onSelectWhen(task.id, { scheduled: todayIso }, !plan?.evening_intent);
+          await flushSave();
+          await onSelectWhen(task.id, { scheduled: todayIso }, !plan?.evening_intent);
         }}
       >
         <span class="surface-action-lead">
@@ -460,9 +461,10 @@
         type="button"
         class="surface-action-row"
         data-testid="mob-act-duplicate"
-        onclick={() => {
+        onclick={async () => {
           actionsSheetOpen = false;
-          void onDuplicate(task.id);
+          await flushSave();
+          await onDuplicate(task.id);
         }}
       >
         <span class="surface-action-lead">
@@ -475,10 +477,11 @@
         type="button"
         class="surface-action-row"
         data-testid="mob-act-convert"
-        onclick={() => {
+        onclick={async () => {
           actionsSheetOpen = false;
+          await flushSave();
           onClose();
-          void onConvertToProject(task.id);
+          await onConvertToProject(task.id);
         }}
       >
         <span class="surface-action-lead">
@@ -491,9 +494,10 @@
         type="button"
         class="surface-action-row"
         data-testid="mob-act-cancel"
-        onclick={() => {
+        onclick={async () => {
           actionsSheetOpen = false;
-          void onToggleCancel(task.id);
+          await flushSave();
+          await onToggleCancel(task.id);
         }}
       >
         <span class="surface-action-lead">
@@ -506,10 +510,11 @@
         type="button"
         class="surface-action-row danger"
         data-testid="mob-act-trash"
-        onclick={() => {
+        onclick={async () => {
           actionsSheetOpen = false;
+          await flushSave();
           onClose();
-          void onTrash(task.id);
+          await onTrash(task.id);
         }}
       >
         <span class="surface-action-lead">

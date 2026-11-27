@@ -181,11 +181,28 @@
     }
   }
 
+  function onActiveDragTouchMove(event: TouchEvent): void {
+    if (gestureState?.phase === 'dragging' && event.cancelable) {
+      event.preventDefault();
+    }
+  }
+
+  function attachDragTouchGuard(): void {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('touchmove', onActiveDragTouchMove, { passive: false });
+  }
+
+  function detachDragTouchGuard(): void {
+    if (typeof window === 'undefined') return;
+    window.removeEventListener('touchmove', onActiveDragTouchMove);
+  }
+
   function detachWindowListeners(): void {
     if (typeof window === 'undefined') return;
     window.removeEventListener('pointermove', onWindowPointerMove);
     window.removeEventListener('pointerup', onWindowPointerUp);
     window.removeEventListener('pointercancel', onWindowPointerCancel);
+    detachDragTouchGuard();
   }
 
   function resetGestureVisuals(): void {
@@ -239,6 +256,7 @@
       }
       gestureState = triggerRowLongPress(gestureState);
       if (gestureState.phase === 'dragging') {
+        attachDragTouchGuard();
         dragSession = startTouchDragDomSession(
           task.id,
           task.title,
@@ -592,6 +610,10 @@
 
   .mob-task-item:global(.mob-dragging) {
     opacity: 0.32;
+  }
+
+  .mob-task-item:global(.mob-dragging) .mob-row-surface {
+    touch-action: none;
   }
 
   .mob-row-wrap {
