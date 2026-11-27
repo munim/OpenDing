@@ -17,9 +17,9 @@ use crate::calendar::{
 };
 use crate::error::DomainError;
 use crate::model::{
-    LifecycleState, MonthlyDayRule, OccurrenceMeta, PlanningBucket, ProcessingState, ProjectId,
-    RepeatCadence, RepeatMode, RepeatTargetKind, RepeatTemplate, RepeatTemplateId, Task, TaskId,
-    TaskParent, Timestamp, UserId, UserTaskPlan,
+    LifecycleState, MonthlyDayRule, OccurrenceMeta, PlanningBucket, ProcessingState, Project,
+    ProjectId, RepeatCadence, RepeatMode, RepeatTargetKind, RepeatTemplate, RepeatTemplateId, Task,
+    TaskId, TaskParent, Timestamp, UserId, UserTaskPlan,
 };
 use crate::wire::{ExpectedOccurrence, RecurrenceExpected, RecurrenceInput};
 
@@ -435,6 +435,40 @@ impl OccurrenceSpawn {
         })
     }
 
+    /// Materializes a full [`Project`] entity from this descriptor.
+    ///
+    /// Fails with [`DomainError::InvalidTransition`] if `target_kind` is not
+    /// [`RepeatTargetKind::Project`].
+    pub fn to_project(&self, created_by: UserId, now: Timestamp) -> Result<Project, DomainError> {
+        let Some(project_id) = self.project_id() else {
+            return Err(DomainError::InvalidTransition(
+                "cannot materialize a Project from a Task repeat occurrence".to_string(),
+            ));
+        };
+        let area_id = match self.parent {
+            Some(TaskParent::Area(id)) => Some(id),
+            _ => None,
+        };
+
+        Ok(Project {
+            id: project_id,
+            title: self.title.clone(),
+            notes: self.notes.clone(),
+            area_id,
+            planning: PlanningBucket::Scheduled(self.start_date),
+            deadline: self.deadline,
+            evening_intent: false,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            tag_ids: Vec::new(),
+            created_by,
+            updated_by: created_by,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
     /// Builds the initial [`UserTaskPlan`] scheduling this occurrence into Today
     /// on `self.start_date`.
     pub fn to_user_task_plan(
@@ -704,18 +738,19 @@ pub fn advance_fixed_template(
 }
 
 /// Advances all active `FixedSchedule` templates through `local_today`, using
-/// existing materialized occurrences to anchor each template (or `local_today`
-/// when a template has no existing occurrences yet).
+/// existing materialized task and project occurrences to deduplicate and anchor
+/// each template (or `local_today` when a template has no existing occurrences yet).
 ///
 /// Pass [`DEFAULT_CATCHUP_CAP`] (`30`) as `catchup_cap` for standard offline
 /// catch-up protection.
 pub fn advance_fixed_repeats(
     templates: &[RepeatTemplate],
     existing_tasks: &[Task],
+    existing_projects: &[Project],
     local_today: CalendarDate,
     catchup_cap: u16,
 ) -> Result<AdvanceResult, DomainError> {
-    let existing_ids: HashSet<Uuid> = existing_tasks.iter().map(|t| t.id.as_uuid()).collect();
+    let existing_ids = collect_existing_ids(existing_tasks, existing_projects);
     let mut spawns = Vec::new();
     let mut skipped_by_catchup_cap = 0usize;
     let mut exhausted_template_ids = Vec::new();
@@ -728,8 +763,8 @@ pub fn advance_fixed_repeats(
             continue;
         }
 
-        let anchor_date =
-            latest_occurrence_date(template.id, existing_tasks).unwrap_or(local_today);
+        let anchor_date = latest_occurrence_date(template, existing_tasks, existing_projects)
+            .unwrap_or(local_today);
         let result = advance_fixed_template(
             template,
             anchor_date,
@@ -753,14 +788,15 @@ pub fn advance_fixed_repeats(
 
 /// Advances all active `FixedSchedule` templates using explicit per-template
 /// anchor dates, skipping any occurrence whose deterministic ID already exists
-/// in `existing_tasks`.
+/// in `existing_tasks` or `existing_projects`.
 pub fn advance_fixed_repeats_with_anchors(
     templates: &[AnchoredTemplate<'_>],
     existing_tasks: &[Task],
+    existing_projects: &[Project],
     local_today: CalendarDate,
     catchup_cap: u16,
 ) -> Result<AdvanceResult, DomainError> {
-    let existing_ids: HashSet<Uuid> = existing_tasks.iter().map(|t| t.id.as_uuid()).collect();
+    let existing_ids = collect_existing_ids(existing_tasks, existing_projects);
     let mut spawns = Vec::new();
     let mut skipped_by_catchup_cap = 0usize;
     let mut exhausted_template_ids = Vec::new();
@@ -826,17 +862,19 @@ pub fn spawn_after_completion(
 }
 
 /// Idempotent variant of [`spawn_after_completion`] that skips spawning if the
-/// deterministic occurrence ID already exists in `existing_tasks`.
+/// deterministic occurrence ID already exists in `existing_tasks` or
+/// `existing_projects`.
 pub fn spawn_after_completion_idempotent(
     template: &RepeatTemplate,
     completed_on: CalendarDate,
     existing_tasks: &[Task],
+    existing_projects: &[Project],
 ) -> Result<Option<OccurrenceSpawn>, DomainError> {
     let Some(spawn) = spawn_after_completion(template, completed_on)? else {
         return Ok(None);
     };
     let target_uuid = spawn.entity_id.as_uuid();
-    if existing_tasks.iter().any(|t| t.id.as_uuid() == target_uuid) {
+    if entity_id_exists(target_uuid, existing_tasks, existing_projects) {
         return Ok(None);
     }
     Ok(Some(spawn))
@@ -872,7 +910,7 @@ pub fn on_occurrence_lifecycle_transition(
 
     match new_lifecycle {
         LifecycleState::Completed { .. } if template.mode == RepeatMode::AfterCompletion => {
-            spawn_after_completion_idempotent(template, action_date, existing_tasks)
+            spawn_after_completion_idempotent(template, action_date, existing_tasks, &[])
         }
         LifecycleState::Completed { .. }
         | LifecycleState::Canceled { .. }
@@ -886,11 +924,13 @@ pub fn on_occurrence_lifecycle_transition(
 /// Rejects paused or permanently stopped templates. For `FixedSchedule`, advances
 /// past the latest existing occurrence date (or `reference_date` when none exist);
 /// for `AfterCompletion`, steps from `reference_date`. Skips spawning if the
-/// resulting deterministic occurrence already exists in `existing_tasks`.
+/// resulting deterministic occurrence already exists in `existing_tasks` or
+/// `existing_projects`.
 pub fn create_next_copy(
     template: &RepeatTemplate,
     reference_date: CalendarDate,
     existing_tasks: &[Task],
+    existing_projects: &[Project],
 ) -> Result<Option<OccurrenceSpawn>, DomainError> {
     validate_cadence(&template.cadence)?;
     if template.stopped_at.is_some() {
@@ -905,8 +945,10 @@ pub fn create_next_copy(
     }
 
     let base_date = match template.mode {
-        RepeatMode::FixedSchedule => latest_occurrence_date(template.id, existing_tasks)
-            .map_or(reference_date, |latest| latest.max(reference_date)),
+        RepeatMode::FixedSchedule => {
+            latest_occurrence_date(template, existing_tasks, existing_projects)
+                .map_or(reference_date, |latest| latest.max(reference_date))
+        }
         RepeatMode::AfterCompletion => reference_date,
     };
 
@@ -919,7 +961,7 @@ pub fn create_next_copy(
 
     let spawn = build_spawn(template, next_date)?;
     let target_uuid = spawn.entity_id.as_uuid();
-    if existing_tasks.iter().any(|t| t.id.as_uuid() == target_uuid) {
+    if entity_id_exists(target_uuid, existing_tasks, existing_projects) {
         return Ok(None);
     }
     Ok(Some(spawn))
@@ -1292,16 +1334,60 @@ fn build_forecast(
     })
 }
 
-fn latest_occurrence_date(
-    template_id: RepeatTemplateId,
-    existing_tasks: &[Task],
-) -> Option<CalendarDate> {
+fn collect_existing_ids(existing_tasks: &[Task], existing_projects: &[Project]) -> HashSet<Uuid> {
     existing_tasks
         .iter()
-        .filter_map(|task| task.repeat_occurrence)
-        .filter(|meta| meta.template_id == template_id)
-        .map(|meta| meta.occurrence_date)
-        .max()
+        .map(|t| t.id.as_uuid())
+        .chain(existing_projects.iter().map(|p| p.id.as_uuid()))
+        .collect()
+}
+
+fn entity_id_exists(
+    target_uuid: Uuid,
+    existing_tasks: &[Task],
+    existing_projects: &[Project],
+) -> bool {
+    existing_tasks.iter().any(|t| t.id.as_uuid() == target_uuid)
+        || existing_projects
+            .iter()
+            .any(|p| p.id.as_uuid() == target_uuid)
+}
+
+fn latest_occurrence_date(
+    template: &RepeatTemplate,
+    existing_tasks: &[Task],
+    existing_projects: &[Project],
+) -> Option<CalendarDate> {
+    match template.target_kind {
+        RepeatTargetKind::Task => existing_tasks
+            .iter()
+            .filter_map(|task| task.repeat_occurrence)
+            .filter(|meta| meta.template_id == template.id)
+            .map(|meta| meta.occurrence_date)
+            .max(),
+        RepeatTargetKind::Project => existing_projects
+            .iter()
+            .filter_map(|project| infer_project_occurrence_date(template, project))
+            .max(),
+    }
+}
+
+fn infer_project_occurrence_date(
+    template: &RepeatTemplate,
+    project: &Project,
+) -> Option<CalendarDate> {
+    if let PlanningBucket::Scheduled(candidate) = project.planning
+        && project_occurrence_id(template.id, candidate) == project.id
+    {
+        return Some(candidate);
+    }
+    if let (Some(deadline), Some(offset)) = (project.deadline, template.deadline_offset_days)
+        && let Ok(candidate) = start_date_for_deadline(deadline, offset)
+        && project_occurrence_id(template.id, candidate) == project.id
+    {
+        return Some(candidate);
+    }
+    None
 }
 
 fn next_set_bit_from(mask: u8, start_bit: u8) -> Option<u8> {
@@ -1650,6 +1736,7 @@ mod tests {
                 anchor_date: d("2024-01-01"),
             }],
             &[],
+            &[],
             d("2026-11-27"),
             DEFAULT_CATCHUP_CAP,
         )
@@ -1684,6 +1771,7 @@ mod tests {
                 anchor_date: d("2024-01-01"),
             }],
             &existing_tasks,
+            &[],
             d("2026-11-27"),
             DEFAULT_CATCHUP_CAP,
         )
@@ -1694,6 +1782,7 @@ mod tests {
         let next_day = advance_fixed_repeats(
             std::slice::from_ref(&tpl),
             &existing_tasks,
+            &[],
             d("2026-11-28"),
             DEFAULT_CATCHUP_CAP,
         )
@@ -1768,9 +1857,10 @@ mod tests {
         assert!(on_cancel.is_none());
 
         // Explicit CreateNextCopy DOES spawn a replacement copy from reference_date.
-        let manual_next = create_next_copy(&tpl, d("2026-11-03"), std::slice::from_ref(&occ_task))
-            .unwrap()
-            .unwrap();
+        let manual_next =
+            create_next_copy(&tpl, d("2026-11-03"), std::slice::from_ref(&occ_task), &[])
+                .unwrap()
+                .unwrap();
         assert_eq!(manual_next.occurrence_date, d("2026-11-08"));
 
         // Completing late shifts next copy from completion date.
@@ -1787,9 +1877,13 @@ mod tests {
 
         // Re-running completion with the spawned task already present is idempotent.
         let spawned_task = on_complete.to_task(tpl.created_by, now).unwrap();
-        let dup =
-            spawn_after_completion_idempotent(&tpl, d("2026-11-04"), &[occ_task, spawned_task])
-                .unwrap();
+        let dup = spawn_after_completion_idempotent(
+            &tpl,
+            d("2026-11-04"),
+            &[occ_task, spawned_task],
+            &[],
+        )
+        .unwrap();
         assert!(dup.is_none());
     }
 
@@ -1831,7 +1925,7 @@ mod tests {
                 .is_empty()
         );
         assert!(matches!(
-            create_next_copy(&paused.template, d("2026-11-05"), &[]),
+            create_next_copy(&paused.template, d("2026-11-05"), &[], &[]),
             Err(DomainError::InvalidTransition(_))
         ));
 
@@ -1870,7 +1964,7 @@ mod tests {
             Err(DomainError::InvalidTransition(_))
         ));
         assert!(matches!(
-            create_next_copy(&stopped.template, d("2026-11-05"), &[]),
+            create_next_copy(&stopped.template, d("2026-11-05"), &[], &[]),
             Err(DomainError::InvalidTransition(_))
         ));
         assert!(
@@ -1938,6 +2032,119 @@ mod tests {
         let actions = spawn.to_domain_actions(tpl.created_by);
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], DomainAction::CreateProject { .. }));
+    }
+
+    #[test]
+    fn project_repeat_spawning_is_idempotent_and_anchored_across_all_spawners() {
+        let now = Timestamp::from_millis(1_764_201_600_000);
+        let mut fixed_proj = base_template(
+            RepeatMode::FixedSchedule,
+            RepeatCadence::Monthly {
+                interval: 1,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 1 },
+            },
+        );
+        fixed_proj.target_kind = RepeatTargetKind::Project;
+        fixed_proj.deadline_offset_days = Some(5);
+
+        // 1. advance_fixed_repeats_with_anchors spawns Nov 1 and Dec 1, then deduplicates both.
+        let pass1 = advance_fixed_repeats_with_anchors(
+            &[AnchoredTemplate {
+                template: &fixed_proj,
+                anchor_date: d("2026-11-01"),
+            }],
+            &[],
+            &[],
+            d("2026-12-15"),
+            DEFAULT_CATCHUP_CAP,
+        )
+        .unwrap();
+        assert_eq!(pass1.spawns.len(), 2);
+        let mut projects: Vec<Project> = pass1
+            .spawns
+            .iter()
+            .map(|s| s.to_project(fixed_proj.created_by, now).unwrap())
+            .collect();
+
+        let pass2 = advance_fixed_repeats_with_anchors(
+            &[AnchoredTemplate {
+                template: &fixed_proj,
+                anchor_date: d("2026-11-01"),
+            }],
+            &[],
+            &projects,
+            d("2026-12-15"),
+            DEFAULT_CATCHUP_CAP,
+        )
+        .unwrap();
+        assert!(pass2.spawns.is_empty());
+
+        // 2. advance_fixed_repeats anchors from existing projects (even if planning moved to Active
+        //    while deadline remains intact) and spawns only Jan 1 + Feb 1.
+        projects[1].planning = PlanningBucket::Active;
+        let pass3 = advance_fixed_repeats(
+            std::slice::from_ref(&fixed_proj),
+            &[],
+            &projects,
+            d("2027-02-05"),
+            DEFAULT_CATCHUP_CAP,
+        )
+        .unwrap();
+        let pass3_dates: Vec<CalendarDate> =
+            pass3.spawns.iter().map(|s| s.occurrence_date).collect();
+        assert_eq!(pass3_dates, vec![d("2027-01-01"), d("2027-02-01")]);
+
+        projects.extend(
+            pass3
+                .spawns
+                .iter()
+                .map(|s| s.to_project(fixed_proj.created_by, now).unwrap()),
+        );
+        let pass4 = advance_fixed_repeats(
+            std::slice::from_ref(&fixed_proj),
+            &[],
+            &projects,
+            d("2027-02-05"),
+            DEFAULT_CATCHUP_CAP,
+        )
+        .unwrap();
+        assert!(pass4.spawns.is_empty());
+
+        // 3. create_next_copy on FixedSchedule project template anchors past latest existing (Feb 1 -> Mar 1).
+        let next_copy = create_next_copy(&fixed_proj, d("2026-11-01"), &[], &projects)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_copy.occurrence_date, d("2027-03-01"));
+
+        // 4. AfterCompletion project template deduplicates via existing_projects in both
+        //    spawn_after_completion_idempotent and create_next_copy.
+        let mut after_proj = base_template(
+            RepeatMode::AfterCompletion,
+            RepeatCadence::Daily { interval: 10 },
+        );
+        after_proj.target_kind = RepeatTargetKind::Project;
+
+        let spawned = spawn_after_completion_idempotent(&after_proj, d("2026-11-01"), &[], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(spawned.occurrence_date, d("2026-11-11"));
+        let proj = spawned.to_project(after_proj.created_by, now).unwrap();
+
+        assert!(
+            spawn_after_completion_idempotent(
+                &after_proj,
+                d("2026-11-01"),
+                &[],
+                std::slice::from_ref(&proj),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            create_next_copy(&after_proj, d("2026-11-01"), &[], &[proj])
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -2025,7 +2232,7 @@ mod tests {
         assert_eq!(tpl, tpl_snapshot);
 
         // Subsequent occurrence spawned from the template still uses the original prototype.
-        let next = create_next_copy(&tpl, d("2026-11-01"), &[edited])
+        let next = create_next_copy(&tpl, d("2026-11-01"), &[edited], &[])
             .unwrap()
             .unwrap();
         assert_eq!(next.title, tpl.title);
