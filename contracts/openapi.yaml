@@ -384,7 +384,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/TaskWriteRequest'
+              $ref: '#/components/schemas/TaskPatchRequest'
       responses:
         '200':
           description: Task updated.
@@ -478,7 +478,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ProjectWriteRequest'
+              $ref: '#/components/schemas/ProjectPatchRequest'
       responses:
         '200':
           description: Project updated.
@@ -556,7 +556,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AreaWriteRequest'
+              $ref: '#/components/schemas/AreaPatchRequest'
       responses:
         '200':
           description: Area updated.
@@ -641,7 +641,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/HeadingWriteRequest'
+              $ref: '#/components/schemas/HeadingPatchRequest'
       responses:
         '200':
           description: Heading updated.
@@ -719,7 +719,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/TagWriteRequest'
+              $ref: '#/components/schemas/TagPatchRequest'
       responses:
         '200':
           description: Tag updated.
@@ -1250,7 +1250,9 @@ components:
         status:
           $ref: '#/components/schemas/PushOpStatus'
         error:
-          $ref: '#/components/schemas/ApiError'
+          oneOf:
+            - $ref: '#/components/schemas/ApiError'
+            - type: 'null'
     SyncPushResponse:
       type: object
       required: [protocol_version, acks, server_cursor, server_time_ms]
@@ -1398,6 +1400,14 @@ components:
                 heading_id:
                   type: ['string', 'null']
                   format: uuid
+    OccurrenceMeta:
+      type: object
+      required: [template_id, occurrence_date]
+      properties:
+        template_id:
+          $ref: '#/components/schemas/Uuid'
+        occurrence_date:
+          $ref: '#/components/schemas/CalendarDate'
     Task:
       type: object
       required: [id, title, notes, processing, lifecycle, created_by, updated_by, tag_ids, created_at, updated_at]
@@ -1440,6 +1450,10 @@ components:
         completed_by:
           type: ['string', 'null']
           format: uuid
+        repeat_occurrence:
+          oneOf:
+            - $ref: '#/components/schemas/OccurrenceMeta'
+            - type: 'null'
         source_url:
           type: ['string', 'null']
           format: uri
@@ -1473,6 +1487,39 @@ components:
         effort_minutes:
           type: ['integer', 'null']
           minimum: 0
+        tag_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+    TaskPatchRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        notes:
+          type: string
+        processing:
+          type: string
+          enum: [inbox, processed]
+        parent:
+          oneOf:
+            - $ref: '#/components/schemas/TaskParent'
+            - type: 'null'
+        deadline:
+          oneOf:
+            - $ref: '#/components/schemas/CalendarDate'
+            - type: 'null'
+        effort_minutes:
+          type: ['integer', 'null']
+          minimum: 0
+        assignee_id:
+          type: ['string', 'null']
+          format: uuid
+        source_url:
+          type: ['string', 'null']
+          format: uri
+        lifecycle:
+          $ref: '#/components/schemas/LifecycleState'
         tag_ids:
           type: array
           items:
@@ -1539,6 +1586,28 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Uuid'
+    ProjectPatchRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        notes:
+          type: string
+        area_id:
+          type: ['string', 'null']
+          format: uuid
+        planning:
+          $ref: '#/components/schemas/PlanningBucket'
+        deadline:
+          oneOf:
+            - $ref: '#/components/schemas/CalendarDate'
+            - type: 'null'
+        evening_intent:
+          type: boolean
+        tag_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
     Area:
       type: object
       required: [id, name, tag_ids, created_by, updated_by, created_at, updated_at]
@@ -1562,6 +1631,15 @@ components:
     AreaWriteRequest:
       type: object
       required: [name]
+      properties:
+        name:
+          type: string
+        tag_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+    AreaPatchRequest:
+      type: object
       properties:
         name:
           type: string
@@ -1594,6 +1672,14 @@ components:
           $ref: '#/components/schemas/Uuid'
         title:
           type: string
+    HeadingPatchRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        archived_at:
+          type: ['integer', 'null']
+          format: int64
     Tag:
       type: object
       required: [id, name, created_at, updated_at]
@@ -1616,6 +1702,18 @@ components:
     TagWriteRequest:
       type: object
       required: [name]
+      properties:
+        name:
+          type: string
+        parent_id:
+          type: ['string', 'null']
+          format: uuid
+        shortcut_slot:
+          type: ['integer', 'null']
+          minimum: 1
+          maximum: 9
+    TagPatchRequest:
+      type: object
       properties:
         name:
           type: string
