@@ -83,6 +83,27 @@ impl NoteMergeState {
         result
     }
 
+    /// Records a concurrent creation note for an entity created by multiple offline replicas
+    /// under the same identifier, anchoring the common ancestor at `""` so all concurrent
+    /// creation notes merge commutatively regardless of arrival order.
+    pub fn record_concurrent_create(
+        &mut self,
+        initial_create_stamp: FieldStamp,
+        stamp: FieldStamp,
+        new_note: String,
+    ) -> NoteMergeResult {
+        if !self.base_note.is_empty() {
+            let original = std::mem::take(&mut self.base_note);
+            self.base_hash = note_hash("");
+            self.revisions
+                .entry(initial_create_stamp)
+                .or_insert(original);
+        } else if self.revisions.is_empty() {
+            self.revisions.entry(initial_create_stamp).or_default();
+        }
+        self.record_edit(stamp, new_note)
+    }
+
     /// Recomputes the converged merged Markdown note from `base_note` and all recorded
     /// revisions in canonical [`FieldStamp`] order.
     #[must_use]

@@ -173,12 +173,15 @@ impl HlcClock {
         Ok(self.last)
     }
 
-    /// Merges a `remote` [`HlcTimestamp`] observed at local physical time `now_ms`.
+    /// Computes the next [`HlcTimestamp`] for a `remote` timestamp at local time `now_ms`
+    /// without mutating this clock.
     ///
-    /// Rejects timestamps whose `remote.wall_ms` is more than `max_drift_ms` ahead of `now_ms`,
-    /// and advances the local clock so the returned timestamp is strictly greater than both
-    /// the previous local state and `remote` on `(wall_ms, logical)`.
-    pub fn receive(&mut self, remote: HlcTimestamp, now_ms: u64) -> Result<HlcTimestamp, HlcError> {
+    /// Useful for read-only pre-flight drift and overflow validation before committing an op.
+    pub fn preview_receive(
+        &self,
+        remote: HlcTimestamp,
+        now_ms: u64,
+    ) -> Result<HlcTimestamp, HlcError> {
         if let Some(drift_ms) = remote.wall_ms.checked_sub(now_ms)
             && drift_ms > self.max_drift_ms
         {
@@ -211,7 +214,17 @@ impl HlcClock {
             0
         };
 
-        self.last = HlcTimestamp::new(max_wall, next_logical, self.last.node_id);
+        Ok(HlcTimestamp::new(max_wall, next_logical, self.last.node_id))
+    }
+
+    /// Merges a `remote` [`HlcTimestamp`] observed at local physical time `now_ms`.
+    ///
+    /// Rejects timestamps whose `remote.wall_ms` is more than `max_drift_ms` ahead of `now_ms`,
+    /// and advances the local clock so the returned timestamp is strictly greater than both
+    /// the previous local state and `remote` on `(wall_ms, logical)`.
+    pub fn receive(&mut self, remote: HlcTimestamp, now_ms: u64) -> Result<HlcTimestamp, HlcError> {
+        let next = self.preview_receive(remote, now_ms)?;
+        self.last = next;
         Ok(self.last)
     }
 

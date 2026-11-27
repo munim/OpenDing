@@ -6,9 +6,9 @@ use super::*;
 use crate::action::{ActorCapabilities, DomainAction, FieldPatch, PurgeTarget, TagTarget};
 use crate::calendar::CalendarDate;
 use crate::model::{
-    ActorId, ActorType, Area, AreaId, LifecycleState, OpId, OrderContext, OrderEntry, OrderKey,
-    PlanningBucket, ProcessingState, Project, ProjectId, TagId, Task, TaskId, TaskParent,
-    Timestamp, UserId,
+    ActorId, ActorType, Area, AreaId, ChecklistItemId, HeadingId, LifecycleState, OpId,
+    OrderContext, OrderEntry, OrderKey, PlanningBucket, ProcessingState, Project, ProjectId,
+    ShareGrant, ShareRole, ShareScope, TagId, Task, TaskId, TaskParent, Timestamp, UserId,
 };
 use crate::query::{ViewKind, ViewQuery, ViewResult, evaluate_view};
 use crate::wire::{OpEnvelope, PROTOCOL_VERSION, PushOpStatus, SyncAndSharingSuite};
@@ -960,4 +960,1012 @@ fn property_500_randomized_permutations_converge_idempotently_without_note_loss(
             );
         }
     }
+}
+
+// ============================================================================
+// 6. Reviewer Regression Tests (HLC atomicity, Create* convergence, Checklist
+//    tombstones, ConvertTaskToProject, UpdateProject evening_intent, ReorderItem)
+// ============================================================================
+
+#[test]
+fn regression_hlc_unmutated_on_rejected_ops_and_logical_overflow_distinct_code() {
+    let user = ActorId::from_uuid(Uuid::from_u128(9001));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(9002));
+
+    let mut state = SyncState::new().with_hlc(HlcClock::from_state(
+        HlcTimestamp::new(10_000, 3, 7),
+        DEFAULT_MAX_DRIFT_MS,
+    ));
+    let initial_hlc = state.hlc.clone();
+
+    // 1. Rejected by forbid_hard_delete -> HLC must NOT advance.
+    let purge_op = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9101)),
+        user,
+        ActorType::Human,
+        15_000,
+        1,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Task(task_id),
+        },
+    );
+    let res = apply_remote_op(
+        &mut state,
+        &purge_op,
+        SyncApplyContext {
+            forbid_hard_delete: true,
+            now_ms: Some(15_000),
+            ..SyncApplyContext::default()
+        },
+    );
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(res.error.unwrap().code, "permission_denied");
+    assert_eq!(state.hlc, initial_hlc);
+
+    // 2. Rejected by action.validate() (empty area name) -> HLC must NOT advance.
+    let bad_area = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9102)),
+        user,
+        ActorType::Human,
+        16_000,
+        2,
+        DomainAction::CreateArea {
+            area_id: AreaId::from_uuid(Uuid::from_u128(9003)),
+            name: "   ".to_string(),
+            tag_ids: vec![],
+        },
+    );
+    let res = apply_remote_op(
+        &mut state,
+        &bad_area,
+        SyncApplyContext {
+            now_ms: Some(16_000),
+            ..SyncApplyContext::default()
+        },
+    );
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(res.error.unwrap().code, "invalid_input");
+    assert_eq!(state.hlc, initial_hlc);
+
+    // 3. Rejected inside apply_action_field_merge (not_found) -> HLC must NOT advance.
+    let missing_task = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9103)),
+        user,
+        ActorType::Human,
+        17_000,
+        3,
+        DomainAction::AssignDeadline {
+            task_id,
+            deadline: None,
+        },
+    );
+    let res = apply_remote_op(
+        &mut state,
+        &missing_task,
+        SyncApplyContext {
+            now_ms: Some(17_000),
+            ..SyncApplyContext::default()
+        },
+    );
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(res.error.unwrap().code, "not_found");
+    assert_eq!(state.hlc, initial_hlc);
+
+    // 4. HlcError::LogicalOverflow maps to distinct `hlc_logical_overflow` error code.
+    let mut overflow_state = SyncState::new().with_hlc(HlcClock::from_state(
+        HlcTimestamp::new(20_000, u16::MAX, 1),
+        DEFAULT_MAX_DRIFT_MS,
+    ));
+    let overflow_hlc_before = overflow_state.hlc.clone();
+    let create_op = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9104)),
+        user,
+        ActorType::Human,
+        20_000,
+        4,
+        DomainAction::CreateTask {
+            task_id,
+            title: "Overflow test".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Inbox,
+            parent: None,
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+    );
+    let res = apply_remote_op(
+        &mut overflow_state,
+        &create_op,
+        SyncApplyContext {
+            now_ms: Some(20_000),
+            ..SyncApplyContext::default()
+        },
+    );
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(res.error.unwrap().code, "hlc_logical_overflow");
+    assert_eq!(overflow_state.hlc, overflow_hlc_before);
+}
+
+#[test]
+fn regression_concurrent_create_ops_converge_across_permutations() {
+    let actor_a = ActorId::from_uuid(Uuid::from_u128(8001));
+    let actor_b = ActorId::from_uuid(Uuid::from_u128(8002));
+    let area_id = AreaId::from_uuid(Uuid::from_u128(8100));
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(8200));
+    let heading_id = HeadingId::from_uuid(Uuid::from_u128(8300));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(8400));
+    let tag_a = TagId::from_uuid(Uuid::from_u128(8501));
+    let tag_b = TagId::from_uuid(Uuid::from_u128(8502));
+    let ctx = SyncApplyContext::default();
+
+    // Concurrent CreateArea ops with same area_id and identical timestamp (actor tie-break).
+    let area_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(8601)),
+            actor_a,
+            ActorType::Human,
+            5_000,
+            1,
+            DomainAction::CreateArea {
+                area_id,
+                name: "Area A".to_string(),
+                tag_ids: vec![tag_a],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(8602)),
+            actor_b,
+            ActorType::Human,
+            5_000,
+            1,
+            DomainAction::CreateArea {
+                area_id,
+                name: "Area B".to_string(),
+                tag_ids: vec![tag_b],
+            },
+        ),
+    ];
+
+    // Concurrent CreateProject ops with same project_id and distinct notes.
+    let project_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(8603)),
+            actor_a,
+            ActorType::Human,
+            6_000,
+            2,
+            DomainAction::CreateProject {
+                project_id,
+                title: "Proj A".to_string(),
+                notes: "Project notes from A".to_string(),
+                area_id: Some(area_id),
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![tag_a],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(8604)),
+            actor_b,
+            ActorType::Human,
+            6_500,
+            2,
+            DomainAction::CreateProject {
+                project_id,
+                title: "Proj B".to_string(),
+                notes: "Project notes from B".to_string(),
+                area_id: Some(area_id),
+                planning: PlanningBucket::Someday,
+                deadline: Some(CalendarDate::new(2026, 12, 15).unwrap()),
+                tag_ids: vec![tag_b],
+            },
+        ),
+    ];
+
+    // Concurrent CreateHeading ops with same heading_id.
+    let heading_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(8605)),
+            actor_a,
+            ActorType::Human,
+            7_000,
+            3,
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                title: "Heading Older".to_string(),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(8606)),
+            actor_b,
+            ActorType::Human,
+            7_500,
+            3,
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                title: "Heading Newer".to_string(),
+            },
+        ),
+    ];
+
+    // Concurrent CreateTask ops with same task_id and distinct notes.
+    let task_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(8607)),
+            actor_a,
+            ActorType::Human,
+            8_000,
+            4,
+            DomainAction::CreateTask {
+                task_id,
+                title: "Task A".to_string(),
+                notes: "Task notes from A".to_string(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(heading_id),
+                }),
+                deadline: None,
+                effort_minutes: Some(30),
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![tag_a],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(8608)),
+            actor_b,
+            ActorType::Human,
+            8_000,
+            4,
+            DomainAction::CreateTask {
+                task_id,
+                title: "Task B".to_string(),
+                notes: "Task notes from B".to_string(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(heading_id),
+                }),
+                deadline: Some(CalendarDate::new(2026, 12, 10).unwrap()),
+                effort_minutes: Some(60),
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![tag_b],
+            },
+        ),
+    ];
+
+    let mut fwd = SyncState::new();
+    let _ = apply_remote_ops(&mut fwd, &area_ops, ctx);
+    let _ = apply_remote_ops(&mut fwd, &project_ops, ctx);
+    let _ = apply_remote_ops(&mut fwd, &heading_ops, ctx);
+    let _ = apply_remote_ops(&mut fwd, &task_ops, ctx);
+
+    let mut rev = SyncState::new();
+    let mut rev_area = area_ops;
+    rev_area.reverse();
+    let mut rev_project = project_ops;
+    rev_project.reverse();
+    let mut rev_heading = heading_ops;
+    rev_heading.reverse();
+    let mut rev_task = task_ops;
+    rev_task.reverse();
+    let _ = apply_remote_ops(&mut rev, &rev_area, ctx);
+    let _ = apply_remote_ops(&mut rev, &rev_project, ctx);
+    let _ = apply_remote_ops(&mut rev, &rev_heading, ctx);
+    let _ = apply_remote_ops(&mut rev, &rev_task, ctx);
+
+    assert_eq!(fwd.workspace, rev.workspace);
+    assert_eq!(
+        serde_json::to_string(&fwd.to_snapshot()).unwrap(),
+        serde_json::to_string(&rev.to_snapshot()).unwrap()
+    );
+    assert_eq!(fwd.workspace.areas[&area_id].name, "Area B");
+    assert_eq!(fwd.workspace.projects[&project_id].title, "Proj B");
+    assert!(
+        fwd.workspace.projects[&project_id]
+            .notes
+            .contains("Project notes from A")
+    );
+    assert!(
+        fwd.workspace.projects[&project_id]
+            .notes
+            .contains("Project notes from B")
+    );
+    assert_eq!(fwd.workspace.headings[&heading_id].title, "Heading Newer");
+    assert_eq!(fwd.workspace.tasks[&task_id].title, "Task B");
+    assert!(
+        fwd.workspace.tasks[&task_id]
+            .notes
+            .contains("Task notes from A")
+    );
+    assert!(
+        fwd.workspace.tasks[&task_id]
+            .notes
+            .contains("Task notes from B")
+    );
+}
+
+#[test]
+fn regression_checklist_delete_is_irreversible_tombstone_across_all_permutations() {
+    let actor = ActorId::from_uuid(Uuid::from_u128(7001));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(7002));
+    let item_id = ChecklistItemId::from_uuid(Uuid::from_u128(7003));
+    let ctx = SyncApplyContext::default();
+
+    let mut base = SyncState::new();
+    let setup = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(7100)),
+            actor,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateTask {
+                task_id,
+                title: "Parent task".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(7101)),
+            actor,
+            ActorType::Human,
+            1_050,
+            2,
+            DomainAction::UpsertChecklistItem {
+                item_id,
+                task_id,
+                text: "Initial step".to_string(),
+                completed: false,
+            },
+        ),
+    ];
+    let _ = apply_remote_ops(&mut base, &setup, ctx);
+
+    let upsert_100 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(7201)),
+        actor,
+        ActorType::Human,
+        2_100,
+        3,
+        DomainAction::UpsertChecklistItem {
+            item_id,
+            task_id,
+            text: "Edit 100".to_string(),
+            completed: false,
+        },
+    );
+    let delete_200 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(7202)),
+        actor,
+        ActorType::Human,
+        2_200,
+        4,
+        DomainAction::DeleteChecklistItem { item_id },
+    );
+    let upsert_300 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(7203)),
+        actor,
+        ActorType::Human,
+        2_300,
+        5,
+        DomainAction::UpsertChecklistItem {
+            item_id,
+            task_id,
+            text: "Edit 300".to_string(),
+            completed: true,
+        },
+    );
+    let toggle_400 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(7204)),
+        actor,
+        ActorType::Human,
+        2_400,
+        6,
+        DomainAction::ToggleChecklistItem {
+            item_id,
+            completed: true,
+        },
+    );
+
+    let perms = [
+        vec![upsert_100.clone(), delete_200.clone(), upsert_300.clone()],
+        vec![upsert_100.clone(), upsert_300.clone(), delete_200.clone()],
+        vec![delete_200.clone(), upsert_100.clone(), upsert_300.clone()],
+        vec![upsert_300.clone(), delete_200.clone(), upsert_100.clone()],
+    ];
+
+    for (idx, ops) in perms.iter().enumerate() {
+        let mut s = base.clone();
+        let _ = apply_remote_ops(&mut s, ops, ctx);
+        assert!(
+            !s.workspace.checklist_items.contains_key(&item_id),
+            "perm {idx}: checklist item resurrected"
+        );
+        assert!(
+            s.is_purged(EntityKind::ChecklistItem, Uuid::from(item_id)),
+            "perm {idx}: checklist tombstone missing"
+        );
+
+        // ToggleChecklistItem after purge must return tombstone_conflict (not not_found).
+        let toggle_res = apply_remote_op(&mut s, &toggle_400, ctx);
+        assert_eq!(toggle_res.status, PushOpStatus::Rejected);
+        assert_eq!(toggle_res.error.unwrap().code, "tombstone_conflict");
+    }
+}
+
+#[test]
+fn regression_convert_task_to_project_promotes_checklist_inherits_area_plan_and_tombstones() {
+    let actor = ActorId::from_uuid(Uuid::from_u128(6001));
+    let user = UserId::from_uuid(actor.as_uuid());
+    let area_id = AreaId::from_uuid(Uuid::from_u128(6010));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(6020));
+    let item1 = ChecklistItemId::from_uuid(Uuid::from_u128(6031));
+    let item2 = ChecklistItemId::from_uuid(Uuid::from_u128(6032));
+    let new_project_id = ProjectId::from_uuid(Uuid::from_u128(6040));
+    let existing_project_id = ProjectId::from_uuid(Uuid::from_u128(6041));
+    let today = CalendarDate::new(2026, 11, 27).unwrap();
+    let ctx = SyncApplyContext {
+        today: Some(today),
+        ..SyncApplyContext::default()
+    };
+
+    let mut state = SyncState::new();
+    let setup = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(6101)),
+            actor,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateArea {
+                area_id,
+                name: "Engineering".to_string(),
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(6102)),
+            actor,
+            ActorType::Human,
+            1_010,
+            2,
+            DomainAction::CreateProject {
+                project_id: existing_project_id,
+                title: "Existing".to_string(),
+                notes: String::new(),
+                area_id: Some(area_id),
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(6103)),
+            actor,
+            ActorType::Human,
+            1_020,
+            3,
+            DomainAction::CreateTask {
+                task_id,
+                title: "Ship sync".to_string(),
+                notes: "Sync notes".to_string(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id: existing_project_id,
+                    heading_id: None,
+                }),
+                deadline: Some(today),
+                effort_minutes: Some(90),
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(6104)),
+            actor,
+            ActorType::Human,
+            1_030,
+            4,
+            DomainAction::AssignPersonalPlan {
+                user_id: user,
+                task_id,
+                planning: PlanningBucket::Scheduled(today),
+                evening_intent: true,
+                today_order: FieldPatch::Unchanged,
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(6105)),
+            actor,
+            ActorType::Human,
+            1_040,
+            5,
+            DomainAction::UpsertChecklistItem {
+                item_id: item1,
+                task_id,
+                text: "Second by order".to_string(),
+                completed: true,
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(6106)),
+            actor,
+            ActorType::Human,
+            1_050,
+            6,
+            DomainAction::UpsertChecklistItem {
+                item_id: item2,
+                task_id,
+                text: "First by order".to_string(),
+                completed: false,
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(6107)),
+            actor,
+            ActorType::Human,
+            1_060,
+            7,
+            DomainAction::ReorderItem {
+                context: OrderContext::Checklist(task_id),
+                item_id: Uuid::from(item2),
+                position: OrderKey::new("a0").unwrap(),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(6108)),
+            actor,
+            ActorType::Human,
+            1_070,
+            8,
+            DomainAction::ReorderItem {
+                context: OrderContext::Checklist(task_id),
+                item_id: Uuid::from(item1),
+                position: OrderKey::new("a1").unwrap(),
+            },
+        ),
+    ];
+    let res = apply_remote_ops(&mut state, &setup, ctx);
+    assert!(res.iter().all(|r| r.status == PushOpStatus::Applied));
+
+    // Guard: converting into an existing project_id is rejected without mutating state.
+    let collide_op = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(6109)),
+        actor,
+        ActorType::Human,
+        1_100,
+        9,
+        DomainAction::ConvertTaskToProject {
+            task_id,
+            new_project_id: existing_project_id,
+            area_id: None,
+        },
+    );
+    let collide_res = apply_remote_op(&mut state, &collide_op, ctx);
+    assert_eq!(collide_res.status, PushOpStatus::Rejected);
+    assert_eq!(collide_res.error.unwrap().code, "invalid_transition");
+    assert!(state.workspace.tasks.contains_key(&task_id));
+
+    // Convert with area_id: None -> inherits parent project's Area and actor's plan.
+    let convert_op_id = OpId::from_uuid(Uuid::from_u128(6110));
+    let convert_op = make_envelope(
+        convert_op_id,
+        actor,
+        ActorType::Human,
+        1_200,
+        10,
+        DomainAction::ConvertTaskToProject {
+            task_id,
+            new_project_id,
+            area_id: None,
+        },
+    );
+    let convert_res = apply_remote_op(&mut state, &convert_op, ctx);
+    assert_eq!(convert_res.status, PushOpStatus::Applied);
+
+    let proj = &state.workspace.projects[&new_project_id];
+    assert_eq!(proj.area_id, Some(area_id));
+    assert_eq!(proj.planning, PlanningBucket::Scheduled(today));
+    assert!(proj.evening_intent);
+
+    // Checklist items promoted into deterministic child tasks in checklist order.
+    let expected_child_first = TaskId::from_uuid(Uuid::new_v5(
+        &convert_op_id.as_uuid(),
+        item2.as_uuid().as_bytes(),
+    ));
+    let expected_child_second = TaskId::from_uuid(Uuid::new_v5(
+        &convert_op_id.as_uuid(),
+        item1.as_uuid().as_bytes(),
+    ));
+    let ordered_children = state.ordered_entries(OrderContext::Project(new_project_id));
+    assert_eq!(ordered_children.len(), 2);
+    assert_eq!(
+        ordered_children[0].item_id,
+        Uuid::from(expected_child_first)
+    );
+    assert_eq!(
+        ordered_children[1].item_id,
+        Uuid::from(expected_child_second)
+    );
+    assert_eq!(
+        state.workspace.tasks[&expected_child_first].title,
+        "First by order"
+    );
+    assert_eq!(
+        state.workspace.tasks[&expected_child_first].lifecycle,
+        LifecycleState::Open
+    );
+    assert_eq!(
+        state.workspace.tasks[&expected_child_second].title,
+        "Second by order"
+    );
+    assert!(matches!(
+        state.workspace.tasks[&expected_child_second].lifecycle,
+        LifecycleState::Completed { .. }
+    ));
+
+    // Source task is tombstoned so stale offline edits reject with tombstone_conflict.
+    assert!(state.is_purged(EntityKind::Task, Uuid::from(task_id)));
+    let stale = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(6111)),
+        actor,
+        ActorType::Human,
+        1_300,
+        11,
+        DomainAction::UpdateTaskContent {
+            task_id,
+            title: Some("Stale".to_string()),
+            notes: None,
+            assignee_id: FieldPatch::Unchanged,
+            source_url: FieldPatch::Unchanged,
+        },
+    );
+    let stale_res = apply_remote_op(&mut state, &stale, ctx);
+    assert_eq!(stale_res.status, PushOpStatus::Rejected);
+    assert_eq!(stale_res.error.unwrap().code, "tombstone_conflict");
+}
+
+#[test]
+fn regression_update_project_validates_evening_intent_invariants() {
+    let actor = ActorId::from_uuid(Uuid::from_u128(5001));
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(5010));
+    let today = CalendarDate::new(2026, 11, 27).unwrap();
+    let tomorrow = today.add_days(1).unwrap();
+    let ctx = SyncApplyContext {
+        today: Some(today),
+        ..SyncApplyContext::default()
+    };
+
+    let mut state = SyncState::new();
+    let create = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(5101)),
+        actor,
+        ActorType::Human,
+        1_000,
+        1,
+        DomainAction::CreateProject {
+            project_id,
+            title: "Launch".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            tag_ids: vec![],
+        },
+    );
+    assert_eq!(
+        apply_remote_op(&mut state, &create, ctx).status,
+        PushOpStatus::Applied
+    );
+
+    // Reject evening_intent=true on Active project.
+    let bad_active = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(5102)),
+        actor,
+        ActorType::Human,
+        1_100,
+        2,
+        DomainAction::UpdateProject {
+            project_id,
+            title: None,
+            notes: None,
+            area_id: FieldPatch::Unchanged,
+            planning: None,
+            deadline: FieldPatch::Unchanged,
+            evening_intent: Some(true),
+        },
+    );
+    let res = apply_remote_op(&mut state, &bad_active, ctx);
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(res.error.unwrap().code, "invalid_transition");
+    assert!(!state.workspace.projects[&project_id].evening_intent);
+
+    // Reject evening_intent=true when scheduled on tomorrow (not today).
+    let bad_tomorrow = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(5103)),
+        actor,
+        ActorType::Human,
+        1_200,
+        3,
+        DomainAction::UpdateProject {
+            project_id,
+            title: None,
+            notes: None,
+            area_id: FieldPatch::Unchanged,
+            planning: Some(PlanningBucket::Scheduled(tomorrow)),
+            deadline: FieldPatch::Unchanged,
+            evening_intent: Some(true),
+        },
+    );
+    let res = apply_remote_op(&mut state, &bad_tomorrow, ctx);
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(res.error.unwrap().code, "invalid_transition");
+    assert_eq!(
+        state.workspace.projects[&project_id].planning,
+        PlanningBucket::Active
+    );
+
+    // Accept evening_intent=true when scheduled on today, then clear on move to Someday.
+    let good_today = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(5104)),
+        actor,
+        ActorType::Human,
+        1_300,
+        4,
+        DomainAction::UpdateProject {
+            project_id,
+            title: None,
+            notes: None,
+            area_id: FieldPatch::Unchanged,
+            planning: Some(PlanningBucket::Scheduled(today)),
+            deadline: FieldPatch::Unchanged,
+            evening_intent: Some(true),
+        },
+    );
+    assert_eq!(
+        apply_remote_op(&mut state, &good_today, ctx).status,
+        PushOpStatus::Applied
+    );
+    assert!(state.workspace.projects[&project_id].evening_intent);
+
+    let move_someday = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(5105)),
+        actor,
+        ActorType::Human,
+        1_400,
+        5,
+        DomainAction::UpdateProject {
+            project_id,
+            title: None,
+            notes: None,
+            area_id: FieldPatch::Unchanged,
+            planning: Some(PlanningBucket::Someday),
+            deadline: FieldPatch::Unchanged,
+            evening_intent: None,
+        },
+    );
+    assert_eq!(
+        apply_remote_op(&mut state, &move_someday, ctx).status,
+        PushOpStatus::Applied
+    );
+    assert_eq!(
+        state.workspace.projects[&project_id].planning,
+        PlanningBucket::Someday
+    );
+    assert!(!state.workspace.projects[&project_id].evening_intent);
+}
+
+#[test]
+fn regression_reorder_personal_today_and_missing_heading_guards() {
+    let owner = ActorId::from_uuid(Uuid::from_u128(4001));
+    let viewer = ActorId::from_uuid(Uuid::from_u128(4002));
+    let outsider = ActorId::from_uuid(Uuid::from_u128(4003));
+    let owner_uid = UserId::from_uuid(owner.as_uuid());
+    let viewer_uid = UserId::from_uuid(viewer.as_uuid());
+    let outsider_uid = UserId::from_uuid(outsider.as_uuid());
+
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(4010));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(4020));
+    let purged_task_id = TaskId::from_uuid(Uuid::from_u128(4021));
+    let missing_heading_id = HeadingId::from_uuid(Uuid::from_u128(4030));
+
+    let mut ws = crate::reducer::WorkspaceState::new();
+    let ts = Timestamp::from_millis(1_000);
+    ws.projects.insert(
+        project_id,
+        Project {
+            id: project_id,
+            title: "Shared".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            evening_intent: false,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            tag_ids: vec![],
+            created_by: owner_uid,
+            updated_by: owner_uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.tasks.insert(
+        task_id,
+        Task {
+            id: task_id,
+            title: "Shared task".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            }),
+            deadline: None,
+            effort_minutes: None,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            assignee_id: None,
+            created_by: owner_uid,
+            updated_by: owner_uid,
+            completed_by: None,
+            repeat_occurrence: None,
+            source_url: None,
+            tag_ids: vec![],
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.tasks.insert(
+        purged_task_id,
+        Task {
+            id: purged_task_id,
+            title: "To purge".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: None,
+            deadline: None,
+            effort_minutes: None,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: Some(ts),
+            assignee_id: None,
+            created_by: owner_uid,
+            updated_by: owner_uid,
+            completed_by: None,
+            repeat_occurrence: None,
+            source_url: None,
+            tag_ids: vec![],
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.share_grants.insert(
+        (ShareScope::Project(project_id), owner_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: owner_uid,
+            role: ShareRole::Owner,
+            granted_by: owner_uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.share_grants.insert(
+        (ShareScope::Project(project_id), viewer_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: viewer_uid,
+            role: ShareRole::Viewer,
+            granted_by: owner_uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+
+    let mut state = SyncState::from_workspace(ws);
+    let ctx = SyncApplyContext::default();
+
+    // Purge `purged_task_id`.
+    let purge = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(4100)),
+        owner,
+        ActorType::Human,
+        1_100,
+        1,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Task(purged_task_id),
+        },
+    );
+    assert_eq!(
+        apply_remote_op(&mut state, &purge, ctx).status,
+        PushOpStatus::Applied
+    );
+
+    // 1. PersonalToday reorder on purged task -> tombstone_conflict.
+    let reorder_purged = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(4101)),
+        owner,
+        ActorType::Human,
+        1_200,
+        2,
+        DomainAction::ReorderItem {
+            context: OrderContext::PersonalToday(owner_uid),
+            item_id: Uuid::from(purged_task_id),
+            position: OrderKey::new("a0").unwrap(),
+        },
+    );
+    let res = apply_remote_op(&mut state, &reorder_purged, ctx);
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(res.error.unwrap().code, "tombstone_conflict");
+
+    // 2. PersonalToday reorder by outsider (no grant on shared project) -> permission_denied.
+    let reorder_outsider = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(4102)),
+        outsider,
+        ActorType::Human,
+        1_300,
+        1,
+        DomainAction::ReorderItem {
+            context: OrderContext::PersonalToday(outsider_uid),
+            item_id: Uuid::from(task_id),
+            position: OrderKey::new("a0").unwrap(),
+        },
+    );
+    let res = apply_remote_op(&mut state, &reorder_outsider, ctx);
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(res.error.unwrap().code, "permission_denied");
+
+    // 3. PersonalToday reorder by Viewer on shared project task -> allowed!
+    let reorder_viewer = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(4103)),
+        viewer,
+        ActorType::Human,
+        1_400,
+        1,
+        DomainAction::ReorderItem {
+            context: OrderContext::PersonalToday(viewer_uid),
+            item_id: Uuid::from(task_id),
+            position: OrderKey::new("a0").unwrap(),
+        },
+    );
+    assert_eq!(
+        apply_remote_op(&mut state, &reorder_viewer, ctx).status,
+        PushOpStatus::Applied
+    );
+
+    // 4. Reorder on missing Heading -> not_found.
+    let reorder_missing_heading = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(4104)),
+        owner,
+        ActorType::Human,
+        1_500,
+        3,
+        DomainAction::ReorderItem {
+            context: OrderContext::Heading(missing_heading_id),
+            item_id: Uuid::from(task_id),
+            position: OrderKey::new("a0").unwrap(),
+        },
+    );
+    let res = apply_remote_op(&mut state, &reorder_missing_heading, ctx);
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(res.error.unwrap().code, "not_found");
 }

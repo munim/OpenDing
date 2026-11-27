@@ -19,8 +19,9 @@ use crate::model::{
     ReminderState, RepeatTemplate, ShareRole, ShareScope, Snapshot, Tag, Task, TaskId, TaskParent,
     Timestamp, UserId, UserTaskPlan,
 };
+use crate::order::rebalance_keys;
 use crate::reducer::{LoggingPolicy, WorkspaceState};
-use crate::sync::hlc::{FieldStamp, HlcClock, HlcTimestamp};
+use crate::sync::hlc::{FieldStamp, HlcClock, HlcError, HlcTimestamp};
 use crate::sync::notes_merge::NoteMergeState;
 use crate::wire::{ApiError, OpEnvelope, PROTOCOL_VERSION, PushOpStatus, SyncPushAck};
 
@@ -171,6 +172,8 @@ pub enum FieldKey {
     LastSyncedAt,
     /// Deletion marker for hard-deletable sub-items (`ChecklistItem`).
     Deleted,
+    /// Entity-level creation metadata (`created_at` / `created_by`) using earliest-stamp wins.
+    CreatedMeta,
     /// Entity-level audit metadata (`updated_at` / `updated_by`).
     UpdatedMeta,
 }
@@ -374,6 +377,10 @@ impl SyncState {
             let id = Uuid::from(task.id);
             let stamp = FieldStamp::initial(task.updated_at);
             self.seed_task_clocks(id, stamp);
+            self.field_clocks.insert(
+                (EntityKind::Task, id, FieldKey::CreatedMeta),
+                FieldStamp::initial(task.created_at),
+            );
             self.note_states
                 .insert((EntityKind::Task, id), NoteMergeState::new(task.notes));
             if let Some(trashed_at) = task.trashed_at {
@@ -393,6 +400,10 @@ impl SyncState {
             let id = Uuid::from(project.id);
             let stamp = FieldStamp::initial(project.updated_at);
             self.seed_project_clocks(id, stamp);
+            self.field_clocks.insert(
+                (EntityKind::Project, id, FieldKey::CreatedMeta),
+                FieldStamp::initial(project.created_at),
+            );
             self.note_states.insert(
                 (EntityKind::Project, id),
                 NoteMergeState::new(project.notes),
@@ -417,6 +428,10 @@ impl SyncState {
                 self.field_clocks
                     .insert((EntityKind::Area, id, field), stamp);
             }
+            self.field_clocks.insert(
+                (EntityKind::Area, id, FieldKey::CreatedMeta),
+                FieldStamp::initial(area.created_at),
+            );
         }
 
         let headings: Vec<Heading> = self.workspace.headings.values().cloned().collect();
@@ -432,6 +447,10 @@ impl SyncState {
                 self.field_clocks
                     .insert((EntityKind::Heading, id, field), stamp);
             }
+            self.field_clocks.insert(
+                (EntityKind::Heading, id, FieldKey::CreatedMeta),
+                FieldStamp::initial(heading.created_at),
+            );
         }
 
         let checklists: Vec<ChecklistItem> =
@@ -448,6 +467,10 @@ impl SyncState {
                 self.field_clocks
                     .insert((EntityKind::ChecklistItem, id, field), stamp);
             }
+            self.field_clocks.insert(
+                (EntityKind::ChecklistItem, id, FieldKey::CreatedMeta),
+                FieldStamp::initial(item.created_at),
+            );
         }
 
         let tags: Vec<Tag> = self.workspace.tags.values().cloned().collect();
@@ -546,6 +569,7 @@ impl SyncState {
             FieldKey::AssigneeId,
             FieldKey::SourceUrl,
             FieldKey::TagIds,
+            FieldKey::CreatedMeta,
             FieldKey::UpdatedMeta,
         ] {
             self.field_clocks
@@ -565,6 +589,7 @@ impl SyncState {
             FieldKey::LoggedAt,
             FieldKey::TrashedAt,
             FieldKey::TagIds,
+            FieldKey::CreatedMeta,
             FieldKey::UpdatedMeta,
         ] {
             self.field_clocks
@@ -602,6 +627,23 @@ impl SyncState {
         let key = (kind, entity_id, field);
         match self.field_clocks.get(&key) {
             Some(&existing) if stamp <= existing => false,
+            _ => {
+                self.field_clocks.insert(key, stamp);
+                true
+            }
+        }
+    }
+
+    fn lww_min_wins(
+        &mut self,
+        kind: EntityKind,
+        entity_id: Uuid,
+        field: FieldKey,
+        stamp: FieldStamp,
+    ) -> bool {
+        let key = (kind, entity_id, field);
+        match self.field_clocks.get(&key) {
+            Some(&existing) if stamp >= existing => false,
             _ => {
                 self.field_clocks.insert(key, stamp);
                 true
@@ -770,6 +812,7 @@ impl SyncState {
     fn check_order_context_access(
         &self,
         context: OrderContext,
+        item_id: Uuid,
         actor_user_id: UserId,
     ) -> Result<(), ApiError> {
         match context {
@@ -780,6 +823,11 @@ impl SyncState {
                         "cannot modify another user's personal Today order",
                     ));
                 }
+                self.check_not_purged(EntityKind::Task, item_id)?;
+                let task_id = TaskId::from_uuid(item_id);
+                if let Some(task) = self.workspace.tasks.get(&task_id) {
+                    self.check_parent_read_access(task.parent, actor_user_id)?;
+                }
                 Ok(())
             }
             OrderContext::Project(pid) => {
@@ -787,15 +835,19 @@ impl SyncState {
                 self.check_project_write_access(pid, actor_user_id)
             }
             OrderContext::Heading(hid) => {
-                if let Some(heading) = self.workspace.headings.get(&hid) {
-                    self.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
-                    self.check_project_write_access(heading.project_id, actor_user_id)?;
-                }
+                let heading = self
+                    .workspace
+                    .headings
+                    .get(&hid)
+                    .ok_or_else(|| not_found_err("heading", hid))?;
+                self.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
+                self.check_project_write_access(heading.project_id, actor_user_id)?;
                 Ok(())
             }
             OrderContext::Area(aid) => self.check_area_write_access(aid, actor_user_id),
             OrderContext::Checklist(tid) => {
                 self.check_not_purged(EntityKind::Task, Uuid::from(tid))?;
+                self.check_not_purged(EntityKind::ChecklistItem, item_id)?;
                 if let Some(task) = self.workspace.tasks.get(&tid) {
                     self.check_parent_write_access(
                         task.parent,
@@ -1006,14 +1058,15 @@ pub fn apply_remote_op(
     };
     let stamp = FieldStamp::from_envelope(envelope);
 
-    // 3. Optional HLC drift guard when local physical wall-clock `now_ms` is provided.
+    // 3. Read-only HLC drift and logical-overflow pre-flight check when `now_ms` is provided.
     if let Some(now_ms) = ctx.now_ms
-        && let Err(err) = sync_state.hlc.receive(stamp.hlc(), now_ms)
+        && let Err(err) = sync_state.hlc.preview_receive(stamp.hlc(), now_ms)
     {
-        return rejected(
-            envelope.op_id,
-            ApiError::new("clock_drift_exceeded", err.to_string()),
-        );
+        let code = match err {
+            HlcError::ClockDriftExceeded { .. } => "clock_drift_exceeded",
+            HlcError::LogicalOverflow { .. } => "hlc_logical_overflow",
+        };
+        return rejected(envelope.op_id, ApiError::new(code, err.to_string()));
     }
 
     // 4. Policy guard: forbid_hard_delete blocks PurgeTrashed before any mutation.
@@ -1035,7 +1088,9 @@ pub fn apply_remote_op(
     // 6. Execute field-level merge atomically (all checks happen before state mutation).
     match apply_action_field_merge(sync_state, &meta, stamp, &envelope.action, ctx) {
         Ok(note_had_conflict) => {
-            if ctx.now_ms.is_none() {
+            if let Some(now_ms) = ctx.now_ms {
+                let _ = sync_state.hlc.receive(stamp.hlc(), now_ms);
+            } else {
                 sync_state.hlc.observe_deterministic(stamp.hlc());
             }
             sync_state.server_cursor += 1;
@@ -1117,13 +1172,17 @@ fn apply_action_field_merge(
                 if state.lww_wins(EntityKind::Task, tid, FieldKey::TagIds, stamp) {
                     existing.tag_ids = dedup_preserve_order(tag_ids);
                 }
+                let initial_create_stamp = state
+                    .current_stamp(EntityKind::Task, tid, FieldKey::CreatedMeta)
+                    .unwrap_or_else(|| FieldStamp::initial(existing.created_at));
                 let merge_res = state
                     .note_states
                     .entry((EntityKind::Task, tid))
                     .or_insert_with(|| NoteMergeState::new(existing.notes.clone()))
-                    .record_edit(stamp, notes.clone());
+                    .record_concurrent_create(initial_create_stamp, stamp, notes.clone());
                 existing.notes = merge_res.merged;
-                if meta.timestamp_ms < existing.created_at {
+                let _ = state.lww_wins(EntityKind::Task, tid, FieldKey::Notes, stamp);
+                if state.lww_min_wins(EntityKind::Task, tid, FieldKey::CreatedMeta, stamp) {
                     existing.created_at = meta.timestamp_ms;
                     existing.created_by = actor;
                 }
@@ -1782,29 +1841,72 @@ fn apply_action_field_merge(
                 .get(task_id)
                 .cloned()
                 .ok_or_else(|| not_found_err("task", task_id))?;
+            if task.is_trashed() {
+                return Err(ApiError::new(
+                    "invalid_transition",
+                    format!("cannot convert trashed task to project: {task_id}"),
+                ));
+            }
+            if state.workspace.projects.contains_key(new_project_id) {
+                return Err(ApiError::new(
+                    "invalid_transition",
+                    format!("project already exists: {new_project_id}"),
+                ));
+            }
             state.check_parent_write_access(
                 task.parent,
                 actor,
                 "viewer role cannot convert shared task to project",
             )?;
-            if let Some(aid) = area_id {
-                if !state.workspace.areas.contains_key(aid) {
+
+            // Resolve inherited Area: explicit override > task's Area parent > task's Project's Area.
+            let resolved_area_id = match *area_id {
+                Some(aid) => Some(aid),
+                None => match task.parent {
+                    Some(TaskParent::Area(aid)) => Some(aid),
+                    Some(TaskParent::Project { project_id, .. }) => state
+                        .workspace
+                        .projects
+                        .get(&project_id)
+                        .and_then(|p| p.area_id),
+                    None => None,
+                },
+            };
+            if let Some(aid) = resolved_area_id {
+                if !state.workspace.areas.contains_key(&aid) {
                     return Err(not_found_err("area", aid));
                 }
-                state.check_area_write_access(*aid, actor)?;
+                state.check_area_write_access(aid, actor)?;
             }
+
+            // Inherit schedule (`planning`, `evening_intent`) from actor's plan (or first existing plan).
+            let inherited_plan = state
+                .workspace
+                .user_task_plans
+                .get(&(actor, *task_id))
+                .or_else(|| {
+                    state
+                        .workspace
+                        .user_task_plans
+                        .values()
+                        .find(|p| p.task_id == *task_id)
+                })
+                .cloned();
+            let (planning, evening_intent) = inherited_plan
+                .map(|p| (p.planning, p.evening_intent))
+                .unwrap_or((PlanningBucket::Active, false));
 
             let project = Project {
                 id: *new_project_id,
                 title: task.title.clone(),
                 notes: task.notes.clone(),
-                area_id: *area_id,
-                planning: PlanningBucket::Active,
+                area_id: resolved_area_id,
+                planning,
                 deadline: task.deadline,
-                evening_intent: false,
+                evening_intent,
                 lifecycle: task.lifecycle,
                 logged_at: task.logged_at,
-                trashed_at: task.trashed_at,
+                trashed_at: None,
                 tag_ids: task.tag_ids.clone(),
                 created_by: actor,
                 updated_by: actor,
@@ -1817,7 +1919,87 @@ fn apply_action_field_merge(
                 (EntityKind::Project, pid),
                 NoteMergeState::new(task.notes.clone()),
             );
+
+            // Promote checklist items into deterministic child tasks matching reduce_convert_task_to_project.
+            let sorted_checklist = ordered_checklist_items_sync(&state.workspace, *task_id);
+            let seed = u64::from_le_bytes(
+                meta.op_id.as_uuid().as_bytes()[..8]
+                    .try_into()
+                    .expect("uuid has 16 bytes"),
+            );
+            let child_keys = rebalance_keys(sorted_checklist.len(), seed);
+
+            for (item, position) in sorted_checklist.into_iter().zip(child_keys) {
+                let child_task_id = TaskId::from_uuid(Uuid::new_v5(
+                    &meta.op_id.as_uuid(),
+                    item.id.as_uuid().as_bytes(),
+                ));
+                let child_tid = Uuid::from(child_task_id);
+                let (lifecycle, completed_by) = if item.completed {
+                    (
+                        LifecycleState::Completed {
+                            at: meta.timestamp_ms,
+                        },
+                        Some(actor),
+                    )
+                } else {
+                    (LifecycleState::Open, None)
+                };
+                let child_task = Task {
+                    id: child_task_id,
+                    title: item.text.clone(),
+                    notes: String::new(),
+                    processing: ProcessingState::Processed,
+                    parent: Some(TaskParent::Project {
+                        project_id: *new_project_id,
+                        heading_id: None,
+                    }),
+                    deadline: None,
+                    effort_minutes: None,
+                    lifecycle,
+                    logged_at: None,
+                    trashed_at: None,
+                    assignee_id: None,
+                    created_by: actor,
+                    updated_by: actor,
+                    completed_by,
+                    repeat_occurrence: None,
+                    source_url: None,
+                    tag_ids: Vec::new(),
+                    created_at: meta.timestamp_ms,
+                    updated_at: meta.timestamp_ms,
+                };
+                state.workspace.tasks.insert(child_task_id, child_task);
+                state.seed_task_clocks(child_tid, stamp);
+                state.note_states.insert(
+                    (EntityKind::Task, child_tid),
+                    NoteMergeState::new(String::new()),
+                );
+                state.apply_order_entry_lww(
+                    OrderContext::Project(*new_project_id),
+                    child_tid,
+                    Some(position),
+                    stamp,
+                );
+                state.tombstones.insert(
+                    (EntityKind::ChecklistItem, Uuid::from(item.id)),
+                    TombstoneRecord {
+                        trashed_at: None,
+                        purged_at: Some(meta.timestamp_ms),
+                        tombstone_hlc: stamp.hlc(),
+                    },
+                );
+            }
+
             state.purge_task_cascade(*task_id);
+            state.tombstones.insert(
+                (EntityKind::Task, tid),
+                TombstoneRecord {
+                    trashed_at: None,
+                    purged_at: Some(meta.timestamp_ms),
+                    tombstone_hlc: stamp.hlc(),
+                },
+            );
             Ok(false)
         }
 
@@ -1844,6 +2026,42 @@ fn apply_action_field_merge(
                     return Err(not_found_err("area", aid));
                 }
                 state.check_area_write_access(*aid, actor)?;
+            }
+
+            if let Some(mut existing) = state.workspace.projects.get(project_id).cloned() {
+                state.check_project_write_access(*project_id, actor)?;
+                if state.lww_wins(EntityKind::Project, pid, FieldKey::Title, stamp) {
+                    existing.title = trimmed.to_string();
+                }
+                if state.lww_wins(EntityKind::Project, pid, FieldKey::AreaId, stamp) {
+                    existing.area_id = *area_id;
+                }
+                if state.lww_wins(EntityKind::Project, pid, FieldKey::Planning, stamp) {
+                    existing.planning = *planning;
+                }
+                if state.lww_wins(EntityKind::Project, pid, FieldKey::Deadline, stamp) {
+                    existing.deadline = *deadline;
+                }
+                if state.lww_wins(EntityKind::Project, pid, FieldKey::TagIds, stamp) {
+                    existing.tag_ids = dedup_preserve_order(tag_ids);
+                }
+                let initial_create_stamp = state
+                    .current_stamp(EntityKind::Project, pid, FieldKey::CreatedMeta)
+                    .unwrap_or_else(|| FieldStamp::initial(existing.created_at));
+                let merge_res = state
+                    .note_states
+                    .entry((EntityKind::Project, pid))
+                    .or_insert_with(|| NoteMergeState::new(existing.notes.clone()))
+                    .record_concurrent_create(initial_create_stamp, stamp, notes.clone());
+                existing.notes = merge_res.merged;
+                let _ = state.lww_wins(EntityKind::Project, pid, FieldKey::Notes, stamp);
+                if state.lww_min_wins(EntityKind::Project, pid, FieldKey::CreatedMeta, stamp) {
+                    existing.created_at = meta.timestamp_ms;
+                    existing.created_by = actor;
+                }
+                state.apply_project_updated_meta(&mut existing, stamp, actor);
+                state.workspace.projects.insert(*project_id, existing);
+                return Ok(merge_res.had_conflict);
             }
 
             let project = Project {
@@ -1898,17 +2116,38 @@ fn apply_action_field_merge(
                 state.check_area_write_access(*aid, actor)?;
             }
 
-            if let Some(new_title) = title {
-                let trimmed = new_title.trim();
-                if trimmed.is_empty() {
+            if let Some(new_title) = title
+                && new_title.trim().is_empty()
+            {
+                return Err(ApiError::new(
+                    "invalid_input",
+                    "project title must not be empty",
+                ));
+            }
+
+            // Validate `evening_intent` invariants before mutating any fields or clocks.
+            let target_planning = planning.unwrap_or(project.planning);
+            if let Some(true) = evening_intent {
+                if !matches!(target_planning, PlanningBucket::Scheduled(_)) {
                     return Err(ApiError::new(
-                        "invalid_input",
-                        "project title must not be empty",
+                        "invalid_transition",
+                        "project evening_intent requires a scheduled planning bucket",
                     ));
                 }
-                if state.lww_wins(EntityKind::Project, pid, FieldKey::Title, stamp) {
-                    project.title = trimmed.to_string();
+                if let Some(today_date) = ctx.today
+                    && target_planning != PlanningBucket::Scheduled(today_date)
+                {
+                    return Err(ApiError::new(
+                        "invalid_transition",
+                        "project evening_intent is only valid when scheduled on today's date",
+                    ));
                 }
+            }
+
+            if let Some(new_title) = title
+                && state.lww_wins(EntityKind::Project, pid, FieldKey::Title, stamp)
+            {
+                project.title = new_title.trim().to_string();
             }
 
             let mut note_conflict = false;
@@ -1931,7 +2170,18 @@ fn apply_action_field_merge(
             if let Some(new_planning) = planning
                 && state.lww_wins(EntityKind::Project, pid, FieldKey::Planning, stamp)
             {
+                let planning_changed = *new_planning != project.planning;
                 project.planning = *new_planning;
+                if evening_intent.is_none()
+                    && (!matches!(new_planning, PlanningBucket::Scheduled(_))
+                        || planning_changed
+                        || ctx.today.is_some_and(|today_date| {
+                            *new_planning != PlanningBucket::Scheduled(today_date)
+                        }))
+                    && state.lww_wins(EntityKind::Project, pid, FieldKey::EveningIntent, stamp)
+                {
+                    project.evening_intent = false;
+                }
             }
             if !matches!(deadline, FieldPatch::Unchanged)
                 && state.lww_wins(EntityKind::Project, pid, FieldKey::Deadline, stamp)
@@ -1941,7 +2191,11 @@ fn apply_action_field_merge(
             if let Some(new_evening) = evening_intent
                 && state.lww_wins(EntityKind::Project, pid, FieldKey::EveningIntent, stamp)
             {
-                project.evening_intent = *new_evening;
+                project.evening_intent = *new_evening
+                    && matches!(project.planning, PlanningBucket::Scheduled(_))
+                    && ctx.today.is_none_or(|today_date| {
+                        project.planning == PlanningBucket::Scheduled(today_date)
+                    });
             }
 
             state.apply_project_updated_meta(&mut project, stamp, actor);
@@ -1981,9 +2235,30 @@ fn apply_action_field_merge(
             tag_ids,
         } => {
             let aid = Uuid::from(*area_id);
+            let trimmed = name.trim();
+            if let Some(mut existing) = state.workspace.areas.get(area_id).cloned() {
+                state.check_area_write_access(*area_id, actor)?;
+                if state.lww_wins(EntityKind::Area, aid, FieldKey::Name, stamp) {
+                    existing.name = trimmed.to_string();
+                }
+                if state.lww_wins(EntityKind::Area, aid, FieldKey::TagIds, stamp) {
+                    existing.tag_ids = dedup_preserve_order(tag_ids);
+                }
+                if state.lww_min_wins(EntityKind::Area, aid, FieldKey::CreatedMeta, stamp) {
+                    existing.created_at = meta.timestamp_ms;
+                    existing.created_by = actor;
+                }
+                if state.lww_wins(EntityKind::Area, aid, FieldKey::UpdatedMeta, stamp) {
+                    existing.updated_at = stamp.timestamp_ms;
+                    existing.updated_by = actor;
+                }
+                state.workspace.areas.insert(*area_id, existing);
+                return Ok(false);
+            }
+
             let area = Area {
                 id: *area_id,
-                name: name.trim().to_string(),
+                name: trimmed.to_string(),
                 tag_ids: dedup_preserve_order(tag_ids),
                 created_by: actor,
                 updated_by: actor,
@@ -1991,7 +2266,12 @@ fn apply_action_field_merge(
                 updated_at: meta.timestamp_ms,
             };
             state.workspace.areas.insert(*area_id, area);
-            for field in [FieldKey::Name, FieldKey::TagIds, FieldKey::UpdatedMeta] {
+            for field in [
+                FieldKey::Name,
+                FieldKey::TagIds,
+                FieldKey::CreatedMeta,
+                FieldKey::UpdatedMeta,
+            ] {
                 state
                     .field_clocks
                     .insert((EntityKind::Area, aid, field), stamp);
@@ -2040,6 +2320,25 @@ fn apply_action_field_merge(
             }
 
             let hid = Uuid::from(*heading_id);
+            if let Some(mut existing) = state.workspace.headings.get(heading_id).cloned() {
+                state.check_not_purged(EntityKind::Project, Uuid::from(existing.project_id))?;
+                state.check_project_write_access(existing.project_id, actor)?;
+                if state.lww_wins(EntityKind::Heading, hid, FieldKey::ProjectId, stamp) {
+                    existing.project_id = *project_id;
+                }
+                if state.lww_wins(EntityKind::Heading, hid, FieldKey::Title, stamp) {
+                    existing.title = trimmed.to_string();
+                }
+                if state.lww_min_wins(EntityKind::Heading, hid, FieldKey::CreatedMeta, stamp) {
+                    existing.created_at = meta.timestamp_ms;
+                }
+                if state.lww_wins(EntityKind::Heading, hid, FieldKey::UpdatedMeta, stamp) {
+                    existing.updated_at = stamp.timestamp_ms;
+                }
+                state.workspace.headings.insert(*heading_id, existing);
+                return Ok(false);
+            }
+
             let heading = Heading {
                 id: *heading_id,
                 project_id: *project_id,
@@ -2053,6 +2352,7 @@ fn apply_action_field_merge(
                 FieldKey::ProjectId,
                 FieldKey::Title,
                 FieldKey::ArchivedAt,
+                FieldKey::CreatedMeta,
                 FieldKey::UpdatedMeta,
             ] {
                 state
@@ -2120,6 +2420,7 @@ fn apply_action_field_merge(
             let tid = Uuid::from(*task_id);
             let cid = Uuid::from(*item_id);
             state.check_not_purged(EntityKind::Task, tid)?;
+            state.check_not_purged(EntityKind::ChecklistItem, cid)?;
             let task = state
                 .workspace
                 .tasks
@@ -2137,20 +2438,6 @@ fn apply_action_field_merge(
                     "invalid_input",
                     "checklist item text must not be empty",
                 ));
-            }
-
-            // If a newer DeleteChecklistItem already won, do not resurrect.
-            if state
-                .tombstones
-                .get(&(EntityKind::ChecklistItem, cid))
-                .is_some_and(|rec| {
-                    rec.is_purged()
-                        && state
-                            .current_stamp(EntityKind::ChecklistItem, cid, FieldKey::Deleted)
-                            .is_some_and(|del_stamp| del_stamp > stamp)
-                })
-            {
-                return Ok(false);
             }
 
             let mut item = state
@@ -2173,11 +2460,11 @@ fn apply_action_field_merge(
             if state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::Completed, stamp) {
                 item.completed = *completed;
             }
+            if state.lww_min_wins(EntityKind::ChecklistItem, cid, FieldKey::CreatedMeta, stamp) {
+                item.created_at = meta.timestamp_ms;
+            }
             if state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::UpdatedMeta, stamp) {
                 item.updated_at = stamp.timestamp_ms;
-            }
-            if meta.timestamp_ms < item.created_at {
-                item.created_at = meta.timestamp_ms;
             }
             state.workspace.checklist_items.insert(*item_id, item);
             Ok(false)
@@ -2185,6 +2472,7 @@ fn apply_action_field_merge(
 
         DomainAction::ToggleChecklistItem { item_id, completed } => {
             let cid = Uuid::from(*item_id);
+            state.check_not_purged(EntityKind::ChecklistItem, cid)?;
             let mut item = state
                 .workspace
                 .checklist_items
@@ -2212,36 +2500,43 @@ fn apply_action_field_merge(
 
         DomainAction::DeleteChecklistItem { item_id } => {
             let cid = Uuid::from(*item_id);
-            if let Some(item) = state.workspace.checklist_items.get(item_id).cloned() {
-                state.check_not_purged(EntityKind::Task, Uuid::from(item.task_id))?;
-                if let Some(task) = state.workspace.tasks.get(&item.task_id) {
-                    state.check_parent_write_access(
-                        task.parent,
-                        actor,
-                        "viewer role cannot delete shared checklist items",
-                    )?;
+            if let Some(existing) = state.tombstones.get_mut(&(EntityKind::ChecklistItem, cid))
+                && existing.is_purged()
+            {
+                if stamp.hlc() > existing.tombstone_hlc {
+                    existing.tombstone_hlc = stamp.hlc();
                 }
-                if state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::Deleted, stamp) {
-                    state.workspace.checklist_items.remove(item_id);
-                    state
-                        .workspace
-                        .order_entries
-                        .remove(&(OrderContext::Checklist(item.task_id), cid));
-                    state.tombstones.insert(
-                        (EntityKind::ChecklistItem, cid),
-                        TombstoneRecord {
-                            trashed_at: None,
-                            purged_at: Some(meta.timestamp_ms),
-                            tombstone_hlc: stamp.hlc(),
-                        },
-                    );
-                }
-                Ok(false)
-            } else if state.is_purged(EntityKind::ChecklistItem, cid) {
-                Ok(false)
-            } else {
-                Err(not_found_err("checklist_item", item_id))
+                return Ok(false);
             }
+            let item = state
+                .workspace
+                .checklist_items
+                .get(item_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("checklist_item", item_id))?;
+            state.check_not_purged(EntityKind::Task, Uuid::from(item.task_id))?;
+            if let Some(task) = state.workspace.tasks.get(&item.task_id) {
+                state.check_parent_write_access(
+                    task.parent,
+                    actor,
+                    "viewer role cannot delete shared checklist items",
+                )?;
+            }
+            state.workspace.checklist_items.remove(item_id);
+            state
+                .workspace
+                .order_entries
+                .remove(&(OrderContext::Checklist(item.task_id), cid));
+            let _ = state.lww_wins(EntityKind::ChecklistItem, cid, FieldKey::Deleted, stamp);
+            state.tombstones.insert(
+                (EntityKind::ChecklistItem, cid),
+                TombstoneRecord {
+                    trashed_at: None,
+                    purged_at: Some(meta.timestamp_ms),
+                    tombstone_hlc: stamp.hlc(),
+                },
+            );
+            Ok(false)
         }
 
         DomainAction::UpsertTag {
@@ -2349,7 +2644,7 @@ fn apply_action_field_merge(
             item_id,
             position,
         } => {
-            state.check_order_context_access(*context, actor)?;
+            state.check_order_context_access(*context, *item_id, actor)?;
             if let OrderContext::Checklist(task_id) = *context {
                 let cid = ChecklistItemId::from_uuid(*item_id);
                 let item = state
@@ -2815,4 +3110,32 @@ fn dedup_preserve_order<T: Copy + Eq + std::hash::Hash>(items: &[T]) -> Vec<T> {
         }
     }
     out
+}
+
+fn ordered_checklist_items_sync(state: &WorkspaceState, task_id: TaskId) -> Vec<ChecklistItem> {
+    let mut items: Vec<ChecklistItem> = state
+        .checklist_items
+        .values()
+        .filter(|c| c.task_id == task_id)
+        .cloned()
+        .collect();
+    items.sort_by(|a, b| {
+        let pos_a = state
+            .order_entries
+            .get(&(OrderContext::Checklist(task_id), Uuid::from(a.id)))
+            .map(|e| e.position.as_str());
+        let pos_b = state
+            .order_entries
+            .get(&(OrderContext::Checklist(task_id), Uuid::from(b.id)))
+            .map(|e| e.position.as_str());
+        match (pos_a, pos_b) {
+            (Some(pa), Some(pb)) => pa.cmp(pb),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+        .then_with(|| a.created_at.cmp(&b.created_at))
+        .then_with(|| a.id.cmp(&b.id))
+    });
+    items
 }
