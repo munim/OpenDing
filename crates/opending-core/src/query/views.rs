@@ -1335,39 +1335,32 @@ fn build_upcoming(
             .upcoming_forecast_days
             .unwrap_or(DEFAULT_UPCOMING_FORECAST_DAYS)
             .max(UPCOMING_DAILY_WINDOW_DAYS as u16);
-        if let Ok(until_date) = local_today.add_days(i32::from(forecast_days)) {
-            for template in state.repeat_templates.values() {
-                if template.paused || template.stopped_at.is_some() {
-                    continue;
-                }
-                if !tag_filter.is_empty()
-                    && !template_parent_matches_tags(state, template.parent, tag_filter)
-                {
-                    continue;
-                }
-                if let Ok(forecasts) = forecast_upcoming(template, from_date, until_date) {
-                    for forecast in forecasts {
-                        // Skip forecasts already materialized in state.
-                        let already_exists = match forecast.entity_id {
-                            crate::repeat::OccurrenceEntityId::Task(tid) => {
-                                state.tasks.contains_key(&tid)
-                            }
-                            crate::repeat::OccurrenceEntityId::Project(pid) => {
-                                state.projects.contains_key(&pid)
-                            }
-                        };
-                        if already_exists {
-                            continue;
-                        }
+        let max_date = CalendarDate::new(9999, 12, 31).expect("9999-12-31 is valid");
+        let until_date = local_today
+            .add_days(i32::from(forecast_days))
+            .unwrap_or(max_date);
+        for template in state.repeat_templates.values() {
+            if template.paused || template.stopped_at.is_some() {
+                continue;
+            }
+            if !tag_filter.is_empty()
+                && !template_parent_matches_tags(state, template.parent, tag_filter)
+            {
+                continue;
+            }
+            if let Ok(forecasts) = forecast_upcoming(template, from_date, until_date) {
+                for forecast in forecasts {
+                    if is_forecast_materialized(state, &forecast) {
+                        continue;
+                    }
 
-                        if let Some(&idx) = day_index.get(&forecast.start_date) {
-                            day_buckets[idx].repeat_forecasts.push(forecast);
-                        } else if window_end.is_some_and(|end| forecast.start_date > end) {
-                            month_forecasts
-                                .entry((forecast.start_date.year(), forecast.start_date.month()))
-                                .or_default()
-                                .push(forecast);
-                        }
+                    if let Some(&idx) = day_index.get(&forecast.start_date) {
+                        day_buckets[idx].repeat_forecasts.push(forecast);
+                    } else if window_end.is_some_and(|end| forecast.start_date > end) {
+                        month_forecasts
+                            .entry((forecast.start_date.year(), forecast.start_date.month()))
+                            .or_default()
+                            .push(forecast);
                     }
                 }
             }
@@ -1908,8 +1901,8 @@ fn build_area(
     let checklists = build_checklist_counts(state);
     let order_map = context_order_map(state, OrderContext::Area(area_id));
 
-    let mut active_projects = Vec::new();
-    let mut later_projects = Vec::new();
+    let mut active_project_refs = Vec::new();
+    let mut later_project_refs = Vec::new();
     for project in state.projects.values() {
         if project.area_id != Some(area_id)
             || project.trashed_at.is_some()
@@ -1921,13 +1914,39 @@ fn build_area(
         if !tag_filter.matches_project(state, project) {
             continue;
         }
-        let summary = build_project_summary(project, &progress_map);
         if is_project_active(project, local_today) {
-            active_projects.push(summary);
+            active_project_refs.push(project);
         } else {
-            later_projects.push(summary);
+            later_project_refs.push(project);
         }
     }
+
+    let sort_area_projects = |projects: &mut Vec<&Project>| {
+        projects.sort_by(|a, b| {
+            let ka = order_map.get(&a.id.as_uuid()).copied();
+            let kb = order_map.get(&b.id.as_uuid()).copied();
+            match (ka, kb) {
+                (Some(x), Some(y)) => x.cmp(y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.id.cmp(&b.id))
+        });
+    };
+    sort_area_projects(&mut active_project_refs);
+    sort_area_projects(&mut later_project_refs);
+
+    let active_projects = active_project_refs
+        .into_iter()
+        .map(|p| build_project_summary(p, &progress_map))
+        .collect();
+    let later_projects = later_project_refs
+        .into_iter()
+        .map(|p| build_project_summary(p, &progress_map))
+        .collect();
 
     let mut active_task_rows = Vec::new();
     let mut later_task_rows = Vec::new();
@@ -2185,7 +2204,11 @@ fn build_tomorrow(
             continue;
         }
         if let Ok(forecasts) = forecast_upcoming(template, tomorrow, tomorrow) {
-            repeat_forecasts.extend(forecasts);
+            repeat_forecasts.extend(
+                forecasts
+                    .into_iter()
+                    .filter(|forecast| !is_forecast_materialized(state, forecast)),
+            );
         }
     }
 
@@ -2194,6 +2217,13 @@ fn build_tomorrow(
         tasks,
         deadline_callouts,
         repeat_forecasts,
+    }
+}
+
+fn is_forecast_materialized(state: &WorkspaceState, forecast: &RepeatForecast) -> bool {
+    match forecast.entity_id {
+        crate::repeat::OccurrenceEntityId::Task(tid) => state.tasks.contains_key(&tid),
+        crate::repeat::OccurrenceEntityId::Project(pid) => state.projects.contains_key(&pid),
     }
 }
 

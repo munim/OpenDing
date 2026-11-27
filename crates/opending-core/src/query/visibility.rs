@@ -263,7 +263,9 @@ pub(crate) fn is_visible_in_today_with_parent_active(
 
     let planning = effective_planning(plan);
 
-    if matches!(planning, PlanningBucket::Scheduled(d) if d <= local_today) {
+    if task.lifecycle.is_open()
+        && matches!(planning, PlanningBucket::Scheduled(d) if d <= local_today)
+    {
         return true;
     }
 

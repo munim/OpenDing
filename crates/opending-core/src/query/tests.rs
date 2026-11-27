@@ -282,12 +282,17 @@ fn conformance_vector_02_tags_and_search_through_query_and_search() {
             );
         }
 
+        let tab = if case.input.search_text.is_some() {
+            CommandPaletteTab::All
+        } else {
+            CommandPaletteTab::Todos
+        };
         let results = search(
             &state,
             &SearchQuery {
                 text: case.input.search_text.clone().unwrap_or_default(),
                 mode: case.input.search_mode,
-                tab: CommandPaletteTab::All,
+                tab,
                 include_logbook: case.input.include_logbook,
                 tag_filter: case.input.tag_filter_ids.clone(),
                 limit: None,
@@ -1338,6 +1343,177 @@ fn tag_and_filter_applies_across_today_upcoming_and_project_views() {
     };
     assert_eq!(proj_filtered.unheaded_tasks.len(), 1);
     assert_eq!(proj_filtered.unheaded_tasks[0].task_id, t_match_id);
+}
+
+#[test]
+fn review_regressions_scheduled_terminal_expiry_area_order_tomorrow_dedup_and_year_9999_clamp() {
+    let user = UserId::new();
+    let today = date(2026, 11, 27);
+    let yesterday = date(2026, 11, 26);
+    let tomorrow = date(2026, 11, 28);
+    let yesterday_ms = yesterday.days_since(date(1970, 1, 1)) * 86_400_000 + 3_600_000;
+    let today_ms = today.days_since(date(1970, 1, 1)) * 86_400_000 + 3_600_000;
+
+    let mut state = WorkspaceState::new();
+
+    // 1. Unlogged task scheduled <= today but completed/canceled YESTERDAY expires from Today;
+    //    scheduled <= today and completed TODAY remains visible in Today.
+    let mut t_sched_comp_yest = make_task(
+        user,
+        "Scheduled & completed yesterday",
+        ProcessingState::Processed,
+        None,
+    );
+    t_sched_comp_yest.lifecycle = LifecycleState::Completed {
+        at: ts(yesterday_ms),
+    };
+    let mut t_sched_canc_yest = make_task(
+        user,
+        "Scheduled & canceled yesterday",
+        ProcessingState::Processed,
+        None,
+    );
+    t_sched_canc_yest.lifecycle = LifecycleState::Canceled {
+        at: ts(yesterday_ms),
+    };
+    let mut t_sched_comp_today = make_task(
+        user,
+        "Scheduled & completed today",
+        ProcessingState::Processed,
+        None,
+    );
+    t_sched_comp_today.lifecycle = LifecycleState::Completed { at: ts(today_ms) };
+
+    let id_comp_yest = t_sched_comp_yest.id;
+    let id_canc_yest = t_sched_canc_yest.id;
+    let id_comp_today = t_sched_comp_today.id;
+    state.tasks.insert(id_comp_yest, t_sched_comp_yest);
+    state.tasks.insert(id_canc_yest, t_sched_canc_yest);
+    state.tasks.insert(id_comp_today, t_sched_comp_today);
+
+    for tid in [id_comp_yest, id_canc_yest, id_comp_today] {
+        state.user_task_plans.insert(
+            (user, tid),
+            make_plan(user, tid, PlanningBucket::Scheduled(yesterday), false),
+        );
+    }
+
+    let ViewResult::Today(today_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Today), today)
+    else {
+        unreachable!()
+    };
+    assert_eq!(today_view.all_task_ids(), vec![id_comp_today]);
+
+    // 2. Area view respects OrderContext::Area manual order for both active and later projects.
+    let area = make_area(user, "Eng");
+    let area_id = area.id;
+    state.areas.insert(area_id, area);
+
+    let p_a1 = make_project(user, "Alpha Active", Some(area_id), PlanningBucket::Active);
+    let p_a2 = make_project(user, "Beta Active", Some(area_id), PlanningBucket::Active);
+    let p_l1 = make_project(user, "Alpha Later", Some(area_id), PlanningBucket::Someday);
+    let p_l2 = make_project(user, "Beta Later", Some(area_id), PlanningBucket::Someday);
+    let (pa1_id, pa2_id, pl1_id, pl2_id) = (p_a1.id, p_a2.id, p_l1.id, p_l2.id);
+    for p in [p_a1, p_a2, p_l1, p_l2] {
+        state.projects.insert(p.id, p);
+    }
+    // Reverse order via OrderContext::Area(area_id): p_a2 before p_a1, p_l2 before p_l1.
+    for (item_id, key) in [
+        (pa2_id.as_uuid(), "a0"),
+        (pa1_id.as_uuid(), "a1"),
+        (pl2_id.as_uuid(), "a0"),
+        (pl1_id.as_uuid(), "a1"),
+    ] {
+        state.order_entries.insert(
+            (OrderContext::Area(area_id), item_id),
+            OrderEntry {
+                context: OrderContext::Area(area_id),
+                item_id,
+                position: OrderKey::new(key).unwrap(),
+                updated_at: ts(1),
+            },
+        );
+    }
+
+    let ViewResult::Area(area_view) = evaluate_view(
+        &state,
+        user,
+        ViewQuery::new(ViewKind::Area { area_id }),
+        today,
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(
+        area_view
+            .active_projects
+            .iter()
+            .map(|p| p.project_id)
+            .collect::<Vec<_>>(),
+        vec![pa2_id, pa1_id]
+    );
+    assert_eq!(
+        area_view
+            .later_projects
+            .iter()
+            .map(|p| p.project_id)
+            .collect::<Vec<_>>(),
+        vec![pl2_id, pl1_id]
+    );
+
+    // 3. Tomorrow view deduplicates repeat forecasts already materialized in state.
+    let tpl_id = RepeatTemplateId::new();
+    state.repeat_templates.insert(
+        tpl_id,
+        RepeatTemplate {
+            id: tpl_id,
+            target_kind: RepeatTargetKind::Task,
+            title: "Daily sync".to_string(),
+            notes: String::new(),
+            parent: None,
+            mode: RepeatMode::FixedSchedule,
+            cadence: RepeatCadence::Daily { interval: 1 },
+            deadline_offset_days: None,
+            reminder_time: None,
+            end_date: None,
+            paused: false,
+            stopped_at: None,
+            created_by: user,
+            updated_at: ts(1),
+        },
+    );
+    let materialized_id = crate::calendar::deterministic_occurrence_uuid(tpl_id, tomorrow);
+    let mut materialized_task = make_task(user, "Daily sync", ProcessingState::Processed, None);
+    materialized_task.id = materialized_id;
+    state.tasks.insert(materialized_id, materialized_task);
+
+    let ViewResult::Tomorrow(tmrw_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Tomorrow), today)
+    else {
+        unreachable!()
+    };
+    assert!(
+        tmrw_view.repeat_forecasts.is_empty(),
+        "already-materialized tomorrow occurrence should not duplicate in repeat_forecasts"
+    );
+
+    // 4. Upcoming clamps repeat forecast horizon to 9999-12-31 instead of dropping forecasts.
+    let near_max = date(9999, 12, 28);
+    let ViewResult::Upcoming(upcoming_near_max) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Upcoming), near_max)
+    else {
+        unreachable!()
+    };
+    // Dec 29, 30, 31 should still receive repeat forecasts (3 days before 9999-12-31).
+    let forecast_dates: Vec<CalendarDate> = upcoming_near_max
+        .days
+        .iter()
+        .flat_map(|d| d.repeat_forecasts.iter().map(|f| f.start_date))
+        .collect();
+    assert_eq!(
+        forecast_dates,
+        vec![date(9999, 12, 29), date(9999, 12, 30), date(9999, 12, 31)]
+    );
 }
 
 #[test]

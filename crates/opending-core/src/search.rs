@@ -452,8 +452,36 @@ pub fn search(state: &WorkspaceState, query: &SearchQuery) -> SearchResults {
                 can_continue_search: false,
             };
         }
-        // Tag-filter-only query (e.g. vector ts-01..ts-03): return matching tasks.
+        // Tag-filter-only query: evaluate matching projects and/or tasks per tab,
+        // then sort active hits ahead of Logbook hits before applying any limit.
         let mut hits = Vec::new();
+        if matches!(
+            query.tab,
+            CommandPaletteTab::All | CommandPaletteTab::ListsAndProjects
+        ) {
+            for project in state.projects.values() {
+                let is_logged = project.logged_at.is_some();
+                if project.trashed_at.is_some() || (is_logged && !include_logbook) {
+                    continue;
+                }
+                if tag_filter.matches_project(state, project) {
+                    hits.push(SearchHit {
+                        kind: SearchHitKind::Project {
+                            project_id: project.id,
+                        },
+                        title: project.title.clone(),
+                        score: if is_logged { 315 } else { 515 },
+                        match_source: if is_logged {
+                            MatchSource::Logbook
+                        } else {
+                            MatchSource::Title
+                        },
+                        is_logged,
+                        snippet: None,
+                    });
+                }
+            }
+        }
         if matches!(query.tab, CommandPaletteTab::All | CommandPaletteTab::Todos) {
             for task in state.tasks.values() {
                 if task.is_trashed() || (task.is_logged() && !include_logbook) {
@@ -475,6 +503,13 @@ pub fn search(state: &WorkspaceState, query: &SearchQuery) -> SearchResults {
                 }
             }
         }
+        hits.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.is_logged.cmp(&b.is_logged))
+                .then_with(|| hit_kind_rank(&a.kind).cmp(&hit_kind_rank(&b.kind)))
+                .then_with(|| a.title.cmp(&b.title))
+        });
         if let Some(limit) = query.limit {
             hits.truncate(limit);
         }
@@ -1221,10 +1256,15 @@ mod tests {
 
         for case in &suite.cases {
             let state = WorkspaceState::from_snapshot(case.input.state.clone());
+            let tab = if case.input.search_text.is_some() {
+                CommandPaletteTab::All
+            } else {
+                CommandPaletteTab::Todos
+            };
             let query = SearchQuery {
                 text: case.input.search_text.clone().unwrap_or_default(),
                 mode: case.input.search_mode,
-                tab: CommandPaletteTab::All,
+                tab,
                 include_logbook: case.input.include_logbook,
                 tag_filter: case.input.tag_filter_ids.clone(),
                 limit: None,
@@ -1404,6 +1444,131 @@ mod tests {
 
         let unicode_notes = continue_search(&state, "NAÏVE", CommandPaletteTab::Todos);
         assert_eq!(unicode_notes.matched_task_ids(), vec![unicode_id]);
+    }
+
+    #[test]
+    fn empty_text_tag_filter_includes_projects_and_sorts_before_limit() {
+        let user = UserId::new();
+        let tag_id = TagId::new();
+        let mut state = WorkspaceState::new();
+
+        state.tags.insert(
+            tag_id,
+            Tag {
+                id: tag_id,
+                name: "Focus".to_string(),
+                parent_id: None,
+                shortcut_slot: Some(1),
+                created_at: ts(1),
+                updated_at: ts(1),
+            },
+        );
+
+        let proj_id = ProjectId::new();
+        state.projects.insert(
+            proj_id,
+            Project {
+                id: proj_id,
+                title: "Tagged Project".to_string(),
+                notes: String::new(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                evening_intent: false,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                tag_ids: vec![tag_id],
+                created_by: user,
+                updated_by: user,
+                created_at: ts(1),
+                updated_at: ts(1),
+            },
+        );
+
+        // Give the logged task a lower UUID so BTreeMap iteration visits it BEFORE the active task.
+        let logged_task_id = TaskId::from_uuid(
+            uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000001").unwrap(),
+        );
+        let active_task_id = TaskId::from_uuid(
+            uuid::Uuid::parse_str("ffffffff-ffff-7000-8000-ffffffffffff").unwrap(),
+        );
+
+        state.tasks.insert(
+            logged_task_id,
+            Task {
+                id: logged_task_id,
+                title: "Archived tagged task".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                lifecycle: LifecycleState::Completed { at: ts(10) },
+                logged_at: Some(ts(20)),
+                trashed_at: None,
+                assignee_id: None,
+                created_by: user,
+                updated_by: user,
+                completed_by: Some(user),
+                repeat_occurrence: None,
+                source_url: None,
+                tag_ids: vec![tag_id],
+                created_at: ts(1),
+                updated_at: ts(20),
+            },
+        );
+        state.tasks.insert(
+            active_task_id,
+            Task {
+                id: active_task_id,
+                title: "Active tagged task".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                assignee_id: None,
+                created_by: user,
+                updated_by: user,
+                completed_by: None,
+                repeat_occurrence: None,
+                source_url: None,
+                tag_ids: vec![tag_id],
+                created_at: ts(2),
+                updated_at: ts(2),
+            },
+        );
+
+        // ListsAndProjects returns the matching project.
+        let lists = search(
+            &state,
+            &SearchQuery::quick_find("", CommandPaletteTab::ListsAndProjects)
+                .with_tags(vec![tag_id]),
+        );
+        assert_eq!(lists.matched_project_ids(), vec![proj_id]);
+        assert!(lists.matched_task_ids().is_empty());
+
+        // All returns both matching project and active task.
+        let all = search(
+            &state,
+            &SearchQuery::quick_find("", CommandPaletteTab::All).with_tags(vec![tag_id]),
+        );
+        assert_eq!(all.matched_project_ids(), vec![proj_id]);
+        assert_eq!(all.matched_task_ids(), vec![active_task_id]);
+
+        // DeepSearch + include_logbook + limit=1 on Todos must sort active (500) ahead of logged (300) before truncating.
+        let limited = search(
+            &state,
+            &SearchQuery::continue_search("", CommandPaletteTab::Todos)
+                .with_tags(vec![tag_id])
+                .with_limit(1),
+        );
+        assert_eq!(limited.matched_task_ids(), vec![active_task_id]);
+        assert!(!limited.hits[0].is_logged);
     }
 
     #[test]
