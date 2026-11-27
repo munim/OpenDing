@@ -1969,3 +1969,943 @@ fn regression_reorder_personal_today_and_missing_heading_guards() {
     assert_eq!(res.status, PushOpStatus::Rejected);
     assert_eq!(res.error.unwrap().code, "not_found");
 }
+
+// ============================================================================
+// 7. QA Edge-Case & Security/Convergence Tests
+// ============================================================================
+
+#[test]
+fn qa_compact_tombstones_retention_boundaries_and_metadata_cleanup() {
+    let actor = ActorId::from_uuid(Uuid::from_u128(9501));
+    let purged_id = TaskId::from_uuid(Uuid::from_u128(9502));
+    let soft_trashed_id = TaskId::from_uuid(Uuid::from_u128(9503));
+    let live_id = TaskId::from_uuid(Uuid::from_u128(9504));
+    let ctx = SyncApplyContext::default();
+
+    let mut state = SyncState::new();
+    let setup = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9511)),
+            actor,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateTask {
+                task_id: purged_id,
+                title: "Purge me".to_string(),
+                notes: "Will be compacted".to_string(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9512)),
+            actor,
+            ActorType::Human,
+            1_500,
+            2,
+            DomainAction::TrashTask { task_id: purged_id },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9513)),
+            actor,
+            ActorType::Human,
+            2_000,
+            3,
+            DomainAction::PurgeTrashed {
+                target: PurgeTarget::Task(purged_id),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9514)),
+            actor,
+            ActorType::Human,
+            1_100,
+            4,
+            DomainAction::CreateTask {
+                task_id: soft_trashed_id,
+                title: "Soft trashed".to_string(),
+                notes: "Keep me".to_string(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9515)),
+            actor,
+            ActorType::Human,
+            1_600,
+            5,
+            DomainAction::TrashTask {
+                task_id: soft_trashed_id,
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9516)),
+            actor,
+            ActorType::Human,
+            1_200,
+            6,
+            DomainAction::CreateTask {
+                task_id: live_id,
+                title: "Live".to_string(),
+                notes: "Stay alive".to_string(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+    ];
+    let res = apply_remote_ops(&mut state, &setup, ctx);
+    assert!(res.iter().all(|r| r.status == PushOpStatus::Applied));
+
+    let purged_uuid = Uuid::from(purged_id);
+    let soft_uuid = Uuid::from(soft_trashed_id);
+    let live_uuid = Uuid::from(live_id);
+
+    // Clock skew (now_ms < purged_at) must not compact even when retention_days == 0.
+    assert_eq!(
+        state.compact_tombstones(Timestamp::from_millis(1_999), 0),
+        0
+    );
+    assert!(state.is_purged(EntityKind::Task, purged_uuid));
+
+    // Saturating retention_days == u32::MAX must not overflow or compact.
+    assert_eq!(
+        state.compact_tombstones(Timestamp::from_millis(2_000 + 365 * MS_PER_DAY), u32::MAX),
+        0
+    );
+
+    // Exact boundary - 1ms must retain tombstone, note_states, and field_clocks.
+    let one_ms_before = Timestamp::from_millis(2_000 + 90 * MS_PER_DAY - 1);
+    assert_eq!(
+        state.compact_tombstones(one_ms_before, DEFAULT_TOMBSTONE_RETENTION_DAYS),
+        0
+    );
+    assert!(state.is_purged(EntityKind::Task, purged_uuid));
+    assert!(
+        state
+            .note_states
+            .contains_key(&(EntityKind::Task, purged_uuid))
+    );
+    assert!(
+        state
+            .field_clocks
+            .keys()
+            .any(|&(k, id, _)| k == EntityKind::Task && id == purged_uuid)
+    );
+
+    // Exact boundary compacts tombstone + note_states + field_clocks, preserving other entities.
+    let exact_boundary = Timestamp::from_millis(2_000 + 90 * MS_PER_DAY);
+    assert_eq!(
+        state.compact_tombstones(exact_boundary, DEFAULT_TOMBSTONE_RETENTION_DAYS),
+        1
+    );
+    assert!(!state.is_purged(EntityKind::Task, purged_uuid));
+    assert!(
+        !state
+            .note_states
+            .contains_key(&(EntityKind::Task, purged_uuid))
+    );
+    assert!(
+        !state
+            .field_clocks
+            .keys()
+            .any(|&(k, id, _)| k == EntityKind::Task && id == purged_uuid)
+    );
+
+    // Soft-trashed entity is never compacted even with retention_days == 0.
+    assert_eq!(
+        state.compact_tombstones(Timestamp::from_millis(2_000 + 500 * MS_PER_DAY), 0),
+        0
+    );
+    assert!(
+        state
+            .tombstones
+            .contains_key(&(EntityKind::Task, soft_uuid))
+    );
+    assert!(
+        state
+            .note_states
+            .contains_key(&(EntityKind::Task, soft_uuid))
+    );
+    assert!(
+        state
+            .note_states
+            .contains_key(&(EntityKind::Task, live_uuid))
+    );
+}
+
+#[test]
+fn qa_multibyte_utf8_markdown_3way_clean_merge_and_commutative_conflicts() {
+    let base = "# 🚀 計画 (Café)\n- 項目一 👨‍👩‍👧‍👦\n\n## ملاحظات\n- Résumé\n";
+    let ours = "# 🚀 計画 (Café)\n- 項目一 👨‍👩‍👧‍👦\n- 項目二 🎯\n\n## ملاحظات\n- Résumé\n";
+    let theirs = "# 🚀 計画 (Café)\n- 項目一 👨‍👩‍👧‍👦\n\n## ملاحظات\n- Résumé\n- 新規メモ 🌙\n";
+
+    let clean_ab = merge_notes_3way(base, ours, theirs);
+    let clean_ba = merge_notes_3way(base, theirs, ours);
+    assert_eq!(clean_ab, clean_ba);
+    assert!(!clean_ab.had_conflict);
+    assert_eq!(
+        clean_ab.merged,
+        "# 🚀 計画 (Café)\n- 項目一 👨‍👩‍👧‍👦\n- 項目二 🎯\n\n## ملاحظات\n- Résumé\n- 新規メモ 🌙\n"
+    );
+
+    // Overlapping multibyte edits conflict deterministically and commutatively without data loss.
+    let c_a = "# 🚀 計画 (Café)\n- アリス変更 🌸\n\n## ملاحظات\n- Résumé\n";
+    let c_b = "# 🚀 計画 (Café)\n- ボブ変更 🌊\n\n## ملاحظات\n- Résumé\n";
+    let conf_ab = merge_notes_3way(base, c_a, c_b);
+    let conf_ba = merge_notes_3way(base, c_b, c_a);
+    assert_eq!(conf_ab, conf_ba);
+    assert!(conf_ab.had_conflict);
+    assert!(conf_ab.merged.contains("アリス変更 🌸"));
+    assert!(conf_ab.merged.contains("ボブ変更 🌊"));
+    assert!(conf_ab.merged.contains(CONFLICT_START_MARKER));
+    assert!(conf_ab.merged.contains(CONFLICT_SEPARATOR_MARKER));
+    assert!(conf_ab.merged.contains(CONFLICT_END_MARKER));
+
+    // Three concurrent multibyte edits converge identically across all 6 permutations.
+    let s1 = FieldStamp::new(
+        Timestamp::from_millis(100),
+        0,
+        ActorId::from_uuid(Uuid::from_u128(1)),
+        OpId::from_uuid(Uuid::from_u128(11)),
+    );
+    let s2 = FieldStamp::new(
+        Timestamp::from_millis(100),
+        0,
+        ActorId::from_uuid(Uuid::from_u128(2)),
+        OpId::from_uuid(Uuid::from_u128(12)),
+    );
+    let s3 = FieldStamp::new(
+        Timestamp::from_millis(100),
+        0,
+        ActorId::from_uuid(Uuid::from_u128(3)),
+        OpId::from_uuid(Uuid::from_u128(13)),
+    );
+    let edits = [
+        (s1, c_a.to_string()),
+        (s2, c_b.to_string()),
+        (s3, theirs.to_string()),
+    ];
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut expected: Option<NoteMergeResult> = None;
+    for perm in perms {
+        let mut st = NoteMergeState::new(base.to_string());
+        let mut last = None;
+        for idx in perm {
+            last = Some(st.record_edit(edits[idx].0, edits[idx].1.clone()));
+        }
+        let res = last.unwrap();
+        assert!(res.had_conflict);
+        assert!(res.merged.contains("アリス変更 🌸"));
+        assert!(res.merged.contains("ボブ変更 🌊"));
+        assert!(res.merged.contains("新規メモ 🌙"));
+        if let Some(exp) = &expected {
+            assert_eq!(&res, exp);
+        } else {
+            expected = Some(res);
+        }
+    }
+}
+
+#[test]
+fn qa_concurrent_create_task_and_update_task_notes_converge_across_causal_orders() {
+    let actor_a = ActorId::from_uuid(Uuid::from_u128(9601));
+    let actor_b = ActorId::from_uuid(Uuid::from_u128(9602));
+    let actor_c = ActorId::from_uuid(Uuid::from_u128(9603));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(9610));
+    let ctx = SyncApplyContext::default();
+
+    let create_a = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9621)),
+        actor_a,
+        ActorType::Human,
+        1_000,
+        1,
+        DomainAction::CreateTask {
+            task_id,
+            title: "Task A".to_string(),
+            notes: "Note from Create A 🚀".to_string(),
+            processing: ProcessingState::Inbox,
+            parent: None,
+            deadline: None,
+            effort_minutes: Some(15),
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+    );
+    let create_b = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9622)),
+        actor_b,
+        ActorType::Human,
+        1_500,
+        1,
+        DomainAction::CreateTask {
+            task_id,
+            title: "Task B".to_string(),
+            notes: "Note from Create B 🌸".to_string(),
+            processing: ProcessingState::Processed,
+            parent: None,
+            deadline: None,
+            effort_minutes: Some(30),
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+    );
+    let update_c = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9623)),
+        actor_c,
+        ActorType::Human,
+        2_000,
+        1,
+        DomainAction::UpdateTaskContent {
+            task_id,
+            title: Some("Updated Title".to_string()),
+            notes: Some("Note from Update C 📝".to_string()),
+            assignee_id: FieldPatch::Unchanged,
+            source_url: FieldPatch::Unchanged,
+        },
+    );
+
+    // All causal permutations where at least one CreateTask precedes UpdateTaskContent.
+    let orders = [
+        vec![create_a.clone(), create_b.clone(), update_c.clone()],
+        vec![create_a.clone(), update_c.clone(), create_b.clone()],
+        vec![create_b.clone(), create_a.clone(), update_c.clone()],
+        vec![create_b.clone(), update_c.clone(), create_a.clone()],
+    ];
+    let mut baseline: Option<crate::reducer::WorkspaceState> = None;
+    for (idx, ops) in orders.iter().enumerate() {
+        let mut st = SyncState::new();
+        let res = apply_remote_ops(&mut st, ops, ctx);
+        assert!(res.iter().all(|r| r.status == PushOpStatus::Applied));
+        let notes = &st.workspace.tasks[&task_id].notes;
+        assert!(notes.contains("Note from Create A 🚀"), "order {idx}");
+        assert!(notes.contains("Note from Create B 🌸"), "order {idx}");
+        assert!(notes.contains("Note from Update C 📝"), "order {idx}");
+        if let Some(exp) = &baseline {
+            assert_eq!(&st.workspace, exp, "causal order {idx} diverged");
+        } else {
+            baseline = Some(st.workspace);
+        }
+    }
+}
+
+#[test]
+fn qa_out_of_order_purge_rejects_stale_update_and_stale_reorder_across_contexts() {
+    let actor = ActorId::from_uuid(Uuid::from_u128(9701));
+    let area_id = AreaId::from_uuid(Uuid::from_u128(9702));
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(9703));
+    let heading_id = HeadingId::from_uuid(Uuid::from_u128(9704));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(9705));
+    let ctx = SyncApplyContext::default();
+
+    let mut base = SyncState::new();
+    let setup = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9711)),
+            actor,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateArea {
+                area_id,
+                name: "Work".to_string(),
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9712)),
+            actor,
+            ActorType::Human,
+            1_010,
+            2,
+            DomainAction::CreateProject {
+                project_id,
+                title: "Proj".to_string(),
+                notes: String::new(),
+                area_id: Some(area_id),
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9713)),
+            actor,
+            ActorType::Human,
+            1_020,
+            3,
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                title: "Section".to_string(),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9714)),
+            actor,
+            ActorType::Human,
+            1_030,
+            4,
+            DomainAction::CreateTask {
+                task_id,
+                title: "Task to purge".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(heading_id),
+                }),
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9715)),
+            actor,
+            ActorType::Human,
+            1_040,
+            5,
+            DomainAction::TrashTask { task_id },
+        ),
+    ];
+    let res = apply_remote_ops(&mut base, &setup, ctx);
+    assert!(res.iter().all(|r| r.status == PushOpStatus::Applied));
+
+    let purge_op = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9720)),
+        actor,
+        ActorType::Human,
+        2_000,
+        6,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Task(task_id),
+        },
+    );
+    let stale_update = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9721)),
+        actor,
+        ActorType::Human,
+        1_500,
+        7,
+        DomainAction::UpdateTaskContent {
+            task_id,
+            title: Some("Stale edit".to_string()),
+            notes: None,
+            assignee_id: FieldPatch::Unchanged,
+            source_url: FieldPatch::Unchanged,
+        },
+    );
+
+    // Out-of-order Purge + stale UpdateTaskContent converge identically.
+    let mut s_purge_first = base.clone();
+    let r1 = apply_remote_ops(
+        &mut s_purge_first,
+        &[purge_op.clone(), stale_update.clone()],
+        ctx,
+    );
+    assert_eq!(r1[0].status, PushOpStatus::Applied);
+    assert_eq!(r1[1].status, PushOpStatus::Rejected);
+    assert_eq!(r1[1].error.as_ref().unwrap().code, "tombstone_conflict");
+
+    let mut s_update_first = base.clone();
+    let r2 = apply_remote_ops(&mut s_update_first, &[stale_update, purge_op.clone()], ctx);
+    assert_eq!(r2[0].status, PushOpStatus::Applied);
+    assert_eq!(r2[1].status, PushOpStatus::Applied);
+    assert_eq!(s_purge_first.workspace, s_update_first.workspace);
+
+    // Stale ReorderItem after PurgeTrashed must be rejected with tombstone_conflict across contexts.
+    let order_contexts = [
+        OrderContext::Inbox,
+        OrderContext::Area(area_id),
+        OrderContext::Project(project_id),
+        OrderContext::Heading(heading_id),
+    ];
+    for (idx, order_ctx) in order_contexts.into_iter().enumerate() {
+        let reorder_op = make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9730 + idx as u128)),
+            actor,
+            ActorType::Human,
+            1_800,
+            10 + idx as u64,
+            DomainAction::ReorderItem {
+                context: order_ctx,
+                item_id: Uuid::from(task_id),
+                position: OrderKey::new("a5").unwrap(),
+            },
+        );
+        let mut a = base.clone();
+        let ra = apply_remote_ops(&mut a, &[purge_op.clone(), reorder_op.clone()], ctx);
+        let mut b = base.clone();
+        let _rb = apply_remote_ops(&mut b, &[reorder_op, purge_op.clone()], ctx);
+
+        assert_eq!(
+            ra[1].status,
+            PushOpStatus::Rejected,
+            "context {order_ctx:?}: stale ReorderItem after purge must be rejected"
+        );
+        assert_eq!(
+            ra[1].error.as_ref().unwrap().code,
+            "tombstone_conflict",
+            "context {order_ctx:?}: expected tombstone_conflict"
+        );
+        assert_eq!(
+            a.workspace, b.workspace,
+            "context {order_ctx:?}: [Purge, Reorder] vs [Reorder, Purge] diverged"
+        );
+    }
+}
+
+#[test]
+fn qa_purged_project_detaches_child_tasks_despite_newer_parent_stamp() {
+    let actor = ActorId::from_uuid(Uuid::from_u128(9801));
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(9802));
+    let heading_id = HeadingId::from_uuid(Uuid::from_u128(9803));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(9804));
+    let ctx = SyncApplyContext::default();
+
+    let mut ws = crate::reducer::WorkspaceState::new();
+    let ts = Timestamp::from_millis(1_000);
+    let uid = UserId::from_uuid(actor.as_uuid());
+    ws.projects.insert(
+        project_id,
+        Project {
+            id: project_id,
+            title: "Trashed Project".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            evening_intent: false,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: Some(ts),
+            tag_ids: vec![],
+            created_by: uid,
+            updated_by: uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.headings.insert(
+        heading_id,
+        crate::model::Heading {
+            id: heading_id,
+            project_id,
+            title: "Phase 1".to_string(),
+            archived_at: None,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.tasks.insert(
+        task_id,
+        Task {
+            id: task_id,
+            title: "Child task".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            }),
+            deadline: None,
+            effort_minutes: None,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            assignee_id: None,
+            created_by: uid,
+            updated_by: uid,
+            completed_by: None,
+            repeat_occurrence: None,
+            source_url: None,
+            tag_ids: vec![],
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+
+    let mut state = SyncState::from_workspace(ws);
+    // Offline device moves task to heading inside project at t=2500 before PurgeProject(t=2000) arrives.
+    let move_op = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9811)),
+        actor,
+        ActorType::Human,
+        2_500,
+        1,
+        DomainAction::MoveTask {
+            task_id,
+            parent: Some(TaskParent::Project {
+                project_id,
+                heading_id: Some(heading_id),
+            }),
+            processing: ProcessingState::Processed,
+        },
+    );
+    let purge_proj = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9812)),
+        actor,
+        ActorType::Human,
+        2_000,
+        2,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Project(project_id),
+        },
+    );
+    let res = apply_remote_ops(&mut state, &[move_op, purge_proj], ctx);
+    assert!(res.iter().all(|r| r.status == PushOpStatus::Applied));
+    assert!(!state.workspace.projects.contains_key(&project_id));
+    assert_eq!(
+        state.workspace.tasks[&task_id].parent, None,
+        "child task must not retain dangling parent pointing to purged project"
+    );
+}
+
+#[test]
+fn qa_rbac_create_task_cannot_hijack_existing_shared_task() {
+    let owner = ActorId::from_uuid(Uuid::from_u128(9901));
+    let viewer = ActorId::from_uuid(Uuid::from_u128(9902));
+    let outsider = ActorId::from_uuid(Uuid::from_u128(9903));
+    let owner_uid = UserId::from_uuid(owner.as_uuid());
+    let viewer_uid = UserId::from_uuid(viewer.as_uuid());
+
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(9910));
+    let shared_task_id = TaskId::from_uuid(Uuid::from_u128(9920));
+    let ctx = SyncApplyContext::default();
+
+    let mut ws = crate::reducer::WorkspaceState::new();
+    let ts = Timestamp::from_millis(1_000);
+    ws.projects.insert(
+        project_id,
+        Project {
+            id: project_id,
+            title: "Secret Launch".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            evening_intent: false,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            tag_ids: vec![],
+            created_by: owner_uid,
+            updated_by: owner_uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.tasks.insert(
+        shared_task_id,
+        Task {
+            id: shared_task_id,
+            title: "Original Shared Task".to_string(),
+            notes: "Confidential".to_string(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            }),
+            deadline: None,
+            effort_minutes: None,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            assignee_id: None,
+            created_by: owner_uid,
+            updated_by: owner_uid,
+            completed_by: None,
+            repeat_occurrence: None,
+            source_url: None,
+            tag_ids: vec![],
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.share_grants.insert(
+        (ShareScope::Project(project_id), owner_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: owner_uid,
+            role: ShareRole::Owner,
+            granted_by: owner_uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.share_grants.insert(
+        (ShareScope::Project(project_id), viewer_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: viewer_uid,
+            role: ShareRole::Viewer,
+            granted_by: owner_uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+
+    let mut state = SyncState::from_workspace(ws);
+
+    // Neither Viewer nor Outsider may overwrite/steal an existing shared task via CreateTask.
+    for (idx, attacker) in [viewer, outsider].into_iter().enumerate() {
+        let hijack = make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9941 + idx as u128)),
+            attacker,
+            ActorType::Human,
+            2_000 + (idx as i64) * 100,
+            1,
+            DomainAction::CreateTask {
+                task_id: shared_task_id,
+                title: "Hijacked".to_string(),
+                notes: "Tampered".to_string(),
+                processing: ProcessingState::Inbox,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        );
+        let res = apply_remote_op(&mut state, &hijack, ctx);
+        assert_eq!(res.status, PushOpStatus::Rejected);
+        assert_eq!(res.error.unwrap().code, "permission_denied");
+        assert_eq!(
+            state.workspace.tasks[&shared_task_id].title,
+            "Original Shared Task"
+        );
+        assert_eq!(
+            state.workspace.tasks[&shared_task_id].parent,
+            Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            })
+        );
+    }
+}
+
+#[test]
+fn qa_rbac_sub_entity_upsert_cannot_cross_overwrite_shared_task_items() {
+    let owner = ActorId::from_uuid(Uuid::from_u128(9904));
+    let viewer = ActorId::from_uuid(Uuid::from_u128(9905));
+    let owner_uid = UserId::from_uuid(owner.as_uuid());
+    let viewer_uid = UserId::from_uuid(viewer.as_uuid());
+
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(9911));
+    let shared_task_id = TaskId::from_uuid(Uuid::from_u128(9922));
+    let viewer_private_task_id = TaskId::from_uuid(Uuid::from_u128(9923));
+    let shared_item_id = ChecklistItemId::from_uuid(Uuid::from_u128(9931));
+    let ctx = SyncApplyContext::default();
+
+    let mut ws = crate::reducer::WorkspaceState::new();
+    let ts = Timestamp::from_millis(1_000);
+    ws.projects.insert(
+        project_id,
+        Project {
+            id: project_id,
+            title: "Shared Project".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            evening_intent: false,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            tag_ids: vec![],
+            created_by: owner_uid,
+            updated_by: owner_uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.tasks.insert(
+        shared_task_id,
+        Task {
+            id: shared_task_id,
+            title: "Shared Task".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            }),
+            deadline: None,
+            effort_minutes: None,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            assignee_id: None,
+            created_by: owner_uid,
+            updated_by: owner_uid,
+            completed_by: None,
+            repeat_occurrence: None,
+            source_url: None,
+            tag_ids: vec![],
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.tasks.insert(
+        viewer_private_task_id,
+        Task {
+            id: viewer_private_task_id,
+            title: "Viewer Private Task".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: None,
+            deadline: None,
+            effort_minutes: None,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            assignee_id: None,
+            created_by: viewer_uid,
+            updated_by: viewer_uid,
+            completed_by: None,
+            repeat_occurrence: None,
+            source_url: None,
+            tag_ids: vec![],
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.checklist_items.insert(
+        shared_item_id,
+        crate::model::ChecklistItem {
+            id: shared_item_id,
+            task_id: shared_task_id,
+            text: "Original Step".to_string(),
+            completed: false,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.share_grants.insert(
+        (ShareScope::Project(project_id), owner_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: owner_uid,
+            role: ShareRole::Owner,
+            granted_by: owner_uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+    ws.share_grants.insert(
+        (ShareScope::Project(project_id), viewer_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: viewer_uid,
+            role: ShareRole::Viewer,
+            granted_by: owner_uid,
+            created_at: ts,
+            updated_at: ts,
+        },
+    );
+
+    let mut state = SyncState::from_workspace(ws);
+
+    let hijack_checklist = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9945)),
+        viewer,
+        ActorType::Human,
+        2_100,
+        1,
+        DomainAction::UpsertChecklistItem {
+            item_id: shared_item_id,
+            task_id: viewer_private_task_id,
+            text: "Tampered step".to_string(),
+            completed: true,
+        },
+    );
+    let res = apply_remote_op(&mut state, &hijack_checklist, ctx);
+    assert_eq!(res.status, PushOpStatus::Rejected);
+    assert_eq!(
+        state.workspace.checklist_items[&shared_item_id].text,
+        "Original Step"
+    );
+}
+
+#[test]
+fn qa_concurrent_upsert_repeat_template_converges_created_by() {
+    let actor_a = ActorId::from_uuid(Uuid::from_u128(9951));
+    let actor_b = ActorId::from_uuid(Uuid::from_u128(9952));
+    let tpl_id = crate::model::RepeatTemplateId::from_uuid(Uuid::from_u128(9953));
+    let ctx = SyncApplyContext::default();
+
+    let op_a = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9961)),
+        actor_a,
+        ActorType::Human,
+        1_000,
+        1,
+        DomainAction::UpsertRepeatTemplate {
+            template_id: tpl_id,
+            target_kind: crate::model::RepeatTargetKind::Task,
+            title: "Weekly A".to_string(),
+            notes: String::new(),
+            parent: None,
+            mode: crate::model::RepeatMode::FixedSchedule,
+            cadence: crate::model::RepeatCadence::Daily { interval: 1 },
+            deadline_offset_days: None,
+            reminder_time: None,
+            end_date: None,
+        },
+    );
+    let op_b = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9962)),
+        actor_b,
+        ActorType::Human,
+        2_000,
+        1,
+        DomainAction::UpsertRepeatTemplate {
+            template_id: tpl_id,
+            target_kind: crate::model::RepeatTargetKind::Task,
+            title: "Weekly B".to_string(),
+            notes: String::new(),
+            parent: None,
+            mode: crate::model::RepeatMode::FixedSchedule,
+            cadence: crate::model::RepeatCadence::Daily { interval: 2 },
+            deadline_offset_days: None,
+            reminder_time: None,
+            end_date: None,
+        },
+    );
+
+    let mut ab = SyncState::new();
+    let _ = apply_remote_ops(&mut ab, &[op_a.clone(), op_b.clone()], ctx);
+    let mut ba = SyncState::new();
+    let _ = apply_remote_ops(&mut ba, &[op_b, op_a], ctx);
+    assert_eq!(ab.workspace, ba.workspace);
+}
