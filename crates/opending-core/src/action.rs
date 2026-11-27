@@ -7,9 +7,10 @@ use uuid::Uuid;
 use crate::calendar::{CalendarDate, IanaTz, LocalWallTime};
 use crate::error::DomainError;
 use crate::model::{
-    ActorId, ActorType, AreaId, ChecklistItemId, ExternalRefId, ExternalSyncMode, HeadingId, OpId,
-    OrderContext, OrderKey, PlanningBucket, ProcessingState, ProjectId, ReminderId, RepeatCadence,
-    RepeatMode, RepeatTargetKind, RepeatTemplateId, TagId, TaskId, TaskParent, Timestamp, UserId,
+    ActorId, ActorType, AreaId, ChecklistItemId, ExternalRefId, ExternalSyncMode, HeadingId,
+    MonthlyDayRule, OpId, OrderContext, OrderKey, PlanningBucket, ProcessingState, ProjectId,
+    ReminderId, RepeatCadence, RepeatMode, RepeatTargetKind, RepeatTemplateId, TagId, TaskId,
+    TaskParent, Timestamp, UserId,
 };
 
 /// Explicit three-state patch for nullable fields in update actions.
@@ -511,6 +512,7 @@ impl DomainAction {
                 }
                 Ok(())
             }
+            Self::UpsertRepeatTemplate { cadence, .. } => validate_repeat_cadence(cadence),
             _ => Ok(()),
         }
     }
@@ -534,6 +536,79 @@ impl DomainAction {
             ));
         }
         Ok(())
+    }
+}
+
+fn validate_monthly_day_rule(day_rule: MonthlyDayRule) -> Result<(), DomainError> {
+    match day_rule {
+        MonthlyDayRule::DayOfMonth { day } => {
+            if !(1..=31).contains(&day) {
+                return Err(DomainError::InvalidInput(format!(
+                    "repeat day_of_month must be in 1..=31, got {day}"
+                )));
+            }
+            Ok(())
+        }
+        MonthlyDayRule::NthWeekday { nth, .. } => {
+            if !(1..=5).contains(&nth) {
+                return Err(DomainError::InvalidInput(format!(
+                    "repeat nth_weekday must be in 1..=5, got {nth}"
+                )));
+            }
+            Ok(())
+        }
+        MonthlyDayRule::LastWeekday { .. } => Ok(()),
+    }
+}
+
+fn validate_repeat_cadence(cadence: &RepeatCadence) -> Result<(), DomainError> {
+    match cadence {
+        RepeatCadence::Daily { interval } => {
+            if *interval == 0 {
+                return Err(DomainError::InvalidInput(
+                    "repeat interval must be at least 1".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        RepeatCadence::Weekly { interval, weekdays } => {
+            if *interval == 0 {
+                return Err(DomainError::InvalidInput(
+                    "repeat interval must be at least 1".to_string(),
+                ));
+            }
+            if weekdays.is_empty() {
+                return Err(DomainError::InvalidInput(
+                    "weekly repeat cadence requires at least one weekday".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        RepeatCadence::Monthly { interval, day_rule } => {
+            if *interval == 0 {
+                return Err(DomainError::InvalidInput(
+                    "repeat interval must be at least 1".to_string(),
+                ));
+            }
+            validate_monthly_day_rule(*day_rule)
+        }
+        RepeatCadence::Yearly {
+            interval,
+            month,
+            day_rule,
+        } => {
+            if *interval == 0 {
+                return Err(DomainError::InvalidInput(
+                    "repeat interval must be at least 1".to_string(),
+                ));
+            }
+            if !(1..=12).contains(month) {
+                return Err(DomainError::InvalidInput(format!(
+                    "yearly repeat month must be in 1..=12, got {month}"
+                )));
+            }
+            validate_monthly_day_rule(*day_rule)
+        }
     }
 }
 
@@ -866,5 +941,112 @@ mod tests {
             bad_snooze.validate(&meta, caps),
             Err(DomainError::InvalidTransition(_))
         ));
+    }
+
+    #[test]
+    fn upsert_repeat_template_validates_cadence_invariants() {
+        let meta = sample_meta(ActorType::Human);
+        let caps = ActorCapabilities::default();
+        let make_action = |cadence: RepeatCadence| DomainAction::UpsertRepeatTemplate {
+            template_id: RepeatTemplateId::new(),
+            target_kind: RepeatTargetKind::Task,
+            title: "Recurring".to_string(),
+            notes: String::new(),
+            parent: None,
+            mode: RepeatMode::FixedSchedule,
+            cadence,
+            deadline_offset_days: None,
+            reminder_time: None,
+            end_date: None,
+        };
+
+        let invalid_cadences = [
+            RepeatCadence::Daily { interval: 0 },
+            RepeatCadence::Weekly {
+                interval: 0,
+                weekdays: vec![Weekday::Mon],
+            },
+            RepeatCadence::Weekly {
+                interval: 1,
+                weekdays: vec![],
+            },
+            RepeatCadence::Monthly {
+                interval: 0,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 1 },
+            },
+            RepeatCadence::Monthly {
+                interval: 1,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 0 },
+            },
+            RepeatCadence::Monthly {
+                interval: 1,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 32 },
+            },
+            RepeatCadence::Monthly {
+                interval: 1,
+                day_rule: MonthlyDayRule::NthWeekday {
+                    weekday: Weekday::Tue,
+                    nth: 0,
+                },
+            },
+            RepeatCadence::Monthly {
+                interval: 1,
+                day_rule: MonthlyDayRule::NthWeekday {
+                    weekday: Weekday::Tue,
+                    nth: 6,
+                },
+            },
+            RepeatCadence::Yearly {
+                interval: 0,
+                month: 6,
+                day_rule: MonthlyDayRule::LastWeekday {
+                    weekday: Weekday::Fri,
+                },
+            },
+            RepeatCadence::Yearly {
+                interval: 1,
+                month: 0,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 1 },
+            },
+            RepeatCadence::Yearly {
+                interval: 1,
+                month: 13,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 1 },
+            },
+        ];
+
+        for cadence in invalid_cadences {
+            assert!(
+                matches!(
+                    make_action(cadence.clone()).validate(&meta, caps),
+                    Err(DomainError::InvalidInput(_))
+                ),
+                "expected invalid cadence to fail validation: {cadence:?}"
+            );
+        }
+
+        let valid_cadences = [
+            RepeatCadence::Daily { interval: 1 },
+            RepeatCadence::Weekly {
+                interval: 2,
+                weekdays: vec![Weekday::Mon, Weekday::Fri],
+            },
+            RepeatCadence::Monthly {
+                interval: 1,
+                day_rule: MonthlyDayRule::DayOfMonth { day: 31 },
+            },
+            RepeatCadence::Yearly {
+                interval: 1,
+                month: 11,
+                day_rule: MonthlyDayRule::NthWeekday {
+                    weekday: Weekday::Thu,
+                    nth: 4,
+                },
+            },
+        ];
+
+        for cadence in valid_cadences {
+            assert!(make_action(cadence).validate(&meta, caps).is_ok());
+        }
     }
 }

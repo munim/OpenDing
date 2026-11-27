@@ -99,6 +99,7 @@ mod tests {
         let key = OrderKey::new("a0V").unwrap();
         assert_eq!(key.as_str(), "a0V");
         assert!(OrderKey::new("").is_err());
+        assert!(serde_json::from_str::<OrderKey>("\"\"").is_err());
         assert_eq!(
             serde_json::from_str::<OrderKey>(&serde_json::to_string(&key).unwrap()).unwrap(),
             key
@@ -192,7 +193,7 @@ mod tests {
             updated_at: now,
         };
         assert!(plan.validate(today).is_ok());
-        assert!(plan.validate(today.add_days(1)).is_err());
+        assert!(plan.validate(today.add_days(1).unwrap()).is_err());
 
         let checklist_item = ChecklistItem {
             id: ChecklistItemId::new(),

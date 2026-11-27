@@ -17,6 +17,7 @@ use crate::ports::{StoragePort, StorageTransaction};
 
 #[derive(Debug, Clone, Default)]
 struct MemoryState {
+    version: u64,
     tasks: BTreeMap<TaskId, Task>,
     user_task_plans: BTreeMap<(UserId, TaskId), UserTaskPlan>,
     projects: BTreeMap<ProjectId, Project>,
@@ -112,6 +113,7 @@ impl MemoryStorage {
 #[derive(Debug)]
 pub struct MemoryTransaction<'a> {
     storage: &'a MemoryStorage,
+    base_version: u64,
     staged: MemoryState,
 }
 
@@ -130,6 +132,7 @@ impl StoragePort for MemoryStorage {
             .map_err(|err| DomainError::Storage(format!("lock poisoned: {err}")))?;
         Ok(MemoryTransaction {
             storage: self,
+            base_version: guard.version,
             staged: guard.clone(),
         })
     }
@@ -463,12 +466,19 @@ impl StorageTransaction for MemoryTransaction<'_> {
         Ok(())
     }
 
-    async fn commit(self) -> Result<(), DomainError> {
+    async fn commit(mut self) -> Result<(), DomainError> {
         let mut guard = self
             .storage
             .state
             .lock()
             .map_err(|err| DomainError::Storage(format!("lock poisoned: {err}")))?;
+        if guard.version != self.base_version {
+            return Err(DomainError::Storage(format!(
+                "stale transaction conflict: expected version {}, current version {}",
+                self.base_version, guard.version
+            )));
+        }
+        self.staged.version = self.base_version.wrapping_add(1);
         *guard = self.staged;
         Ok(())
     }
@@ -617,6 +627,30 @@ mod tests {
             // Replace snapshot with empty snapshot clears entities.
             storage.replace_snapshot(Snapshot::default()).await.unwrap();
             assert_eq!(storage.load_snapshot().await.unwrap(), Snapshot::default());
+        });
+    }
+
+    #[test]
+    fn memory_storage_rejects_stale_concurrent_transaction_commit() {
+        block_on(async {
+            let storage = MemoryStorage::new();
+            let user_id = UserId::new();
+            let task_a = sample_task(user_id);
+            let task_b = sample_task(user_id);
+
+            let mut tx1 = storage.begin().await.unwrap();
+            let mut tx2 = storage.begin().await.unwrap();
+
+            tx1.upsert_task(task_a.clone()).await.unwrap();
+            tx1.commit().await.unwrap();
+
+            tx2.upsert_task(task_b).await.unwrap();
+            let err = tx2.commit().await.unwrap_err();
+            assert!(matches!(err, DomainError::Storage(_)));
+
+            // First transaction's write remains intact and un-overwritten.
+            let snapshot = storage.load_snapshot().await.unwrap();
+            assert_eq!(snapshot.tasks, vec![task_a]);
         });
     }
 }

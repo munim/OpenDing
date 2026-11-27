@@ -135,11 +135,12 @@ impl CalendarDate {
     }
 
     /// Returns the [`CalendarDate`] shifted by `days` (positive or negative).
-    #[must_use]
-    pub fn add_days(&self, days: i32) -> Self {
+    ///
+    /// Returns [`DomainError::InvalidDate`] if the result falls outside `0000-01-01..=9999-12-31`.
+    pub fn add_days(&self, days: i32) -> Result<Self, DomainError> {
         let ordinal = days_from_civil(self.year, self.month, self.day) + i64::from(days);
         let (year, month, day) = civil_from_days(ordinal);
-        Self { year, month, day }
+        Self::new(year, month, day)
     }
 
     /// Returns the signed day difference `self - other`.
@@ -151,18 +152,22 @@ impl CalendarDate {
 
     /// Returns the [`CalendarDate`] shifted by `months` (positive or negative),
     /// clamping the day to the target month's length (e.g., Jan 31 + 1 month -> Feb 28/29).
-    #[must_use]
-    pub fn add_months_clamped(&self, months: i32) -> Self {
+    ///
+    /// Returns [`DomainError::InvalidDate`] if the result falls outside `0000-01-01..=9999-12-31`.
+    pub fn add_months_clamped(&self, months: i32) -> Result<Self, DomainError> {
         let total_months =
             i64::from(self.year) * 12 + i64::from(self.month - 1) + i64::from(months);
-        let new_year = total_months.div_euclid(12) as i32;
+        let new_year_i64 = total_months.div_euclid(12);
         let new_month = (total_months.rem_euclid(12) + 1) as u8;
+        let Ok(new_year) = i32::try_from(new_year_i64) else {
+            return Err(DomainError::InvalidDate {
+                year: if new_year_i64 < 0 { i32::MIN } else { i32::MAX },
+                month: new_month,
+                day: self.day,
+            });
+        };
         let new_day = self.day.min(days_in_month(new_year, new_month));
-        Self {
-            year: new_year,
-            month: new_month,
-            day: new_day,
-        }
+        Self::new(new_year, new_month, new_day)
     }
 
     /// Returns the day of the week for this date.
@@ -508,26 +513,32 @@ mod tests {
     #[test]
     fn add_days_and_year_rollover() {
         let dec31 = CalendarDate::new(2025, 12, 31).unwrap();
-        assert_eq!(dec31.add_days(1), CalendarDate::new(2026, 1, 1).unwrap());
-        assert_eq!(CalendarDate::new(2026, 1, 1).unwrap().add_days(-1), dec31);
+        assert_eq!(
+            dec31.add_days(1).unwrap(),
+            CalendarDate::new(2026, 1, 1).unwrap()
+        );
+        assert_eq!(
+            CalendarDate::new(2026, 1, 1).unwrap().add_days(-1).unwrap(),
+            dec31
+        );
 
         let feb28_leap = CalendarDate::new(2024, 2, 28).unwrap();
         assert_eq!(
-            feb28_leap.add_days(1),
+            feb28_leap.add_days(1).unwrap(),
             CalendarDate::new(2024, 2, 29).unwrap()
         );
         assert_eq!(
-            feb28_leap.add_days(2),
+            feb28_leap.add_days(2).unwrap(),
             CalendarDate::new(2024, 3, 1).unwrap()
         );
 
         let feb28_non_leap = CalendarDate::new(2025, 2, 28).unwrap();
         assert_eq!(
-            feb28_non_leap.add_days(1),
+            feb28_non_leap.add_days(1).unwrap(),
             CalendarDate::new(2025, 3, 1).unwrap()
         );
         assert_eq!(
-            CalendarDate::new(2025, 3, 1).unwrap().add_days(-1),
+            CalendarDate::new(2025, 3, 1).unwrap().add_days(-1).unwrap(),
             feb28_non_leap
         );
 
@@ -551,13 +562,15 @@ mod tests {
         assert_eq!(
             CalendarDate::new(2025, 1, 31)
                 .unwrap()
-                .add_months_clamped(1),
+                .add_months_clamped(1)
+                .unwrap(),
             CalendarDate::new(2025, 2, 28).unwrap()
         );
         assert_eq!(
             CalendarDate::new(2024, 1, 31)
                 .unwrap()
-                .add_months_clamped(1),
+                .add_months_clamped(1)
+                .unwrap(),
             CalendarDate::new(2024, 2, 29).unwrap()
         );
 
@@ -565,39 +578,68 @@ mod tests {
         assert_eq!(
             CalendarDate::new(2025, 3, 31)
                 .unwrap()
-                .add_months_clamped(-1),
+                .add_months_clamped(-1)
+                .unwrap(),
             CalendarDate::new(2025, 2, 28).unwrap()
         );
         assert_eq!(
             CalendarDate::new(2024, 3, 31)
                 .unwrap()
-                .add_months_clamped(-1),
+                .add_months_clamped(-1)
+                .unwrap(),
             CalendarDate::new(2024, 2, 29).unwrap()
         );
         assert_eq!(
             CalendarDate::new(2025, 1, 15)
                 .unwrap()
-                .add_months_clamped(-1),
+                .add_months_clamped(-1)
+                .unwrap(),
             CalendarDate::new(2024, 12, 15).unwrap()
         );
         assert_eq!(
             CalendarDate::new(2025, 1, 15)
                 .unwrap()
-                .add_months_clamped(-13),
+                .add_months_clamped(-13)
+                .unwrap(),
             CalendarDate::new(2023, 12, 15).unwrap()
         );
         assert_eq!(
             CalendarDate::new(2024, 2, 29)
                 .unwrap()
-                .add_months_clamped(12),
+                .add_months_clamped(12)
+                .unwrap(),
             CalendarDate::new(2025, 2, 28).unwrap()
         );
         assert_eq!(
             CalendarDate::new(2024, 2, 29)
                 .unwrap()
-                .add_months_clamped(48),
+                .add_months_clamped(48)
+                .unwrap(),
             CalendarDate::new(2028, 2, 29).unwrap()
         );
+    }
+
+    #[test]
+    fn date_arithmetic_rejects_out_of_iso_year_range() {
+        let min_date = CalendarDate::new(0, 1, 1).unwrap();
+        assert!(matches!(
+            min_date.add_days(-1),
+            Err(DomainError::InvalidDate { year: -1, .. })
+        ));
+        assert!(matches!(
+            min_date.add_months_clamped(-1),
+            Err(DomainError::InvalidDate { year: -1, .. })
+        ));
+
+        let max_date = CalendarDate::new(9999, 12, 31).unwrap();
+        assert!(matches!(
+            max_date.add_days(1),
+            Err(DomainError::InvalidDate { year: 10_000, .. })
+        ));
+        assert!(matches!(
+            max_date.add_months_clamped(1),
+            Err(DomainError::InvalidDate { year: 10_000, .. })
+        ));
     }
 
     #[test]
