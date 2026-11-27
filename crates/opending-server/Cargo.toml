@@ -10,14 +10,32 @@ default = ["postgres"]
 postgres = ["sqlx/postgres"]
 
 [dependencies]
+argon2 = "0.5"
 async-trait.workspace = true
+axum.workspace = true
+base64 = "0.22"
+ciborium = "0.2"
+data-encoding = "2.6"
+hex = "0.4"
+hmac = "0.12"
 opending-core.workspace = true
+p256 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls"] }
+rsa = { version = "0.9", features = ["sha2"] }
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.10"
+sha2 = "0.10"
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+subtle = "2.6"
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+url = "2"
 uuid.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [lints]
 workspace = true
