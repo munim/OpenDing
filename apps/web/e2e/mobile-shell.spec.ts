@@ -1,10 +1,17 @@
 import { expect, test } from '@playwright/test';
 
 test.describe('M1-10 Mobile Shell', () => {
-  test('enforces compact Today header <= 175px, zero overflow, swipe-left drawer, and tabbar auto-hide on phone', async ({
+  test('enforces compact Today header <= 175px, zero overflow, swipe-left drawer, zero overlapping FABs, toast above tabbar, and tabbar auto-hide on phone', async ({
     page,
   }, testInfo) => {
     test.skip(testInfo.project.name !== 'phone', 'Mobile-only verification');
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.goto('/');
     await expect(page.getByTestId('mobile-topbar')).toBeVisible();
@@ -25,6 +32,51 @@ test.describe('M1-10 Mobile Shell', () => {
     expect(eveningBox).not.toBeNull();
     expect(tabbarBox).not.toBeNull();
     expect(eveningBox!.y).toBeLessThan(tabbarBox!.y);
+
+    // Zero overlapping FABs: desktop dock absent, only tabbar fixed at bottom, center [+] unobstructed
+    await expect(page.locator('.dock-wrap')).toHaveCount(0);
+    const fixedOverlaps = await page.evaluate(() => {
+      const tabbar = document.querySelector('[data-testid="mobile-tabbar"]');
+      const addBtn = document.querySelector('[data-testid="mtab-add"]');
+      if (!tabbar || !addBtn) return { fixedCount: -1, addBtnCovered: true };
+
+      const tabRect = tabbar.getBoundingClientRect();
+      const fixedEls = Array.from(document.querySelectorAll<HTMLElement>('*')).filter((el) => {
+        const style = getComputedStyle(el);
+        if (style.position !== 'fixed' || style.display === 'none' || style.visibility === 'hidden') {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && rect.bottom > tabRect.top;
+      });
+
+      const addRect = addBtn.getBoundingClientRect();
+      const topHit = document.elementFromPoint(
+        addRect.left + addRect.width / 2,
+        addRect.top + addRect.height / 2,
+      );
+      const addBtnCovered = !topHit || !addBtn.contains(topHit);
+
+      return {
+        fixedCount: fixedEls.length,
+        addBtnCovered,
+      };
+    });
+    expect(fixedOverlaps.fixedCount).toBe(1);
+    expect(fixedOverlaps.addBtnCovered).toBe(false);
+
+    // Toast positioned cleanly above tabbar without overlap or horizontal clipping
+    await page.getByTestId('sample-task-t-1').locator('button.chk').click();
+    const toastEl = page.getByTestId('toast');
+    await expect(toastEl).toBeVisible();
+    const toastBox = await toastEl.boundingBox();
+    expect(toastBox).not.toBeNull();
+    expect(toastBox!.y + toastBox!.height).toBeLessThan(tabbarBox!.y);
+    expect(toastBox!.x).toBeGreaterThanOrEqual(0);
+    expect(toastBox!.x + toastBox!.width).toBeLessThanOrEqual(390);
+    // Undo restores task and dismisses toast
+    await toastEl.locator('.toast-action').click();
+    await expect(toastEl).toBeHidden();
 
     // Tag chips hidden until [#] toggled
     await expect(page.getByTestId('mob-tag-strip')).toBeHidden();
@@ -84,7 +136,7 @@ test.describe('M1-10 Mobile Shell', () => {
     });
     await expect(drawer).toBeHidden();
 
-    // 4. Project view: 32px status strip, notes preview expand/collapse, hidden Archive heading
+    // 4. Project view: 32px status strip, notes preview expand/collapse (auto-hides tabbar while editing), hidden Archive heading
     await page.getByTestId('mobile-menu').click();
     await page.getByTestId('drawer-project-p-shell').click();
     await expect(page.getByTestId('mob-proj-status-strip')).toBeVisible();
@@ -96,23 +148,37 @@ test.describe('M1-10 Mobile Shell', () => {
     await expect(page.getByTestId('mob-desc-toggle')).toContainText('Expand & edit notes');
     await page.getByTestId('mob-desc-toggle').click();
     await expect(page.getByTestId('mob-proj-notes-editor')).toBeVisible();
+    await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await page.getByTestId('mob-desc-toggle').click();
     await expect(page.getByTestId('mob-proj-notes-preview')).toBeVisible();
+    await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
 
     // Return to Today
     await page.getByTestId('mtab-today').click();
 
-    // Center [+] button renders at 46x38px (not overridden to 42px)
+    // Center [+] button renders at 46x38px (not overridden to 42px) and opens Quick Entry bottom sheet
     const addBtnBox = await page.getByTestId('mtab-add').boundingBox();
     expect(addBtnBox).not.toBeNull();
     expect(Math.round(addBtnBox!.width)).toBe(46);
     expect(Math.round(addBtnBox!.height)).toBe(38);
 
-    // 5. Tab bar auto-hides during task editing and restores when switching views
+    await page.getByTestId('mtab-add').click();
+    const quickEntrySheet = page.getByTestId('mobile-quick-entry-sheet');
+    await expect(quickEntrySheet).toBeVisible();
+    await expect(quickEntrySheet).toHaveAttribute('data-surface-mode', 'sheet');
+    await page.keyboard.press('Escape');
+    await expect(quickEntrySheet).toBeHidden();
+
+    // 5. Tab bar auto-hides during task editing and restores on Done, Cancel, and switching views
     await page.getByTestId('edit-task-t-1').click();
     await expect(page.getByTestId('inline-task-editor')).toBeVisible();
     await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await page.getByTestId('inline-task-editor-done').click();
+    await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
+
+    await page.getByTestId('edit-task-t-1').click();
+    await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
+    await page.getByTestId('inline-task-editor-cancel').click();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
 
     // Switching view via topbar drawer while editing restores tabbar cleanly
@@ -121,23 +187,61 @@ test.describe('M1-10 Mobile Shell', () => {
     await page.getByTestId('mobile-menu').click();
     await page.getByTestId('drawer-nav-inbox').click();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
+
+    // Theme switch to Graphite Dark keeps toast above tabbar and zero horizontal overflow
+    await page.getByTestId('mobile-menu').click();
+    await page.getByTestId('drawer-theme-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'graphite');
+    await page.keyboard.press('Escape');
+    const darkToastBox = await page.getByTestId('toast').boundingBox();
+    const darkTabbarBox = await page.getByTestId('mobile-tabbar').boundingBox();
+    expect(darkToastBox).not.toBeNull();
+    expect(darkTabbarBox).not.toBeNull();
+    expect(darkToastBox!.y + darkToastBox!.height).toBeLessThan(darkTabbarBox!.y);
+
+    const darkOverflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+    expect(darkOverflow.scrollWidth).toBeLessThanOrEqual(darkOverflow.innerWidth);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
   });
 
   test('keeps desktop 1360x880 shell 100% unaffected', async ({ page }, testInfo) => {
     test.skip(testInfo.project.name !== 'desktop', 'Desktop-only verification');
 
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
     await page.goto('/');
     await expect(page.getByTestId('workspace-sheet')).toBeVisible();
+    await expect(page.locator('aside')).toBeVisible();
+    await expect(page.locator('.dock-wrap')).toBeVisible();
     await expect(page.getByTestId('focus-toggle')).toBeVisible();
     await expect(page.getByTestId('quick-find-trigger')).toBeVisible();
     await expect(page.getByTestId('quick-capture-input')).toBeVisible();
     await expect(page.getByTestId('mobile-topbar')).toHaveCount(0);
     await expect(page.getByTestId('mobile-tabbar')).toHaveCount(0);
+    await expect(page.getByTestId('mobile-compact-header')).toHaveCount(0);
+    await expect(page.getByTestId('mobile-lists-drawer')).toHaveCount(0);
+
+    // Desktop project headings retain Archive heading action (hidden only on mobile)
+    await page.locator('aside nav button', { hasText: 'Web Foundation' }).click();
+    await expect(page.locator('[data-archive-heading]').first()).toBeVisible();
 
     const overflow = await page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,
     }));
     expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.innerWidth);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
   });
 });
