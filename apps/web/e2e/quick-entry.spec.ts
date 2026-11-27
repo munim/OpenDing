@@ -30,21 +30,26 @@ for (const themeId of THEMES) {
     // Theme applied cleanly & document background is transparent with zero sidebar
     const layoutMetrics = await page.evaluate(() => ({
       theme: document.documentElement.dataset.theme,
+      htmlBg: getComputedStyle(document.documentElement).backgroundColor,
       bodyBg: getComputedStyle(document.body).backgroundColor,
       sidebarCount: document.querySelectorAll('aside').length,
       scrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
     }));
     expect(layoutMetrics.theme).toBe(themeId);
+    expect(layoutMetrics.htmlBg).toBe('rgba(0, 0, 0, 0)');
     expect(layoutMetrics.bodyBg).toBe('rgba(0, 0, 0, 0)');
     expect(layoutMetrics.sidebarCount).toBe(0);
     expect(layoutMetrics.scrollWidth).toBeLessThanOrEqual(layoutMetrics.innerWidth);
 
-    // Card fits inside viewport with zero clipping
+    // Card fits inside viewport with zero horizontal or vertical clipping
     const cardBoxBefore = await card.boundingBox();
     expect(cardBoxBefore).not.toBeNull();
     expect(cardBoxBefore!.x).toBeGreaterThanOrEqual(0);
+    expect(cardBoxBefore!.y).toBeGreaterThanOrEqual(0);
     expect(cardBoxBefore!.x + cardBoxBefore!.width).toBeLessThanOrEqual(layoutMetrics.innerWidth);
+    expect(cardBoxBefore!.y + cardBoxBefore!.height).toBeLessThanOrEqual(layoutMetrics.innerHeight);
 
     // Cold-open auto-focus on title & monochrome Inbox pill
     const title = page.getByTestId('qe-title');
@@ -52,11 +57,24 @@ for (const themeId of THEMES) {
     await expect(page.getByTestId('qe-dest-pill')).toContainText('Inbox');
     await expect(page.getByTestId('qe-dest-pill')).not.toHaveClass(/\bfilled\b/);
 
-    // Sub-picker wrapped in FloatingSurface must NOT stretch Quick Entry card width
+    // Sub-picker wrapped in FloatingSurface must NOT stretch Quick Entry card width or clip viewport
     await page.getByTestId('qe-when-pill').click();
-    await expect(page.getByTestId('qe-pop-when')).toBeVisible();
+    const whenPop = page.getByTestId('qe-pop-when');
+    await expect(whenPop).toBeVisible();
     const cardBoxWithPicker = await card.boundingBox();
     expect(Math.abs(cardBoxWithPicker!.width - cardBoxBefore!.width)).toBeLessThanOrEqual(1);
+    await expect
+      .poll(async () => {
+        const box = await whenPop.boundingBox();
+        if (!box) return false;
+        return (
+          box.x >= 0 &&
+          box.y >= 0 &&
+          box.x + box.width <= layoutMetrics.innerWidth &&
+          box.y + box.height <= layoutMetrics.innerHeight
+        );
+      })
+      .toBe(true);
 
     // Esc closes sub-picker first without dismissing Quick Entry
     await page.keyboard.press('Escape');
@@ -118,3 +136,43 @@ for (const themeId of THEMES) {
     expect(pageErrors).toEqual([]);
   });
 }
+
+test('standalone /quick-entry?theme=graphite overrides display theme without mutating stored theme and handles Esc dismiss', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  await page.addInitScript(() => {
+    window.localStorage.setItem('opending-theme', 'paper');
+    (window as unknown as { __qeCloses?: number }).__qeCloses = 0;
+    window.addEventListener('opending:quick-entry-close', () => {
+      (window as unknown as { __qeCloses?: number }).__qeCloses =
+        ((window as unknown as { __qeCloses?: number }).__qeCloses ?? 0) + 1;
+    });
+  });
+
+  await page.goto('/quick-entry?theme=graphite');
+  await expect(page.getByTestId('qe-card')).toBeVisible();
+
+  const themeState = await page.evaluate(() => ({
+    applied: document.documentElement.dataset.theme,
+    stored: window.localStorage.getItem('opending-theme'),
+  }));
+  expect(themeState).toEqual({ applied: 'graphite', stored: 'paper' });
+
+  await page.getByTestId('qe-title').fill('Unsaved draft');
+  await page.keyboard.press('Escape');
+
+  await expect(page.getByTestId('qe-title')).toHaveValue('');
+  const closeCount = await page.evaluate(
+    () => (window as unknown as { __qeCloses?: number }).__qeCloses ?? 0,
+  );
+  expect(closeCount).toBe(1);
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});

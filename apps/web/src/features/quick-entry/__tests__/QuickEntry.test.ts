@@ -383,6 +383,61 @@ describe('QuickEntry v38/v58 component', () => {
     expect((screen.getByTestId('qe-cl-input-0') as HTMLInputElement).value).toBe('Verify WASM');
     expect((screen.getByTestId('qe-cl-input-1') as HTMLInputElement).value).toBe('Run Playwright');
     expect((screen.getByTestId('qe-cl-input-2') as HTMLInputElement).value).toBe('Tag release');
+
+    // Committing As checklist persists serialized checklist steps in task notes
+    await fireEvent.input(screen.getByTestId('qe-notes'), { target: { value: 'Pre-flight' } });
+    await fireEvent.click(screen.getByTestId('qe-save'));
+
+    await waitFor(() => {
+      expect(engine2.dispatch).toHaveBeenCalled();
+    });
+    const dispatched2 = (engine2.dispatch as ReturnType<typeof vi.fn>).mock.calls.map(
+      (call) => call[0] as DomainAction,
+    );
+    const checklistTask = dispatched2.find((a) => a.type === 'create_task');
+    expect(checklistTask).toMatchObject({
+      type: 'create_task',
+      title: 'Launch checklist',
+      notes: 'Pre-flight\n\n- [ ] Verify WASM\n- [ ] Run Playwright\n- [ ] Tag release',
+    });
+  });
+
+  it('strips unsafe javascript:/data: URLs from initialContext and obfuscated LinkPicker input', async () => {
+    const { engine, dispatched } = createMockEngine();
+    render(QuickEntry, {
+      props: {
+        mode: 'modal',
+        engine,
+        snapshot: createMockSnapshot(),
+        todayIso: TODAY,
+        initialContext: {
+          title: 'Sanitize link',
+          sourceUrl: 'java\tscript:alert(1)',
+        },
+        onClose: vi.fn(),
+      },
+    });
+
+    expect(screen.queryByTestId('qe-tok-link')).not.toBeInTheDocument();
+    expect(screen.getByTestId('qe-btn-link')).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByTestId('qe-btn-link'));
+    const linkInput = screen.getByTestId('qe-link-input') as HTMLInputElement;
+    await fireEvent.input(linkInput, { target: { value: 'java\tscript:alert(1)' } });
+    await fireEvent.click(screen.getByTestId('qe-link-apply'));
+    expect(screen.getByTestId('qe-link-error')).toBeInTheDocument();
+    await fireEvent.keyDown(document, { key: 'Escape' });
+
+    await fireEvent.click(screen.getByTestId('qe-save'));
+    await waitFor(() => {
+      expect(dispatched.some((a) => a.type === 'create_task')).toBe(true);
+    });
+    const created = dispatched.find((a) => a.type === 'create_task');
+    expect(created).toMatchObject({
+      type: 'create_task',
+      title: 'Sanitize link',
+      source_url: null,
+    });
   });
 
   it('supports rapid capture of 5 tasks via + Next / Cmd+Enter keeping title focused', async () => {
