@@ -929,6 +929,27 @@ async fn contract_sharing_and_personal_today_isolation(repo: &dyn Repository) {
         Err(DbError::Conflict(_))
     ));
 
+    // Expired invite rejected, unknown token -> NotFound
+    let expired_hash = format!("inv-expired-{}", Uuid::now_v7());
+    let expired_invite = ShareInvite {
+        id: Uuid::now_v7(),
+        token_hash: expired_hash.clone(),
+        max_uses: None,
+        expires_at: Some(ts(1_400_000)),
+        ..invite.clone()
+    };
+    repo.create_share_invite(&expired_invite).await.unwrap();
+    assert!(matches!(
+        repo.accept_share_invite(&expired_hash, carol.id, ts(1_500_000))
+            .await,
+        Err(DbError::Conflict(_))
+    ));
+    assert!(matches!(
+        repo.accept_share_invite("nonexistent-token-hash", carol.id, ts(1_500_000))
+            .await,
+        Err(DbError::NotFound(_))
+    ));
+
     // Independent Personal Today Overlay plans keyed by (user_id, task_id)
     let today = CalendarDate::new(2026, 11, 27).unwrap();
     let tomorrow = CalendarDate::new(2026, 11, 28).unwrap();
@@ -1121,6 +1142,141 @@ async fn contract_fts_search_and_visibility(repo: &dyn Repository) {
         .await
         .expect("punctuation query should succeed safely");
 
+    // Adversarial FTS5 operator/quote/punctuation/injection queries must never error or leak
+    for adversarial in [
+        r#"foo" OR *"#,
+        r#"quantum" OR *"#,
+        r#"""#,
+        r#"""""#,
+        "*",
+        "()[]{}:^~+-*",
+        "title:quantum",
+        "quantum NOT booster",
+        "NEAR(quantum secret)",
+        "quantum'; DROP TABLE tasks; --",
+        "   ",
+        "",
+    ] {
+        let hits = repo
+            .search_tasks_fts(bob.id, adversarial, false, 10)
+            .await
+            .unwrap_or_else(|err| panic!("FTS query {adversarial:?} must not fail parser: {err}"));
+        // Bob must never see Alice's private task through any query/injection
+        assert!(
+            hits.iter().all(|h| h.task.id != private_task.id),
+            "FTS query {adversarial:?} leaked private task to bob"
+        );
+    }
+
+    // Wildcard / operator injection must NOT act as match-all
+    assert!(
+        repo.search_tasks_fts(alice.id, "*", false, 10)
+            .await
+            .expect("wildcard query should succeed safely")
+            .is_empty(),
+        "bare '*' must not match all rows"
+    );
+    assert!(
+        repo.search_tasks_fts(alice.id, r#"foo" OR *"#, false, 10)
+            .await
+            .expect("quote+OR+wildcard query should succeed safely")
+            .is_empty(),
+        "foo\" OR * must not match unrelated rows"
+    );
+    assert!(
+        repo.search_tasks_fts(alice.id, r#"quantum" OR *"#, false, 10)
+            .await
+            .expect("term+quote+OR+wildcard query should succeed safely")
+            .is_empty(),
+        "quantum\" OR * must treat OR as literal term, not boolean operator"
+    );
+
+    // limit = 0 returns empty result without error
+    assert!(
+        repo.search_tasks_fts(alice.id, "quantum", false, 0)
+            .await
+            .expect("limit 0 should succeed")
+            .is_empty()
+    );
+
+    // Area-shared visibility: Bob sees both direct area task and nested project task, and loses access on revoke
+    let shared_area = Area {
+        id: AreaId::new(),
+        name: "Orbital Operations".to_string(),
+        tag_ids: Vec::new(),
+        created_by: alice.id,
+        updated_by: alice.id,
+        created_at: ts(150),
+        updated_at: ts(150),
+    };
+    repo.upsert_area(alice.id, &shared_area).await.unwrap();
+    let area_project = Project {
+        id: ProjectId::new(),
+        title: "Area Child Project".to_string(),
+        notes: String::new(),
+        area_id: Some(shared_area.id),
+        planning: PlanningBucket::Active,
+        deadline: None,
+        evening_intent: false,
+        lifecycle: LifecycleState::Open,
+        logged_at: None,
+        trashed_at: None,
+        tag_ids: Vec::new(),
+        created_by: alice.id,
+        updated_by: alice.id,
+        created_at: ts(151),
+        updated_at: ts(151),
+    };
+    repo.upsert_project(alice.id, &area_project).await.unwrap();
+
+    let mut direct_area_task = make_task(alice.id, "Helios direct area note", "heliosbeacon");
+    direct_area_task.parent = Some(TaskParent::Area(shared_area.id));
+    let mut nested_project_task = make_task(alice.id, "Helios nested project note", "heliosbeacon");
+    nested_project_task.parent = Some(TaskParent::Project {
+        project_id: area_project.id,
+        heading_id: None,
+    });
+    repo.upsert_task(alice.id, &direct_area_task).await.unwrap();
+    repo.upsert_task(alice.id, &nested_project_task)
+        .await
+        .unwrap();
+
+    // Before area share, Bob sees neither
+    assert!(
+        repo.search_tasks_fts(bob.id, "heliosbeacon", false, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    repo.upsert_share(&ShareGrant {
+        scope: ShareScope::Area(shared_area.id),
+        user_id: bob.id,
+        role: ShareRole::Viewer,
+        granted_by: alice.id,
+        created_at: ts(152),
+        updated_at: ts(152),
+    })
+    .await
+    .unwrap();
+    let bob_area_hits = repo
+        .search_tasks_fts(bob.id, "heliosbeacon", false, 10)
+        .await
+        .unwrap();
+    assert_eq!(bob_area_hits.len(), 2);
+
+    // Revoking area share immediately removes visibility
+    assert!(
+        repo.delete_share(ShareScope::Area(shared_area.id), bob.id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        repo.search_tasks_fts(bob.id, "heliosbeacon", false, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     // Updating title/notes synchronously updates FTS index
     shared_task.title = "Solar panel alignment".to_string();
     shared_task.notes = "Check array voltage".to_string();
@@ -1302,7 +1458,48 @@ async fn contract_sync_ops_idempotency_rollback_clocks_watermarks(repo: &dyn Rep
         .await
         .unwrap();
     let clocks = repo.get_field_clocks("task", &entity_id).await.unwrap();
-    assert_eq!(clocks, vec![clock_tie_win]);
+    assert_eq!(clocks, vec![clock_tie_win.clone()]);
+
+    // Equal timestamp with smaller actor_id MUST NOT overwrite
+    let clock_smaller_actor = FieldClock {
+        hlc_timestamp: ts(500),
+        actor_id: actor_a,
+        op_id: op_high,
+        ..clock_v1.clone()
+    };
+    repo.upsert_field_clocks(&[clock_smaller_actor])
+        .await
+        .unwrap();
+    let clocks = repo.get_field_clocks("task", &entity_id).await.unwrap();
+    assert_eq!(clocks, vec![clock_tie_win.clone()]);
+
+    // Equal timestamp and equal actor_id: larger op_id MUST win
+    let clock_op_win = FieldClock {
+        hlc_timestamp: ts(500),
+        actor_id: actor_b,
+        op_id: op_high,
+        ..clock_v1.clone()
+    };
+    repo.upsert_field_clocks(std::slice::from_ref(&clock_op_win))
+        .await
+        .unwrap();
+    let clocks = repo.get_field_clocks("task", &entity_id).await.unwrap();
+    assert_eq!(clocks, vec![clock_op_win.clone()]);
+
+    // Equal timestamp and equal actor_id: smaller op_id MUST NOT overwrite
+    repo.upsert_field_clocks(&[clock_tie_win]).await.unwrap();
+    let clocks = repo.get_field_clocks("task", &entity_id).await.unwrap();
+    assert_eq!(clocks, vec![clock_op_win]);
+
+    // Empty batches and zero-limit / empty-scope pulls are safe no-ops
+    assert!(repo.append_sync_ops(&[]).await.unwrap().is_empty());
+    assert!(repo.pull_sync_ops(0, &[], 10).await.unwrap().is_empty());
+    assert!(
+        repo.pull_sync_ops(0, std::slice::from_ref(&scope_a), 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Compaction watermark is monotonic (never regresses)
     repo.set_compaction_watermark(&scope_a, 50, ts(20_000))
@@ -1601,6 +1798,403 @@ async fn sqlite_zero_config_file_boot_under_100ms_and_wal_pragmas() {
     assert!(r2.unwrap().is_some());
     assert_eq!(r3.unwrap().len(), 1);
     r4.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_idempotent_migrations_on_existing_populated_db() {
+    use crate::db::SyncOpRepo;
+
+    let dir = TempDirGuard::new("idempotent-migrate");
+    let db_path = dir.path().join("opending.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let user = make_user("persist", UserRole::Admin);
+    let task = make_task(
+        user.id,
+        "Persistent WAL migration check",
+        "FTS survives reopen tokenxyz",
+    );
+    let scope = format!("user:{}", user.id);
+    let op = NewSyncOp {
+        op_id: OpId::new(),
+        scope_key: scope.clone(),
+        entity_type: "task".to_string(),
+        entity_id: task.id.to_string(),
+        actor_id: ActorId::from_uuid(Uuid::from_u128(99)),
+        actor_type: ActorType::Human,
+        client_timestamp: ts(50_000),
+        payload_json: r#"{"op":"create"}"#.to_string(),
+        received_at: ts(50_001),
+    };
+
+    {
+        let repo = SqliteRepository::connect(&url, 4)
+            .await
+            .expect("initial connect");
+        repo.create_user(&user).await.unwrap();
+        repo.upsert_task(user.id, &task).await.unwrap();
+        let appended = repo
+            .append_sync_ops(std::slice::from_ref(&op))
+            .await
+            .unwrap();
+        assert_eq!(appended.len(), 1);
+        assert_eq!(appended[0].status, SyncOpStatus::Applied);
+    }
+
+    // Reopen the same file multiple times; migrations must be idempotent and preserve data + FTS
+    for _ in 0..2 {
+        let repo = SqliteRepository::connect(&url, 4)
+            .await
+            .expect("re-running migrations on populated DB must succeed");
+
+        let (migration_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(repo.reader_pool())
+            .await
+            .unwrap();
+        assert_eq!(migration_count, 1);
+
+        let loaded_task = repo
+            .get_task(task.id)
+            .await
+            .unwrap()
+            .expect("task must persist across reopen");
+        assert_eq!(loaded_task.title, task.title);
+
+        let hits = repo
+            .search_tasks_fts(user.id, "tokenxyz", false, 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].task.id, task.id);
+
+        // Re-submitting same op_id after reopen remains strictly idempotent
+        let dup = repo
+            .append_sync_ops(std::slice::from_ref(&op))
+            .await
+            .unwrap();
+        assert_eq!(dup[0].status, SyncOpStatus::Duplicate);
+        assert_eq!(repo.latest_server_seq().await.unwrap(), dup[0].server_seq);
+
+        // VACUUM must not break standalone tasks_fts rowids
+        sqlx::query("VACUUM")
+            .execute(repo.writer_pool())
+            .await
+            .expect("VACUUM must succeed");
+        let after_vacuum = repo
+            .search_tasks_fts(user.id, "tokenxyz", false, 10)
+            .await
+            .expect("FTS search after VACUUM must succeed");
+        assert_eq!(after_vacuum.len(), 1);
+        assert_eq!(after_vacuum[0].task.id, task.id);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_concurrent_read_write_pool_under_wal() {
+    use std::sync::Arc;
+
+    use crate::db::SyncOpRepo;
+
+    let dir = TempDirGuard::new("wal-concurrency");
+    let db_path = dir.path().join("opending.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+    let repo = Arc::new(
+        SqliteRepository::connect(&url, 4)
+            .await
+            .expect("connect file-backed WAL sqlite"),
+    );
+
+    let user = make_user("wal_stress", UserRole::Member);
+    repo.create_user(&user).await.unwrap();
+
+    // Seed initial task so concurrent readers always have matching data
+    let seed = make_task(user.id, "Concurrency seed alpha", "walstressprobe");
+    repo.upsert_task(user.id, &seed).await.unwrap();
+
+    let scope = format!("user:{}", user.id);
+    let mut handles = Vec::new();
+
+    // Spawn 16 concurrent writers (tasks + sync ops + plans)
+    for i in 0..16u32 {
+        let repo = Arc::clone(&repo);
+        let user_id = user.id;
+        let scope = scope.clone();
+        handles.push(tokio::spawn(async move {
+            let t = make_task(
+                user_id,
+                &format!("Concurrent WAL task {i}"),
+                "walstressprobe concurrent write",
+            );
+            repo.upsert_task(user_id, &t)
+                .await
+                .expect("concurrent upsert_task must not fail with SQLITE_BUSY");
+            let plan = UserTaskPlan {
+                user_id,
+                task_id: t.id,
+                planning: PlanningBucket::Scheduled(CalendarDate::new(2026, 11, 28).unwrap()),
+                evening_intent: false,
+                today_order: None,
+                updated_at: ts(100_000 + i64::from(i)),
+            };
+            repo.upsert_user_task_plan(&plan)
+                .await
+                .expect("concurrent upsert_user_task_plan must succeed");
+            let op = NewSyncOp {
+                op_id: OpId::new(),
+                scope_key: scope,
+                entity_type: "task".to_string(),
+                entity_id: t.id.to_string(),
+                actor_id: ActorId::from_uuid(Uuid::from_u128(u128::from(i) + 1)),
+                actor_type: ActorType::Human,
+                client_timestamp: ts(100_000 + i64::from(i)),
+                payload_json: format!(r#"{{"idx":{i}}}"#),
+                received_at: ts(100_000 + i64::from(i)),
+            };
+            let res = repo
+                .append_sync_ops(&[op])
+                .await
+                .expect("concurrent append_sync_ops must succeed");
+            assert_eq!(res[0].status, SyncOpStatus::Applied);
+        }));
+    }
+
+    // Spawn 32 concurrent readers (list, FTS search, pull sync ops, health check)
+    for _ in 0..32u32 {
+        let repo = Arc::clone(&repo);
+        let user_id = user.id;
+        let scope = scope.clone();
+        handles.push(tokio::spawn(async move {
+            let tasks = repo
+                .list_tasks_by_owner(user_id, false)
+                .await
+                .expect("concurrent list_tasks_by_owner must succeed");
+            assert!(!tasks.is_empty());
+
+            let hits = repo
+                .search_tasks_fts(user_id, "walstressprobe", false, 50)
+                .await
+                .expect("concurrent search_tasks_fts must succeed");
+            assert!(!hits.is_empty());
+
+            let _ = repo
+                .pull_sync_ops(0, std::slice::from_ref(&scope), 50)
+                .await
+                .expect("concurrent pull_sync_ops must succeed");
+
+            repo.health_check()
+                .await
+                .expect("concurrent health_check must succeed");
+        }));
+    }
+
+    for handle in handles {
+        handle.await.expect("concurrent worker must not panic");
+    }
+
+    // Verify exact final state after all concurrent tasks finish
+    let final_tasks = repo.list_tasks_by_owner(user.id, false).await.unwrap();
+    assert_eq!(final_tasks.len(), 17);
+    let final_hits = repo
+        .search_tasks_fts(user.id, "walstressprobe", false, 50)
+        .await
+        .unwrap();
+    assert_eq!(final_hits.len(), 17);
+    let final_ops = repo.pull_sync_ops(0, &[scope], 50).await.unwrap();
+    assert_eq!(final_ops.len(), 16);
+    assert_eq!(repo.latest_server_seq().await.unwrap(), 16);
+}
+
+#[tokio::test]
+async fn sqlite_parent_delete_keeps_child_tasks_readable_and_user_delete_cleans_fts() {
+    let repo = SqliteRepository::connect("sqlite::memory:", 4)
+        .await
+        .expect("connect in-memory sqlite");
+
+    let user = make_user("cascade_check", UserRole::Member);
+    repo.create_user(&user).await.unwrap();
+
+    let area = Area {
+        id: AreaId::new(),
+        name: "Area to delete".to_string(),
+        tag_ids: Vec::new(),
+        created_by: user.id,
+        updated_by: user.id,
+        created_at: ts(10),
+        updated_at: ts(10),
+    };
+    repo.upsert_area(user.id, &area).await.unwrap();
+
+    let project = Project {
+        id: ProjectId::new(),
+        title: "Project to delete".to_string(),
+        notes: String::new(),
+        area_id: Some(area.id),
+        planning: PlanningBucket::Active,
+        deadline: None,
+        evening_intent: false,
+        lifecycle: LifecycleState::Open,
+        logged_at: None,
+        trashed_at: None,
+        tag_ids: Vec::new(),
+        created_by: user.id,
+        updated_by: user.id,
+        created_at: ts(11),
+        updated_at: ts(11),
+    };
+    repo.upsert_project(user.id, &project).await.unwrap();
+
+    let heading = Heading {
+        id: HeadingId::new(),
+        project_id: project.id,
+        title: "Heading to delete".to_string(),
+        archived_at: None,
+        created_at: ts(12),
+        updated_at: ts(12),
+    };
+    repo.upsert_heading(&heading).await.unwrap();
+
+    let mut heading_task = make_task(user.id, "Task under heading", "cascadeftstoken");
+    heading_task.parent = Some(TaskParent::Project {
+        project_id: project.id,
+        heading_id: Some(heading.id),
+    });
+    repo.upsert_task(user.id, &heading_task).await.unwrap();
+
+    let mut proj_task = make_task(user.id, "Task under project", "cascadeftstoken");
+    proj_task.parent = Some(TaskParent::Project {
+        project_id: project.id,
+        heading_id: Some(heading.id),
+    });
+    repo.upsert_task(user.id, &proj_task).await.unwrap();
+
+    let mut area_task = make_task(user.id, "Task under area", "cascadeftstoken");
+    area_task.parent = Some(TaskParent::Area(area.id));
+    repo.upsert_task(user.id, &area_task).await.unwrap();
+
+    // Deleting heading sets heading_id = NULL while keeping project_id intact
+    assert!(repo.delete_heading(heading.id).await.unwrap());
+    let after_heading = repo.get_task(heading_task.id).await.unwrap().unwrap();
+    assert_eq!(
+        after_heading.parent,
+        Some(TaskParent::Project {
+            project_id: project.id,
+            heading_id: None
+        })
+    );
+
+    // Deleting project sets project_id = NULL (and heading_id = NULL) cleanly
+    assert!(repo.delete_project(project.id).await.unwrap());
+    let after_project = repo.get_task(proj_task.id).await.unwrap().unwrap();
+    assert_eq!(after_project.parent, None);
+
+    // Deleting area sets area_id = NULL cleanly
+    assert!(repo.delete_area(area.id).await.unwrap());
+    let after_area = repo.get_task(area_task.id).await.unwrap().unwrap();
+    assert_eq!(after_area.parent, None);
+
+    // Deleting user cascades tasks and fires trg_tasks_fts_delete so no stale FTS rows remain
+    assert!(repo.delete_user(user.id).await.unwrap());
+    let (fts_remaining,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM tasks_fts")
+        .fetch_one(repo.reader_pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        fts_remaining, 0,
+        "tasks_fts must have no orphaned rows after user cascade delete"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_fts5_nul_byte_query_must_not_error() {
+    let repo = SqliteRepository::connect("sqlite::memory:", 4)
+        .await
+        .expect("connect in-memory sqlite");
+    let user = make_user("fts_nul", UserRole::Member);
+    repo.create_user(&user).await.unwrap();
+    let task = make_task(user.id, "NUL safety probe", "alpha beta");
+    repo.upsert_task(user.id, &task).await.unwrap();
+
+    for query in ["foo\0bar", "\0", "alpha\0"] {
+        repo.search_tasks_fts(user.id, query, false, 10)
+            .await
+            .unwrap_or_else(|err| {
+                panic!("FTS5 query {query:?} must not fail parser: {err}");
+            });
+    }
+}
+
+#[tokio::test]
+async fn sqlite_delete_checklist_item_and_tag_cleans_order_entries() {
+    let repo = SqliteRepository::connect("sqlite::memory:", 4)
+        .await
+        .expect("connect in-memory sqlite");
+    let user = make_user("poly_leaf", UserRole::Member);
+    repo.create_user(&user).await.unwrap();
+
+    let task = make_task(user.id, "Task with checklist", "");
+    repo.upsert_task(user.id, &task).await.unwrap();
+
+    let step = ChecklistItem {
+        id: ChecklistItemId::new(),
+        task_id: task.id,
+        text: "Step to delete".to_string(),
+        completed: false,
+        created_at: ts(100),
+        updated_at: ts(100),
+    };
+    repo.upsert_checklist_item(&step).await.unwrap();
+    repo.upsert_order_entry(
+        user.id,
+        &OrderEntry {
+            context: OrderContext::Checklist(task.id),
+            item_id: step.id.as_uuid(),
+            position: OrderKey::new("a0").unwrap(),
+            updated_at: ts(101),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(repo.delete_checklist_item(step.id).await.unwrap());
+    let checklist_orphans = repo
+        .list_order_entries(user.id, OrderContext::Checklist(task.id))
+        .await
+        .unwrap();
+
+    let tag = Tag {
+        id: TagId::new(),
+        name: "TagToDelete".to_string(),
+        parent_id: None,
+        shortcut_slot: None,
+        created_at: ts(102),
+        updated_at: ts(102),
+    };
+    repo.upsert_tag(user.id, &tag).await.unwrap();
+    repo.upsert_order_entry(
+        user.id,
+        &OrderEntry {
+            context: OrderContext::Tags,
+            item_id: tag.id.as_uuid(),
+            position: OrderKey::new("a0").unwrap(),
+            updated_at: ts(103),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(repo.delete_tag(tag.id).await.unwrap());
+    let tag_orphans = repo
+        .list_order_entries(user.id, OrderContext::Tags)
+        .await
+        .unwrap();
+
+    assert!(
+        checklist_orphans.is_empty() && tag_orphans.is_empty(),
+        "polymorphic order_entries leaked: checklist_orphans={}, tag_orphans={}",
+        checklist_orphans.len(),
+        tag_orphans.len()
+    );
 }
 
 #[cfg(not(feature = "postgres"))]
