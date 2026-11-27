@@ -1,0 +1,77 @@
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, describe, expect, it } from 'vitest';
+import { getSurfaceStackSize } from '../ui/surfaceStack';
+import { viewport } from '../ui/viewport.svelte';
+import FloatingSurfaceHarness from './FloatingSurfaceHarness.svelte';
+
+describe('FloatingSurface', () => {
+  afterEach(() => {
+    viewport.setForTest(1360);
+  });
+
+  it('dismisses on outside pointerdown and stays open on inside pointerdown', async () => {
+    viewport.setForTest(1360);
+    render(FloatingSurfaceHarness);
+
+    await fireEvent.click(screen.getByTestId('open-outer'));
+    const surface = screen.getByTestId('outer-surface');
+    expect(surface).toBeInTheDocument();
+    expect(surface).toHaveAttribute('data-surface-mode', 'popover');
+
+    // Inside pointerdown keeps surface open
+    await fireEvent.pointerDown(screen.getByText('Outer body'));
+    expect(screen.getByTestId('outer-surface')).toBeInTheDocument();
+
+    // Outside pointerdown closes surface
+    await fireEvent.pointerDown(screen.getByTestId('outside-btn'));
+    expect(screen.queryByTestId('outer-surface')).not.toBeInTheDocument();
+    expect(getSurfaceStackSize()).toBe(0);
+  });
+
+  it('closes stacked surfaces LIFO one per Escape press', async () => {
+    viewport.setForTest(1360);
+    render(FloatingSurfaceHarness);
+
+    await fireEvent.click(screen.getByTestId('open-outer'));
+    expect(screen.getByTestId('outer-surface')).toBeInTheDocument();
+
+    await fireEvent.click(screen.getByTestId('open-inner'));
+    expect(screen.getByTestId('inner-surface')).toBeInTheDocument();
+    expect(getSurfaceStackSize()).toBe(2);
+
+    // First Esc closes only inner (topmost) surface
+    await fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('inner-surface')).not.toBeInTheDocument();
+    expect(screen.getByTestId('outer-surface')).toBeInTheDocument();
+    expect(getSurfaceStackSize()).toBe(1);
+
+    // Second Esc closes outer surface
+    await fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('outer-surface')).not.toBeInTheDocument();
+    expect(getSurfaceStackSize()).toBe(0);
+  });
+
+  it('renders a mobile bottom sheet with scrim and swipe-down (>64px) dismissal', async () => {
+    viewport.setForTest(390);
+    render(FloatingSurfaceHarness);
+
+    await fireEvent.click(screen.getByTestId('open-outer'));
+    const sheet = screen.getByTestId('outer-surface');
+    expect(sheet).toHaveAttribute('data-surface-mode', 'sheet');
+    expect(screen.getByTestId('outer-surface-scrim')).toBeInTheDocument();
+
+    const grab = screen.getByTestId('outer-surface-grab');
+
+    // Short drag (<= 64px) snaps back and keeps sheet open
+    await fireEvent.pointerDown(grab, { pointerId: 1, clientY: 100 });
+    await fireEvent.pointerMove(grab, { pointerId: 1, clientY: 140 });
+    await fireEvent.pointerUp(grab, { pointerId: 1, clientY: 140 });
+    expect(screen.getByTestId('outer-surface')).toBeInTheDocument();
+
+    // Long drag (> 64px) dismisses sheet
+    await fireEvent.pointerDown(grab, { pointerId: 2, clientY: 100 });
+    await fireEvent.pointerMove(grab, { pointerId: 2, clientY: 180 });
+    await fireEvent.pointerUp(grab, { pointerId: 2, clientY: 180 });
+    expect(screen.queryByTestId('outer-surface')).not.toBeInTheDocument();
+  });
+});
