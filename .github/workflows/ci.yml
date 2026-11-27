@@ -92,5 +92,11 @@ jobs:
       - name: Lint, typecheck, build, and unit tests
         run: pnpm lint && pnpm typecheck && pnpm build && pnpm test
 
+      - name: Install Playwright Chromium browser
+        run: pnpm --filter web exec playwright install --with-deps chromium
+
+      - name: Run Playwright E2E release gate
+        run: pnpm --filter web test:e2e
+
       - name: Lint OpenAPI contract
         run: npx --yes @redocly/cli lint contracts/openapi.yaml
