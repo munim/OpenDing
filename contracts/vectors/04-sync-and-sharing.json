@@ -1,0 +1,678 @@
+{
+  "protocol_version": 1,
+  "suite_id": "04-sync-and-sharing",
+  "title": "Offline Sync Merge, Ordering, Tombstones, and Shared Today Isolation",
+  "description": "Normative conformance vectors for concurrent LWW scalar edits, 3-way Markdown note merging without data loss, jittered lexorank concurrent inserts, tombstone resurrection protection, and per-user UserTaskPlan Today isolation across shared Owner/Editor/Viewer roles.",
+  "cases": [
+    {
+      "id": "ss-01-concurrent-lww-scalar-edits",
+      "name": "Concurrent LWW scalar title edits resolve by timestamp and deduplicate retries",
+      "description": "Two devices edit task title concurrently; the higher HLC/wall-clock timestamp wins deterministically, and a replayed op_id returns duplicate.",
+      "input": {
+        "today": "2026-11-27",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0401-7000-8000-000000000001",
+              "title": "Initial draft",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": null,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0400-7000-8000-000000000001",
+              "updated_by": "01936c8a-0400-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "concurrent_ops": [
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000001",
+            "actor_id": "01936c8a-0400-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201601000,
+            "client_seq": 1,
+            "action": {
+              "type": "update_task_content",
+              "task_id": "01936c8a-0401-7000-8000-000000000001",
+              "title": "Laptop edit (older)",
+              "notes": null,
+              "assignee_id": "unchanged",
+              "source_url": "unchanged"
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000002",
+            "actor_id": "01936c8a-0400-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201605000,
+            "client_seq": 1,
+            "action": {
+              "type": "update_task_content",
+              "task_id": "01936c8a-0401-7000-8000-000000000001",
+              "title": "Mobile edit (newer wins)",
+              "notes": null,
+              "assignee_id": "unchanged",
+              "source_url": "unchanged"
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000002",
+            "actor_id": "01936c8a-0400-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201605000,
+            "client_seq": 1,
+            "action": {
+              "type": "update_task_content",
+              "task_id": "01936c8a-0401-7000-8000-000000000001",
+              "title": "Mobile edit (newer wins)",
+              "notes": null,
+              "assignee_id": "unchanged",
+              "source_url": "unchanged"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "acks": [
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000001",
+            "server_seq": 1,
+            "status": "applied"
+          },
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000002",
+            "server_seq": 2,
+            "status": "applied"
+          },
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000002",
+            "server_seq": 2,
+            "status": "duplicate"
+          }
+        ],
+        "resolved_title": "Mobile edit (newer wins)",
+        "expected_order": [],
+        "user_today_views": []
+      }
+    },
+    {
+      "id": "ss-02-three-way-markdown-note-merge",
+      "name": "3-way Markdown note merge preserves non-overlapping concurrent edits without data loss",
+      "description": "Device A edits the Specs section while Device B concurrently edits the Checklist section from the same base_note; 3-way merge retains both updates.",
+      "input": {
+        "today": "2026-11-27",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0401-7000-8000-000000000002",
+              "title": "Sync protocol design",
+              "notes": "## Specs\n- Protocol v1\n\n## Checklist\n- Draft OpenAPI",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 60,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0400-7000-8000-000000000001",
+              "updated_by": "01936c8a-0400-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "base_note": "## Specs\n- Protocol v1\n\n## Checklist\n- Draft OpenAPI",
+        "concurrent_ops": [
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000010",
+            "actor_id": "01936c8a-0400-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201610000,
+            "client_seq": 1,
+            "action": {
+              "type": "update_task_content",
+              "task_id": "01936c8a-0401-7000-8000-000000000002",
+              "title": null,
+              "notes": "## Specs\n- Protocol v1\n- Idempotent op_id\n\n## Checklist\n- Draft OpenAPI",
+              "assignee_id": "unchanged",
+              "source_url": "unchanged"
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000011",
+            "actor_id": "01936c8a-0400-7000-8000-000000000002",
+            "actor_type": "human",
+            "timestamp_ms": 1764201611000,
+            "client_seq": 1,
+            "action": {
+              "type": "update_task_content",
+              "task_id": "01936c8a-0401-7000-8000-000000000002",
+              "title": null,
+              "notes": "## Specs\n- Protocol v1\n\n## Checklist\n- Draft OpenAPI\n- Lint with Redocly",
+              "assignee_id": "unchanged",
+              "source_url": "unchanged"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "acks": [
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000010",
+            "server_seq": 3,
+            "status": "applied"
+          },
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000011",
+            "server_seq": 4,
+            "status": "applied"
+          }
+        ],
+        "resolved_notes": "## Specs\n- Protocol v1\n- Idempotent op_id\n\n## Checklist\n- Draft OpenAPI\n- Lint with Redocly",
+        "expected_order": [],
+        "user_today_views": []
+      }
+    },
+    {
+      "id": "ss-03-jittered-lexorank-concurrent-insert",
+      "name": "Concurrent inserts between existing items use jittered lexorank keys without collision",
+      "description": "Two devices concurrently insert distinct tasks between a0 and a2 in the same Project order context; jittered midpoint suffixes yield a strict total order.",
+      "input": {
+        "today": "2026-11-27",
+        "initial_state": {
+          "tasks": [],
+          "user_task_plans": [],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [
+            {
+              "context": { "project": "01936c8a-0402-7000-8000-000000000001" },
+              "item_id": "01936c8a-0401-7000-8000-000000000020",
+              "position": "a0",
+              "updated_at": 1764201600000
+            },
+            {
+              "context": { "project": "01936c8a-0402-7000-8000-000000000001" },
+              "item_id": "01936c8a-0401-7000-8000-000000000023",
+              "position": "a2",
+              "updated_at": 1764201600000
+            }
+          ],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "concurrent_ops": [
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000020",
+            "actor_id": "01936c8a-0400-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201620000,
+            "client_seq": 1,
+            "action": {
+              "type": "reorder_item",
+              "context": { "project": "01936c8a-0402-7000-8000-000000000001" },
+              "item_id": "01936c8a-0401-7000-8000-000000000021",
+              "position": "a1K"
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000021",
+            "actor_id": "01936c8a-0400-7000-8000-000000000002",
+            "actor_type": "human",
+            "timestamp_ms": 1764201620000,
+            "client_seq": 1,
+            "action": {
+              "type": "reorder_item",
+              "context": { "project": "01936c8a-0402-7000-8000-000000000001" },
+              "item_id": "01936c8a-0401-7000-8000-000000000022",
+              "position": "a1U"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "acks": [
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000020",
+            "server_seq": 5,
+            "status": "applied"
+          },
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000021",
+            "server_seq": 6,
+            "status": "applied"
+          }
+        ],
+        "expected_order": [
+          {
+            "context": { "project": "01936c8a-0402-7000-8000-000000000001" },
+            "item_id": "01936c8a-0401-7000-8000-000000000020",
+            "position": "a0",
+            "updated_at": 1764201600000
+          },
+          {
+            "context": { "project": "01936c8a-0402-7000-8000-000000000001" },
+            "item_id": "01936c8a-0401-7000-8000-000000000021",
+            "position": "a1K",
+            "updated_at": 1764201620000
+          },
+          {
+            "context": { "project": "01936c8a-0402-7000-8000-000000000001" },
+            "item_id": "01936c8a-0401-7000-8000-000000000022",
+            "position": "a1U",
+            "updated_at": 1764201620000
+          },
+          {
+            "context": { "project": "01936c8a-0402-7000-8000-000000000001" },
+            "item_id": "01936c8a-0401-7000-8000-000000000023",
+            "position": "a2",
+            "updated_at": 1764201600000
+          }
+        ],
+        "user_today_views": []
+      }
+    },
+    {
+      "id": "ss-04-tombstone-resurrection-protection",
+      "name": "Trashed/purged tombstone rejects stale offline mutation and blocks unauthorized agent purge",
+      "description": "Once a trashed task is permanently purged, a stale offline edit is rejected with tombstone_conflict rather than resurrecting the task; an agent without purge capability is rejected with permission_denied.",
+      "input": {
+        "today": "2026-11-27",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0401-7000-8000-000000000030",
+              "title": "Deprecated migration task",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": null,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": 1764201600000,
+              "assignee_id": null,
+              "created_by": "01936c8a-0400-7000-8000-000000000001",
+              "updated_by": "01936c8a-0400-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764100000000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "concurrent_ops": [
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000030",
+            "actor_id": "01936c8a-0400-7000-8000-000000000099",
+            "actor_type": "agent",
+            "timestamp_ms": 1764201625000,
+            "client_seq": 1,
+            "action": {
+              "type": "purge_trashed",
+              "target": { "task": "01936c8a-0401-7000-8000-000000000030" }
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000031",
+            "actor_id": "01936c8a-0400-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201630000,
+            "client_seq": 2,
+            "action": {
+              "type": "purge_trashed",
+              "target": { "task": "01936c8a-0401-7000-8000-000000000030" }
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000032",
+            "actor_id": "01936c8a-0400-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201635000,
+            "client_seq": 3,
+            "action": {
+              "type": "update_task_content",
+              "task_id": "01936c8a-0401-7000-8000-000000000030",
+              "title": "Stale offline edit attempting resurrection",
+              "notes": null,
+              "assignee_id": "unchanged",
+              "source_url": "unchanged"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "acks": [
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000030",
+            "server_seq": 0,
+            "status": "rejected",
+            "error": {
+              "code": "permission_denied",
+              "message": "agent actors require explicit purge capability to permanently purge trashed items"
+            }
+          },
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000031",
+            "server_seq": 7,
+            "status": "applied"
+          },
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000032",
+            "server_seq": 0,
+            "status": "rejected",
+            "error": {
+              "code": "tombstone_conflict",
+              "message": "cannot mutate permanently purged task",
+              "details": {
+                "task_id": "01936c8a-0401-7000-8000-000000000030"
+              }
+            }
+          }
+        ],
+        "expected_order": [],
+        "tombstone_preserved": true,
+        "user_today_views": []
+      }
+    },
+    {
+      "id": "ss-05-shared-project-personal-today-isolation",
+      "name": "UserTaskPlan isolates personal Today across Owner, Editor, and Viewer on a shared Project",
+      "description": "Alice (Owner), Bob (Editor), and Carol (Viewer) share one Project. Each maintains an independent Today/This Evening overlay; Viewer may update their own UserTaskPlan but cannot mutate shared task content.",
+      "input": {
+        "today": "2026-11-27",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0401-7000-8000-000000000040",
+              "title": "Prepare launch announcement",
+              "notes": "",
+              "processing": "processed",
+              "parent": {
+                "project": {
+                  "project_id": "01936c8a-0402-7000-8000-000000000010",
+                  "heading_id": null
+                }
+              },
+              "deadline": "2026-12-01",
+              "effort_minutes": 45,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": "01936c8a-0400-7000-8000-000000000001",
+              "created_by": "01936c8a-0400-7000-8000-000000000001",
+              "updated_by": "01936c8a-0400-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0401-7000-8000-000000000041",
+              "title": "Verify release checksums",
+              "notes": "",
+              "processing": "processed",
+              "parent": {
+                "project": {
+                  "project_id": "01936c8a-0402-7000-8000-000000000010",
+                  "heading_id": null
+                }
+              },
+              "deadline": "2026-12-01",
+              "effort_minutes": 20,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": "01936c8a-0400-7000-8000-000000000002",
+              "created_by": "01936c8a-0400-7000-8000-000000000001",
+              "updated_by": "01936c8a-0400-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [
+            {
+              "id": "01936c8a-0402-7000-8000-000000000010",
+              "title": "v1.0 Public Launch",
+              "notes": "",
+              "area_id": null,
+              "planning": "active",
+              "deadline": "2026-12-01",
+              "evening_intent": false,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "tag_ids": [],
+              "created_by": "01936c8a-0400-7000-8000-000000000001",
+              "updated_by": "01936c8a-0400-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": [
+            {
+              "scope": { "project": "01936c8a-0402-7000-8000-000000000010" },
+              "user_id": "01936c8a-0400-7000-8000-000000000001",
+              "role": "owner",
+              "granted_by": "01936c8a-0400-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "scope": { "project": "01936c8a-0402-7000-8000-000000000010" },
+              "user_id": "01936c8a-0400-7000-8000-000000000002",
+              "role": "editor",
+              "granted_by": "01936c8a-0400-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "scope": { "project": "01936c8a-0402-7000-8000-000000000010" },
+              "user_id": "01936c8a-0400-7000-8000-000000000003",
+              "role": "viewer",
+              "granted_by": "01936c8a-0400-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ]
+        },
+        "concurrent_ops": [
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000040",
+            "actor_id": "01936c8a-0400-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201640000,
+            "client_seq": 1,
+            "action": {
+              "type": "assign_personal_plan",
+              "user_id": "01936c8a-0400-7000-8000-000000000001",
+              "task_id": "01936c8a-0401-7000-8000-000000000040",
+              "planning": { "scheduled": "2026-11-27" },
+              "evening_intent": true,
+              "today_order": { "set": "a0" }
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000041",
+            "actor_id": "01936c8a-0400-7000-8000-000000000002",
+            "actor_type": "human",
+            "timestamp_ms": 1764201641000,
+            "client_seq": 1,
+            "action": {
+              "type": "assign_personal_plan",
+              "user_id": "01936c8a-0400-7000-8000-000000000002",
+              "task_id": "01936c8a-0401-7000-8000-000000000041",
+              "planning": { "scheduled": "2026-11-27" },
+              "evening_intent": false,
+              "today_order": { "set": "a0" }
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000042",
+            "actor_id": "01936c8a-0400-7000-8000-000000000003",
+            "actor_type": "human",
+            "timestamp_ms": 1764201642000,
+            "client_seq": 1,
+            "action": {
+              "type": "assign_personal_plan",
+              "user_id": "01936c8a-0400-7000-8000-000000000003",
+              "task_id": "01936c8a-0401-7000-8000-000000000040",
+              "planning": { "scheduled": "2026-11-27" },
+              "evening_intent": false,
+              "today_order": { "set": "a0" }
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0409-7000-8000-000000000043",
+            "actor_id": "01936c8a-0400-7000-8000-000000000003",
+            "actor_type": "human",
+            "timestamp_ms": 1764201643000,
+            "client_seq": 2,
+            "action": {
+              "type": "update_task_content",
+              "task_id": "01936c8a-0401-7000-8000-000000000040",
+              "title": "Viewer unauthorized rename",
+              "notes": null,
+              "assignee_id": "unchanged",
+              "source_url": "unchanged"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "acks": [
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000040",
+            "server_seq": 8,
+            "status": "applied"
+          },
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000041",
+            "server_seq": 9,
+            "status": "applied"
+          },
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000042",
+            "server_seq": 10,
+            "status": "applied"
+          },
+          {
+            "op_id": "01936c8a-0409-7000-8000-000000000043",
+            "server_seq": 0,
+            "status": "rejected",
+            "error": {
+              "code": "permission_denied",
+              "message": "viewer role cannot mutate shared project task content"
+            }
+          }
+        ],
+        "expected_order": [],
+        "user_today_views": [
+          {
+            "user_id": "01936c8a-0400-7000-8000-000000000001",
+            "role": "owner",
+            "today_task_ids": ["01936c8a-0401-7000-8000-000000000040"],
+            "evening_task_ids": ["01936c8a-0401-7000-8000-000000000040"]
+          },
+          {
+            "user_id": "01936c8a-0400-7000-8000-000000000002",
+            "role": "editor",
+            "today_task_ids": ["01936c8a-0401-7000-8000-000000000041"],
+            "evening_task_ids": []
+          },
+          {
+            "user_id": "01936c8a-0400-7000-8000-000000000003",
+            "role": "viewer",
+            "today_task_ids": ["01936c8a-0401-7000-8000-000000000040"],
+            "evening_task_ids": []
+          }
+        ]
+      }
+    }
+  ]
+}

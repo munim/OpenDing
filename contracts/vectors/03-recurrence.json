@@ -1,0 +1,304 @@
+{
+  "protocol_version": 1,
+  "suite_id": "03-recurrence",
+  "title": "Recurrence Materialization & Deterministic Occurrence IDs",
+  "description": "Normative conformance vectors for AfterCompletion late-completion shifting, FixedSchedule missed-copy accumulation, end-date inclusivity, month-end clamping (Jan 31 -> Feb 28/29), yearly leap day Feb 29, and deterministic UUIDv5 occurrence IDs.",
+  "cases": [
+    {
+      "id": "rec-01-after-completion-late-shift",
+      "name": "AfterCompletion: first copy in Today, late completion shifts next date by interval",
+      "description": "A 7-day AfterCompletion template anchored on 2026-11-01 spawns its first copy in Today on 2026-11-01; completing it late on 2026-11-05 schedules the next occurrence on 2026-11-12.",
+      "input": {
+        "template": {
+          "id": "01936c8a-0300-7000-8000-000000000001",
+          "target_kind": "task",
+          "title": "Water indoor plants",
+          "notes": "Check soil moisture first",
+          "parent": null,
+          "mode": "after_completion",
+          "cadence": { "unit": "daily", "interval": 7 },
+          "deadline_offset_days": 2,
+          "reminder_time": "09:00",
+          "end_date": null,
+          "paused": false,
+          "stopped_at": null,
+          "created_by": "01936c8a-0301-7000-8000-000000000001",
+          "updated_at": 1761955200000
+        },
+        "anchor_date": "2026-11-01",
+        "evaluate_through": "2026-11-15",
+        "completions": [
+          {
+            "occurrence_date": "2026-11-01",
+            "completed_on": "2026-11-05",
+            "completed_by": "01936c8a-0301-7000-8000-000000000001",
+            "action": {
+              "protocol_version": 1,
+              "op_id": "01936c8a-0309-7000-8000-000000000001",
+              "actor_id": "01936c8a-0301-7000-8000-000000000001",
+              "actor_type": "human",
+              "timestamp_ms": 1762333200000,
+              "client_seq": 1,
+              "action": {
+                "type": "complete_task",
+                "task_id": "1e270818-cadb-582d-9a7c-d5798fa16ba1",
+                "completed_by": "01936c8a-0301-7000-8000-000000000001"
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "occurrences": [
+          {
+            "task_id": "1e270818-cadb-582d-9a7c-d5798fa16ba1",
+            "occurrence_date": "2026-11-01",
+            "start_date": "2026-11-01",
+            "deadline": "2026-11-03",
+            "visible_in_today_on": "2026-11-01"
+          },
+          {
+            "task_id": "192eb959-5547-57d8-a8b5-05b4e2f32142",
+            "occurrence_date": "2026-11-12",
+            "start_date": "2026-11-12",
+            "deadline": "2026-11-14",
+            "visible_in_today_on": "2026-11-12"
+          }
+        ],
+        "stopped_after_end_date": false
+      }
+    },
+    {
+      "id": "rec-02-fixed-schedule-accumulation-and-end-date",
+      "name": "FixedSchedule: missed copies accumulate and end_date is inclusive",
+      "description": "Weekly Monday FixedSchedule template with end_date=2026-11-16 materializes all missed Mondays (Nov 2, Nov 9, Nov 16 inclusive) even when uncompleted, and stops before Nov 23.",
+      "input": {
+        "template": {
+          "id": "01936c8a-0300-7000-8000-000000000002",
+          "target_kind": "task",
+          "title": "Weekly ops check",
+          "notes": "",
+          "parent": null,
+          "mode": "fixed_schedule",
+          "cadence": { "unit": "weekly", "interval": 1, "weekdays": ["mon"] },
+          "deadline_offset_days": null,
+          "reminder_time": null,
+          "end_date": "2026-11-16",
+          "paused": false,
+          "stopped_at": null,
+          "created_by": "01936c8a-0301-7000-8000-000000000001",
+          "updated_at": 1762041600000
+        },
+        "anchor_date": "2026-11-02",
+        "evaluate_through": "2026-11-23",
+        "completions": []
+      },
+      "expected": {
+        "occurrences": [
+          {
+            "task_id": "f8830edd-d707-5848-bec2-49afa2913cc5",
+            "occurrence_date": "2026-11-02",
+            "start_date": "2026-11-02",
+            "visible_in_today_on": "2026-11-02"
+          },
+          {
+            "task_id": "48b34786-3ea2-541a-8689-a11b17d8bd9a",
+            "occurrence_date": "2026-11-09",
+            "start_date": "2026-11-09",
+            "visible_in_today_on": "2026-11-09"
+          },
+          {
+            "task_id": "22faa836-aefb-5a49-9c86-2a9cbb626e12",
+            "occurrence_date": "2026-11-16",
+            "start_date": "2026-11-16",
+            "visible_in_today_on": "2026-11-16"
+          }
+        ],
+        "stopped_after_end_date": true
+      }
+    },
+    {
+      "id": "rec-03-monthly-day31-clamping-non-leap",
+      "name": "Monthly DayOfMonth(31) clamps Jan 31 -> Feb 28 in non-leap year and restores Mar 31",
+      "description": "In non-leap year 2025, day_of_month=31 yields 2025-01-31, 2025-02-28, 2025-03-31, and 2025-04-30 without drifting to the 28th.",
+      "input": {
+        "template": {
+          "id": "01936c8a-0300-7000-8000-000000000003",
+          "target_kind": "task",
+          "title": "Close monthly ledger",
+          "notes": "",
+          "parent": null,
+          "mode": "fixed_schedule",
+          "cadence": {
+            "unit": "monthly",
+            "interval": 1,
+            "day_rule": { "rule": "day_of_month", "day": 31 }
+          },
+          "deadline_offset_days": null,
+          "reminder_time": null,
+          "end_date": null,
+          "paused": false,
+          "stopped_at": null,
+          "created_by": "01936c8a-0301-7000-8000-000000000001",
+          "updated_at": 1738281600000
+        },
+        "anchor_date": "2025-01-31",
+        "evaluate_through": "2025-04-30",
+        "completions": []
+      },
+      "expected": {
+        "occurrences": [
+          {
+            "task_id": "0494b2f0-b9eb-5468-b6a2-06f02ef532fb",
+            "occurrence_date": "2025-01-31",
+            "start_date": "2025-01-31",
+            "visible_in_today_on": "2025-01-31"
+          },
+          {
+            "task_id": "28e58428-94d8-5c94-bbb6-982a569a7fc5",
+            "occurrence_date": "2025-02-28",
+            "start_date": "2025-02-28",
+            "visible_in_today_on": "2025-02-28"
+          },
+          {
+            "task_id": "0d3a9a83-0f18-5aab-982c-4a1a2b1b1ae2",
+            "occurrence_date": "2025-03-31",
+            "start_date": "2025-03-31",
+            "visible_in_today_on": "2025-03-31"
+          },
+          {
+            "task_id": "17530ba7-9fbb-59f3-9e28-f17179bf8ba5",
+            "occurrence_date": "2025-04-30",
+            "start_date": "2025-04-30",
+            "visible_in_today_on": "2025-04-30"
+          }
+        ],
+        "stopped_after_end_date": false
+      }
+    },
+    {
+      "id": "rec-04-monthly-day31-clamping-leap-year",
+      "name": "Monthly DayOfMonth(31) clamps Jan 31 -> Feb 29 in leap year 2024",
+      "description": "In leap year 2024, day_of_month=31 yields 2024-01-31, 2024-02-29, and 2024-03-31.",
+      "input": {
+        "template": {
+          "id": "01936c8a-0300-7000-8000-000000000004",
+          "target_kind": "task",
+          "title": "Invoice cycle run",
+          "notes": "",
+          "parent": null,
+          "mode": "fixed_schedule",
+          "cadence": {
+            "unit": "monthly",
+            "interval": 1,
+            "day_rule": { "rule": "day_of_month", "day": 31 }
+          },
+          "deadline_offset_days": null,
+          "reminder_time": null,
+          "end_date": null,
+          "paused": false,
+          "stopped_at": null,
+          "created_by": "01936c8a-0301-7000-8000-000000000001",
+          "updated_at": 1706659200000
+        },
+        "anchor_date": "2024-01-31",
+        "evaluate_through": "2024-03-31",
+        "completions": []
+      },
+      "expected": {
+        "occurrences": [
+          {
+            "task_id": "c2190b7f-3e10-515a-bc72-c1dd3bdd0547",
+            "occurrence_date": "2024-01-31",
+            "start_date": "2024-01-31",
+            "visible_in_today_on": "2024-01-31"
+          },
+          {
+            "task_id": "bfea0a6f-b53e-5467-b87f-ef5041890a39",
+            "occurrence_date": "2024-02-29",
+            "start_date": "2024-02-29",
+            "visible_in_today_on": "2024-02-29"
+          },
+          {
+            "task_id": "7f73ed72-75f9-596f-a932-d7f57aa3ee7f",
+            "occurrence_date": "2024-03-31",
+            "start_date": "2024-03-31",
+            "visible_in_today_on": "2024-03-31"
+          }
+        ],
+        "stopped_after_end_date": false
+      }
+    },
+    {
+      "id": "rec-05-yearly-leap-day-feb29",
+      "name": "Yearly Feb 29 clamps to Feb 28 in non-leap years and restores Feb 29 on next leap year",
+      "description": "Yearly recurrence anchored on 2024-02-29 generates 2024-02-29, 2025-02-28, 2026-02-28, 2027-02-28, and 2028-02-29 with deterministic UUIDv5 keys.",
+      "input": {
+        "template": {
+          "id": "01936c8a-0300-7000-8000-000000000005",
+          "target_kind": "task",
+          "title": "Leap day security key rotation",
+          "notes": "",
+          "parent": null,
+          "mode": "fixed_schedule",
+          "cadence": {
+            "unit": "yearly",
+            "interval": 1,
+            "month": 2,
+            "day_rule": { "rule": "day_of_month", "day": 29 }
+          },
+          "deadline_offset_days": 5,
+          "reminder_time": "10:00",
+          "end_date": null,
+          "paused": false,
+          "stopped_at": null,
+          "created_by": "01936c8a-0301-7000-8000-000000000001",
+          "updated_at": 1709164800000
+        },
+        "anchor_date": "2024-02-29",
+        "evaluate_through": "2028-03-01",
+        "completions": []
+      },
+      "expected": {
+        "occurrences": [
+          {
+            "task_id": "ae7094de-a4b7-5b5b-a214-2ca2506ce666",
+            "occurrence_date": "2024-02-29",
+            "start_date": "2024-02-29",
+            "deadline": "2024-03-05",
+            "visible_in_today_on": "2024-02-29"
+          },
+          {
+            "task_id": "a7282dc7-1648-5b55-bd48-0c004e2eb698",
+            "occurrence_date": "2025-02-28",
+            "start_date": "2025-02-28",
+            "deadline": "2025-03-05",
+            "visible_in_today_on": "2025-02-28"
+          },
+          {
+            "task_id": "ecebf45a-1713-5967-a982-88f3cd422086",
+            "occurrence_date": "2026-02-28",
+            "start_date": "2026-02-28",
+            "deadline": "2026-03-05",
+            "visible_in_today_on": "2026-02-28"
+          },
+          {
+            "task_id": "abe1354c-d9d0-5b6c-a6ef-6c7a69328146",
+            "occurrence_date": "2027-02-28",
+            "start_date": "2027-02-28",
+            "deadline": "2027-03-05",
+            "visible_in_today_on": "2027-02-28"
+          },
+          {
+            "task_id": "d4c7fd96-018c-57c4-a7eb-489b1d5b3863",
+            "occurrence_date": "2028-02-29",
+            "start_date": "2028-02-29",
+            "deadline": "2028-03-05",
+            "visible_in_today_on": "2028-02-29"
+          }
+        ],
+        "stopped_after_end_date": false
+      }
+    }
+  ]
+}

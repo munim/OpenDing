@@ -1,0 +1,315 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opending.dev/schemas/sync-protocol.v1.schema.json",
+  "title": "OpenDing Sync Wire Protocol v1",
+  "description": "Formal JSON Schema (Draft 2020-12) for OpenDing v1 offline-first sync envelopes, idempotent push/pull pagination, WebSocket/SSE live delta frames, and structured API errors.",
+  "oneOf": [
+    { "$ref": "#/$defs/SyncPushRequest" },
+    { "$ref": "#/$defs/SyncPushResponse" },
+    { "$ref": "#/$defs/SyncPullRequest" },
+    { "$ref": "#/$defs/SyncPullResponse" },
+    { "$ref": "#/$defs/LiveDeltaEvent" },
+    { "$ref": "#/$defs/ApiError" }
+  ],
+  "$defs": {
+    "ProtocolVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Explicit wire protocol version (currently 1)."
+    },
+    "Uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+      "description": "RFC 4122 / RFC 9562 UUID string (UUIDv7 for entities/ops, UUIDv5 for deterministic repeat occurrences)."
+    },
+    "TimestampMs": {
+      "type": "integer",
+      "description": "UTC epoch timestamp in milliseconds."
+    },
+    "ActorType": {
+      "type": "string",
+      "enum": ["human", "agent", "integration"],
+      "description": "Classification of the actor emitting a DomainAction."
+    },
+    "PushOpStatus": {
+      "type": "string",
+      "enum": ["applied", "duplicate", "rejected"],
+      "description": "Per-operation outcome returned by /api/v1/sync/push."
+    },
+    "ApiError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable machine-readable error code (e.g., permission_denied, tombstone_conflict, invalid_transition)."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable diagnostic summary."
+        },
+        "details": {
+          "description": "Optional structured JSON diagnostic payload."
+        }
+      }
+    },
+    "DomainAction": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "create_task",
+            "update_task_content",
+            "assign_personal_plan",
+            "assign_deadline",
+            "set_effort",
+            "move_task",
+            "complete_task",
+            "cancel_task",
+            "reopen_task",
+            "log_completed",
+            "trash_task",
+            "restore_task",
+            "purge_trashed",
+            "convert_task_to_project",
+            "create_project",
+            "update_project",
+            "complete_project",
+            "create_area",
+            "update_area",
+            "create_heading",
+            "rename_heading",
+            "archive_heading",
+            "upsert_checklist_item",
+            "toggle_checklist_item",
+            "delete_checklist_item",
+            "upsert_tag",
+            "set_item_tags",
+            "reorder_item",
+            "upsert_reminder",
+            "dismiss_reminder",
+            "snooze_reminder",
+            "upsert_repeat_template",
+            "pause_repeat_template",
+            "stop_repeat_template",
+            "upsert_external_ref"
+          ],
+          "description": "Internally-tagged snake_case discriminator matching opending_core::DomainAction."
+        }
+      },
+      "description": "One of the 35 strongly typed OpenDing DomainAction commands."
+    },
+    "OpEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "op_id",
+        "actor_id",
+        "actor_type",
+        "timestamp_ms",
+        "client_seq",
+        "action"
+      ],
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+        "op_id": {
+          "$ref": "#/$defs/Uuid",
+          "description": "Globally unique idempotency key (UUIDv7). Re-submitting the same op_id returns status=duplicate."
+        },
+        "actor_id": {
+          "$ref": "#/$defs/Uuid",
+          "description": "Identifier of the actor initiating the mutation."
+        },
+        "actor_type": { "$ref": "#/$defs/ActorType" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" },
+        "client_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Monotonic per-device sequence number."
+        },
+        "action": { "$ref": "#/$defs/DomainAction" }
+      }
+    },
+    "ServerOpRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["server_seq", "received_at_ms", "envelope"],
+      "properties": {
+        "server_seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Monotonic server-assigned global cursor sequence number."
+        },
+        "received_at_ms": { "$ref": "#/$defs/TimestampMs" },
+        "envelope": { "$ref": "#/$defs/OpEnvelope" }
+      }
+    },
+    "SyncPushRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol_version", "device_id", "ops"],
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+        "device_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable client device identifier."
+        },
+        "ops": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OpEnvelope" },
+          "description": "Ordered batch of local operations to push."
+        }
+      }
+    },
+    "SyncPushAck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op_id", "server_seq", "status"],
+      "properties": {
+        "op_id": {
+          "$ref": "#/$defs/Uuid",
+          "description": "Echoed idempotency key from OpEnvelope.op_id."
+        },
+        "server_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Assigned global cursor sequence number (0 when rejected before sequencing)."
+        },
+        "status": { "$ref": "#/$defs/PushOpStatus" },
+        "error": {
+          "oneOf": [
+            { "$ref": "#/$defs/ApiError" },
+            { "type": "null" }
+          ],
+          "description": "Present when status is rejected."
+        }
+      }
+    },
+    "SyncPushResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol_version", "acks", "server_cursor", "server_time_ms"],
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+        "acks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SyncPushAck" }
+        },
+        "server_cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Latest authoritative server cursor after processing the batch."
+        },
+        "server_time_ms": { "$ref": "#/$defs/TimestampMs" }
+      }
+    },
+    "SyncPullRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol_version", "cursor", "limit"],
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+        "cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Exclusive lower-bound server cursor (0 for initial sync)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Maximum number of ServerOpRecord entries returned per page."
+        }
+      }
+    },
+    "SyncPullResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol_version", "ops", "next_cursor", "has_more", "server_time_ms"],
+      "properties": {
+        "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+        "ops": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ServerOpRecord" }
+        },
+        "next_cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Opaque monotonic cursor to supply on the next pull request."
+        },
+        "has_more": {
+          "type": "boolean",
+          "description": "True when additional server operations exist beyond next_cursor."
+        },
+        "server_time_ms": { "$ref": "#/$defs/TimestampMs" }
+      }
+    },
+    "LiveDeltaEvent": {
+      "description": "Tagged live delta frame delivered over WebSocket or Server-Sent Events (/api/v1/sync/events).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "protocol_version", "server_cursor"],
+          "properties": {
+            "type": { "const": "hello" },
+            "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+            "server_cursor": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "protocol_version", "ops", "cursor"],
+          "properties": {
+            "type": { "const": "op_batch" },
+            "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+            "ops": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ServerOpRecord" }
+            },
+            "cursor": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "protocol_version", "server_time_ms"],
+          "properties": {
+            "type": { "const": "heartbeat" },
+            "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+            "server_time_ms": { "$ref": "#/$defs/TimestampMs" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "protocol_version", "reason"],
+          "properties": {
+            "type": { "const": "resync_required" },
+            "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "protocol_version", "error"],
+          "properties": {
+            "type": { "const": "error" },
+            "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+            "error": { "$ref": "#/$defs/ApiError" }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,757 @@
+{
+  "protocol_version": 1,
+  "suite_id": "01-list-visibility",
+  "title": "Smart List Visibility & Date Semantics",
+  "description": "Normative conformance vectors for Inbox processing, Today/Anytime yellow-star overlap, overdue Today predicates, midnight rollover of This Evening items, Someday/future Project hiding, deadline-only tasks, and non-blocking start > deadline warnings.",
+  "cases": [
+    {
+      "id": "lv-01-inbox-move-to-project",
+      "name": "Moving an Inbox task to a Project removes it from Inbox",
+      "description": "Assigning a structural Project parent and transitioning processing to Processed removes the task from Inbox and surfaces it in Anytime.",
+      "input": {
+        "today": "2026-11-27",
+        "viewer_user_id": "01936c8a-0100-7000-8000-000000000001",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0101-7000-8000-000000000001",
+              "title": "Draft Q1 roadmap",
+              "notes": "",
+              "processing": "inbox",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 30,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000001",
+              "planning": "active",
+              "evening_intent": false,
+              "today_order": null,
+              "updated_at": 1764201600000
+            }
+          ],
+          "projects": [
+            {
+              "id": "01936c8a-0102-7000-8000-000000000001",
+              "title": "OpenDing v1",
+              "notes": "",
+              "area_id": null,
+              "planning": "active",
+              "deadline": null,
+              "evening_intent": false,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "tag_ids": [],
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "actions": [
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0109-7000-8000-000000000001",
+            "actor_id": "01936c8a-0100-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201601000,
+            "client_seq": 1,
+            "action": {
+              "type": "move_task",
+              "task_id": "01936c8a-0101-7000-8000-000000000001",
+              "parent": {
+                "project": {
+                  "project_id": "01936c8a-0102-7000-8000-000000000001",
+                  "heading_id": null
+                }
+              },
+              "processing": "processed"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "inbox": [],
+        "today": [],
+        "this_evening": [],
+        "anytime": ["01936c8a-0101-7000-8000-000000000001"],
+        "upcoming": [],
+        "someday": [],
+        "yellow_star_in_anytime": [],
+        "non_blocking_warnings": [],
+        "expected_plans": []
+      }
+    },
+    {
+      "id": "lv-02-inbox-future-start-date",
+      "name": "Setting a future start date on an Inbox task removes it from Inbox",
+      "description": "Scheduling an unprocessed Inbox task onto a future calendar date moves it out of Inbox into Upcoming.",
+      "input": {
+        "today": "2026-11-27",
+        "viewer_user_id": "01936c8a-0100-7000-8000-000000000001",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0101-7000-8000-000000000002",
+              "title": "Renew TLS certificates",
+              "notes": "",
+              "processing": "inbox",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": null,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "actions": [
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0109-7000-8000-000000000002",
+            "actor_id": "01936c8a-0100-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201602000,
+            "client_seq": 2,
+            "action": {
+              "type": "assign_personal_plan",
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000002",
+              "planning": { "scheduled": "2026-12-03" },
+              "evening_intent": false,
+              "today_order": "unchanged"
+            }
+          },
+          {
+            "protocol_version": 1,
+            "op_id": "01936c8a-0109-7000-8000-000000000003",
+            "actor_id": "01936c8a-0100-7000-8000-000000000001",
+            "actor_type": "human",
+            "timestamp_ms": 1764201602001,
+            "client_seq": 3,
+            "action": {
+              "type": "move_task",
+              "task_id": "01936c8a-0101-7000-8000-000000000002",
+              "parent": null,
+              "processing": "processed"
+            }
+          }
+        ]
+      },
+      "expected": {
+        "inbox": [],
+        "today": [],
+        "this_evening": [],
+        "anytime": [],
+        "upcoming": ["01936c8a-0101-7000-8000-000000000002"],
+        "someday": [],
+        "yellow_star_in_anytime": [],
+        "non_blocking_warnings": [],
+        "expected_plans": []
+      }
+    },
+    {
+      "id": "lv-03-today-anytime-yellow-star-overlap",
+      "name": "Today tasks overlap Anytime with yellow star indicator",
+      "description": "A processed task scheduled for today appears in both Today and Anytime, and carries the yellow star badge inside Anytime.",
+      "input": {
+        "today": "2026-11-27",
+        "viewer_user_id": "01936c8a-0100-7000-8000-000000000001",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0101-7000-8000-000000000003",
+              "title": "Review wire DTOs",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 20,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0101-7000-8000-000000000004",
+              "title": "Refactor CLI flags",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 45,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000003",
+              "planning": { "scheduled": "2026-11-27" },
+              "evening_intent": false,
+              "today_order": "a0",
+              "updated_at": 1764201600000
+            },
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000004",
+              "planning": "active",
+              "evening_intent": false,
+              "today_order": null,
+              "updated_at": 1764201600000
+            }
+          ],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "actions": []
+      },
+      "expected": {
+        "inbox": [],
+        "today": ["01936c8a-0101-7000-8000-000000000003"],
+        "this_evening": [],
+        "anytime": [
+          "01936c8a-0101-7000-8000-000000000003",
+          "01936c8a-0101-7000-8000-000000000004"
+        ],
+        "upcoming": [],
+        "someday": [],
+        "yellow_star_in_anytime": ["01936c8a-0101-7000-8000-000000000003"],
+        "non_blocking_warnings": [],
+        "expected_plans": []
+      }
+    },
+    {
+      "id": "lv-04-overdue-today-predicate",
+      "name": "Overdue start dates and overdue deadlines surface in Today",
+      "description": "Both a task whose scheduled start date is in the past and an active task whose deadline is on or before today must appear in Today.",
+      "input": {
+        "today": "2026-11-27",
+        "viewer_user_id": "01936c8a-0100-7000-8000-000000000001",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0101-7000-8000-000000000005",
+              "title": "Follow up on overdue start",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": null,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764000000000,
+              "updated_at": 1764000000000
+            },
+            {
+              "id": "01936c8a-0101-7000-8000-000000000006",
+              "title": "Submit quarterly tax filing",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": "2026-11-25",
+              "effort_minutes": 60,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764000000000,
+              "updated_at": 1764000000000
+            }
+          ],
+          "user_task_plans": [
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000005",
+              "planning": { "scheduled": "2026-11-24" },
+              "evening_intent": false,
+              "today_order": null,
+              "updated_at": 1764000000000
+            },
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000006",
+              "planning": "active",
+              "evening_intent": false,
+              "today_order": null,
+              "updated_at": 1764000000000
+            }
+          ],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "actions": []
+      },
+      "expected": {
+        "inbox": [],
+        "today": [
+          "01936c8a-0101-7000-8000-000000000005",
+          "01936c8a-0101-7000-8000-000000000006"
+        ],
+        "this_evening": [],
+        "anytime": [
+          "01936c8a-0101-7000-8000-000000000005",
+          "01936c8a-0101-7000-8000-000000000006"
+        ],
+        "upcoming": [],
+        "someday": [],
+        "yellow_star_in_anytime": [
+          "01936c8a-0101-7000-8000-000000000005",
+          "01936c8a-0101-7000-8000-000000000006"
+        ],
+        "non_blocking_warnings": [],
+        "expected_plans": []
+      }
+    },
+    {
+      "id": "lv-05-midnight-rollover-this-evening",
+      "name": "Local midnight rollover clears evening_intent while keeping task in Today",
+      "description": "When local midnight advances from 2026-11-27 to 2026-11-28, an uncompleted This Evening item clears evening_intent to false and stays in the main Today list.",
+      "input": {
+        "today": "2026-11-27",
+        "viewer_user_id": "01936c8a-0100-7000-8000-000000000001",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0101-7000-8000-000000000007",
+              "title": "Read RFC before bed",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 15,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000007",
+              "planning": { "scheduled": "2026-11-27" },
+              "evening_intent": true,
+              "today_order": "a0",
+              "updated_at": 1764201600000
+            }
+          ],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "actions": [],
+        "rollover_to_date": "2026-11-28"
+      },
+      "expected": {
+        "inbox": [],
+        "today": ["01936c8a-0101-7000-8000-000000000007"],
+        "this_evening": [],
+        "anytime": ["01936c8a-0101-7000-8000-000000000007"],
+        "upcoming": [],
+        "someday": [],
+        "yellow_star_in_anytime": ["01936c8a-0101-7000-8000-000000000007"],
+        "non_blocking_warnings": [],
+        "expected_plans": [
+          {
+            "user_id": "01936c8a-0100-7000-8000-000000000001",
+            "task_id": "01936c8a-0101-7000-8000-000000000007",
+            "planning": { "scheduled": "2026-11-27" },
+            "evening_intent": false,
+            "today_order": "a0",
+            "updated_at": 1764288000000
+          }
+        ]
+      }
+    },
+    {
+      "id": "lv-06-someday-and-future-project-hide-children",
+      "name": "Someday and future-scheduled Projects hide active child tasks from Anytime",
+      "description": "Active tasks inside a Someday project or a future-scheduled project must not leak into Anytime while the parent project is deferred.",
+      "input": {
+        "today": "2026-11-27",
+        "viewer_user_id": "01936c8a-0100-7000-8000-000000000001",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0101-7000-8000-000000000008",
+              "title": "Explore voice capture",
+              "notes": "",
+              "processing": "processed",
+              "parent": {
+                "project": {
+                  "project_id": "01936c8a-0102-7000-8000-000000000002",
+                  "heading_id": null
+                }
+              },
+              "deadline": null,
+              "effort_minutes": null,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0101-7000-8000-000000000009",
+              "title": "Kickoff Q2 migration",
+              "notes": "",
+              "processing": "processed",
+              "parent": {
+                "project": {
+                  "project_id": "01936c8a-0102-7000-8000-000000000003",
+                  "heading_id": null
+                }
+              },
+              "deadline": null,
+              "effort_minutes": null,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000008",
+              "planning": "active",
+              "evening_intent": false,
+              "today_order": null,
+              "updated_at": 1764201600000
+            },
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000009",
+              "planning": "active",
+              "evening_intent": false,
+              "today_order": null,
+              "updated_at": 1764201600000
+            }
+          ],
+          "projects": [
+            {
+              "id": "01936c8a-0102-7000-8000-000000000002",
+              "title": "Future R&D Ideas",
+              "notes": "",
+              "area_id": null,
+              "planning": "someday",
+              "deadline": null,
+              "evening_intent": false,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "tag_ids": [],
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0102-7000-8000-000000000003",
+              "title": "Q2 Infra Upgrade",
+              "notes": "",
+              "area_id": null,
+              "planning": { "scheduled": "2027-01-15" },
+              "deadline": null,
+              "evening_intent": false,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "tag_ids": [],
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "actions": []
+      },
+      "expected": {
+        "inbox": [],
+        "today": [],
+        "this_evening": [],
+        "anytime": [],
+        "upcoming": [],
+        "someday": [],
+        "yellow_star_in_anytime": [],
+        "non_blocking_warnings": [],
+        "expected_plans": []
+      }
+    },
+    {
+      "id": "lv-07-deadline-only-stays-in-anytime",
+      "name": "Deadline-only task without start date stays in Anytime",
+      "description": "A task with a future deadline and Active planning (no start date) remains immediately actionable in Anytime and does not hide in Upcoming.",
+      "input": {
+        "today": "2026-11-27",
+        "viewer_user_id": "01936c8a-0100-7000-8000-000000000001",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0101-7000-8000-000000000010",
+              "title": "Submit conference talk proposal",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": "2026-12-20",
+              "effort_minutes": 90,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000010",
+              "planning": "active",
+              "evening_intent": false,
+              "today_order": null,
+              "updated_at": 1764201600000
+            }
+          ],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "actions": []
+      },
+      "expected": {
+        "inbox": [],
+        "today": [],
+        "this_evening": [],
+        "anytime": ["01936c8a-0101-7000-8000-000000000010"],
+        "upcoming": [],
+        "someday": [],
+        "yellow_star_in_anytime": [],
+        "non_blocking_warnings": [],
+        "expected_plans": []
+      }
+    },
+    {
+      "id": "lv-08-start-after-deadline-warning",
+      "name": "start > deadline is permitted with a non-blocking warning flag",
+      "description": "Scheduling a start date later than the task's deadline is never rejected; the task remains visible in Upcoming with a non-blocking start_after_deadline warning.",
+      "input": {
+        "today": "2026-11-27",
+        "viewer_user_id": "01936c8a-0100-7000-8000-000000000001",
+        "initial_state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0101-7000-8000-000000000011",
+              "title": "Finalize audit appendix",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": "2026-12-05",
+              "effort_minutes": 45,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0100-7000-8000-000000000001",
+              "updated_by": "01936c8a-0100-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [
+            {
+              "user_id": "01936c8a-0100-7000-8000-000000000001",
+              "task_id": "01936c8a-0101-7000-8000-000000000011",
+              "planning": { "scheduled": "2026-12-10" },
+              "evening_intent": false,
+              "today_order": null,
+              "updated_at": 1764201600000
+            }
+          ],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "actions": []
+      },
+      "expected": {
+        "inbox": [],
+        "today": [],
+        "this_evening": [],
+        "anytime": [],
+        "upcoming": ["01936c8a-0101-7000-8000-000000000011"],
+        "someday": [],
+        "yellow_star_in_anytime": [],
+        "non_blocking_warnings": [
+          {
+            "task_id": "01936c8a-0101-7000-8000-000000000011",
+            "code": "start_after_deadline",
+            "start_date": "2026-12-10",
+            "deadline": "2026-12-05"
+          }
+        ],
+        "expected_plans": []
+      }
+    }
+  ]
+}

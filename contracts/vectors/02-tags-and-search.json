@@ -1,0 +1,701 @@
+{
+  "protocol_version": 1,
+  "suite_id": "02-tags-and-search",
+  "title": "Hierarchical Tag Expansion, Inheritance, and Search Modes",
+  "description": "Normative conformance vectors for parent->child tag expansion, Area/Project tag inheritance vs direct tags, multi-tag AND filtering, and Quick Find vs Deep Search (Continue Search covering notes, checklists, and Logbook).",
+  "cases": [
+    {
+      "id": "ts-01-hierarchical-tag-expansion",
+      "name": "Filtering by parent tag expands recursively to child and grandchild tags",
+      "description": "Filtering by Work expands to {Work, Backend, Rust} and matches tasks tagged directly with any descendant tag.",
+      "input": {
+        "today": "2026-11-27",
+        "state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0201-7000-8000-000000000001",
+              "title": "Implement SQLite FTS5 index",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 60,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": ["01936c8a-0204-7000-8000-000000000003"],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0201-7000-8000-000000000002",
+              "title": "Buy coffee beans",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 10,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": ["01936c8a-0204-7000-8000-000000000004"],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [
+            {
+              "id": "01936c8a-0204-7000-8000-000000000001",
+              "name": "Work",
+              "parent_id": null,
+              "shortcut_slot": 1,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0204-7000-8000-000000000002",
+              "name": "Backend",
+              "parent_id": "01936c8a-0204-7000-8000-000000000001",
+              "shortcut_slot": null,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0204-7000-8000-000000000003",
+              "name": "Rust",
+              "parent_id": "01936c8a-0204-7000-8000-000000000002",
+              "shortcut_slot": null,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0204-7000-8000-000000000004",
+              "name": "Personal",
+              "parent_id": null,
+              "shortcut_slot": 2,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "tag_filter_ids": ["01936c8a-0204-7000-8000-000000000001"],
+        "search_mode": "quick_find",
+        "include_logbook": false
+      },
+      "expected": {
+        "expanded_tag_groups": [
+          [
+            "01936c8a-0204-7000-8000-000000000001",
+            "01936c8a-0204-7000-8000-000000000002",
+            "01936c8a-0204-7000-8000-000000000003"
+          ]
+        ],
+        "effective_tags_by_task": [
+          {
+            "task_id": "01936c8a-0201-7000-8000-000000000001",
+            "direct_tag_ids": ["01936c8a-0204-7000-8000-000000000003"],
+            "inherited_tag_ids": [],
+            "effective_tag_ids": ["01936c8a-0204-7000-8000-000000000003"]
+          }
+        ],
+        "matched_task_ids": ["01936c8a-0201-7000-8000-000000000001"],
+        "matched_project_ids": [],
+        "matched_tag_ids": []
+      }
+    },
+    {
+      "id": "ts-02-area-project-tag-inheritance",
+      "name": "Tasks inherit tags from ancestor Area and Project while preserving distinct direct tags",
+      "description": "Task under Project (tagged Priority) under Area (tagged Work) keeps direct_tag_ids=[Rust] and inherits [Work, Priority] into effective_tag_ids.",
+      "input": {
+        "today": "2026-11-27",
+        "state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0201-7000-8000-000000000003",
+              "title": "Ship M0 contracts",
+              "notes": "",
+              "processing": "processed",
+              "parent": {
+                "project": {
+                  "project_id": "01936c8a-0202-7000-8000-000000000001",
+                  "heading_id": null
+                }
+              },
+              "deadline": null,
+              "effort_minutes": 45,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": ["01936c8a-0204-7000-8000-000000000003"],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [
+            {
+              "id": "01936c8a-0202-7000-8000-000000000001",
+              "title": "OpenDing Core",
+              "notes": "",
+              "area_id": "01936c8a-0203-7000-8000-000000000001",
+              "planning": "active",
+              "deadline": null,
+              "evening_intent": false,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "tag_ids": ["01936c8a-0204-7000-8000-000000000005"],
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "areas": [
+            {
+              "id": "01936c8a-0203-7000-8000-000000000001",
+              "name": "Engineering",
+              "tag_ids": ["01936c8a-0204-7000-8000-000000000001"],
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [
+            {
+              "id": "01936c8a-0204-7000-8000-000000000001",
+              "name": "Work",
+              "parent_id": null,
+              "shortcut_slot": 1,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0204-7000-8000-000000000003",
+              "name": "Rust",
+              "parent_id": null,
+              "shortcut_slot": null,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0204-7000-8000-000000000005",
+              "name": "Priority",
+              "parent_id": null,
+              "shortcut_slot": 3,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "tag_filter_ids": ["01936c8a-0204-7000-8000-000000000001"],
+        "search_mode": "quick_find",
+        "include_logbook": false
+      },
+      "expected": {
+        "expanded_tag_groups": [["01936c8a-0204-7000-8000-000000000001"]],
+        "effective_tags_by_task": [
+          {
+            "task_id": "01936c8a-0201-7000-8000-000000000003",
+            "direct_tag_ids": ["01936c8a-0204-7000-8000-000000000003"],
+            "inherited_tag_ids": [
+              "01936c8a-0204-7000-8000-000000000001",
+              "01936c8a-0204-7000-8000-000000000005"
+            ],
+            "effective_tag_ids": [
+              "01936c8a-0204-7000-8000-000000000003",
+              "01936c8a-0204-7000-8000-000000000001",
+              "01936c8a-0204-7000-8000-000000000005"
+            ]
+          }
+        ],
+        "matched_task_ids": ["01936c8a-0201-7000-8000-000000000003"],
+        "matched_project_ids": [],
+        "matched_tag_ids": []
+      }
+    },
+    {
+      "id": "ts-03-multi-tag-and-filter",
+      "name": "Multi-tag filter applies logical AND across expanded tag groups",
+      "description": "Filtering by [Work, Urgent] requires a task's effective tags to match both {Work, Backend} AND {Urgent}; tasks matching only one group are excluded.",
+      "input": {
+        "today": "2026-11-27",
+        "state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0201-7000-8000-000000000004",
+              "title": "Patch auth token leak",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 30,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [
+                "01936c8a-0204-7000-8000-000000000002",
+                "01936c8a-0204-7000-8000-000000000006"
+              ],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0201-7000-8000-000000000005",
+              "title": "Refactor logging format",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 30,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": ["01936c8a-0204-7000-8000-000000000002"],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0201-7000-8000-000000000006",
+              "title": "Pay utility bill",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 5,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": ["01936c8a-0204-7000-8000-000000000006"],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [],
+          "tags": [
+            {
+              "id": "01936c8a-0204-7000-8000-000000000001",
+              "name": "Work",
+              "parent_id": null,
+              "shortcut_slot": 1,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0204-7000-8000-000000000002",
+              "name": "Backend",
+              "parent_id": "01936c8a-0204-7000-8000-000000000001",
+              "shortcut_slot": null,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0204-7000-8000-000000000006",
+              "name": "Urgent",
+              "parent_id": null,
+              "shortcut_slot": 9,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "tag_filter_ids": [
+          "01936c8a-0204-7000-8000-000000000001",
+          "01936c8a-0204-7000-8000-000000000006"
+        ],
+        "search_mode": "quick_find",
+        "include_logbook": false
+      },
+      "expected": {
+        "expanded_tag_groups": [
+          [
+            "01936c8a-0204-7000-8000-000000000001",
+            "01936c8a-0204-7000-8000-000000000002"
+          ],
+          ["01936c8a-0204-7000-8000-000000000006"]
+        ],
+        "effective_tags_by_task": [],
+        "matched_task_ids": ["01936c8a-0201-7000-8000-000000000004"],
+        "matched_project_ids": [],
+        "matched_tag_ids": []
+      }
+    },
+    {
+      "id": "ts-04-quick-find-titles-lists-tags-only",
+      "name": "Quick Find matches titles, projects, and tags while excluding notes, checklists, and Logbook",
+      "description": "Quick Find for 'lexorank' matches active task title, project title, and tag name, but does not inspect task notes, checklist text, or archived Logbook tasks.",
+      "input": {
+        "today": "2026-11-27",
+        "state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0201-7000-8000-000000000010",
+              "title": "Design lexorank midpoint helper",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 30,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0201-7000-8000-000000000011",
+              "title": "Sync engine notes",
+              "notes": "Investigate jittered lexorank collision bounds.",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 30,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0201-7000-8000-000000000012",
+              "title": "Release checklist",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 15,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0201-7000-8000-000000000013",
+              "title": "Old lexorank prototype",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 30,
+              "lifecycle": { "status": "completed", "at": 1764100000000 },
+              "logged_at": 1764100500000,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": "01936c8a-0200-7000-8000-000000000001",
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764000000000,
+              "updated_at": 1764100500000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [
+            {
+              "id": "01936c8a-0202-7000-8000-000000000010",
+              "title": "Lexorank Ordering Engine",
+              "notes": "",
+              "area_id": null,
+              "planning": "active",
+              "deadline": null,
+              "evening_intent": false,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "tag_ids": [],
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [
+            {
+              "id": "01936c8a-0205-7000-8000-000000000001",
+              "task_id": "01936c8a-0201-7000-8000-000000000012",
+              "text": "Verify lexorank rebalance job",
+              "completed": false,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "tags": [
+            {
+              "id": "01936c8a-0204-7000-8000-000000000010",
+              "name": "lexorank",
+              "parent_id": null,
+              "shortcut_slot": null,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "tag_filter_ids": [],
+        "search_text": "lexorank",
+        "search_mode": "quick_find",
+        "include_logbook": false
+      },
+      "expected": {
+        "expanded_tag_groups": [],
+        "effective_tags_by_task": [],
+        "matched_task_ids": ["01936c8a-0201-7000-8000-000000000010"],
+        "matched_project_ids": ["01936c8a-0202-7000-8000-000000000010"],
+        "matched_tag_ids": ["01936c8a-0204-7000-8000-000000000010"]
+      }
+    },
+    {
+      "id": "ts-05-deep-search-continue-search",
+      "name": "Deep Search (Continue Search) covers notes, checklists, and archived Logbook",
+      "description": "Continuing search in Deep Search mode expands coverage to task notes, checklist item text, and logged Logbook entries.",
+      "input": {
+        "today": "2026-11-27",
+        "state": {
+          "tasks": [
+            {
+              "id": "01936c8a-0201-7000-8000-000000000010",
+              "title": "Design lexorank midpoint helper",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 30,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0201-7000-8000-000000000011",
+              "title": "Sync engine notes",
+              "notes": "Investigate jittered lexorank collision bounds.",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 30,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0201-7000-8000-000000000012",
+              "title": "Release checklist",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 15,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": null,
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            },
+            {
+              "id": "01936c8a-0201-7000-8000-000000000013",
+              "title": "Old lexorank prototype",
+              "notes": "",
+              "processing": "processed",
+              "parent": null,
+              "deadline": null,
+              "effort_minutes": 30,
+              "lifecycle": { "status": "completed", "at": 1764100000000 },
+              "logged_at": 1764100500000,
+              "trashed_at": null,
+              "assignee_id": null,
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "completed_by": "01936c8a-0200-7000-8000-000000000001",
+              "repeat_occurrence": null,
+              "source_url": null,
+              "tag_ids": [],
+              "created_at": 1764000000000,
+              "updated_at": 1764100500000
+            }
+          ],
+          "user_task_plans": [],
+          "projects": [
+            {
+              "id": "01936c8a-0202-7000-8000-000000000010",
+              "title": "Lexorank Ordering Engine",
+              "notes": "",
+              "area_id": null,
+              "planning": "active",
+              "deadline": null,
+              "evening_intent": false,
+              "lifecycle": { "status": "open" },
+              "logged_at": null,
+              "trashed_at": null,
+              "tag_ids": [],
+              "created_by": "01936c8a-0200-7000-8000-000000000001",
+              "updated_by": "01936c8a-0200-7000-8000-000000000001",
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "areas": [],
+          "headings": [],
+          "checklist_items": [
+            {
+              "id": "01936c8a-0205-7000-8000-000000000001",
+              "task_id": "01936c8a-0201-7000-8000-000000000012",
+              "text": "Verify lexorank rebalance job",
+              "completed": false,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "tags": [
+            {
+              "id": "01936c8a-0204-7000-8000-000000000010",
+              "name": "lexorank",
+              "parent_id": null,
+              "shortcut_slot": null,
+              "created_at": 1764201600000,
+              "updated_at": 1764201600000
+            }
+          ],
+          "reminders": [],
+          "repeat_templates": [],
+          "order_entries": [],
+          "external_refs": [],
+          "share_grants": []
+        },
+        "tag_filter_ids": [],
+        "search_text": "lexorank",
+        "search_mode": "deep_search",
+        "include_logbook": true
+      },
+      "expected": {
+        "expanded_tag_groups": [],
+        "effective_tags_by_task": [],
+        "matched_task_ids": [
+          "01936c8a-0201-7000-8000-000000000010",
+          "01936c8a-0201-7000-8000-000000000011",
+          "01936c8a-0201-7000-8000-000000000012",
+          "01936c8a-0201-7000-8000-000000000013"
+        ],
+        "matched_project_ids": ["01936c8a-0202-7000-8000-000000000010"],
+        "matched_tag_ids": ["01936c8a-0204-7000-8000-000000000010"]
+      }
+    }
+  ]
+}
