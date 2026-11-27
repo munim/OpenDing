@@ -18,6 +18,7 @@
   import TagPicker from './pickers/TagPicker.svelte';
   import WhenPicker from './pickers/WhenPicker.svelte';
   import type {
+    ExtractedCaptureToken,
     QuickEntryChecklistStep,
     QuickEntryDefaultDest,
     QuickEntryDraft,
@@ -100,6 +101,7 @@
 
   let openPicker = $state<QuickEntryPickerKind>(null);
   let activePickerAnchor = $state<HTMLElement | null>(null);
+  let justClosedPicker = false;
 
   let titleInputEl = $state<HTMLInputElement | null>(null);
   let notesTextareaEl = $state<HTMLTextAreaElement | null>(null);
@@ -178,7 +180,7 @@
             : 'star',
   );
 
-  const hasTitleOrBurst = $derived(title.trim().length > 0 || burstLines.length >= 2);
+  const hasTitle = $derived(title.trim().length > 0);
 
   function autoGrowNotes(): void {
     if (!notesTextareaEl) return;
@@ -222,6 +224,12 @@
   }
 
   function closePicker(refocusTitle = false): void {
+    if (openPicker !== null) {
+      justClosedPicker = true;
+      queueMicrotask(() => {
+        justClosedPicker = false;
+      });
+    }
     openPicker = null;
     activePickerAnchor = null;
     if (refocusTitle) {
@@ -229,9 +237,29 @@
     }
   }
 
+  function mapCaretAfterAbsorption(
+    raw: string,
+    nextTitle: string,
+    pos: number,
+    tokens: ExtractedCaptureToken[],
+  ): number {
+    let removedBefore = 0;
+    for (const tok of tokens) {
+      if (tok.end <= pos) {
+        const trailingSep = tok.end < raw.length && /\s/.test(raw[tok.end]) ? 1 : 0;
+        removedBefore += tok.end - tok.start + trailingSep;
+      } else if (tok.start < pos) {
+        removedBefore += pos - tok.start;
+      }
+    }
+    return Math.max(0, Math.min(nextTitle.length, pos - removedBefore));
+  }
+
   function onTitleInput(event: Event): void {
     const inputEl = event.currentTarget as HTMLInputElement;
     const raw = inputEl.value;
+    const prevSelStart = inputEl.selectionStart;
+    const prevSelEnd = inputEl.selectionEnd;
     commitError = null;
 
     const absorbed = absorbCaptureTokens(raw, todayIso, projectMatchRefs, areaMatchRefs);
@@ -281,6 +309,21 @@
       title = nextTitle;
       // Sync DOM value synchronously so rapid keystrokes and tests observe updated input immediately
       inputEl.value = nextTitle;
+      if (prevSelStart !== null && prevSelEnd !== null && prevSelEnd < raw.length) {
+        const nextStart = mapCaretAfterAbsorption(
+          raw,
+          nextTitle,
+          prevSelStart,
+          absorbed.extractedTokens,
+        );
+        const nextEnd = mapCaretAfterAbsorption(
+          raw,
+          nextTitle,
+          prevSelEnd,
+          absorbed.extractedTokens,
+        );
+        inputEl.setSelectionRange(nextStart, nextEnd);
+      }
       return;
     }
 
@@ -545,6 +588,7 @@
   }
 
   function onBackdropPointerdown(event: PointerEvent): void {
+    if (justClosedPicker) return;
     if (event.target === event.currentTarget && openPicker === null) {
       onClose();
     }
@@ -901,7 +945,7 @@
             class="qe-next-btn"
             data-testid="qe-save-next"
             title="Save & capture another (⌘↵)"
-            disabled={committing || !hasTitleOrBurst}
+            disabled={committing || !hasTitle}
             onclick={() => void handleCommit(true)}
           >
             + Next
@@ -911,7 +955,7 @@
             type="submit"
             class="qe-save-btn"
             data-testid="qe-save"
-            disabled={committing || !hasTitleOrBurst}
+            disabled={committing || !hasTitle}
           >
             Save
           </button>

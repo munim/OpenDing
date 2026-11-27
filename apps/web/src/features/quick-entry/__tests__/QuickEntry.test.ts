@@ -508,4 +508,65 @@ describe('QuickEntry v38/v58 component', () => {
     await fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('closes only an open sub-picker on modal backdrop pointerdown, then closes modal on second click', async () => {
+    const { engine } = createMockEngine();
+    const onClose = vi.fn();
+
+    render(QuickEntry, {
+      props: {
+        mode: 'modal',
+        engine,
+        snapshot: createMockSnapshot(),
+        todayIso: TODAY,
+        onClose,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('qe-when-pill'));
+    expect(screen.getByTestId('qe-pop-when')).toBeInTheDocument();
+
+    // First backdrop pointerdown closes only the open popover, keeping the modal open
+    const backdrop = screen.getByTestId('qe-backdrop');
+    await fireEvent.pointerDown(backdrop);
+    expect(screen.queryByTestId('qe-pop-when')).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Second backdrop pointerdown (after microtask) dismisses the modal
+    await fireEvent.pointerDown(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves mid-title caret position on token absorption and requires non-empty title for Save/+Next', async () => {
+    const { engine } = createMockEngine();
+
+    render(QuickEntry, {
+      props: {
+        mode: 'modal',
+        engine,
+        snapshot: createMockSnapshot(),
+        todayIso: TODAY,
+        onClose: vi.fn(),
+      },
+    });
+
+    const titleInput = screen.getByTestId('qe-title') as HTMLInputElement;
+    titleInput.value = 'Ship #core parser';
+    titleInput.setSelectionRange(11, 11); // right after "#core "
+    await fireEvent.input(titleInput);
+
+    expect(titleInput.value).toBe('Ship parser');
+    expect(titleInput.selectionStart).toBe(5);
+    expect(titleInput.selectionEnd).toBe(5);
+
+    // Paste burst then clear title -> Save/+Next disabled while Create N to-dos stays enabled
+    titleInput.dispatchEvent(makePasteEvent('- Item 1\n- Item 2'));
+    await waitFor(() => {
+      expect(screen.getByTestId('qe-burst-bar')).toBeInTheDocument();
+    });
+    await fireEvent.input(titleInput, { target: { value: '   ' } });
+    expect(screen.getByTestId('qe-save')).toBeDisabled();
+    expect(screen.getByTestId('qe-save-next')).toBeDisabled();
+    expect(screen.getByTestId('qe-burst-create')).not.toBeDisabled();
+  });
 });

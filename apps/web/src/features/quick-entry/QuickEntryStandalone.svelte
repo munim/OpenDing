@@ -113,7 +113,7 @@
     const params = new URLSearchParams(window.location.search);
     const paramTheme = params.get('theme');
     if (paramTheme === 'paper' || paramTheme === 'graphite') {
-      theme.setMode(paramTheme);
+      document.documentElement.dataset.theme = paramTheme;
     } else {
       document.documentElement.dataset.theme = theme.resolved;
     }
