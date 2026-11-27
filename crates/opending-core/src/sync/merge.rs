@@ -486,6 +486,10 @@ impl SyncState {
                 self.field_clocks
                     .insert((EntityKind::Tag, id, field), stamp);
             }
+            self.field_clocks.insert(
+                (EntityKind::Tag, id, FieldKey::CreatedMeta),
+                FieldStamp::initial(tag.created_at),
+            );
         }
 
         let reminders: Vec<Reminder> = self.workspace.reminders.values().cloned().collect();
@@ -610,6 +614,7 @@ impl SyncState {
             FieldKey::EndDate,
             FieldKey::Paused,
             FieldKey::StoppedAt,
+            FieldKey::CreatedMeta,
             FieldKey::UpdatedMeta,
         ] {
             self.field_clocks
@@ -832,6 +837,7 @@ impl SyncState {
             }
             OrderContext::Project(pid) => {
                 self.check_not_purged(EntityKind::Project, Uuid::from(pid))?;
+                self.check_not_purged(EntityKind::Task, item_id)?;
                 self.check_project_write_access(pid, actor_user_id)
             }
             OrderContext::Heading(hid) => {
@@ -841,10 +847,15 @@ impl SyncState {
                     .get(&hid)
                     .ok_or_else(|| not_found_err("heading", hid))?;
                 self.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
+                self.check_not_purged(EntityKind::Task, item_id)?;
                 self.check_project_write_access(heading.project_id, actor_user_id)?;
                 Ok(())
             }
-            OrderContext::Area(aid) => self.check_area_write_access(aid, actor_user_id),
+            OrderContext::Area(aid) => {
+                self.check_not_purged(EntityKind::Task, item_id)?;
+                self.check_not_purged(EntityKind::Project, item_id)?;
+                self.check_area_write_access(aid, actor_user_id)
+            }
             OrderContext::Checklist(tid) => {
                 self.check_not_purged(EntityKind::Task, Uuid::from(tid))?;
                 self.check_not_purged(EntityKind::ChecklistItem, item_id)?;
@@ -857,7 +868,14 @@ impl SyncState {
                 }
                 Ok(())
             }
-            OrderContext::Inbox | OrderContext::Tags => Ok(()),
+            OrderContext::Inbox => {
+                self.check_not_purged(EntityKind::Task, item_id)?;
+                Ok(())
+            }
+            OrderContext::Tags => {
+                self.check_not_purged(EntityKind::Tag, item_id)?;
+                Ok(())
+            }
         }
     }
 
@@ -1147,6 +1165,11 @@ fn apply_action_field_merge(
             )?;
 
             if let Some(mut existing) = state.workspace.tasks.get(task_id).cloned() {
+                state.check_parent_write_access(
+                    existing.parent,
+                    actor,
+                    "viewer role cannot mutate existing shared task",
+                )?;
                 // Concurrent creation with identical UUID: merge fields deterministically.
                 if state.lww_wins(EntityKind::Task, tid, FieldKey::Title, stamp) {
                     existing.title = trimmed.to_string();
@@ -1801,9 +1824,10 @@ fn apply_action_field_merge(
                         );
                     } else if let Some(mut child) = state.workspace.tasks.get(&child_id).cloned() {
                         let cid = Uuid::from(child_id);
-                        if state.lww_wins(EntityKind::Task, cid, FieldKey::Parent, stamp) {
-                            child.parent = None;
-                        }
+                        // Unconditionally detach any child task referencing a permanently purged project
+                        // so no dangling parent pointer can remain regardless of parent clock ordering.
+                        child.parent = None;
+                        let _ = state.lww_wins(EntityKind::Task, cid, FieldKey::Parent, stamp);
                         state.apply_task_updated_meta(&mut child, stamp, actor);
                         state.workspace.tasks.insert(child_id, child);
                     }
@@ -2030,6 +2054,9 @@ fn apply_action_field_merge(
 
             if let Some(mut existing) = state.workspace.projects.get(project_id).cloned() {
                 state.check_project_write_access(*project_id, actor)?;
+                if let Some(old_aid) = existing.area_id {
+                    state.check_area_write_access(old_aid, actor)?;
+                }
                 if state.lww_wins(EntityKind::Project, pid, FieldKey::Title, stamp) {
                     existing.title = trimmed.to_string();
                 }
@@ -2440,6 +2467,26 @@ fn apply_action_field_merge(
                 ));
             }
 
+            if let Some(existing) = state.workspace.checklist_items.get(item_id) {
+                state.check_not_purged(EntityKind::Task, Uuid::from(existing.task_id))?;
+                if let Some(existing_task) = state.workspace.tasks.get(&existing.task_id) {
+                    state.check_parent_write_access(
+                        existing_task.parent,
+                        actor,
+                        "viewer role cannot modify shared checklist items",
+                    )?;
+                }
+                if existing.task_id != *task_id {
+                    return Err(ApiError::new(
+                        "invalid_transition",
+                        format!(
+                            "checklist item {item_id} already belongs to task {}, cannot reassign to {task_id}",
+                            existing.task_id
+                        ),
+                    ));
+                }
+            }
+
             let mut item = state
                 .workspace
                 .checklist_items
@@ -2568,11 +2615,11 @@ fn apply_action_field_merge(
             if state.lww_wins(EntityKind::Tag, id, FieldKey::ShortcutSlot, stamp) {
                 tag.shortcut_slot = *shortcut_slot;
             }
+            if state.lww_min_wins(EntityKind::Tag, id, FieldKey::CreatedMeta, stamp) {
+                tag.created_at = meta.timestamp_ms;
+            }
             if state.lww_wins(EntityKind::Tag, id, FieldKey::UpdatedMeta, stamp) {
                 tag.updated_at = stamp.timestamp_ms;
-            }
-            if meta.timestamp_ms < tag.created_at {
-                tag.created_at = meta.timestamp_ms;
             }
             state.workspace.tags.insert(*tag_id, tag);
             Ok(false)
@@ -2718,6 +2765,26 @@ fn apply_action_field_merge(
                 "viewer role cannot attach reminder to shared task",
             )?;
 
+            if let Some(existing) = state.workspace.reminders.get(reminder_id) {
+                state.check_not_purged(EntityKind::Task, Uuid::from(existing.task_id))?;
+                if let Some(existing_task) = state.workspace.tasks.get(&existing.task_id) {
+                    state.check_parent_write_access(
+                        existing_task.parent,
+                        actor,
+                        "viewer role cannot modify shared task reminder",
+                    )?;
+                }
+                if existing.task_id != *task_id {
+                    return Err(ApiError::new(
+                        "invalid_transition",
+                        format!(
+                            "reminder {reminder_id} already belongs to task {}, cannot reassign to {task_id}",
+                            existing.task_id
+                        ),
+                    ));
+                }
+            }
+
             let mut rem = state
                 .workspace
                 .reminders
@@ -2830,6 +2897,14 @@ fn apply_action_field_merge(
                 ));
             }
 
+            if let Some(existing) = state.workspace.repeat_templates.get(template_id) {
+                state.check_parent_write_access(
+                    existing.parent,
+                    actor,
+                    "viewer role cannot modify repeat template in shared container",
+                )?;
+            }
+
             let mut tpl = state
                 .workspace
                 .repeat_templates
@@ -2888,6 +2963,9 @@ fn apply_action_field_merge(
             }
             if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::EndDate, stamp) {
                 tpl.end_date = *end_date;
+            }
+            if state.lww_min_wins(EntityKind::RepeatTemplate, id, FieldKey::CreatedMeta, stamp) {
+                tpl.created_by = actor;
             }
             if state.lww_wins(EntityKind::RepeatTemplate, id, FieldKey::UpdatedMeta, stamp) {
                 tpl.updated_at = stamp.timestamp_ms;
@@ -2970,6 +3048,26 @@ fn apply_action_field_merge(
                 actor,
                 "viewer role cannot attach external ref to shared task",
             )?;
+
+            if let Some(existing) = state.workspace.external_refs.get(external_ref_id) {
+                state.check_not_purged(EntityKind::Task, Uuid::from(existing.task_id))?;
+                if let Some(existing_task) = state.workspace.tasks.get(&existing.task_id) {
+                    state.check_parent_write_access(
+                        existing_task.parent,
+                        actor,
+                        "viewer role cannot modify shared task external ref",
+                    )?;
+                }
+                if existing.task_id != *task_id {
+                    return Err(ApiError::new(
+                        "invalid_transition",
+                        format!(
+                            "external ref {external_ref_id} already belongs to task {}, cannot reassign to {task_id}",
+                            existing.task_id
+                        ),
+                    ));
+                }
+            }
 
             let mut ext = state
                 .workspace
