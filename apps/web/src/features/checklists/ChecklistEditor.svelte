@@ -43,12 +43,17 @@
   let dragFromIndex = $state<number | null>(null);
   let dragOverIndex = $state<number | null>(null);
   const inputEls: Record<string, HTMLInputElement> = {};
+  const lastSavedText: Record<string, string> = {};
+  const committingIds: Record<string, boolean> = {};
 
   function toDrafts(source: readonly ChecklistItemEntity[]): DraftStep[] {
-    return source.map((item) => ({
-      ...item,
-      persisted: true,
-    }));
+    return source.map((item) => {
+      lastSavedText[item.id] = item.text;
+      return {
+        ...item,
+        persisted: true,
+      };
+    });
   }
 
   function toEntities(source: readonly DraftStep[]): ChecklistItemEntity[] {
@@ -129,29 +134,44 @@
   }
 
   async function commitStepText(step: DraftStep): Promise<void> {
+    if (committingIds[step.id]) return;
     const trimmed = step.text.trim();
     if (!trimmed) {
       if (step.persisted) {
         await removeStep(step.id, false);
+      } else {
+        // Prune empty unpersisted drafts on blur so prop sync is never blocked
+        steps = steps.filter((s) => s.id !== step.id);
       }
       return;
     }
-    step.text = trimmed;
-    step.updated_at = Date.now();
-    const res = await dispatchUpsertChecklistItem(engineClient, {
-      itemId: step.id,
-      taskId,
-      text: trimmed,
-      completed: step.completed,
-    });
-    const wasNew = !step.persisted;
-    step.persisted = true;
-    emitLocal();
-    if (res.dispatched) {
-      if (wasNew) {
-        await persistOrder(steps);
+    if (step.persisted && lastSavedText[step.id] === trimmed) {
+      step.text = trimmed;
+      return;
+    }
+
+    committingIds[step.id] = true;
+    try {
+      step.text = trimmed;
+      step.updated_at = Date.now();
+      const res = await dispatchUpsertChecklistItem(engineClient, {
+        itemId: step.id,
+        taskId,
+        text: trimmed,
+        completed: step.completed,
+      });
+      const wasNew = !step.persisted;
+      step.persisted = true;
+      lastSavedText[step.id] = trimmed;
+      emitLocal();
+      if (res.dispatched) {
+        if (wasNew) {
+          await persistOrder(steps);
+        }
+        await onMutated?.();
       }
-      await onMutated?.();
+    } finally {
+      delete committingIds[step.id];
     }
   }
 
@@ -184,11 +204,17 @@
     const next = [...steps];
     next.splice(index + 1, 0, created);
     steps = next;
-    await focusStep(created.id);
 
-    if (current && current.text.trim()) {
+    // Commit current step once (if modified or newly created) before moving focus,
+    // so the subsequent blur triggered by `focusStep` becomes a clean no-op.
+    if (
+      current &&
+      current.text.trim() &&
+      (!current.persisted || lastSavedText[current.id] !== current.text.trim())
+    ) {
       await commitStepText(current);
     }
+    await focusStep(created.id);
   }
 
   async function removeStep(stepId: string, shouldFocusAdjacent = true): Promise<void> {

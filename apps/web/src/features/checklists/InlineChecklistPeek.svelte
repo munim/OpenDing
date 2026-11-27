@@ -89,11 +89,17 @@
         });
         if (outcome.dispatched) {
           anyDispatched = true;
-          const posIndex = displayItems.length + i;
+        }
+      }
+
+      if (anyDispatched) {
+        // Re-index every item in `combined` so previously unordered items
+        // receive consistent order keys ahead of newly appended steps.
+        for (let i = 0; i < combined.length; i += 1) {
           await dispatchReorderChecklistItem(engineClient, {
             taskId,
-            itemId: entry.id,
-            position: keys[posIndex]!,
+            itemId: combined[i]!.id,
+            position: keys[i]!,
           });
         }
       }

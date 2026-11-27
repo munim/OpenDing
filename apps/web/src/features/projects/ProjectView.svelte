@@ -936,6 +936,7 @@
         <button
           type="button"
           class="archive-heading-btn"
+          data-archive-heading={heading.id}
           data-testid={`archive-heading-${heading.id}`}
           onclick={() => void handleArchiveHeading(heading)}
         >

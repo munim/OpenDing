@@ -196,16 +196,45 @@ export async function dispatchUpdateProject(
 export async function dispatchCompleteProject(
   engineClient: EngineClient | null | undefined,
   projectId: string,
-): Promise<{ dispatched: boolean; previousSnapshotJson: string | null }> {
+): Promise<{
+  dispatched: boolean;
+  previousSnapshotJson: string | null;
+  cascadedTaskIds: string[];
+}> {
   if (!engineClient) {
-    return { dispatched: false, previousSnapshotJson: null };
+    return { dispatched: false, previousSnapshotJson: null, cascadedTaskIds: [] };
   }
   const previousSnapshotJson = await engineClient.exportJson();
   await engineClient.dispatch({
     type: 'complete_project',
     project_id: projectId,
   });
-  return { dispatched: true, previousSnapshotJson };
+
+  // Ensure open, non-trashed child tasks are cascaded even on WASM builds where
+  // `complete_project` only updates the project entity itself.
+  const cascadedTaskIds: string[] = [];
+  const afterJson = await engineClient.exportJson();
+  const afterSnap = JSON.parse(afterJson) as Partial<Snapshot>;
+  const remainingOpenTasks = Array.isArray(afterSnap.tasks)
+    ? afterSnap.tasks.filter(
+        (task) =>
+          !task.trashed_at &&
+          task.lifecycle.status === 'open' &&
+          getTaskProjectId(task) === projectId,
+      )
+    : [];
+
+  const completedBy = engineClient.getUserId();
+  for (const task of remainingOpenTasks) {
+    await engineClient.dispatch({
+      type: 'complete_task',
+      task_id: task.id,
+      completed_by: completedBy,
+    });
+    cascadedTaskIds.push(task.id);
+  }
+
+  return { dispatched: true, previousSnapshotJson, cascadedTaskIds };
 }
 
 export async function dispatchDuplicateProject(

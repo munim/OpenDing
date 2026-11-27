@@ -263,6 +263,120 @@ describe('ProjectView (v57)', () => {
       project_id: 'p1',
     });
   });
+
+  it('cascades complete_task for remaining open child tasks when WASM only completes the project, and Undo restores both', async () => {
+    const project = makeProject({ id: 'p1', title: 'Cascade Release' });
+    const openTask1 = makeTask({
+      id: 't1',
+      title: 'Step one',
+      parent: { project: { project_id: 'p1', heading_id: null } },
+    });
+    const openTask2 = makeTask({
+      id: 't2',
+      title: 'Step two',
+      parent: { project: { project_id: 'p1', heading_id: null } },
+    });
+    const trashedTask = makeTask({
+      id: 't3',
+      title: 'Trashed step',
+      trashed_at: 123,
+      parent: { project: { project_id: 'p1', heading_id: null } },
+    });
+
+    let currentSnap = {
+      tasks: [openTask1, openTask2, trashedTask],
+      user_task_plans: [],
+      projects: [project],
+      areas: [],
+      headings: [],
+      checklist_items: [],
+      tags: [],
+      reminders: [],
+      repeat_templates: [],
+      order_entries: [],
+      external_refs: [],
+      share_grants: [],
+    };
+    const dispatched: DomainAction[] = [];
+    const client = {
+      init: vi.fn(),
+      dispatch: vi.fn(async (action: DomainAction) => {
+        dispatched.push(action);
+        if (action.type === 'complete_project') {
+          // Simulate opending-wasm M0 behavior: only completes the project, not child tasks
+          currentSnap = {
+            ...currentSnap,
+            projects: currentSnap.projects.map((p) =>
+              p.id === action.project_id ? { ...p, lifecycle: { status: 'completed', at: 500 } } : p,
+            ),
+          };
+        } else if (action.type === 'complete_task') {
+          currentSnap = {
+            ...currentSnap,
+            tasks: currentSnap.tasks.map((t) =>
+              t.id === action.task_id ? { ...t, lifecycle: { status: 'completed', at: 500 } } : t,
+            ),
+          };
+        }
+        return {
+          op: { meta: { op_id: 'op', actor_id: 'u1', actor_type: 'human', timestamp_ms: 500 }, action, synced: false },
+          affected_ids: [],
+          snapshot_json: JSON.stringify(currentSnap),
+          entity_deltas: {
+            upserted_entities: [],
+            deleted_entities: [],
+            upserted_user_plans: [],
+            deleted_user_plans: [],
+            upserted_orders: [],
+            deleted_order_keys: [],
+          },
+        };
+      }),
+      exportJson: vi.fn(async () => JSON.stringify(currentSnap)),
+      importJson: vi.fn(async (payload: string) => {
+        currentSnap = JSON.parse(payload);
+        return {
+          tasks: currentSnap.tasks.length,
+          user_task_plans: 0,
+          projects: currentSnap.projects.length,
+          areas: 0,
+          headings: 0,
+          checklist_items: 0,
+          tags: 0,
+          reminders: 0,
+          repeat_templates: 0,
+          order_entries: 0,
+          external_refs: 0,
+          share_grants: 0,
+        };
+      }),
+      queryView: vi.fn(),
+      subscribe: vi.fn(() => () => {}),
+      parseQuickEntry: vi.fn(),
+      getUserId: vi.fn(() => 'u1'),
+      close: vi.fn(),
+    } as unknown as EngineClient;
+
+    const { dispatchCompleteProject } = await import('./actions');
+    const result = await dispatchCompleteProject(client, 'p1');
+
+    expect(result.dispatched).toBe(true);
+    expect(result.cascadedTaskIds).toEqual(['t1', 't2']);
+    expect(dispatched).toContainEqual({ type: 'complete_project', project_id: 'p1' });
+    expect(dispatched).toContainEqual({ type: 'complete_task', task_id: 't1', completed_by: 'u1' });
+    expect(dispatched).toContainEqual({ type: 'complete_task', task_id: 't2', completed_by: 'u1' });
+    expect(dispatched.some((a) => a.type === 'complete_task' && a.task_id === 't3')).toBe(false);
+    expect(currentSnap.projects[0]?.lifecycle.status).toBe('completed');
+    expect(currentSnap.tasks[0]?.lifecycle.status).toBe('completed');
+    expect(currentSnap.tasks[1]?.lifecycle.status).toBe('completed');
+
+    // Undo via saved pre-completion snapshot restores project AND cascaded child tasks
+    expect(result.previousSnapshotJson).not.toBeNull();
+    await client.importJson(result.previousSnapshotJson!);
+    expect(currentSnap.projects[0]?.lifecycle.status).toBe('open');
+    expect(currentSnap.tasks[0]?.lifecycle.status).toBe('open');
+    expect(currentSnap.tasks[1]?.lifecycle.status).toBe('open');
+  });
 });
 
 describe('AreaView', () => {

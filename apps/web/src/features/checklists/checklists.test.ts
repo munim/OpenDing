@@ -160,12 +160,32 @@ describe('InlineChecklistPeek & TaskRowWithPeek', () => {
 
     const upsertCall = dispatched.find(
       (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
-    ) as unknown as { type: string; task_id: string; text: string; completed: boolean };
+    ) as unknown as { type: string; item_id: string; task_id: string; text: string; completed: boolean };
     expect(upsertCall).toMatchObject({
       type: 'upsert_checklist_item',
       task_id: 't1',
       text: 'Verify rollout',
       completed: false,
+    });
+
+    // Must re-index ALL combined items (existing unordered items + appended item) in order
+    await waitFor(() => {
+      const reorderCalls = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as unknown as Array<{ type: string; item_id: string; position: string }>;
+      expect(reorderCalls.map((r) => r.item_id)).toEqual(['c1', 'c2', upsertCall.item_id]);
+      const orders: OrderEntry[] = reorderCalls.map((r) => ({
+        context: { checklist: 't1' },
+        item_id: r.item_id,
+        position: r.position,
+        updated_at: 1,
+      }));
+      const sorted = sortChecklistItems(
+        't1',
+        [...items, makeStep(upsertCall.item_id, 'Verify rollout', false, 't1', 3)],
+        orders,
+      );
+      expect(sorted.map((s) => s.text)).toEqual(['Draft copy', 'Ship', 'Verify rollout']);
     });
   });
 
@@ -214,6 +234,7 @@ describe('ChecklistEditor', () => {
 
     const firstInput = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
     firstInput.focus();
+    await fireEvent.input(firstInput, { target: { value: 'First edited' } });
     await fireEvent.keyDown(firstInput, { key: 'Enter' });
 
     await waitFor(() => {
@@ -221,6 +242,14 @@ describe('ChecklistEditor', () => {
       expect(allInputs).toHaveLength(3);
       expect(document.activeElement).toBe(allInputs[1]);
     });
+
+    // Committing edited first step on Enter must NOT double-commit when focus shifts
+    const firstUpserts = dispatched.filter(
+      (a) =>
+        (a as unknown as { type: string; item_id?: string }).type === 'upsert_checklist_item' &&
+        (a as unknown as { item_id?: string }).item_id === 'c1',
+    );
+    expect(firstUpserts).toHaveLength(1);
 
     const allInputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
 
@@ -232,9 +261,47 @@ describe('ChecklistEditor', () => {
       expect(remainingInputs).toHaveLength(2);
       expect(document.activeElement).toBe(firstInput);
     });
-    expect(
-      dispatched.some((a) => (a as unknown as { type: string }).type === 'upsert_checklist_item'),
-    ).toBe(true);
+  });
+
+  it('prunes empty unpersisted drafts on blur so external prop sync stays unblocked', async () => {
+    const { client } = makeMockEngine();
+    const initial = [makeStep('c1', 'First', false, 't1', 1)];
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const firstInput = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    firstInput.focus();
+    await fireEvent.keyDown(firstInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getAllByPlaceholderText('Step…')).toHaveLength(2);
+    });
+
+    // Blur the empty unpersisted draft -> pruned immediately
+    const draftInput = screen.getAllByPlaceholderText('Step…')[1]!;
+    await fireEvent.blur(draftInput);
+
+    await waitFor(() => {
+      expect(screen.getAllByPlaceholderText('Step…')).toHaveLength(1);
+    });
+
+    // External prop updates now sync cleanly
+    await rerender({
+      taskId: 't1',
+      items: [makeStep('c1', 'First', false, 't1', 1), makeStep('c2', 'Synced externally', false, 't1', 2)],
+      engineClient: client,
+    });
+
+    await waitFor(() => {
+      const synced = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+      expect(synced.map((el) => el.value)).toEqual(['First', 'Synced externally']);
+    });
   });
 
   it('splits multi-line paste into multiple steps and dispatches upsert_checklist_item', async () => {

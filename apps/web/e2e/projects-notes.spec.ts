@@ -153,30 +153,57 @@ for (const themeId of THEMES) {
     expect(alignment!.deltaTitle).toBeLessThanOrEqual(1);
     expect(alignment!.deltaCheckbox).toBeLessThanOrEqual(1);
 
-    // 5. Inline checklist peek: open, add steps inline, toggle step, verify badge 1/2
-    const firstTaskRow = page.getByTestId('project-unheaded-list').getByTestId('engine-task-row').first();
+    // 5. ChecklistEditor inside TaskEditorCard + InlineChecklistPeek directly beneath collapsed TaskRow
+    const firstTaskRow = page
+      .getByTestId('project-unheaded-list')
+      .getByTestId('engine-task-row')
+      .first();
     const taskId = await firstTaskRow.getAttribute('data-task-id');
     expect(taskId).toBeTruthy();
 
-    await page.getByTestId(`checklist-add-trigger-${taskId}`).click({ force: true });
-    await expect(page.getByTestId(`inline-chk-peek-${taskId}`)).toBeVisible();
+    // Open TaskEditorCard to add initial checklist steps via ChecklistEditor
+    await firstTaskRow.click();
+    const editorCard = page.getByTestId('task-editor-card');
+    await expect(editorCard).toBeVisible();
+    await expect(page.getByTestId(`checklist-editor-${taskId}`)).toBeVisible();
 
-    const inlineAdd = page.getByTestId(`inline-chk-add-${taskId}`);
-    await inlineAdd.fill('Draft changelog');
-    await inlineAdd.press('Enter');
-    await inlineAdd.fill('Tag v1.0 release');
-    await inlineAdd.press('Enter');
+    const editorAddInput = page.getByTestId('checklist-add-input');
+    await editorAddInput.fill('Draft changelog');
+    await editorAddInput.press('Enter');
+    await editorAddInput.fill('Tag v1.0 release');
+    await editorAddInput.press('Enter');
+    await expect(page.getByTestId('checklist-progress-count')).toContainText('0/2');
 
-    const badge = page.getByTestId(`checklist-badge-${taskId}`);
+    // Close TaskEditorCard so the row collapses with its ☑ 0/2 badge
+    await page.keyboard.press('Escape');
+    await expect(editorCard).toBeHidden();
+
+    const badge = page.getByTestId(`inline-chk-btn-${taskId}`);
     await expect(badge).toContainText('0/2');
 
-    // Toggle first step inline
+    // Click ☑ badge to expand InlineChecklistPeek directly beneath the collapsed row (without opening editor)
+    await badge.click();
+    await expect(page.getByTestId('task-editor-card')).toHaveCount(0);
+    await expect(page.getByTestId(`inline-chk-peek-${taskId}`)).toBeVisible();
+
+    // Toggle first step inline -> badge updates to 1/2
     const firstStepCheckbox = page
       .getByTestId(`inline-chk-peek-${taskId}`)
       .locator('input[type="checkbox"]')
       .first();
     await firstStepCheckbox.click();
     await expect(badge).toContainText('1/2');
+
+    // Add a 3rd step inline via `+ Add step inline ↵` -> stays at end & updates badge to 1/3
+    const inlineAdd = page.getByTestId(`inline-chk-add-${taskId}`);
+    await inlineAdd.fill('Publish release notes');
+    await inlineAdd.press('Enter');
+    await expect(badge).toContainText('1/3');
+    const stepTexts = await page
+      .getByTestId(`inline-chk-peek-${taskId}`)
+      .locator('.inline-chk-text')
+      .allTextContents();
+    expect(stepTexts).toEqual(['Draft changelog', 'Tag v1.0 release', 'Publish release notes']);
 
     // Collapse & re-expand peek via badge click
     await badge.click();
