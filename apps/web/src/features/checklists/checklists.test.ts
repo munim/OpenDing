@@ -1,0 +1,466 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { describe, expect, it, vi } from 'vitest';
+import type { DomainAction, EngineClient, OrderEntry, Task } from '../../lib/engine/client';
+import ChecklistEditor from './ChecklistEditor.svelte';
+import InlineChecklistPeek from './InlineChecklistPeek.svelte';
+import TaskRowWithPeek from './TaskRowWithPeek.svelte';
+import {
+  parsePastedChecklistLines,
+  sortChecklistItems,
+  type ChecklistItemEntity,
+} from './model';
+
+function makeStep(
+  id: string,
+  text: string,
+  completed = false,
+  task_id = 't1',
+  created_at = 1,
+): ChecklistItemEntity {
+  return {
+    id,
+    task_id,
+    text,
+    completed,
+    created_at,
+    updated_at: created_at,
+  };
+}
+
+function makeMockEngine(shouldFail = false): {
+  client: EngineClient;
+  dispatched: DomainAction[];
+} {
+  const dispatched: DomainAction[] = [];
+  const client = {
+    init: vi.fn(),
+    dispatch: vi.fn(async (action: DomainAction) => {
+      if (shouldFail) throw new Error('unsupported action');
+      dispatched.push(action);
+      return {
+        op: {
+          meta: { op_id: 'op1', actor_id: 'u1', actor_type: 'human', timestamp_ms: 1 },
+          action,
+          synced: false,
+        },
+        affected_ids: [],
+        snapshot_json: '{}',
+        entity_deltas: {
+          upserted_entities: [],
+          deleted_entities: [],
+          upserted_user_plans: [],
+          deleted_user_plans: [],
+          upserted_orders: [],
+          deleted_order_keys: [],
+        },
+      };
+    }),
+    queryView: vi.fn(),
+    subscribe: vi.fn(() => () => {}),
+    exportJson: vi.fn(async () => '{}'),
+    importJson: vi.fn(),
+    parseQuickEntry: vi.fn(),
+    getUserId: vi.fn(() => 'u1'),
+    close: vi.fn(),
+  } as unknown as EngineClient;
+
+  return { client, dispatched };
+}
+
+function makeTask(id: string, title: string): Task {
+  return {
+    id,
+    title,
+    notes: '',
+    processing: 'processed',
+    parent: null,
+    deadline: null,
+    effort_minutes: null,
+    lifecycle: { status: 'open' },
+    logged_at: null,
+    trashed_at: null,
+    assignee_id: null,
+    created_by: 'u1',
+    updated_by: 'u1',
+    completed_by: null,
+    repeat_occurrence: null,
+    source_url: null,
+    tag_ids: [],
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
+describe('checklist helpers', () => {
+  it('strips bullet, checkbox, and numbered prefixes when splitting pasted lines', () => {
+    const pasted = [
+      '- First item',
+      '* Second item',
+      '• Third item',
+      '[ ] Fourth item',
+      '- [x] Fifth item',
+      '1. Sixth item',
+      '2) Seventh item',
+      '   ',
+    ].join('\n');
+
+    expect(parsePastedChecklistLines(pasted)).toEqual([
+      'First item',
+      'Second item',
+      'Third item',
+      'Fourth item',
+      'Fifth item',
+      'Sixth item',
+      'Seventh item',
+    ]);
+  });
+
+  it('orders checklist items using OrderEntry keys in checklist context', () => {
+    const items = [
+      makeStep('c1', 'Alpha', false, 't1', 10),
+      makeStep('c2', 'Beta', false, 't1', 20),
+      makeStep('c3', 'Gamma', false, 't1', 30),
+    ];
+    const orders: OrderEntry[] = [
+      { context: { checklist: 't1' }, item_id: 'c3', position: '00001000', updated_at: 1 },
+      { context: { checklist: 't1' }, item_id: 'c1', position: '00002000', updated_at: 1 },
+      { context: { checklist: 't1' }, item_id: 'c2', position: '00003000', updated_at: 1 },
+    ];
+
+    expect(sortChecklistItems('t1', items, orders).map((s) => s.id)).toEqual(['c3', 'c1', 'c2']);
+  });
+});
+
+describe('InlineChecklistPeek & TaskRowWithPeek', () => {
+  it('toggles steps and adds inline steps via Enter with engine dispatch', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const onMutated = vi.fn();
+    const items = [makeStep('c1', 'Draft copy', false, 't1', 1), makeStep('c2', 'Ship', true, 't1', 2)];
+
+    render(InlineChecklistPeek, {
+      props: {
+        taskId: 't1',
+        items,
+        engineClient: client,
+        onMutated,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('inline-chk-toggle-c1'));
+    expect(dispatched[0]).toEqual({
+      type: 'toggle_checklist_item',
+      item_id: 'c1',
+      completed: true,
+    });
+    expect(onMutated).toHaveBeenCalledTimes(1);
+
+    const addInput = screen.getByTestId('inline-chk-add-t1') as HTMLInputElement;
+    await fireEvent.input(addInput, { target: { value: 'Verify rollout' } });
+    await fireEvent.keyDown(addInput, { key: 'Enter' });
+
+    const upsertCall = dispatched.find(
+      (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
+    ) as unknown as { type: string; item_id: string; task_id: string; text: string; completed: boolean };
+    expect(upsertCall).toMatchObject({
+      type: 'upsert_checklist_item',
+      task_id: 't1',
+      text: 'Verify rollout',
+      completed: false,
+    });
+
+    // Must re-index ALL combined items (existing unordered items + appended item) in order
+    await waitFor(() => {
+      const reorderCalls = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as unknown as Array<{ type: string; item_id: string; position: string }>;
+      expect(reorderCalls.map((r) => r.item_id)).toEqual(['c1', 'c2', upsertCall.item_id]);
+      const orders: OrderEntry[] = reorderCalls.map((r) => ({
+        context: { checklist: 't1' },
+        item_id: r.item_id,
+        position: r.position,
+        updated_at: 1,
+      }));
+      const sorted = sortChecklistItems(
+        't1',
+        [...items, makeStep(upsertCall.item_id, 'Verify rollout', false, 't1', 3)],
+        orders,
+      );
+      expect(sorted.map((s) => s.text)).toEqual(['Draft copy', 'Ship', 'Verify rollout']);
+    });
+  });
+
+  it('expands InlineChecklistPeek directly beneath a collapsed TaskRow when badge is clicked', async () => {
+    const task = makeTask('t1', 'Release checklist');
+    const items = [makeStep('c1', 'Tag release', true, 't1', 1), makeStep('c2', 'Notify team', false, 't1', 2)];
+
+    render(TaskRowWithPeek, {
+      props: {
+        context: {
+          task,
+          tags: [],
+          isEvening: false,
+          isOverdue: false,
+          isToday: false,
+        },
+        checklistItems: items,
+      },
+    });
+
+    const badge = screen.getByTestId('checklist-badge-t1');
+    expect(badge).toHaveTextContent('1/2');
+    expect(screen.queryByTestId('inline-chk-peek-t1')).toBeNull();
+
+    await fireEvent.click(badge);
+    expect(screen.getByTestId('inline-chk-peek-t1')).toBeInTheDocument();
+
+    // Local fallback toggle without engineClient updates badge to 2/2
+    await fireEvent.click(screen.getByTestId('inline-chk-toggle-c2'));
+    expect(screen.getByTestId('checklist-badge-t1')).toHaveTextContent('2/2');
+  });
+});
+
+describe('ChecklistEditor', () => {
+  it('inserts a step below on Enter and removes empty step on Backspace focusing previous', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [makeStep('c1', 'First', false, 't1', 1), makeStep('c2', 'Second', false, 't1', 2)];
+
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const firstInput = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    firstInput.focus();
+    await fireEvent.input(firstInput, { target: { value: 'First edited' } });
+    await fireEvent.keyDown(firstInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      const allInputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+      expect(allInputs).toHaveLength(3);
+      expect(document.activeElement).toBe(allInputs[1]);
+    });
+
+    // Committing edited first step on Enter must NOT double-commit when focus shifts
+    const firstUpserts = dispatched.filter(
+      (a) =>
+        (a as unknown as { type: string; item_id?: string }).type === 'upsert_checklist_item' &&
+        (a as unknown as { item_id?: string }).item_id === 'c1',
+    );
+    expect(firstUpserts).toHaveLength(1);
+
+    const allInputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+
+    // Backspace on the newly inserted empty middle step removes it and focuses previous (First)
+    await fireEvent.keyDown(allInputs[1]!, { key: 'Backspace' });
+
+    await waitFor(() => {
+      const remainingInputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+      expect(remainingInputs).toHaveLength(2);
+      expect(document.activeElement).toBe(firstInput);
+    });
+  });
+
+  it('prunes empty unpersisted drafts on blur so external prop sync stays unblocked', async () => {
+    const { client } = makeMockEngine();
+    const initial = [makeStep('c1', 'First', false, 't1', 1)];
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const firstInput = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    firstInput.focus();
+    await fireEvent.keyDown(firstInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getAllByPlaceholderText('Step…')).toHaveLength(2);
+    });
+
+    // Blur the empty unpersisted draft -> pruned immediately
+    const draftInput = screen.getAllByPlaceholderText('Step…')[1]!;
+    await fireEvent.blur(draftInput);
+
+    await waitFor(() => {
+      expect(screen.getAllByPlaceholderText('Step…')).toHaveLength(1);
+    });
+
+    // External prop updates now sync cleanly
+    await rerender({
+      taskId: 't1',
+      items: [makeStep('c1', 'First', false, 't1', 1), makeStep('c2', 'Synced externally', false, 't1', 2)],
+      engineClient: client,
+    });
+
+    await waitFor(() => {
+      const synced = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+      expect(synced.map((el) => el.value)).toEqual(['First', 'Synced externally']);
+    });
+  });
+
+  it('splits multi-line paste into multiple steps and dispatches upsert_checklist_item', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [makeStep('c1', 'Existing', false, 't1', 1)];
+
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const addInput = screen.getByTestId('checklist-add-input');
+    await fireEvent.paste(addInput, {
+      clipboardData: {
+        getData: () => '- One\n* Two\n[ ] Three\n1. Four',
+      },
+    });
+
+    const inputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(inputs.map((i) => i.value)).toEqual(['Existing', 'One', 'Two', 'Three', 'Four']);
+
+    await waitFor(() => {
+      const upserts = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
+      );
+      expect(upserts).toHaveLength(4);
+    });
+  });
+
+  it('splits multi-line paste inside an existing step input right below it', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [makeStep('c1', 'First', false, 't1', 1), makeStep('c2', 'Last', false, 't1', 2)];
+
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const firstInput = screen.getByTestId('checklist-step-input-c1');
+    await fireEvent.paste(firstInput, {
+      clipboardData: {
+        getData: () => '- Middle A\n- Middle B',
+      },
+    });
+
+    const inputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(inputs.map((i) => i.value)).toEqual(['First', 'Middle A', 'Middle B', 'Last']);
+
+    await waitFor(() => {
+      const upserts = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
+      );
+      expect(upserts).toHaveLength(3); // current + 2 inserted steps
+    });
+  });
+
+  it('reorders steps via Alt+ArrowUp/Down and dispatches reorder_item', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [
+      makeStep('c1', 'Step A', false, 't1', 1),
+      makeStep('c2', 'Step B', false, 't1', 2),
+      makeStep('c3', 'Step C', false, 't1', 3),
+    ];
+
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const stepB = screen.getByTestId('checklist-step-input-c2');
+    await fireEvent.keyDown(stepB, { key: 'ArrowUp', altKey: true });
+
+    const inputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(inputs.map((i) => i.value)).toEqual(['Step B', 'Step A', 'Step C']);
+
+    await waitFor(() => {
+      const reorderActions = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      );
+      expect(reorderActions.length).toBeGreaterThanOrEqual(3);
+      expect(reorderActions[0]).toMatchObject({
+        type: 'reorder_item',
+        context: { checklist: 't1' },
+      });
+    });
+  });
+
+  it('reorders steps via drag-and-drop and dispatches reorder_item', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [
+      makeStep('c1', 'Alpha', false, 't1', 1),
+      makeStep('c2', 'Beta', false, 't1', 2),
+      makeStep('c3', 'Gamma', false, 't1', 3),
+    ];
+
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const rowAlpha = screen.getByTestId('checklist-step-c1');
+    const rowGamma = screen.getByTestId('checklist-step-c3');
+
+    await fireEvent.dragStart(rowAlpha);
+    await fireEvent.dragOver(rowGamma);
+    await fireEvent.drop(rowGamma);
+
+    const inputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(inputs.map((i) => i.value)).toEqual(['Beta', 'Gamma', 'Alpha']);
+
+    await waitFor(() => {
+      const reorderActions = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      );
+      expect(reorderActions.length).toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  it('supports Check all / Uncheck all across every step', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [
+      makeStep('c1', 'Step A', false, 't1', 1),
+      makeStep('c2', 'Step B', true, 't1', 2),
+    ];
+
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const toggleAll = screen.getByTestId('checklist-toggle-all');
+    expect(toggleAll).toHaveTextContent('Check all');
+
+    await fireEvent.click(toggleAll);
+    expect(toggleAll).toHaveTextContent('Uncheck all');
+    expect(screen.getByTestId('checklist-progress-count')).toHaveTextContent('2/2');
+
+    await fireEvent.click(toggleAll);
+    expect(toggleAll).toHaveTextContent('Check all');
+    expect(screen.getByTestId('checklist-progress-count')).toHaveTextContent('0/2');
+
+    const toggles = dispatched.filter(
+      (a) => (a as unknown as { type: string }).type === 'toggle_checklist_item',
+    );
+    expect(toggles).toHaveLength(3); // 1 checked + 2 unchecked
+  });
+});
