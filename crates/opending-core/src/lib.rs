@@ -5,7 +5,9 @@ pub mod action;
 pub mod calendar;
 pub mod error;
 pub mod model;
+pub mod parser;
 pub mod ports;
+pub mod tags;
 pub mod wire;
 
 #[cfg(any(test, feature = "test-utils"))]
