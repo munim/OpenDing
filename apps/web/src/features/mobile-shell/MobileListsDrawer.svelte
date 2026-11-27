@@ -2,6 +2,7 @@
   import Icon from '../../lib/icons/Icon.svelte';
   import ProgressPie from '../../lib/ui/ProgressPie.svelte';
   import { theme } from '../../lib/ui/theme.svelte';
+  import InlineListCreator from '../sidebar/InlineListCreator.svelte';
   import {
     MOBILE_SMART_LISTS,
     type MobileAreaItem,
@@ -21,7 +22,10 @@
     onClose?: () => void;
     onSelectView?: (view: MobileViewId) => void;
     onToggleArea?: (areaId: string) => void;
+    onCreateProject?: (payload: { title: string; areaId: string | null }) => void | Promise<void>;
+    onCreateArea?: (payload: { name: string }) => void | Promise<void>;
     onOpenSearch?: () => void;
+    onOpenManageTags?: () => void;
     onToggleTheme?: () => void;
     onOpenPreferences?: () => void;
     onOpenShortcuts?: () => void;
@@ -37,7 +41,10 @@
     onClose,
     onSelectView,
     onToggleArea,
+    onCreateProject,
+    onCreateArea,
     onOpenSearch,
+    onOpenManageTags,
     onToggleTheme,
     onOpenPreferences,
     onOpenShortcuts,
@@ -48,6 +55,7 @@
   let dragging = $state(false);
   let dragOffsetX = $state(0);
   let pointerDragActive = $state(false);
+  let creatorOpen = $state(false);
   let startX = 0;
   let startY = 0;
   let gestureSource: 'touch' | 'pointer' | null = null;
@@ -83,6 +91,7 @@
     dragging = false;
     dragOffsetX = 0;
     pointerDragActive = false;
+    creatorOpen = false;
     gestureSource = null;
     horizontalLocked = false;
     onClose?.();
@@ -371,6 +380,44 @@
           <span class="drawer-count">{countFor('trash')}</span>
         {/if}
       </button>
+
+      {#if onCreateProject && onCreateArea}
+        <div class="drawer-divider"></div>
+        {#if creatorOpen}
+          <InlineListCreator
+            open={creatorOpen}
+            areas={areas.map((a) => ({
+              id: a.id,
+              name: a.name,
+              tag_ids: [],
+              created_at: 0,
+              updated_at: 0,
+              created_by: '',
+              updated_by: '',
+              order_key: '',
+            }))}
+            onCreateProject={async (payload) => {
+              await onCreateProject(payload);
+              dismiss();
+            }}
+            onCreateArea={async (payload) => {
+              await onCreateArea(payload);
+              dismiss();
+            }}
+            onCancel={() => (creatorOpen = false)}
+          />
+        {:else}
+          <button
+            type="button"
+            class="drawer-nav-row"
+            data-testid="drawer-new-list-trigger"
+            onclick={() => (creatorOpen = true)}
+          >
+            <Icon name="plus" size={17} />
+            <span class="drawer-label">New List</span>
+          </button>
+        {/if}
+      {/if}
     </nav>
 
     <div class="drawer-foot">
@@ -386,6 +433,20 @@
       </button>
 
       <div class="drawer-foot-actions">
+        {#if onOpenManageTags}
+          <button
+            type="button"
+            class="drawer-icon-btn"
+            data-testid="drawer-tags-btn"
+            aria-label="Manage tags"
+            onclick={() => {
+              dismiss();
+              onOpenManageTags?.();
+            }}
+          >
+            <Icon name="tag" size={17} />
+          </button>
+        {/if}
         <button
           type="button"
           class="drawer-icon-btn"

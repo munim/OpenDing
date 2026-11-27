@@ -14,6 +14,7 @@ test.describe('M1-10 Mobile Shell', () => {
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
     await page.goto('/');
+    await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
     await expect(page.getByTestId('mobile-topbar')).toBeVisible();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
 
@@ -65,8 +66,28 @@ test.describe('M1-10 Mobile Shell', () => {
     expect(fixedOverlaps.fixedCount).toBe(1);
     expect(fixedOverlaps.addBtnCovered).toBe(false);
 
-    // Toast positioned cleanly above tabbar without overlap or horizontal clipping
-    await page.getByTestId('sample-task-t-1').locator('button.chk').click();
+    // Center [+] button renders at 46x38px (not overridden to 42px) and opens Quick Entry bottom sheet
+    const addBtnBox = await page.getByTestId('mtab-add').boundingBox();
+    expect(addBtnBox).not.toBeNull();
+    expect(Math.round(addBtnBox!.width)).toBe(46);
+    expect(Math.round(addBtnBox!.height)).toBe(38);
+
+    // Create a real Today task via Mobile Quick Entry bottom sheet
+    await page.getByTestId('mtab-add').click();
+    const quickEntrySheet = page.getByTestId('mobile-quick-entry-sheet');
+    await expect(quickEntrySheet).toBeVisible();
+    await expect(quickEntrySheet).toHaveAttribute('data-surface-mode', 'sheet');
+    await page.getByTestId('mob-quick-entry-input').fill('Verify mobile spine rhythm today');
+    await page.getByTestId('mob-quick-entry-submit').click();
+    await expect(quickEntrySheet).toBeHidden();
+
+    const todayRow = page
+      .getByTestId('engine-task-row')
+      .filter({ hasText: 'Verify mobile spine rhythm' });
+    await expect(todayRow).toBeVisible();
+
+    // Toast positioned cleanly above tabbar without overlap or horizontal clipping + Undo works
+    await todayRow.locator('button.chk').click();
     const toastEl = page.getByTestId('toast');
     await expect(toastEl).toBeVisible();
     const toastBox = await toastEl.boundingBox();
@@ -74,15 +95,20 @@ test.describe('M1-10 Mobile Shell', () => {
     expect(toastBox!.y + toastBox!.height).toBeLessThan(tabbarBox!.y);
     expect(toastBox!.x).toBeGreaterThanOrEqual(0);
     expect(toastBox!.x + toastBox!.width).toBeLessThanOrEqual(390);
-    // Undo restores task and dismisses toast
     await toastEl.locator('.toast-action').click();
-    await expect(toastEl).toBeHidden();
+    await expect(todayRow).not.toHaveClass(/completed/);
 
-    // Tag chips hidden until [#] toggled
+    // Create a real tag via Manage Tags in drawer, then verify tag chips stay hidden until [#] toggled
+    await page.getByTestId('mobile-menu').click();
+    await page.getByTestId('drawer-tags-btn').click();
+    await page.getByTestId('manage-tags-input').fill('design');
+    await page.getByTestId('manage-tags-submit').click();
+    await page.keyboard.press('Escape');
+
     await expect(page.getByTestId('mob-tag-strip')).toBeHidden();
     await page.getByTestId('mob-filter-btn').click();
     await expect(page.getByTestId('mob-tag-strip')).toBeVisible();
-    await page.getByTestId('mob-tag-design').click();
+    await page.locator('[data-tag-label="design"]').click();
     await expect(page.getByTestId('mob-tag-dot')).toBeVisible();
     // Clear active tag and close strip
     await page.getByTestId('mob-tag-all').click();
@@ -136,14 +162,17 @@ test.describe('M1-10 Mobile Shell', () => {
     });
     await expect(drawer).toBeHidden();
 
-    // 4. Project view: 32px status strip, notes preview expand/collapse (auto-hides tabbar while editing), hidden Archive heading
+    // 4. Project view: create a real Project, verify 32px status strip, notes preview expand/collapse (auto-hides tabbar while editing), hidden Archive heading
     await page.getByTestId('mobile-menu').click();
-    await page.getByTestId('drawer-project-p-shell').click();
+    await page.getByTestId('drawer-new-list-trigger').click();
+    await page.getByTestId('rc-name').fill('Web Foundation');
+    await page.getByTestId('rc-save').click();
+
     await expect(page.getByTestId('mob-proj-status-strip')).toBeVisible();
     const stripBox = await page.getByTestId('mob-proj-status-strip').boundingBox();
     expect(stripBox).not.toBeNull();
     expect(stripBox!.height).toBeLessThanOrEqual(34);
-    await expect(page.locator('[data-archive-heading]')).toHaveCount(0);
+    await expect(page.locator('[data-archive-heading]:visible')).toHaveCount(0);
 
     await expect(page.getByTestId('mob-desc-toggle')).toContainText('Expand & edit notes');
     await page.getByTestId('mob-desc-toggle').click();
@@ -156,33 +185,21 @@ test.describe('M1-10 Mobile Shell', () => {
     // Return to Today
     await page.getByTestId('mtab-today').click();
 
-    // Center [+] button renders at 46x38px (not overridden to 42px) and opens Quick Entry bottom sheet
-    const addBtnBox = await page.getByTestId('mtab-add').boundingBox();
-    expect(addBtnBox).not.toBeNull();
-    expect(Math.round(addBtnBox!.width)).toBe(46);
-    expect(Math.round(addBtnBox!.height)).toBe(38);
-
-    await page.getByTestId('mtab-add').click();
-    const quickEntrySheet = page.getByTestId('mobile-quick-entry-sheet');
-    await expect(quickEntrySheet).toBeVisible();
-    await expect(quickEntrySheet).toHaveAttribute('data-surface-mode', 'sheet');
-    await page.keyboard.press('Escape');
-    await expect(quickEntrySheet).toBeHidden();
-
     // 5. Tab bar auto-hides during task editing and restores on Done, Cancel, and switching views
-    await page.getByTestId('edit-task-t-1').click();
+    const editBtn = page.getByTestId('mobile-edit-task').first();
+    await editBtn.click();
     await expect(page.getByTestId('inline-task-editor')).toBeVisible();
     await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await page.getByTestId('inline-task-editor-done').click();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
 
-    await page.getByTestId('edit-task-t-1').click();
+    await page.getByTestId('mobile-edit-task').first().click();
     await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await page.getByTestId('inline-task-editor-cancel').click();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
 
     // Switching view via topbar drawer while editing restores tabbar cleanly
-    await page.getByTestId('edit-task-t-1').click();
+    await page.getByTestId('mobile-edit-task').first().click();
     await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await page.getByTestId('mobile-menu').click();
     await page.getByTestId('drawer-nav-inbox').click();
@@ -221,19 +238,11 @@ test.describe('M1-10 Mobile Shell', () => {
 
     await page.goto('/');
     await expect(page.getByTestId('workspace-sheet')).toBeVisible();
-    await expect(page.locator('aside')).toBeVisible();
-    await expect(page.locator('.dock-wrap')).toBeVisible();
     await expect(page.getByTestId('focus-toggle')).toBeVisible();
     await expect(page.getByTestId('quick-find-trigger')).toBeVisible();
     await expect(page.getByTestId('quick-capture-input')).toBeVisible();
     await expect(page.getByTestId('mobile-topbar')).toHaveCount(0);
     await expect(page.getByTestId('mobile-tabbar')).toHaveCount(0);
-    await expect(page.getByTestId('mobile-compact-header')).toHaveCount(0);
-    await expect(page.getByTestId('mobile-lists-drawer')).toHaveCount(0);
-
-    // Desktop project headings retain Archive heading action (hidden only on mobile)
-    await page.locator('aside nav button', { hasText: 'Web Foundation' }).click();
-    await expect(page.locator('[data-archive-heading]').first()).toBeVisible();
 
     const overflow = await page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,

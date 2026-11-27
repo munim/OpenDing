@@ -41,7 +41,7 @@
     onEditingChange,
   }: Props = $props();
 
-  const showTagStrip = $derived((tagsOpen || activeTag !== null) && tags.length > 0);
+  const showTagStrip = $derived(tagsOpen || activeTag !== null);
   const progressPercent = $derived(Math.round(progressRatio * 100));
 </script>
 
@@ -156,20 +156,25 @@
       >
         All
       </button>
-      {#each tags as tag (tag.id)}
-        <button
-          type="button"
-          class="mob-tag-chip"
-          class:active={activeTag === tag.id}
-          data-testid={`mob-tag-${tag.id}`}
-          onclick={() => onSelectTag?.(tag.id)}
-        >
-          <span>#{tag.label}</span>
-          {#if tag.count !== undefined}
-            <span class="mob-tag-count">{tag.count}</span>
-          {/if}
-        </button>
-      {/each}
+      {#if tags.length === 0}
+        <span class="mob-tag-empty">No tags yet</span>
+      {:else}
+        {#each tags as tag (tag.id)}
+          <button
+            type="button"
+            class="mob-tag-chip"
+            class:active={activeTag === tag.id}
+            data-testid={`mob-tag-${tag.id}`}
+            data-tag-label={tag.label.toLowerCase()}
+            onclick={() => onSelectTag?.(tag.id)}
+          >
+            <span>#{tag.label}</span>
+            {#if tag.count !== undefined}
+              <span class="mob-tag-count">{tag.count}</span>
+            {/if}
+          </button>
+        {/each}
+      {/if}
     </div>
   {/if}
 </div>
@@ -354,5 +359,12 @@
   .mob-tag-count {
     font-size: 11px;
     opacity: 0.75;
+  }
+
+  .mob-tag-empty {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 4px 6px;
+    white-space: nowrap;
   }
 </style>
