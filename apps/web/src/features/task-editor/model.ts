@@ -523,6 +523,32 @@ export function splitDirectAndInheritedTags(
   return { direct, inherited };
 }
 
+export function getDescendantTagIds(
+  rootTagId: string,
+  tags: readonly TagEntity[],
+): Set<string> {
+  const childrenByParent = new Map<string, string[]>();
+  for (const tag of tags) {
+    if (!tag.parent_id || tag.parent_id === tag.id) continue;
+    const list = childrenByParent.get(tag.parent_id) ?? [];
+    list.push(tag.id);
+    childrenByParent.set(tag.parent_id, list);
+  }
+
+  const descendants = new Set<string>();
+  const queue: string[] = [rootTagId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const children = childrenByParent.get(current) ?? [];
+    for (const childId of children) {
+      if (childId === rootTagId || descendants.has(childId)) continue;
+      descendants.add(childId);
+      queue.push(childId);
+    }
+  }
+  return descendants;
+}
+
 export function buildTagTree(tags: readonly TagEntity[]): TagTreeNode[] {
   const byId = new Map(tags.map((t) => [t.id, t]));
   const childrenMap = new Map<string | null, TagEntity[]>();
@@ -557,7 +583,24 @@ export function buildTagTree(tags: readonly TagEntity[]): TagTreeNode[] {
     return nodes;
   }
 
-  return buildNodes(null, 0);
+  const roots = buildNodes(null, 0);
+
+  // Fallback for any pre-existing cyclic tag groups: emit unvisited cycle nodes as roots
+  // so no tag ever disappears from TagManagerView or TagPicker.
+  const sortedRemaining = [...tags].sort((a, b) =>
+    cleanTagName(a.name).localeCompare(cleanTagName(b.name)),
+  );
+  for (const tag of sortedRemaining) {
+    if (visited.has(tag.id)) continue;
+    visited.add(tag.id);
+    roots.push({
+      tag,
+      depth: 0,
+      children: buildNodes(tag.id, 1),
+    });
+  }
+
+  return roots;
 }
 
 export function flattenTagTree(nodes: readonly TagTreeNode[]): Array<{ tag: TagEntity; depth: number }> {

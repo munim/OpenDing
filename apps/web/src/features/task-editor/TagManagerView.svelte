@@ -5,6 +5,7 @@
     buildTagTree,
     cleanTagName,
     flattenTagTree,
+    getDescendantTagIds,
     QUICK_KEY_SLOTS,
   } from './model';
 
@@ -46,6 +47,12 @@
   let editingParentId = $state('');
 
   const flatNodes = $derived(flattenTagTree(buildTagTree(tags)));
+  const excludedParentIds = $derived.by(() => {
+    if (!editingTagId) return new Set<string>();
+    const desc = getDescendantTagIds(editingTagId, tags);
+    desc.add(editingTagId);
+    return desc;
+  });
 
   function startRename(tag: TagEntity): void {
     editingTagId = tag.id;
@@ -65,8 +72,10 @@
       cancelRename();
       return;
     }
+    const disallowed = getDescendantTagIds(tag.id, tags);
+    disallowed.add(tag.id);
     const nextParent =
-      editingParentId && editingParentId !== tag.id ? editingParentId : null;
+      editingParentId && !disallowed.has(editingParentId) ? editingParentId : null;
     await onUpdateTag({
       tagId: tag.id,
       name: cleaned,
@@ -222,7 +231,7 @@
               >
                 <option value="">Top-level</option>
                 {#each flatNodes as option (option.tag.id)}
-                  {#if option.tag.id !== tag.id}
+                  {#if !excludedParentIds.has(option.tag.id)}
                     <option value={option.tag.id}>
                       {'— '.repeat(option.depth)}#{cleanTagName(option.tag.name)}
                     </option>

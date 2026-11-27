@@ -875,39 +875,56 @@
     }
   }
 
-  async function handleEditorCreateAndAttachTag(
+  async function handleEditorCreateAndAttachTags(
     taskId: string,
-    rawName: string,
+    rawNames: readonly string[],
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const clean = cleanTagName(rawName);
-    if (!clean) return;
+    if (!engineClient || !engineReady || rawNames.length === 0) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
-    try {
-      const existing = allTags.find(
-        (t) => cleanTagName(t.name).toLowerCase() === clean.toLowerCase(),
-      );
-      let tagId = existing?.id;
-      if (!tagId) {
-        tagId = crypto.randomUUID();
-        await engineClient.dispatch({
-          type: 'upsert_tag',
-          tag_id: tagId,
-          name: clean,
-          parent_id: null,
-          shortcut_slot: null,
-        });
+
+    const cleanedNames: string[] = [];
+    for (const raw of rawNames) {
+      const clean = cleanTagName(raw);
+      if (clean && !cleanedNames.some((n) => n.toLowerCase() === clean.toLowerCase())) {
+        cleanedNames.push(clean);
       }
-      if (!task.tag_ids.includes(tagId)) {
-        const prevTags = [...task.tag_ids];
+    }
+    if (cleanedNames.length === 0) return;
+
+    try {
+      const prevTags = [...task.tag_ids];
+      const nextTags = [...prevTags];
+      const createdByLower: Record<string, string> = {};
+
+      for (const clean of cleanedNames) {
+        const lower = clean.toLowerCase();
+        const existing = allTags.find((t) => cleanTagName(t.name).toLowerCase() === lower);
+        let tagId = existing?.id ?? createdByLower[lower];
+        if (!tagId) {
+          tagId = crypto.randomUUID();
+          await engineClient.dispatch({
+            type: 'upsert_tag',
+            tag_id: tagId,
+            name: clean,
+            parent_id: null,
+            shortcut_slot: null,
+          });
+          createdByLower[lower] = tagId;
+        }
+        if (!nextTags.includes(tagId)) {
+          nextTags.push(tagId);
+        }
+      }
+
+      if (nextTags.length !== prevTags.length) {
         await engineClient.dispatch({
           type: 'set_item_tags',
           target: { task: taskId },
-          tag_ids: [...prevTags, tagId],
+          tag_ids: nextTags,
         });
         undoStack.push({
-          label: `add #${clean}`,
+          label: cleanedNames.map((n) => `#${n}`).join(', '),
           inverseActions: [
             {
               type: 'set_item_tags',
@@ -921,6 +938,13 @@
     } catch (err) {
       toast.show(`Tag attach failed: ${formatError(err)}`);
     }
+  }
+
+  async function handleEditorCreateAndAttachTag(
+    taskId: string,
+    rawName: string,
+  ): Promise<void> {
+    await handleEditorCreateAndAttachTags(taskId, [rawName]);
   }
 
   async function handleEditorSetEffort(
@@ -1834,6 +1858,7 @@
               onCreateProjectAndMove={handleEditorCreateProjectAndMove}
               onToggleTag={handleEditorToggleTag}
               onCreateAndAttachTag={handleEditorCreateAndAttachTag}
+              onCreateAndAttachTags={handleEditorCreateAndAttachTags}
               onSetEffort={handleEditorSetEffort}
               onSetReminder={handleEditorSetReminder}
               onSaveRepeat={handleEditorSaveRepeat}

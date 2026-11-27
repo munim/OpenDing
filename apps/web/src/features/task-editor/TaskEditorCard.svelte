@@ -73,6 +73,7 @@
     onCreateProjectAndMove: (taskId: string, projectTitle: string) => void | Promise<void>;
     onToggleTag: (taskId: string, tagId: string) => void | Promise<void>;
     onCreateAndAttachTag: (taskId: string, tagName: string) => void | Promise<void>;
+    onCreateAndAttachTags?: (taskId: string, tagNames: readonly string[]) => void | Promise<void>;
     onSetEffort: (taskId: string, minutes: number | null) => void | Promise<void>;
     onSetReminder: (taskId: string, time: string | null) => void | Promise<void>;
     onSaveRepeat: (
@@ -114,6 +115,7 @@
     onCreateProjectAndMove,
     onToggleTag,
     onCreateAndAttachTag,
+    onCreateAndAttachTags,
     onSetEffort,
     onSetReminder,
     onSaveRepeat,
@@ -154,6 +156,21 @@
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
+  let suppressOutsideClose = false;
+
+  function markSurfaceClosed(): void {
+    suppressOutsideClose = true;
+    queueMicrotask(() => {
+      suppressOutsideClose = false;
+    });
+  }
+
+  function closePicker(kind: Exclude<PickerKind, null>): void {
+    if (activePicker === kind) {
+      activePicker = null;
+      markSurfaceClosed();
+    }
+  }
 
   $effect(() => {
     if (trackedTaskId !== task.id) {
@@ -256,6 +273,17 @@
     overflowOpen = !overflowOpen;
   }
 
+  async function attachAbsorbedTags(tagNames: readonly string[]): Promise<void> {
+    if (tagNames.length === 0) return;
+    if (onCreateAndAttachTags) {
+      await onCreateAndAttachTags(task.id, tagNames);
+      return;
+    }
+    for (const tagName of tagNames) {
+      await onCreateAndAttachTag(task.id, tagName);
+    }
+  }
+
   function handleTitleInput(event: Event): void {
     const input = event.currentTarget as HTMLInputElement;
     const raw = input.value;
@@ -264,11 +292,13 @@
     if (absorbed.absorbedTags.length > 0 || absorbed.absorbedEffortMinutes !== null) {
       draftTitle = absorbed.title;
 
-      for (const tagName of absorbed.absorbedTags) {
-        if (!poppedTagNames.includes(tagName.toLowerCase())) {
-          poppedTagNames = [...poppedTagNames, tagName.toLowerCase()];
+      if (absorbed.absorbedTags.length > 0) {
+        for (const tagName of absorbed.absorbedTags) {
+          if (!poppedTagNames.includes(tagName.toLowerCase())) {
+            poppedTagNames = [...poppedTagNames, tagName.toLowerCase()];
+          }
         }
-        void onCreateAndAttachTag(task.id, tagName);
+        void attachAbsorbedTags(absorbed.absorbedTags);
       }
 
       if (absorbed.absorbedEffortMinutes !== null) {
@@ -329,8 +359,9 @@
 
     const onDocumentPointerDown = (event: PointerEvent): void => {
       if (closed) return;
-      // When a picker or overflow menu is open, FloatingSurface's surfaceStack closes it first.
-      if (activePicker !== null || overflowOpen) return;
+      // When a picker or overflow menu was just closed during capture phase on this same
+      // pointerdown (via FloatingSurface's surfaceStack), suppress closing the card.
+      if (suppressOutsideClose || activePicker !== null || overflowOpen) return;
       const target = event.target;
       if (target instanceof Node && cardEl?.contains(target)) return;
       if (isTargetInsideFloatingSurface(target)) return;
@@ -654,9 +685,7 @@
     currentEvening={Boolean(plan?.evening_intent)}
     onSelectWhen={(planning, evening) => onSelectWhen(task.id, planning, evening)}
     onClearWhen={() => onClearWhen(task.id)}
-    onClose={() => {
-      if (activePicker === 'when') activePicker = null;
-    }}
+    onClose={() => closePicker('when')}
   />
 
   <DeadlinePicker
@@ -665,9 +694,7 @@
     {todayIso}
     currentDeadline={task.deadline}
     onSelectDeadline={(iso) => onSelectDeadline(task.id, iso)}
-    onClose={() => {
-      if (activePicker === 'deadline') activePicker = null;
-    }}
+    onClose={() => closePicker('deadline')}
   />
 
   <MovePicker
@@ -679,9 +706,7 @@
     currentParent={task.parent}
     onMove={(parent, processing) => onMoveTask(task.id, parent, processing)}
     onCreateProjectAndMove={(title) => onCreateProjectAndMove(task.id, title)}
-    onClose={() => {
-      if (activePicker === 'move') activePicker = null;
-    }}
+    onClose={() => closePicker('move')}
   />
 
   <TagPicker
@@ -692,9 +717,7 @@
     {inheritedTagIds}
     onToggleTag={(tagId) => onToggleTag(task.id, tagId)}
     onCreateTag={(name) => onCreateAndAttachTag(task.id, name)}
-    onClose={() => {
-      if (activePicker === 'tags') activePicker = null;
-    }}
+    onClose={() => closePicker('tags')}
   />
 
   <EffortPicker
@@ -702,9 +725,7 @@
     anchor={effortBtnEl}
     currentMinutes={task.effort_minutes}
     onSelectEffort={(mins) => onSetEffort(task.id, mins)}
-    onClose={() => {
-      if (activePicker === 'effort') activePicker = null;
-    }}
+    onClose={() => closePicker('effort')}
   />
 
   <RepeatReminderPicker
@@ -716,9 +737,7 @@
     onSaveRepeat={(cfg) => onSaveRepeat(task.id, cfg)}
     onPauseRepeat={onPauseRepeat ? (paused) => onPauseRepeat(task.id, paused) : undefined}
     onStopRepeat={onStopRepeat ? () => onStopRepeat(task.id) : undefined}
-    onClose={() => {
-      if (activePicker === 'repeat') activePicker = null;
-    }}
+    onClose={() => closePicker('repeat')}
   />
 
   <!-- Overflow ••• menu -->
@@ -729,6 +748,7 @@
     label="Task actions"
     mobileTitle="Task Actions"
     testId="editor-overflow-menu"
+    onClose={markSurfaceClosed}
   >
     <div class="overflow-list">
       <button

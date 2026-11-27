@@ -6,7 +6,10 @@ import type { HeadingEntity, RepeatTemplateEntity, TagEntity, TaskRowContext } f
 import {
   absorbLiveTitleTokens,
   buildMoveDestinations,
+  buildTagTree,
   computeDeadlineBadge,
+  flattenTagTree,
+  getDescendantTagIds,
   splitDirectAndInheritedTags,
   type ChecklistItemEntity,
 } from './model';
@@ -191,6 +194,17 @@ describe('task-editor pure model helpers', () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(stack.canUndo).toBe(false);
   });
+
+  it('emits unvisited cycle nodes as roots in buildTagTree and computes descendants safely', () => {
+    const cyclicTags: TagEntity[] = [
+      { id: 'c-a', name: 'alpha', parent_id: 'c-b', shortcut_slot: null },
+      { id: 'c-b', name: 'beta', parent_id: 'c-a', shortcut_slot: null },
+      { id: 'c-ok', name: 'gamma', parent_id: null, shortcut_slot: null },
+    ];
+    const flat = flattenTagTree(buildTagTree(cyclicTags));
+    expect(flat.map((n) => n.tag.id).sort()).toEqual(['c-a', 'c-b', 'c-ok']);
+    expect(getDescendantTagIds('c-a', cyclicTags)).toEqual(new Set(['c-b']));
+  });
 });
 
 describe('TaskRow (v54 spine-aligned)', () => {
@@ -290,6 +304,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
       onCreateProjectAndMove: vi.fn(),
       onToggleTag: vi.fn(),
       onCreateAndAttachTag: vi.fn(),
+      onCreateAndAttachTags: vi.fn(),
       onSetEffort: vi.fn(),
       onSetReminder: vi.fn(),
       onSaveRepeat: vi.fn(),
@@ -370,17 +385,47 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('absorbs #tag and ~15m live while keeping URLs with #anchor intact', async () => {
+  it('absorbs #tag and ~15m live while keeping URLs with #anchor intact and batching multiple tags', async () => {
     const { callbacks } = renderEditor();
     const titleInput = screen.getByTestId('task-editor-title') as HTMLInputElement;
 
     await fireEvent.input(titleInput, {
-      target: { value: 'Read https://example.com/a#b #focus ~15m ' },
+      target: { value: 'Read https://example.com/a#b #focus #urgent ~15m ' },
     });
 
     expect(titleInput.value.trim()).toBe('Read https://example.com/a#b');
-    expect(callbacks.onCreateAndAttachTag).toHaveBeenCalledWith('t-1', 'focus');
+    expect(callbacks.onCreateAndAttachTags).toHaveBeenCalledTimes(1);
+    expect(callbacks.onCreateAndAttachTags).toHaveBeenCalledWith('t-1', ['focus', 'urgent']);
     expect(callbacks.onSetEffort).toHaveBeenCalledWith('t-1', 15);
+  });
+
+  it('dismisses only the open floating picker or overflow menu on first outside pointerdown without closing card', async () => {
+    const { callbacks } = renderEditor();
+
+    // 1. Open WhenPicker, then pointerdown outside -> closes picker ONLY, card stays open
+    await fireEvent.click(screen.getByTestId('pill-when'));
+    expect(screen.getByTestId('picker-when')).toBeInTheDocument();
+
+    await fireEvent.pointerDown(document.body);
+    expect(screen.queryByTestId('picker-when')).not.toBeInTheDocument();
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    // Wait for microtask that clears suppressOutsideClose
+    await Promise.resolve();
+
+    // 2. Open overflow menu, then pointerdown outside -> closes menu ONLY, card stays open
+    await fireEvent.click(screen.getByTestId('editor-more-btn'));
+    expect(screen.getByTestId('editor-overflow-menu')).toBeInTheDocument();
+
+    await fireEvent.pointerDown(document.body);
+    expect(screen.queryByTestId('editor-overflow-menu')).not.toBeInTheDocument();
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    await Promise.resolve();
+
+    // 3. Subsequent outside pointerdown with no surface open closes the card
+    await fireEvent.pointerDown(document.body);
+    expect(callbacks.onClose).toHaveBeenCalledTimes(1);
   });
 
   it('keeps clearing When and clearing Deadline strictly independent', async () => {
@@ -543,5 +588,32 @@ describe('TagManagerView', () => {
     // Back button
     await fireEvent.click(screen.getByTestId('tag-manager-back'));
     expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it('excludes self and all descendants from parent select to prevent reparenting cycles', async () => {
+    const nestedTags: TagEntity[] = [
+      ...SAMPLE_TAGS,
+      { id: 'tag-qa', name: 'qa', parent_id: 'tag-release', shortcut_slot: null },
+    ];
+
+    render(TagManagerView, {
+      props: {
+        tags: nestedTags,
+        onBack: vi.fn(),
+        onCreateTag: vi.fn(),
+        onUpdateTag: vi.fn(),
+        onDeleteTag: vi.fn(),
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('tag-mgr-rename-tag-work'));
+    const parentSelect = screen.getByTestId('tag-mgr-parent-select-tag-work') as HTMLSelectElement;
+    const optionValues = Array.from(parentSelect.options).map((o) => o.value);
+
+    expect(optionValues).toContain('');
+    expect(optionValues).toContain('tag-deep');
+    expect(optionValues).not.toContain('tag-work');
+    expect(optionValues).not.toContain('tag-release');
+    expect(optionValues).not.toContain('tag-qa');
   });
 });
