@@ -47,6 +47,24 @@ describe('MobileProjectNotesPreview', () => {
     );
   });
 
+  it('calls onEditingChange(false) when unmounted while expanded and focused', async () => {
+    const onEditingChange = vi.fn();
+    const { unmount } = render(MobileProjectNotesPreview, {
+      props: {
+        notes: 'Notes being edited during unmount.',
+        expanded: true,
+        onEditingChange,
+      },
+    });
+
+    const editor = screen.getByTestId('mob-proj-notes-editor');
+    await fireEvent.focus(editor);
+    expect(onEditingChange).toHaveBeenCalledWith(true);
+
+    unmount();
+    expect(onEditingChange).toHaveBeenLastCalledWith(false);
+  });
+
   it('expands directly when tapping the collapsed preview surface', async () => {
     render(MobileProjectNotesPreview, {
       props: {

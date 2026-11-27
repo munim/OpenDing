@@ -257,6 +257,7 @@
   });
 
   function selectView(view: ViewId): void {
+    cancelEditingTask();
     activeProjectId = null;
     activeView = view;
     drawerOpen = false;
@@ -265,6 +266,7 @@
   }
 
   function selectMobileView(view: MobileViewId): void {
+    cancelEditingTask();
     if (view.startsWith('project:')) {
       activeProjectId = view.slice('project:'.length);
       mobileShell.closeDrawer();
@@ -272,6 +274,12 @@
     }
     selectView(view as ViewId);
   }
+
+  $effect(() => {
+    if (editingTaskId && !dayTasks.some((task) => task.id === editingTaskId)) {
+      cancelEditingTask();
+    }
+  });
 
   async function refreshEngineView(view: ViewId = activeView): Promise<void> {
     if (!engineClient || !engineReady) return;
@@ -799,7 +807,10 @@
             activeTag={mobileShell.activeTag}
             calendarVisible={mobileShell.viewOptions.calendarVisible}
             onOpenSchedule={(anchor) => toggleSchedule(anchor)}
-            onSelectTag={(tag) => mobileShell.selectTag(tag)}
+            onSelectTag={(tag) => {
+              cancelEditingTask();
+              mobileShell.selectTag(tag);
+            }}
             onProjectNotesChange={handleProjectNotesChange}
             onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
           />

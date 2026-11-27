@@ -135,7 +135,7 @@
       <div class="mopt-divider"></div>
     {/if}
 
-    {#if isTodayView || !isProjectView}
+    {#if isTodayView}
       <button
         type="button"
         class="surface-action-row"

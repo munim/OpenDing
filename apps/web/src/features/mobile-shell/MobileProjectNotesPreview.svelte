@@ -21,6 +21,16 @@
 
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
 
+  $effect(() => {
+    if (!expanded) {
+      onEditingChange?.(false);
+      return;
+    }
+    return () => {
+      onEditingChange?.(false);
+    };
+  });
+
   async function toggleExpanded(): Promise<void> {
     expanded = !expanded;
     onExpandedChange?.(expanded);
@@ -148,6 +158,7 @@
     padding: 2px 0;
     margin: 0;
     resize: vertical;
+    overflow-y: auto;
     background: transparent;
     color: var(--ink);
     font: inherit;

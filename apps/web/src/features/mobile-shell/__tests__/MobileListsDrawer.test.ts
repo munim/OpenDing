@@ -106,6 +106,34 @@ describe('MobileListsDrawer', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('recovers cleanly when a pointer drag is released on window outside the drawer', async () => {
+    const onClose = vi.fn();
+
+    render(MobileListsDrawer, {
+      props: { ...BASE_PROPS, onClose },
+    });
+
+    const drawer = screen.getByTestId('mobile-lists-drawer');
+
+    // Start drag on drawer, move, then release on window (short drag -> snaps back)
+    await fireEvent.pointerDown(drawer, { pointerType: 'mouse', clientX: 220, clientY: 160 });
+    await fireEvent.pointerMove(window, { pointerType: 'mouse', clientX: 190, clientY: 160 });
+    expect(drawer).toHaveAttribute('data-drag-offset', '-30');
+    await fireEvent.pointerUp(window, { pointerType: 'mouse', clientX: 190, clientY: 160 });
+
+    expect(drawer).toHaveAttribute('data-drag-offset', '0');
+    expect(drawer).not.toHaveClass('is-dragging');
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Long pointer drag released on window dismisses drawer
+    await fireEvent.pointerDown(drawer, { pointerType: 'mouse', clientX: 240, clientY: 160 });
+    await fireEvent.pointerMove(window, { pointerType: 'mouse', clientX: 140, clientY: 160 });
+    await fireEvent.pointerUp(window, { pointerType: 'mouse', clientX: 140, clientY: 160 });
+
+    expect(screen.queryByTestId('mobile-lists-drawer')).not.toBeInTheDocument();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('dismisses on Escape key and backdrop click', async () => {
     const onClose = vi.fn();
     const { rerender } = render(MobileListsDrawer, {

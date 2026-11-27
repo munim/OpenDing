@@ -102,11 +102,24 @@ test.describe('M1-10 Mobile Shell', () => {
     // Return to Today
     await page.getByTestId('mtab-today').click();
 
-    // 5. Tab bar auto-hides during task editing
+    // Center [+] button renders at 46x38px (not overridden to 42px)
+    const addBtnBox = await page.getByTestId('mtab-add').boundingBox();
+    expect(addBtnBox).not.toBeNull();
+    expect(Math.round(addBtnBox!.width)).toBe(46);
+    expect(Math.round(addBtnBox!.height)).toBe(38);
+
+    // 5. Tab bar auto-hides during task editing and restores when switching views
     await page.getByTestId('edit-task-t-1').click();
     await expect(page.getByTestId('inline-task-editor')).toBeVisible();
     await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await page.getByTestId('inline-task-editor-done').click();
+    await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
+
+    // Switching view via topbar drawer while editing restores tabbar cleanly
+    await page.getByTestId('edit-task-t-1').click();
+    await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
+    await page.getByTestId('mobile-menu').click();
+    await page.getByTestId('drawer-nav-inbox').click();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
   });
 

@@ -97,6 +97,28 @@ describe('MobileViewOptionsSheet', () => {
     expect(onToggleSelectMode).toHaveBeenCalledTimes(1);
   });
 
+  it('hides Today-specific toggles on non-Today lists such as Inbox and Trash', () => {
+    viewport.setForTest(390);
+    render(MobileViewOptionsSheet, {
+      props: {
+        open: true,
+        activeView: 'inbox',
+        options: {
+          groupByProject: false,
+          logMode: 'manual',
+          selectMode: false,
+          calendarVisible: true,
+        },
+      },
+    });
+
+    expect(screen.queryByTestId('mopt-group-project')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mopt-log-mode')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mopt-calendar')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mopt-select-mode')).toBeInTheDocument();
+    expect(screen.getByTestId('nested-theme-trigger')).toBeInTheDocument();
+  });
+
   it('renders Project utilities when viewing a project and dispatches actions', async () => {
     viewport.setForTest(390);
     const onProjectAction = vi.fn();

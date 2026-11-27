@@ -47,6 +47,7 @@
 
   let dragging = $state(false);
   let dragOffsetX = $state(0);
+  let pointerDragActive = $state(false);
   let startX = 0;
   let startY = 0;
   let gestureSource: 'touch' | 'pointer' | null = null;
@@ -81,6 +82,7 @@
     open = false;
     dragging = false;
     dragOffsetX = 0;
+    pointerDragActive = false;
     gestureSource = null;
     horizontalLocked = false;
     onClose?.();
@@ -99,6 +101,9 @@
   function beginGesture(source: 'touch' | 'pointer', x: number, y: number): void {
     if (!open || gestureSource !== null) return;
     gestureSource = source;
+    if (source === 'pointer') {
+      pointerDragActive = true;
+    }
     startX = x;
     startY = y;
     horizontalLocked = false;
@@ -114,6 +119,7 @@
     if (!horizontalLocked) {
       if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx) * 1.35) {
         gestureSource = null;
+        pointerDragActive = false;
         dragging = false;
         dragOffsetX = 0;
         return;
@@ -133,6 +139,7 @@
     if (gestureSource !== source) return;
     const finalDx = typeof x === 'number' ? Math.min(0, x - startX) : dragOffsetX;
     gestureSource = null;
+    pointerDragActive = false;
     horizontalLocked = false;
     dragging = false;
 
@@ -145,6 +152,7 @@
 
   function cancelGesture(): void {
     gestureSource = null;
+    pointerDragActive = false;
     horizontalLocked = false;
     dragging = false;
     dragOffsetX = 0;
@@ -183,9 +191,36 @@
   }
 
   $effect(() => {
+    if (!pointerDragActive || typeof window === 'undefined') return;
+
+    const handleWindowPointerMove = (event: PointerEvent) => {
+      if (event.pointerType === 'touch') return;
+      moveGesture('pointer', event.clientX, event.clientY);
+    };
+    const handleWindowPointerUp = (event: PointerEvent) => {
+      if (event.pointerType === 'touch') return;
+      endGesture('pointer', event.clientX);
+    };
+    const handleWindowPointerCancel = () => {
+      cancelGesture();
+    };
+
+    window.addEventListener('pointermove', handleWindowPointerMove);
+    window.addEventListener('pointerup', handleWindowPointerUp);
+    window.addEventListener('pointercancel', handleWindowPointerCancel);
+
+    return () => {
+      window.removeEventListener('pointermove', handleWindowPointerMove);
+      window.removeEventListener('pointerup', handleWindowPointerUp);
+      window.removeEventListener('pointercancel', handleWindowPointerCancel);
+    };
+  });
+
+  $effect(() => {
     if (!open || typeof document === 'undefined') {
       dragOffsetX = 0;
       dragging = false;
+      pointerDragActive = false;
       gestureSource = null;
       return;
     }

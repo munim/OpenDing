@@ -160,6 +160,7 @@
   .mtab-add-btn {
     width: 46px;
     height: 38px;
+    min-height: 38px;
     margin: 0 4px;
     border-radius: 13px;
     background: var(--accent);
