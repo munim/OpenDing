@@ -1271,7 +1271,7 @@
     <TaskRow
       context={ctx}
       onToggleComplete={(id) => void handleToggleComplete(id)}
-      onSelectTag={(tag) => viewRouter.openTag(tag)}
+      onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
       onOpenProject={(id) => navigateTo({ kind: 'project', id })}
       onOpenArea={(id) => navigateTo({ kind: 'area', id })}
     >
@@ -1485,7 +1485,7 @@
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onScheduleTask={handleInboxSchedule}
             onDismissProcessed={() => (processedInboxItems = [])}
-            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : undefined)}
@@ -1510,7 +1510,7 @@
             onLogCompleted={handleLogCompleted}
             onDropDaytime={(ids) => void moveTasksToTodaySlot(ids, false)}
             onDropEvening={(ids) => void moveTasksToTodaySlot(ids, true)}
-            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             {calendarSlot}
@@ -1531,7 +1531,7 @@
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onPlanOnDate={handlePlanOnDate}
             onDropOnDate={(dateIso, ids) => void handleDropOnDate(dateIso, ids)}
-            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : undefined)}
@@ -1546,7 +1546,7 @@
             {todayIso}
             userId={engineUserId || undefined}
             onToggleComplete={(id) => void handleToggleComplete(id)}
-            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : undefined)}
@@ -1561,7 +1561,7 @@
             {todayIso}
             userId={engineUserId || undefined}
             onToggleComplete={(id) => void handleToggleComplete(id)}
-            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : undefined)}
@@ -1576,7 +1576,7 @@
             userId={engineUserId || undefined}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onLogCompleted={handleLogCompleted}
-            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : undefined)}
@@ -1613,7 +1613,7 @@
               viewRouter.back();
             }}
             onToggleComplete={(id) => void handleToggleComplete(id)}
-            onSelectTag={(tag) => viewRouter.openTag(tag)}
+            onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : undefined)}
@@ -1985,7 +1985,7 @@
           type="button"
           class="surface-action-row"
           onclick={() => {
-            viewRouter.openTag(tag.name);
+            navigateTo({ kind: 'global-tag', tag: tag.name });
             tagsSurfaceOpen = false;
           }}
         >
