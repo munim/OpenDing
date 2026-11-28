@@ -25,6 +25,7 @@
   import WebhooksSettings from '../integrations/WebhooksSettings.svelte';
   import { PushNotificationsSettings } from '../push';
   import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
+  import DesktopUpdaterSettings from './DesktopUpdaterSettings.svelte';
   import { exportSnapshotToMarkdown } from './markdownExport';
 
   interface Props {
@@ -47,6 +48,7 @@
     onOpenAuth?: () => void;
     onWipeLocalCache?: () => Promise<void> | void;
     showDesktopHotkeys?: boolean;
+    showDesktopUpdater?: boolean;
   }
 
   let {
@@ -69,6 +71,7 @@
     onOpenAuth,
     onWipeLocalCache,
     showDesktopHotkeys,
+    showDesktopUpdater,
   }: Props = $props();
 
   let fileInputEl = $state<HTMLInputElement | null>(null);
@@ -282,6 +285,8 @@
     </section>
 
     <DesktopHotkeySettings forceVisible={showDesktopHotkeys} />
+
+    <DesktopUpdaterSettings forceVisible={showDesktopUpdater} />
 
     <section class="pref-card pref-card-wide" aria-label="Local Backup & Export">
       <div class="pref-card-head">

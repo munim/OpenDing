@@ -15,6 +15,7 @@ pub mod notifications;
 pub mod storage;
 pub mod sync_worker;
 pub mod tray;
+pub mod updater;
 pub mod window_platform;
 pub mod window_state;
 
@@ -41,6 +42,7 @@ use crate::sync_worker::{
     SyncWorkerHandle, SyncWorkerOptions, TauriSyncEventSink, normalize_base_url,
 };
 use crate::tray::TrayState;
+use crate::updater::UpdaterService;
 use crate::window_state::WindowState;
 
 /// Shared desktop runtime state managed by Tauri.
@@ -54,6 +56,7 @@ pub struct DesktopState {
     autofill_policy: AutofillPolicy,
     reminder_deduplicator: ReminderDeduplicator,
     hotkeys: Arc<HotkeyEngine>,
+    updater: Arc<UpdaterService>,
     allow_silent_deeplink_add: AtomicBool,
     focus_mode: AtomicBool,
     window_state_path: PathBuf,
@@ -82,6 +85,7 @@ impl DesktopState {
             autofill_policy: AutofillPolicy::new(),
             reminder_deduplicator: ReminderDeduplicator::new(),
             hotkeys: Arc::new(HotkeyEngine::new_default()),
+            updater: Arc::new(UpdaterService::new_default()),
             allow_silent_deeplink_add: AtomicBool::new(false),
             focus_mode: AtomicBool::new(false),
             window_state_path: window_state::default_window_state_path(),
@@ -132,6 +136,12 @@ impl DesktopState {
     #[must_use]
     pub fn hotkeys(&self) -> &Arc<HotkeyEngine> {
         &self.hotkeys
+    }
+
+    /// Returns a reference to the signed desktop auto-updater service.
+    #[must_use]
+    pub fn updater(&self) -> &Arc<UpdaterService> {
+        &self.updater
     }
 
     /// Returns whether closing the main window hides to the system tray instead of exiting.
@@ -452,6 +462,10 @@ pub fn run() {
             autofill::capture_active_context,
             notifications::notification_handle_action,
             notifications::notification_check_due_reminders,
+            updater::updater_get_preferences,
+            updater::updater_set_auto_check,
+            updater::updater_check_now,
+            updater::updater_install_cli_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenDing desktop application");
