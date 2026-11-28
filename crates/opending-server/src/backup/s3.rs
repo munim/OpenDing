@@ -1,6 +1,7 @@
 //! Pure-Rust AWS Signature Version 4 (`HMAC-SHA256` + `SHA-256` payload hash) S3-compatible
 //! backup sink supporting AWS S3, Cloudflare R2, Backblaze B2, and MinIO.
 
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -26,6 +27,9 @@ const AWS_S3_SERVICE: &str = "s3";
 
 /// HTTP request timeout for S3 object operations.
 const S3_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Hard upper bound on `ListObjectsV2` pagination iterations to guard against runaway servers.
+pub(crate) const MAX_LIST_PAGES: usize = 1000;
 
 /// Signed AWS Signature Version 4 header bundle for an S3 HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,8 +238,17 @@ impl S3BackupSink {
 
         let mut backups = Vec::new();
         let mut continuation_token: Option<String> = None;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let mut pages_fetched: usize = 0;
 
         loop {
+            pages_fetched += 1;
+            if pages_fetched > MAX_LIST_PAGES {
+                return Err(BackupError::S3(format!(
+                    "S3 ListObjectsV2 exceeded maximum page limit ({MAX_LIST_PAGES})"
+                )));
+            }
+
             let mut query_pairs: Vec<(&str, &str)> = vec![("list-type", "2")];
             if !list_prefix.is_empty() {
                 query_pairs.push(("prefix", &list_prefix));
@@ -288,6 +301,11 @@ impl S3BackupSink {
             if page.is_truncated
                 && let Some(next_token) = page.next_continuation_token
             {
+                if !seen_tokens.insert(next_token.clone()) {
+                    return Err(BackupError::S3(format!(
+                        "S3 ListObjectsV2 returned repeated NextContinuationToken '{next_token}'"
+                    )));
+                }
                 continuation_token = Some(next_token);
                 continue;
             }
@@ -507,12 +525,18 @@ pub(crate) struct RawS3ListPage {
 }
 
 /// Parses an S3 `ListBucketResult` XML document without external XML crate dependencies.
+///
+/// Supports opening tags both with and without XML attributes (e.g. `<Contents>` or `<Contents xmlns="...">`).
 pub(crate) fn parse_list_objects_v2_xml(xml: &str) -> BackupResult<RawS3ListPage> {
     let mut objects = Vec::new();
     let mut rest = xml;
 
-    while let Some(start_idx) = rest.find("<Contents>") {
-        let after_start = &rest[start_idx + "<Contents>".len()..];
+    while let Some((_, content_start, self_closing)) = find_open_tag(rest, "Contents") {
+        let after_start = &rest[content_start..];
+        if self_closing {
+            rest = after_start;
+            continue;
+        }
         let Some(end_idx) = after_start.find("</Contents>") else {
             return Err(BackupError::S3(
                 "malformed ListObjectsV2 XML: unclosed <Contents> element".to_string(),
@@ -550,19 +574,75 @@ pub(crate) fn parse_list_objects_v2_xml(xml: &str) -> BackupResult<RawS3ListPage
     })
 }
 
+/// Finds `<tag>` or `<tag ...>` in `xml`, returning `(tag_start, byte_offset_after_gt, is_self_closing)`.
+fn find_open_tag(xml: &str, tag: &str) -> Option<(usize, usize, bool)> {
+    let needle = format!("<{tag}");
+    let bytes = xml.as_bytes();
+    let mut search_from = 0;
+
+    while let Some(rel) = xml[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let after_name = start + needle.len();
+        let &next_byte = bytes.get(after_name)?;
+
+        if next_byte == b'>' {
+            return Some((start, after_name + 1, false));
+        }
+        if next_byte == b'/' && bytes.get(after_name + 1) == Some(&b'>') {
+            return Some((start, after_name + 2, true));
+        }
+        if next_byte.is_ascii_whitespace() {
+            let gt_rel = xml[after_name..].find('>')?;
+            let gt_pos = after_name + gt_rel;
+            let self_closing = xml[after_name..gt_pos].trim_end().ends_with('/');
+            return Some((start, gt_pos + 1, self_closing));
+        }
+
+        search_from = after_name;
+    }
+
+    None
+}
+
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
+    let (_, content_start, self_closing) = find_open_tag(xml, tag)?;
+    if self_closing {
+        return Some(String::new());
+    }
     let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let tail = &xml[start..];
+    let tail = &xml[content_start..];
     let end = tail.find(&close)?;
     Some(tail[..end].to_string())
 }
 
-fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+/// Single-pass XML entity unescaper (prevents double-unescaping `&amp;lt;` into `<`).
+pub(crate) fn unescape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx..];
+        if let Some(tail) = after_amp.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after_amp[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }

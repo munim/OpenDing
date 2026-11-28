@@ -31,6 +31,9 @@ const HKDF_SALT: &[u8] = b"opending-backup-encryption-v1";
 /// HKDF-SHA256 info label for deriving the 256-bit AES-GCM content encryption key.
 const HKDF_INFO: &[u8] = b"aes-256-gcm-backup-key";
 
+/// Maximum allowed decompressed SQLite backup payload size (512 MiB) to defend against gzip bombs.
+pub const MAX_DECOMPRESSED_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Errors produced during backup compression, decompression, encryption, or decryption.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum BackupCryptoError {
@@ -174,18 +177,33 @@ pub fn gzip_compress(raw: &[u8]) -> Result<Vec<u8>, BackupCryptoError> {
         .map_err(|err| BackupCryptoError::Compression(err.to_string()))
 }
 
-/// Decompresses gzip-compressed backup bytes.
+/// Decompresses gzip-compressed backup bytes with the default [`MAX_DECOMPRESSED_BACKUP_BYTES`] cap.
 pub fn gzip_decompress(compressed: &[u8]) -> Result<Vec<u8>, BackupCryptoError> {
+    gzip_decompress_with_limit(compressed, MAX_DECOMPRESSED_BACKUP_BYTES)
+}
+
+/// Decompresses gzip-compressed backup bytes, failing if output exceeds `max_bytes`.
+pub fn gzip_decompress_with_limit(
+    compressed: &[u8],
+    max_bytes: u64,
+) -> Result<Vec<u8>, BackupCryptoError> {
     if !is_gzip(compressed) {
         return Err(BackupCryptoError::Decompression(
             "missing gzip header bytes (0x1f 0x8b)".to_string(),
         ));
     }
-    let mut decoder = GzDecoder::new(compressed);
+    let decoder = GzDecoder::new(compressed);
+    let mut limited = decoder.take(max_bytes.saturating_add(1));
     let mut out = Vec::new();
-    decoder
+    limited
         .read_to_end(&mut out)
         .map_err(|err| BackupCryptoError::Decompression(err.to_string()))?;
+    if (out.len() as u64) > max_bytes {
+        out.zeroize();
+        return Err(BackupCryptoError::Decompression(format!(
+            "decompressed backup exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
     Ok(out)
 }
 

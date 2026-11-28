@@ -33,15 +33,16 @@ use crate::backup::config::{
     CronSchedule, DEFAULT_BACKUP_CRON, DEFAULT_RETENTION_DAYS, MIN_KEEP_BACKUPS, S3BackupConfig,
 };
 use crate::backup::crypto::{
-    BackupCipher, BackupCryptoError, ENCRYPTED_MAGIC, decode_backup, encode_backup, is_encrypted,
-    is_gzip, sha256_hex,
+    BackupCipher, BackupCryptoError, ENCRYPTED_MAGIC, decode_backup, encode_backup, gzip_compress,
+    gzip_decompress_with_limit, is_encrypted, is_gzip, sha256_hex,
 };
 use crate::backup::local::LocalBackupSink;
 use crate::backup::retention::{RetentionPolicy, select_expired_backups};
-use crate::backup::s3::{S3BackupSink, parse_list_objects_v2_xml, sign_s3_request};
+use crate::backup::s3::{S3BackupSink, parse_list_objects_v2_xml, sign_s3_request, unescape_xml};
 use crate::backup::scheduler::{BackupMetrics, BackupService};
 use crate::backup::sqlite_hot::{
-    check_sqlite_integrity, create_hot_snapshot, restore_backup_file, verify_backup_file,
+    PrivateTempDirGuard, check_sqlite_integrity, create_file_mode_0600, create_hot_snapshot,
+    restore_backup_file, verify_backup_file,
 };
 use crate::backup::{
     BackupError, BackupObject, BackupSink, format_backup_filename, parse_backup_filename_timestamp,
@@ -1226,4 +1227,186 @@ async fn cli_verify_and_restore_commands_work_end_to_end() {
         .unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title, "CLI Restore Task");
+}
+
+// =========================================================================
+// 7. Security & edge-case regression tests (review hardening)
+// =========================================================================
+
+#[test]
+fn gzip_decompression_enforces_size_cap_against_gzip_bombs() {
+    let payload = vec![b'A'; 4096];
+    let compressed = gzip_compress(&payload).expect("compress should succeed");
+    assert!(compressed.len() < 128, "payload should compress tightly");
+
+    // Exact cap succeeds
+    let ok = gzip_decompress_with_limit(&compressed, 4096).expect("exact limit should pass");
+    assert_eq!(ok.len(), 4096);
+
+    // One byte over cap fails loudly with Decompression error
+    let err = gzip_decompress_with_limit(&compressed, 4095)
+        .expect_err("payload exceeding limit must be rejected");
+    assert!(
+        matches!(err, BackupCryptoError::Decompression(ref msg) if msg.contains("exceeds maximum")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn private_temp_dir_0700_and_atomic_0600_file_creation() {
+    let tmp = TempDirGuard::new("perms-check");
+    let dir_path = {
+        let guard = PrivateTempDirGuard::create_in(tmp.path(), "priv").unwrap();
+        let path = guard.path().to_path_buf();
+        assert!(path.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "private temp dir must be 0o700");
+        }
+
+        let file_path = path.join("secret.sqlite");
+        let _file = create_file_mode_0600(&file_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "created temp file must be 0o600");
+        }
+        // `create_new(true)` must reject overwriting an existing file
+        assert!(create_file_mode_0600(&file_path).is_err());
+        path
+    };
+
+    // RAII drop must remove the private directory and its contents
+    assert!(!dir_path.exists());
+}
+
+#[test]
+fn cron_dow_seven_ranges_are_validated_before_normalization() {
+    // `7-7` must match Sunday ONLY (not all weekdays!)
+    let sunday_only = CronSchedule::from_str("0 3 * * 7-7").unwrap();
+    // 2026-11-28 is Saturday -> next fire is Sunday 2026-11-29 03:00
+    assert_eq!(
+        sunday_only.next_fire_after("2026-11-28T00:00:00Z".parse().unwrap()),
+        Some("2026-11-29T03:00:00Z".parse().unwrap())
+    );
+    // After Sunday 03:00 -> next fire must jump a full week to Sunday 2026-12-06 03:00!
+    assert_eq!(
+        sunday_only.next_fire_after("2026-11-29T03:00:00Z".parse().unwrap()),
+        Some("2026-12-06T03:00:00Z".parse().unwrap())
+    );
+
+    // `5-7` still matches Fri(5), Sat(6), Sun(0)
+    let weekend = CronSchedule::from_str("0 3 * * 5-7").unwrap();
+    // 2026-11-27 is Friday
+    assert_eq!(
+        weekend.next_fire_after("2026-11-27T00:00:00Z".parse().unwrap()),
+        Some("2026-11-27T03:00:00Z".parse().unwrap())
+    );
+    assert_eq!(
+        weekend.next_fire_after("2026-11-27T03:00:00Z".parse().unwrap()),
+        Some("2026-11-28T03:00:00Z".parse().unwrap())
+    );
+    assert_eq!(
+        weekend.next_fire_after("2026-11-28T03:00:00Z".parse().unwrap()),
+        Some("2026-11-29T03:00:00Z".parse().unwrap())
+    );
+    // After Sunday 2026-11-29 -> skips Mon-Thu to Friday 2026-12-04
+    assert_eq!(
+        weekend.next_fire_after("2026-11-29T03:00:00Z".parse().unwrap()),
+        Some("2026-12-04T03:00:00Z".parse().unwrap())
+    );
+
+    // `7-5` is an inverted range and MUST fail cleanly
+    assert!(CronSchedule::from_str("0 3 * * 7-5").is_err());
+    assert!(CronSchedule::from_str("0 3 * * 8-8").is_err());
+}
+
+#[test]
+fn xml_unescape_single_pass_and_attribute_tag_parsing() {
+    assert_eq!(unescape_xml("&amp;lt;"), "&lt;");
+    assert_eq!(
+        unescape_xml("&amp;amp;&lt;tag&gt;&quot;x&quot;&apos;y&apos;"),
+        "&amp;<tag>\"x\"'y'"
+    );
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <KeyCount>1</KeyCount>
+  <IsTruncated xml:space="preserve">true</IsTruncated>
+  <NextContinuationToken encoding="raw">a&amp;lt;b</NextContinuationToken>
+  <Contents xmlns:s3="urn:test">
+    <Key type="string">prod/opending-backup-20261128T030000Z-11112222.sqlite.gz</Key>
+    <LastModified format="iso">2026-11-28T03:00:00.000Z</LastModified>
+    <Size unit="bytes">2048</Size>
+  </Contents>
+</ListBucketResult>"#;
+
+    let page = parse_list_objects_v2_xml(xml).expect("XML with attributes should parse");
+    assert!(page.is_truncated);
+    assert_eq!(page.next_continuation_token.as_deref(), Some("a&lt;b"));
+    assert_eq!(page.objects.len(), 1);
+    assert_eq!(
+        page.objects[0].key,
+        "prod/opending-backup-20261128T030000Z-11112222.sqlite.gz"
+    );
+    assert_eq!(page.objects[0].size_bytes, 2048);
+}
+
+#[tokio::test]
+async fn s3_list_objects_terminates_on_repeated_continuation_token() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_handler = Arc::clone(&calls);
+
+    let router = Router::new().route(
+        "/loop-bucket",
+        get(move || {
+            let counter = Arc::clone(&calls_handler);
+            async move {
+                counter.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::OK,
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>stuck-token</NextContinuationToken>
+</ListBucketResult>"#,
+                )
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let cfg = S3BackupConfig::new(
+        "loop-bucket",
+        Some(format!("http://{addr}")),
+        "us-east-1",
+        "AKIA",
+        "SECRET",
+        "",
+    );
+    let sink = S3BackupSink::new(cfg).unwrap();
+    let err = sink
+        .list_objects()
+        .await
+        .expect_err("repeated NextContinuationToken must error instead of infinite loop");
+    assert!(
+        matches!(err, BackupError::S3(ref msg) if msg.contains("repeated NextContinuationToken")),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        2,
+        "must stop on the second page as soon as token repeats"
+    );
+
+    server_handle.abort();
 }

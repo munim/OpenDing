@@ -1,6 +1,6 @@
 //! Atomic local filesystem backup sink with `0o600` permissions and newest-first listing.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use crate::backup::sqlite_hot::{TempFileGuard, set_mode_0600};
+use crate::backup::sqlite_hot::{TempFileGuard, create_file_mode_0600, set_mode_0600};
 use crate::backup::{
     BackupError, BackupObject, BackupResult, BackupSink, is_backup_filename,
     parse_backup_filename_timestamp, validate_backup_key,
@@ -55,11 +55,7 @@ impl LocalBackupSink {
         let tmp_path = self.dir.join(format!(".tmp-{}-{filename}", Uuid::new_v4()));
         let mut guard = TempFileGuard::new(tmp_path);
 
-        let mut file = File::create(guard.path()).map_err(|source| BackupError::Io {
-            path: guard.path().to_path_buf(),
-            source,
-        })?;
-        set_mode_0600(guard.path())?;
+        let mut file = create_file_mode_0600(guard.path())?;
         file.write_all(data).map_err(|source| BackupError::Io {
             path: guard.path().to_path_buf(),
             source,

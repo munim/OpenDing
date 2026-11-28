@@ -593,35 +593,37 @@ fn parse_cron_field(
                 }
             }
         } else if let Some((start_s, end_s)) = range_part.split_once('-') {
-            let start = parse_cron_atom(start_s, field, token, min, max, allow_sunday_seven)?;
+            let start_raw = parse_cron_raw(start_s, field, token)?;
             let end_raw = parse_cron_raw(end_s, field, token)?;
-            let end = normalize_cron_value(end_raw, field, token, min, max, allow_sunday_seven)?;
-            // Allow `5-7` in day_of_week to represent Fri(5), Sat(6), Sun(0).
-            if allow_sunday_seven && end_raw == 7 && start <= 6 {
-                let mut v = start;
-                while v <= 7 {
-                    let mapped = if v == 7 { 0 } else { v };
-                    mask |= 1u64 << mapped;
-                    match v.checked_add(step) {
-                        Some(next) => v = next,
-                        None => break,
-                    }
-                }
-            } else {
-                if start > end {
-                    return Err(CronError::InvalidField {
-                        field,
-                        token: token.to_string(),
-                        reason: format!("range start {start} exceeds end {end}"),
-                    });
-                }
-                let mut v = start;
-                while v <= end {
-                    mask |= 1u64 << v;
-                    match v.checked_add(step) {
-                        Some(next) => v = next,
-                        None => break,
-                    }
+            let raw_max = if allow_sunday_seven { 7 } else { max };
+            if start_raw < min || start_raw > raw_max {
+                return Err(CronError::InvalidField {
+                    field,
+                    token: token.to_string(),
+                    reason: format!("value {start_raw} out of range {min}..={raw_max}"),
+                });
+            }
+            if end_raw < min || end_raw > raw_max {
+                return Err(CronError::InvalidField {
+                    field,
+                    token: token.to_string(),
+                    reason: format!("value {end_raw} out of range {min}..={raw_max}"),
+                });
+            }
+            if start_raw > end_raw {
+                return Err(CronError::InvalidField {
+                    field,
+                    token: token.to_string(),
+                    reason: format!("range start {start_raw} exceeds end {end_raw}"),
+                });
+            }
+            let mut v = start_raw;
+            while v <= end_raw {
+                let mapped = if allow_sunday_seven && v == 7 { 0 } else { v };
+                mask |= 1u64 << mapped;
+                match v.checked_add(step) {
+                    Some(next) => v = next,
+                    None => break,
                 }
             }
         } else {

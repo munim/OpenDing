@@ -28,8 +28,8 @@ pub use crate::backup::config::{
     DEFAULT_S3_REGION, MIN_KEEP_BACKUPS, S3BackupConfig,
 };
 pub use crate::backup::crypto::{
-    BackupCipher, BackupCryptoError, ENCRYPTED_MAGIC, decode_backup, encode_backup, is_encrypted,
-    is_gzip, sha256_hex,
+    BackupCipher, BackupCryptoError, ENCRYPTED_MAGIC, MAX_DECOMPRESSED_BACKUP_BYTES, decode_backup,
+    encode_backup, gzip_decompress_with_limit, is_encrypted, is_gzip, sha256_hex,
 };
 pub use crate::backup::local::LocalBackupSink;
 pub use crate::backup::retention::{RetentionPolicy, RetentionReport, select_expired_backups};

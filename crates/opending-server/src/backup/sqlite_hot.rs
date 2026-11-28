@@ -2,7 +2,7 @@
 //! and atomic restore with stale `-wal`/`-shm` sidecar cleanup and `0o600` file permissions.
 
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,6 +62,73 @@ impl Drop for TempFileGuard {
             remove_wal_sidecars(&self.path);
         }
     }
+}
+
+/// RAII guard for a private (`0o700` on Unix) temporary directory removed recursively on drop.
+#[derive(Debug)]
+pub(crate) struct PrivateTempDirGuard {
+    path: PathBuf,
+}
+
+impl PrivateTempDirGuard {
+    pub(crate) fn create_in(parent: &Path, prefix: &str) -> BackupResult<Self> {
+        fs::create_dir_all(parent).map_err(|source| BackupError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let dir_path = parent.join(format!(".{prefix}-{}", Uuid::new_v4()));
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir_path)
+            .map_err(|source| BackupError::Io {
+                path: dir_path.clone(),
+                source,
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700)).map_err(
+                |source| BackupError::Io {
+                    path: dir_path.clone(),
+                    source,
+                },
+            )?;
+        }
+        Ok(Self { path: dir_path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Atomically creates a new file with `0o600` permissions from creation time on Unix (`O_CREAT|O_EXCL`).
+pub(crate) fn create_file_mode_0600(path: &Path) -> BackupResult<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(|source| BackupError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    // Enforce exact 0o600 even under restrictive/unusual umask setups.
+    set_mode_0600(path)?;
+    Ok(file)
 }
 
 /// Sets restrictive `0o600` (owner read/write only) permissions on Unix platforms.
@@ -186,12 +253,10 @@ async fn vacuum_into_and_verify(
     conn: &mut SqliteConnection,
     temp_dir: &Path,
 ) -> BackupResult<Vec<u8>> {
-    fs::create_dir_all(temp_dir).map_err(|source| BackupError::Io {
-        path: temp_dir.to_path_buf(),
-        source,
-    })?;
-
-    let tmp_path = temp_dir.join(format!("opending-hot-backup-{}.sqlite", Uuid::new_v4()));
+    let private_dir = PrivateTempDirGuard::create_in(temp_dir, "opending-hot-backup")?;
+    let tmp_path = private_dir
+        .path()
+        .join(format!("snapshot-{}.sqlite", Uuid::new_v4()));
     let guard = TempFileGuard::new(tmp_path);
 
     let escaped = escape_sqlite_string_literal(guard.path())?;
@@ -206,7 +271,7 @@ async fn vacuum_into_and_verify(
         source,
     })?;
 
-    // `guard` drops here and removes the temporary snapshot file.
+    // `guard` and `private_dir` drop here, removing the snapshot and its 0o700 directory.
     Ok(bytes)
 }
 
@@ -221,12 +286,10 @@ pub async fn verify_backup_bytes(
     let (raw_sqlite, encrypted) = decode_backup(artifact_bytes, cipher)?;
     validate_sqlite_magic(&raw_sqlite)?;
 
-    fs::create_dir_all(temp_dir).map_err(|source| BackupError::Io {
-        path: temp_dir.to_path_buf(),
-        source,
-    })?;
-
-    let tmp_path = temp_dir.join(format!("opending-verify-{}.sqlite", Uuid::new_v4()));
+    let private_dir = PrivateTempDirGuard::create_in(temp_dir, "opending-verify")?;
+    let tmp_path = private_dir
+        .path()
+        .join(format!("verify-{}.sqlite", Uuid::new_v4()));
     let guard = TempFileGuard::new(tmp_path);
     write_temp_sqlite_file(guard.path(), &raw_sqlite)?;
 
@@ -320,11 +383,7 @@ fn validate_sqlite_magic(raw: &[u8]) -> BackupResult<()> {
 }
 
 fn write_temp_sqlite_file(path: &Path, bytes: &[u8]) -> BackupResult<()> {
-    let mut file = File::create(path).map_err(|source| BackupError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    set_mode_0600(path)?;
+    let mut file = create_file_mode_0600(path)?;
     file.write_all(bytes).map_err(|source| BackupError::Io {
         path: path.to_path_buf(),
         source,
