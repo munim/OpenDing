@@ -407,6 +407,74 @@ async function setupMockBackend(page: Page) {
       return;
     }
 
+    if (path === '/api/v1/calendar/events' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ events: [] }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/calendar/feeds' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ feeds: [] }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/calendar/outbound' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          enabled: false,
+          feed_url: null,
+          scope: 'scheduled_and_deadlines',
+          include_notes: false,
+        }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/notifications/channels' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ channels: [] }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/notifications/vapid-public-key' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ public_key: null }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/integrations/email' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ inboxes: [] }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/webhooks' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ webhooks: [] }),
+      });
+      return;
+    }
+
     await route.fulfill({
       status: 404,
       contentType: 'application/json',
