@@ -11,7 +11,7 @@ pub mod tz;
 #[cfg(test)]
 mod tests;
 
-pub use channels::ssrf::{ALLOW_PRIVATE_WEBHOOKS_ENV, SsrfError, SsrfPolicy};
+pub use channels::ssrf::{ALLOW_PRIVATE_WEBHOOKS_ENV, SsrfError, SsrfPolicy, SsrfSafeResolver};
 pub use channels::web_push::{WebPushDeliveryResult, WebPushError};
 pub use channels::ws::{ReminderClearReason, ReminderWsEvent, ReminderWsSubscription, WsChannel};
 pub use channels::{ExternalChannelResult, HttpDeliveryConfig, NotificationPayload};

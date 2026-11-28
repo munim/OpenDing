@@ -6,8 +6,10 @@
 //! targets via `OPENDING_ALLOW_PRIVATE_WEBHOOKS=true` (`allow_private_lan: true`), while still
 //! blocking cloud metadata / link-local endpoints (`169.254.0.0/16`, `fe80::/10`).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use thiserror::Error;
 use url::Url;
 
@@ -241,20 +243,57 @@ impl SsrfPolicy {
     }
 
     fn validate_ipv6(&self, ip: Ipv6Addr) -> Result<(), SsrfError> {
-        // Handle IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) with IPv4 rules.
-        if let Some(mapped_v4) = ip.to_ipv4_mapped() {
-            return self.validate_ipv4(mapped_v4);
-        }
-
         let segments = ip.segments();
 
-        // Always blocked: :: (unspecified), fe80::/10 (link-local), ff00::/8 (multicast).
+        // Check :: (unspecified) and ::1 (loopback) BEFORE `to_ipv4()` so `::1` is treated
+        // strictly as IPv6 loopback (not IPv4-compatible `0.0.0.1`).
         if ip.is_unspecified() {
             return Err(SsrfError::BlockedTarget {
                 target: ip.to_string(),
                 reason: ":: unspecified IPv6 address is forbidden".to_string(),
             });
         }
+        if ip.is_loopback() {
+            if !self.allow_private_lan {
+                return Err(SsrfError::BlockedTarget {
+                    target: ip.to_string(),
+                    reason: "::1 loopback blocked".to_string(),
+                });
+            }
+            return Ok(());
+        }
+
+        // Cover BOTH IPv4-mapped (`::ffff:a.b.c.d`) AND IPv4-compatible (`::a.b.c.d`).
+        if let Some(embedded_v4) = ip.to_ipv4() {
+            return self.validate_ipv4(embedded_v4);
+        }
+
+        // Well-known NAT64 prefix (`64:ff9b::/96`) embeds IPv4 in the final 32 bits.
+        if segments[0] == 0x0064
+            && segments[1] == 0xff9b
+            && segments[2] == 0
+            && segments[3] == 0
+            && segments[4] == 0
+            && segments[5] == 0
+        {
+            let embedded = Ipv4Addr::from((u32::from(segments[6]) << 16) | u32::from(segments[7]));
+            return self.validate_ipv4(embedded);
+        }
+
+        // Local-use NAT64 prefix (`64:ff9b:1::/48`): private translation space + embedded IPv4 check.
+        if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+            let embedded = Ipv4Addr::from((u32::from(segments[6]) << 16) | u32::from(segments[7]));
+            self.validate_ipv4(embedded)?;
+            if !self.allow_private_lan {
+                return Err(SsrfError::BlockedTarget {
+                    target: ip.to_string(),
+                    reason: "64:ff9b:1::/48 local NAT64 prefix blocked".to_string(),
+                });
+            }
+            return Ok(());
+        }
+
+        // Always blocked: fe80::/10 (link-local), ff00::/8 (multicast).
         if (segments[0] & 0xffc0) == 0xfe80 {
             return Err(SsrfError::BlockedTarget {
                 target: ip.to_string(),
@@ -269,13 +308,6 @@ impl SsrfPolicy {
         }
 
         if !self.allow_private_lan {
-            // ::1 loopback
-            if ip.is_loopback() {
-                return Err(SsrfError::BlockedTarget {
-                    target: ip.to_string(),
-                    reason: "::1 loopback blocked".to_string(),
-                });
-            }
             // fc00::/7 unique local address (ULA)
             if (segments[0] & 0xfe00) == 0xfc00 {
                 return Err(SsrfError::BlockedTarget {
@@ -286,5 +318,53 @@ impl SsrfPolicy {
         }
 
         Ok(())
+    }
+}
+
+/// Custom [`reqwest::dns::Resolve`] implementation that enforces [`SsrfPolicy`] directly at
+/// connection-time DNS resolution, eliminating DNS rebinding TOCTOU windows.
+#[derive(Debug, Clone, Copy)]
+pub struct SsrfSafeResolver {
+    policy: SsrfPolicy,
+}
+
+impl SsrfSafeResolver {
+    /// Creates a new [`SsrfSafeResolver`] enforcing `policy`.
+    #[must_use]
+    pub const fn new(policy: SsrfPolicy) -> Self {
+        Self { policy }
+    }
+}
+
+impl Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let policy = self.policy;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
+            let mut validated: Vec<SocketAddr> = Vec::new();
+            for addr in addrs {
+                policy.validate_ip(addr.ip()).map_err(
+                    |err| -> Box<dyn std::error::Error + Send + Sync> {
+                        Box::new(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            err.to_string(),
+                        ))
+                    },
+                )?;
+                validated.push(addr);
+            }
+            if validated.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("DNS returned no addresses for '{host}'"),
+                ));
+                return Err(err);
+            }
+            let iter: Addrs = Box::new(validated.into_iter());
+            Ok(iter)
+        })
     }
 }

@@ -657,6 +657,79 @@ fn ssrf_blocks_private_loopback_link_local_by_default_and_allows_lan_opt_in() {
             .validate_url_syntax("http://metadata.google.internal/computeMetadata")
             .is_err()
     );
+
+    // IPv4-compatible IPv6 (`::a.b.c.d`) and NAT64 (`64:ff9b::/96` & `64:ff9b:1::/48`) checks.
+    let ipv4_compat_and_nat64_lan: [IpAddr; 3] = [
+        IpAddr::V6("::127.0.0.1".parse().unwrap()),
+        IpAddr::V6("64:ff9b::127.0.0.1".parse().unwrap()),
+        IpAddr::V6("64:ff9b:1::10.0.0.1".parse().unwrap()),
+    ];
+    for ip in ipv4_compat_and_nat64_lan {
+        assert!(strict.validate_ip(ip).is_err(), "strict must block {ip}");
+        assert!(homelab.validate_ip(ip).is_ok(), "homelab allows LAN {ip}");
+    }
+
+    // Metadata embedded in IPv4-compatible IPv6 or NAT64 MUST remain blocked even in homelab mode.
+    let ipv4_compat_and_nat64_metadata: [IpAddr; 3] = [
+        IpAddr::V6("::169.254.169.254".parse().unwrap()),
+        IpAddr::V6("64:ff9b::169.254.169.254".parse().unwrap()),
+        IpAddr::V6("64:ff9b:1::169.254.169.254".parse().unwrap()),
+    ];
+    for ip in ipv4_compat_and_nat64_metadata {
+        assert!(strict.validate_ip(ip).is_err(), "strict must block {ip}");
+        assert!(
+            homelab.validate_ip(ip).is_err(),
+            "homelab must still block metadata {ip}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ssrf_safe_resolver_blocks_localhost_at_connect_time() {
+    let (mock_base, reqs) = spawn_mock_http_server(vec![StatusCode::OK]).await;
+    let port = url::Url::parse(&mock_base).unwrap().port().unwrap();
+    let strict_client = build_http_client(
+        Duration::from_secs(2),
+        SsrfPolicy {
+            allow_private_lan: false,
+        },
+    );
+
+    // Connecting to `localhost` must be rejected inside `SsrfSafeResolver::resolve()`.
+    let res = strict_client
+        .post(format!("http://localhost:{port}/rebinding-test"))
+        .body("blocked")
+        .send()
+        .await;
+    assert!(
+        res.is_err(),
+        "strict SsrfSafeResolver must reject localhost at connect time"
+    );
+    assert!(
+        reqs.lock().await.is_empty(),
+        "no request may reach localhost mock server"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reminders_store_enforces_0600_file_and_0700_dir_permissions_on_unix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = std::env::temp_dir().join(format!("opending-rem-perms-{}", Uuid::now_v7()));
+    let nested_dir = tmp_dir.join("secrets");
+    let db_path = nested_dir.join("opending-reminders.db");
+
+    let store = ReminderStore::from_file(&db_path);
+    // Trigger lazy pool init + schema creation + VAPID key persistence.
+    let _vapid = store.get_or_create_vapid_keypair().await.unwrap();
+
+    let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+    let file_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "newly created parent dir must be 0700");
+    assert_eq!(file_mode, 0o600, "reminders sqlite db file must be 0600");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 // ============================================================================
@@ -757,10 +830,10 @@ fn vapid_jwt_signature_verifies_against_public_key() {
 
 #[tokio::test]
 async fn mock_http_delivery_ntfy_gotify_apprise_with_retries() {
-    let client = build_http_client(Duration::from_secs(2));
     let ssrf = SsrfPolicy {
         allow_private_lan: true,
     };
+    let client = build_http_client(Duration::from_secs(2), ssrf);
     let delivery_cfg = HttpDeliveryConfig {
         timeout: Duration::from_secs(2),
         max_retries: 2,
@@ -880,10 +953,10 @@ async fn web_push_410_gone_automatically_removes_dead_subscription() {
     );
 
     let vapid = store.get_or_create_vapid_keypair().await.unwrap();
-    let client = build_http_client(Duration::from_secs(2));
     let ssrf = SsrfPolicy {
         allow_private_lan: true,
     };
+    let client = build_http_client(Duration::from_secs(2), ssrf);
     let payload = NotificationPayload {
         reminder_id: ReminderId::new(),
         task_id: TaskId::new(),

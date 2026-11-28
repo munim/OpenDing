@@ -264,10 +264,12 @@ describe('Web Push manager, API client, PushNotificationsSettings & Service Work
   it('generates Service Worker source with push & notificationclick handlers while preserving offline caching & /api/ bypass', () => {
     const sw = buildServiceWorkerSource('v-test', ['/', '/index.html']);
 
-    // New Web Push & click handlers present
+    // New Web Push & click handlers present, including same-origin enforcement
     expect(sw).toContain("self.addEventListener('push'");
     expect(sw).toContain('self.registration.showNotification');
     expect(sw).toContain("self.addEventListener('notificationclick'");
+    expect(sw).toContain('if (resolvedTarget.origin !== self.location.origin)');
+    expect(sw).toContain("resolvedTarget = new URL('/', self.location.origin);");
     expect(sw).toContain('self.clients.openWindow');
     expect(sw).toContain('snooze_15m');
     expect(sw).toContain('OPEN_TASK_NOTIFICATION');

@@ -193,7 +193,7 @@ impl ReminderService {
         store: ReminderStore,
         config: ReminderConfig,
     ) -> Self {
-        let http_client = build_http_client(config.http_delivery.timeout);
+        let http_client = build_http_client(config.http_delivery.timeout, config.ssrf_policy);
         Self {
             repo,
             sync,

@@ -333,6 +333,7 @@ impl ReminderStore {
                                     source,
                                 }
                             })?;
+                            set_restrictive_unix_permissions(parent, 0o700);
                         }
                         let opts = SqliteConnectOptions::new()
                             .filename(path)
@@ -340,10 +341,12 @@ impl ReminderStore {
                             .journal_mode(SqliteJournalMode::Wal)
                             .synchronous(SqliteSynchronous::Normal)
                             .busy_timeout(Duration::from_secs(5));
-                        SqlitePoolOptions::new()
+                        let pool = SqlitePoolOptions::new()
                             .max_connections(4)
                             .connect_with(opts)
-                            .await?
+                            .await?;
+                        set_restrictive_sqlite_file_permissions(path);
+                        pool
                     }
                 };
                 init_schema(&pool).await?;
@@ -886,4 +889,37 @@ fn derive_vapid_subject(public_url: &str) -> String {
         return format!("https://{host}");
     }
     "mailto:notifications@localhost".to_string()
+}
+
+#[cfg(unix)]
+fn set_restrictive_unix_permissions(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        tracing::warn!(
+            path = %path.display(),
+            mode = format_args!("{mode:o}"),
+            error = %err,
+            "failed to apply restrictive permissions to reminders store path"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn set_restrictive_unix_permissions(_path: &Path, _mode: u32) {}
+
+fn set_restrictive_sqlite_file_permissions(db_path: &Path) {
+    set_restrictive_unix_permissions(db_path, 0o600);
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    if wal_path.exists() {
+        set_restrictive_unix_permissions(&wal_path, 0o600);
+    }
+    let mut shm_os = db_path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+    let shm_path = PathBuf::from(shm_os);
+    if shm_path.exists() {
+        set_restrictive_unix_permissions(&shm_path, 0o600);
+    }
 }

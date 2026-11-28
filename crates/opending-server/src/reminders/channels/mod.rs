@@ -8,6 +8,7 @@ pub mod ssrf;
 pub mod web_push;
 pub mod ws;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use opending_core::{ReminderId, TaskId, Timestamp};
@@ -15,6 +16,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::reminders::channels::ssrf::{SsrfPolicy, SsrfSafeResolver};
 use crate::reminders::store::NotificationChannelKind;
 
 /// Default per-request outbound HTTP timeout for notification channels.
@@ -85,12 +87,14 @@ pub struct ExternalChannelResult {
     pub error: Option<String>,
 }
 
-/// Builds a hardened non-redirecting [`reqwest::Client`] for outbound notification delivery.
+/// Builds a hardened non-redirecting [`reqwest::Client`] pinned to [`SsrfSafeResolver`]
+/// so DNS resolution is validated at connect time (eliminating DNS rebinding TOCTOU).
 #[must_use]
-pub fn build_http_client(timeout: Duration) -> Client {
+pub fn build_http_client(timeout: Duration, ssrf_policy: SsrfPolicy) -> Client {
     Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeResolver::new(ssrf_policy)))
         .user_agent(concat!("OpenDing/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_else(|_| Client::new())
