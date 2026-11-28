@@ -22,6 +22,7 @@ use opending_core::{Timestamp, UserId};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
+use crate::admin_cli::AdminInviteStore;
 use crate::auth::crypto::{Argon2Config, generate_session_token, now_timestamp};
 use crate::auth::error::AuthError;
 use crate::auth::oidc::{OidcProviderConfig, OidcService};
@@ -315,6 +316,8 @@ pub struct AuthState {
     pub passkey_challenges: PasskeyChallengeStore,
     /// Optional OIDC SSO service.
     pub oidc: Option<OidcService>,
+    /// Optional durable store of CLI-created signup invites (`opending-server admin invite create`).
+    pub signup_invites: Option<AdminInviteStore>,
     /// Serializes first-user bootstrap checks.
     pub(crate) bootstrap_lock: Arc<AsyncMutex<()>>,
     /// Serializes per-user MFA / passkey record updates.
@@ -340,10 +343,18 @@ impl AuthState {
             rate_limiter,
             passkey_challenges: PasskeyChallengeStore::default(),
             oidc,
+            signup_invites: None,
             bootstrap_lock: Arc::new(AsyncMutex::new(())),
             mfa_lock: Arc::new(AsyncMutex::new(())),
             last_used_throttle,
         })
+    }
+
+    /// Attaches a durable [`AdminInviteStore`] for verifying CLI-created signup invites.
+    #[must_use]
+    pub fn with_signup_invites(mut self, store: AdminInviteStore) -> Self {
+        self.signup_invites = Some(store);
+        self
     }
 
     /// Returns the normalized allowed origins for CSRF and WebAuthn validation.

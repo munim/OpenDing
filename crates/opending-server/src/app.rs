@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{FromRef, Request, State};
@@ -10,9 +11,7 @@ use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use axum::{Json, Router};
-use serde::Serialize;
 use tower::ServiceExt;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::request_id::{
@@ -22,6 +21,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::admin_cli::AdminInviteStore;
 use crate::api::{
     ApiRateLimitConfig, ApiRateLimiter, ApiState, IDEMPOTENCY_KEY_HEADER, X_RATELIMIT_LIMIT,
     X_RATELIMIT_REMAINING, X_RATELIMIT_RESET, api_rate_limit_middleware, api_router,
@@ -32,11 +32,16 @@ use crate::auth::{
     ApiErrorBody, AuthConfig, AuthState, Error as AuthError, Scope, auth_router, tokens_router,
 };
 use crate::calendar_sync::{CalendarSyncService, calendar_sync_router};
-use crate::config::ServerConfig;
+use crate::config::{DatabaseBackend, ServerConfig};
 use crate::db::Repository;
 use crate::email_ingest::{EmailIngestState, email_ingest_router};
 use crate::import_export::import_export_router;
 use crate::mcp::mcp_router;
+pub use crate::observability::HealthResponse;
+use crate::observability::{
+    MetricsConfig, ObservabilityState, http_metrics_middleware, probes_router,
+    redact_sensitive_text,
+};
 use crate::realtime::{RealtimeHub, realtime_router};
 use crate::reminders::{ReminderService, reminders_router};
 use crate::sharing::{
@@ -80,6 +85,8 @@ pub struct AppState {
     pub webhooks: Arc<WebhookService>,
     /// Public REST API rate limiter, idempotency cache, and docs settings.
     pub api: ApiState,
+    /// Observability state (uptime, Prometheus metrics registry, `/metrics` access config).
+    pub observability: ObservabilityState,
     /// Optional static frontend asset directory (`OPENDING_STATIC_DIR`).
     pub static_dir: Option<PathBuf>,
 }
@@ -104,22 +111,46 @@ impl AppState {
         realtime: RealtimeHub,
         webhook_config: WebhookConfig,
     ) -> Result<Self, AuthError> {
-        let auth = AuthState::new(Arc::clone(&repo), auth_config)?;
+        let observability = ObservabilityState::default();
+        let configured_db_conns = match config.database_backend {
+            DatabaseBackend::Sqlite => {
+                i64::from(config.sqlite_reader_connections.saturating_add(1))
+            }
+            DatabaseBackend::Postgres => i64::from(config.postgres_max_connections),
+        };
+        observability
+            .metrics
+            .set_db_pool_connections(configured_db_conns);
+        let metrics = Arc::new(observability.metrics.clone());
+
+        realtime.attach_metrics(Arc::clone(&metrics));
+
+        let signup_invites = AdminInviteStore::from_server_config(&config);
+        let auth =
+            AuthState::new(Arc::clone(&repo), auth_config)?.with_signup_invites(signup_invites);
         let sharing = Arc::new(SharingService::new(Arc::clone(&repo)));
-        let webhooks = Arc::new(WebhookService::new(Arc::clone(&repo), webhook_config));
-        let sync = Arc::new(
-            SyncService::new(Arc::clone(&repo), Arc::clone(&sharing), realtime.clone())
-                .with_post_commit_hook(
-                    Arc::clone(&webhooks) as Arc<dyn crate::sync::PostCommitHook>
-                ),
+        let webhooks = Arc::new(
+            WebhookService::new(Arc::clone(&repo), webhook_config)
+                .with_metrics(Arc::clone(&metrics)),
         );
+        let sync =
+            Arc::new(
+                SyncService::new(Arc::clone(&repo), Arc::clone(&sharing), realtime.clone())
+                    .with_post_commit_hook(
+                        Arc::clone(&webhooks) as Arc<dyn crate::sync::PostCommitHook>
+                    )
+                    .with_metrics(Arc::clone(&metrics)),
+            );
         let email_ingest = EmailIngestState::from_server_config(&config);
-        let reminders = Arc::new(ReminderService::from_server_config(
-            &config,
-            Arc::clone(&repo),
-            Arc::clone(&sync),
-            realtime.clone(),
-        ));
+        let reminders = Arc::new(
+            ReminderService::from_server_config(
+                &config,
+                Arc::clone(&repo),
+                Arc::clone(&sync),
+                realtime.clone(),
+            )
+            .with_metrics(Arc::clone(&metrics)),
+        );
         let calendar_sync = Arc::new(CalendarSyncService::from_server_config(
             &config,
             Arc::clone(&repo),
@@ -136,6 +167,7 @@ impl AppState {
             calendar_sync,
             webhooks,
             api: ApiState::default(),
+            observability,
             static_dir: None,
         })
     }
@@ -175,6 +207,27 @@ impl AppState {
     #[must_use]
     pub fn with_api_docs_enabled(mut self, enabled: bool) -> Self {
         self.api.enable_docs = enabled;
+        self
+    }
+
+    /// Overrides the `/metrics` access-control configuration.
+    #[must_use]
+    pub fn with_metrics_config(mut self, metrics_config: MetricsConfig) -> Self {
+        self.observability.metrics_config = metrics_config;
+        self
+    }
+
+    /// Overrides the [`ObservabilityState`] (useful in tests and custom server wiring).
+    #[must_use]
+    pub fn with_observability(mut self, observability: ObservabilityState) -> Self {
+        self.observability = observability;
+        self
+    }
+
+    /// Overrides the durable [`AdminInviteStore`] used by `/api/v1/auth/register`.
+    #[must_use]
+    pub fn with_signup_invites(mut self, store: AdminInviteStore) -> Self {
+        self.auth.signup_invites = Some(store);
         self
     }
 }
@@ -221,15 +274,16 @@ impl FromRef<AppState> for Arc<WebhookService> {
     }
 }
 
-/// Health check response body returned by `GET /healthz`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct HealthResponse {
-    /// Static `"ok"` health indicator.
-    pub status: &'static str,
+impl FromRef<AppState> for ObservabilityState {
+    fn from_ref(input: &AppState) -> Self {
+        input.observability.clone()
+    }
 }
 
-async fn healthz_handler() -> (StatusCode, Json<HealthResponse>) {
-    (StatusCode::OK, Json(HealthResponse { status: "ok" }))
+impl FromRef<AppState> for Arc<dyn Repository> {
+    fn from_ref(input: &AppState) -> Self {
+        Arc::clone(&input.repo)
+    }
 }
 
 /// Generates time-ordered UUIDv7 request IDs for the `X-Request-Id` header.
@@ -269,8 +323,10 @@ pub fn build_app(state: AppState) -> Router {
     let import_export_routes = import_export_router::<AppState>().with_state(state.clone());
     let webhook_routes = webhooks_router::<AppState>().with_state(state.clone());
 
+    let probes_routes = probes_router::<AppState>().with_state(state.clone());
+
     let mut router = Router::new()
-        .route("/healthz", get(healthz_handler))
+        .merge(probes_routes)
         .merge(auth_routes)
         .merge(sharing_routes)
         .merge(sync_routes)
@@ -281,16 +337,48 @@ pub fn build_app(state: AppState) -> Router {
         .merge(calendar_routes)
         .merge(rest_api_routes)
         .merge(import_export_routes)
-        .merge(webhook_routes);
+        .merge(webhook_routes)
+        .route_layer(middleware::from_fn_with_state(
+            state.observability.clone(),
+            http_metrics_middleware,
+        ));
 
     if let Some(static_dir) = state.static_dir.as_ref().filter(|dir| dir.is_dir()) {
         let dir = static_dir.clone();
+        let obs = state.observability.clone();
         router = router.fallback(move |req: Request| {
             let dir = dir.clone();
-            async move { serve_static_or_api_404(dir, req).await }
+            let obs = obs.clone();
+            async move {
+                let method = req.method().as_str().to_string();
+                let start = Instant::now();
+                let resp = serve_static_or_api_404(dir, req).await;
+                obs.metrics.record_http_request(
+                    &method,
+                    "/unmatched",
+                    resp.status().as_u16(),
+                    start.elapsed(),
+                );
+                resp
+            }
         });
     } else {
-        router = router.fallback(api_not_found_handler);
+        let obs = state.observability.clone();
+        router = router.fallback(move |req: Request| {
+            let obs = obs.clone();
+            async move {
+                let method = req.method().as_str().to_string();
+                let start = Instant::now();
+                let resp = api_not_found_handler().await;
+                obs.metrics.record_http_request(
+                    &method,
+                    "/unmatched",
+                    resp.status().as_u16(),
+                    start.elapsed(),
+                );
+                resp
+            }
+        });
     }
 
     let cors = build_cors_layer(&state.config);
@@ -305,10 +393,11 @@ pub fn build_app(state: AppState) -> Router {
                     .get(&X_REQUEST_ID_HEADER)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("-");
+                let safe_path = redact_sensitive_text(request.uri().path());
                 tracing::info_span!(
                     "http_request",
                     method = %request.method(),
-                    path = %request.uri().path(),
+                    path = %safe_path,
                     request_id = %request_id,
                 )
             }),

@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::auth::crypto::now_timestamp;
 use crate::auth::{AuthContext, Scope};
 use crate::db::{FieldClock, NewSyncOp, Repository, SyncOpStatus};
+use crate::observability::MetricsRegistry;
 use crate::realtime::{
     LiveDeltaEvent, RealtimeHub, is_op_visible_to_user, is_personal_plan_action,
 };
@@ -313,6 +314,7 @@ pub struct SyncService {
     sharing: Arc<SharingService<dyn Repository>>,
     realtime: RealtimeHub,
     post_commit_hook: Option<Arc<dyn PostCommitHook>>,
+    metrics: Option<Arc<MetricsRegistry>>,
     push_lock: Arc<AsyncMutex<()>>,
     op_cache: Arc<StdMutex<OpDedupCache>>,
     note_states: Arc<StdMutex<NoteStateCache>>,
@@ -341,6 +343,7 @@ impl SyncService {
             sharing,
             realtime,
             post_commit_hook: None,
+            metrics: None,
             push_lock: Arc::new(AsyncMutex::new(())),
             op_cache: Arc::new(StdMutex::new(OpDedupCache::default())),
             note_states: Arc::new(StdMutex::new(NoteStateCache::default())),
@@ -351,6 +354,13 @@ impl SyncService {
     #[must_use]
     pub fn with_post_commit_hook(mut self, hook: Arc<dyn PostCommitHook>) -> Self {
         self.post_commit_hook = Some(hook);
+        self
+    }
+
+    /// Attaches an optional Prometheus [`MetricsRegistry`] to record sync push operation outcomes.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
+        self.metrics = Some(metrics);
         self
     }
 
@@ -925,6 +935,18 @@ impl SyncService {
             );
             if let Some(hook) = &self.post_commit_hook {
                 Arc::clone(hook).on_committed(scopes, record);
+            }
+        }
+
+        if let Some(metrics) = &self.metrics {
+            if !accepted_op_ids.is_empty() {
+                metrics.inc_sync_push_ops("applied", accepted_op_ids.len() as u64);
+            }
+            if !duplicate_op_ids.is_empty() {
+                metrics.inc_sync_push_ops("duplicate", duplicate_op_ids.len() as u64);
+            }
+            if !rejected.is_empty() {
+                metrics.inc_sync_push_ops("rejected", rejected.len() as u64);
             }
         }
 
