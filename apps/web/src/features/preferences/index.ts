@@ -12,4 +12,14 @@ export {
   formatMarkdownFilename,
   triggerFileDownload,
 } from './download';
+export {
+  default as DesktopHotkeySettings,
+  keyboardEventToShortcut,
+  type CompositorSnippet,
+  type HotkeyBackendKind,
+  type HotkeyBindings,
+  type HotkeySlot,
+  type HotkeyStatus,
+  type HotkeyStatusSnapshot,
+} from './DesktopHotkeySettings.svelte';
 export { default as PreferencesView } from './PreferencesView.svelte';

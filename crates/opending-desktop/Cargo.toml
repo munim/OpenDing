@@ -35,6 +35,7 @@ sha2 = "0.10"
 subtle = "2.6"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-deep-link = "2"
+tauri-plugin-global-shortcut = "2"
 tauri-plugin-notification = "2"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "process", "sync", "time"] }
@@ -44,6 +45,9 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "global_shortcuts"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
