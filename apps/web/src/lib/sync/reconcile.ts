@@ -1,6 +1,7 @@
 import {
   createEmptySnapshot,
   type ActorType,
+  type DomainAction,
   type EngineClient,
   type OrderContext,
   type Snapshot,
@@ -203,7 +204,9 @@ export function evictRevokedScope(
 
 /**
  * Converts a local-only snapshot into idempotent `OpEnvelope` inputs so local
- * tasks/projects/areas/plans can be cleanly merged into a newly signed-in account.
+ * entities can be cleanly merged into a newly signed-in account in dependency order:
+ * areas -> projects -> headings -> tasks -> checklist_items -> tags -> reminders
+ * -> repeat_templates -> external_refs -> plans -> orders.
  */
 export function buildMergeEnvelopesFromSnapshot(
   snapshot: Snapshot,
@@ -217,7 +220,10 @@ export function buildMergeEnvelopesFromSnapshot(
     ts += 1;
     return ts;
   };
+  const asAction = (payload: Record<string, unknown>): DomainAction =>
+    payload as unknown as DomainAction;
 
+  // 1. Areas
   for (const area of snapshot.areas) {
     ops.push({
       op_id: generateUuid(),
@@ -233,6 +239,7 @@ export function buildMergeEnvelopesFromSnapshot(
     });
   }
 
+  // 2. Projects
   for (const project of snapshot.projects) {
     ops.push({
       op_id: generateUuid(),
@@ -264,24 +271,45 @@ export function buildMergeEnvelopesFromSnapshot(
     }
   }
 
-  for (const rawTag of snapshot.tags) {
-    if (typeof rawTag.id === 'string' && typeof rawTag.name === 'string') {
+  // 3. Headings
+  for (const rawHeading of snapshot.headings) {
+    if (
+      typeof rawHeading.id === 'string' &&
+      typeof rawHeading.project_id === 'string' &&
+      typeof rawHeading.title === 'string'
+    ) {
+      const createdAt =
+        typeof rawHeading.created_at === 'number' && rawHeading.created_at > 0
+          ? rawHeading.created_at
+          : nextTs();
       ops.push({
         op_id: generateUuid(),
         actor_id: actorId,
         actor_type: actorType,
-        timestamp_ms: nextTs(),
-        action: {
-          type: 'upsert_tag',
-          tag_id: rawTag.id,
-          name: rawTag.name,
-          parent_id: typeof rawTag.parent_id === 'string' ? rawTag.parent_id : null,
-          shortcut_slot: typeof rawTag.shortcut_slot === 'number' ? rawTag.shortcut_slot : null,
-        },
+        timestamp_ms: createdAt,
+        action: asAction({
+          type: 'create_heading',
+          heading_id: rawHeading.id,
+          project_id: rawHeading.project_id,
+          title: rawHeading.title,
+        }),
       });
+      if (typeof rawHeading.archived_at === 'number') {
+        ops.push({
+          op_id: generateUuid(),
+          actor_id: actorId,
+          actor_type: actorType,
+          timestamp_ms: rawHeading.archived_at || nextTs(),
+          action: asAction({
+            type: 'archive_heading',
+            heading_id: rawHeading.id,
+          }),
+        });
+      }
     }
   }
 
+  // 4. Tasks
   for (const task of snapshot.tasks) {
     ops.push({
       op_id: generateUuid(),
@@ -356,6 +384,200 @@ export function buildMergeEnvelopesFromSnapshot(
     }
   }
 
+  // 5. Checklist items
+  for (const rawItem of snapshot.checklist_items) {
+    if (
+      typeof rawItem.id === 'string' &&
+      typeof rawItem.task_id === 'string' &&
+      typeof rawItem.text === 'string'
+    ) {
+      const updatedAt =
+        typeof rawItem.updated_at === 'number' && rawItem.updated_at > 0
+          ? rawItem.updated_at
+          : nextTs();
+      ops.push({
+        op_id: generateUuid(),
+        actor_id: actorId,
+        actor_type: actorType,
+        timestamp_ms: updatedAt,
+        action: asAction({
+          type: 'upsert_checklist_item',
+          item_id: rawItem.id,
+          task_id: rawItem.task_id,
+          text: rawItem.text,
+          completed: Boolean(rawItem.completed),
+        }),
+      });
+    }
+  }
+
+  // 6. Tags
+  for (const rawTag of snapshot.tags) {
+    if (typeof rawTag.id === 'string' && typeof rawTag.name === 'string') {
+      ops.push({
+        op_id: generateUuid(),
+        actor_id: actorId,
+        actor_type: actorType,
+        timestamp_ms: nextTs(),
+        action: {
+          type: 'upsert_tag',
+          tag_id: rawTag.id,
+          name: rawTag.name,
+          parent_id: typeof rawTag.parent_id === 'string' ? rawTag.parent_id : null,
+          shortcut_slot: typeof rawTag.shortcut_slot === 'number' ? rawTag.shortcut_slot : null,
+        },
+      });
+    }
+  }
+
+  // 7. Reminders
+  for (const rawRem of snapshot.reminders) {
+    if (
+      typeof rawRem.id === 'string' &&
+      typeof rawRem.task_id === 'string' &&
+      typeof rawRem.time === 'string' &&
+      typeof rawRem.timezone === 'string'
+    ) {
+      const updatedAt =
+        typeof rawRem.updated_at === 'number' && rawRem.updated_at > 0
+          ? rawRem.updated_at
+          : nextTs();
+      ops.push({
+        op_id: generateUuid(),
+        actor_id: actorId,
+        actor_type: actorType,
+        timestamp_ms: updatedAt,
+        action: asAction({
+          type: 'upsert_reminder',
+          reminder_id: rawRem.id,
+          task_id: rawRem.task_id,
+          time: rawRem.time,
+          timezone: rawRem.timezone,
+        }),
+      });
+
+      const state = rawRem.state as { status?: string; until?: number; at?: number } | undefined;
+      if (state?.status === 'snoozed' && typeof state.until === 'number') {
+        ops.push({
+          op_id: generateUuid(),
+          actor_id: actorId,
+          actor_type: actorType,
+          timestamp_ms: nextTs(),
+          action: asAction({
+            type: 'snooze_reminder',
+            reminder_id: rawRem.id,
+            until: state.until,
+          }),
+        });
+      } else if (state?.status === 'dismissed') {
+        ops.push({
+          op_id: generateUuid(),
+          actor_id: actorId,
+          actor_type: actorType,
+          timestamp_ms: typeof state.at === 'number' ? state.at : nextTs(),
+          action: asAction({
+            type: 'dismiss_reminder',
+            reminder_id: rawRem.id,
+          }),
+        });
+      }
+    }
+  }
+
+  // 8. Repeat templates
+  for (const rawTpl of snapshot.repeat_templates) {
+    if (
+      typeof rawTpl.id === 'string' &&
+      typeof rawTpl.title === 'string' &&
+      rawTpl.mode !== undefined &&
+      rawTpl.cadence !== undefined
+    ) {
+      const updatedAt =
+        typeof rawTpl.updated_at === 'number' && rawTpl.updated_at > 0
+          ? rawTpl.updated_at
+          : nextTs();
+      ops.push({
+        op_id: generateUuid(),
+        actor_id: actorId,
+        actor_type: actorType,
+        timestamp_ms: updatedAt,
+        action: asAction({
+          type: 'upsert_repeat_template',
+          template_id: rawTpl.id,
+          target_kind: rawTpl.target_kind ?? 'task',
+          title: rawTpl.title,
+          notes: typeof rawTpl.notes === 'string' ? rawTpl.notes : '',
+          parent: rawTpl.parent ?? null,
+          mode: rawTpl.mode,
+          cadence: rawTpl.cadence,
+          deadline_offset_days:
+            typeof rawTpl.deadline_offset_days === 'number' ? rawTpl.deadline_offset_days : null,
+          reminder_time: typeof rawTpl.reminder_time === 'string' ? rawTpl.reminder_time : null,
+          end_date: typeof rawTpl.end_date === 'string' ? rawTpl.end_date : null,
+        }),
+      });
+
+      if (rawTpl.paused === true) {
+        ops.push({
+          op_id: generateUuid(),
+          actor_id: actorId,
+          actor_type: actorType,
+          timestamp_ms: nextTs(),
+          action: asAction({
+            type: 'pause_repeat_template',
+            template_id: rawTpl.id,
+            paused: true,
+          }),
+        });
+      }
+
+      if (typeof rawTpl.stopped_at === 'number') {
+        ops.push({
+          op_id: generateUuid(),
+          actor_id: actorId,
+          actor_type: actorType,
+          timestamp_ms: rawTpl.stopped_at || nextTs(),
+          action: asAction({
+            type: 'stop_repeat_template',
+            template_id: rawTpl.id,
+          }),
+        });
+      }
+    }
+  }
+
+  // 9. External refs
+  for (const rawRef of snapshot.external_refs) {
+    if (
+      typeof rawRef.id === 'string' &&
+      typeof rawRef.task_id === 'string' &&
+      typeof rawRef.provider === 'string' &&
+      typeof rawRef.external_id === 'string' &&
+      typeof rawRef.external_url === 'string'
+    ) {
+      ops.push({
+        op_id: generateUuid(),
+        actor_id: actorId,
+        actor_type: actorType,
+        timestamp_ms:
+          typeof rawRef.last_synced_at === 'number' && rawRef.last_synced_at > 0
+            ? rawRef.last_synced_at
+            : nextTs(),
+        action: asAction({
+          type: 'upsert_external_ref',
+          external_ref_id: rawRef.id,
+          task_id: rawRef.task_id,
+          provider: rawRef.provider,
+          external_id: rawRef.external_id,
+          external_url: rawRef.external_url,
+          remote_status: typeof rawRef.remote_status === 'string' ? rawRef.remote_status : null,
+          sync_mode: rawRef.sync_mode === 'two_way_complete' ? 'two_way_complete' : 'link_only',
+        }),
+      });
+    }
+  }
+
+  // 10. User task plans
   for (const plan of snapshot.user_task_plans) {
     ops.push({
       op_id: generateUuid(),
@@ -373,6 +595,7 @@ export function buildMergeEnvelopesFromSnapshot(
     });
   }
 
+  // 11. Order entries
   for (const order of snapshot.order_entries) {
     const context: OrderContext =
       typeof order.context === 'object' &&

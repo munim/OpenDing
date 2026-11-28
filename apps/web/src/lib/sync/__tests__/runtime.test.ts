@@ -15,7 +15,7 @@ import {
 } from '../../engine/client';
 import { SyncOutbox } from '../outbox';
 import type { EventSourceLike, WebSocketLike } from '../realtime';
-import { evictRevokedScope } from '../reconcile';
+import { evictRevokedScope, buildMergeEnvelopesFromSnapshot } from '../reconcile';
 import { SyncRuntime } from '../runtime.svelte';
 import {
   PROTOCOL_VERSION,
@@ -992,5 +992,479 @@ describe('SyncRuntime', () => {
     expect(titles).toContain('Existing Cloud Task');
     expect(titles).toContain('Created Before Sign-In');
     runtime.dispose();
+  });
+
+  it('defers durable outbox cursor persistence until focusout actually applies deferred snapshot and ops', async () => {
+    const idb = new IDBFactory();
+    const outbox = new SyncOutbox({ dbName: 'rt_defer_cursor', indexedDB: idb });
+    let pullCalls = 0;
+
+    const remoteOp2: ServerOpRecord = {
+      server_seq: 2,
+      received_at_ms: Date.now(),
+      envelope: {
+        protocol_version: PROTOCOL_VERSION,
+        op_id: 'remote-pull-op-2',
+        actor_id: USER_ID,
+        actor_type: 'human',
+        timestamp_ms: Date.now(),
+        client_seq: 1,
+        action: makeCreateTaskAction('task-pull-2', 'Pulled While Typing'),
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/sync/snapshot')) {
+        return jsonResponse(emptyServerSnapshot(1, [makeTask('task-snap-1', 'Snapshot Task 1')]));
+      }
+      if (url.includes('/api/v1/sync/pull')) {
+        pullCalls += 1;
+        if (pullCalls === 1) {
+          return jsonResponse({
+            protocol_version: PROTOCOL_VERSION,
+            ops: [],
+            revoked_scopes: [],
+            next_seq: 1,
+            next_cursor: 1,
+            has_more: false,
+            latest_seq: 1,
+            server_time_ms: Date.now(),
+          } satisfies PullResponse);
+        }
+        return jsonResponse({
+          protocol_version: PROTOCOL_VERSION,
+          ops: [remoteOp2],
+          revoked_scopes: [],
+          next_seq: 2,
+          next_cursor: 2,
+          has_more: false,
+          latest_seq: 2,
+          server_time_ms: Date.now(),
+        } satisfies PullResponse);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = 'Drafting...';
+    document.body.appendChild(input);
+    input.focus();
+
+    const raw = new InMemoryEngineClient();
+    const runtime = new SyncRuntime({
+      outbox,
+      fetch: fetchMock,
+      WebSocket: MockWs,
+      EventSource: MockSse,
+    });
+    const engine = runtime.wrapEngine(raw);
+    await engine.init();
+
+    // 1. Bootstrap while actively typing: durable cursor MUST stay 0 until focusout flush!
+    await runtime.configureRemote({ baseUrl: 'http://sync.local' });
+    expect(runtime.getSyncStatus().cursor).toBe(0);
+    expect(outbox.getCursor()).toBe(0);
+    expect(raw.getSnapshot().tasks).toHaveLength(0);
+
+    // Blur -> deferred snapshot applies AND durable cursor advances to 1
+    input.blur();
+    await runtime.flushDeferredRemoteUpdates();
+    expect(runtime.getSyncStatus().cursor).toBe(1);
+    expect(outbox.getCursor()).toBe(1);
+    expect(raw.getSnapshot().tasks.map((t) => t.title)).toEqual(['Snapshot Task 1']);
+
+    // 2. Focus again, receive pulled op (seq 2) + WS op (seq 3): cursor MUST remain 1 until focusout!
+    input.focus();
+    await runtime.triggerSync();
+    expect(runtime.getSyncStatus().cursor).toBe(1);
+    expect(outbox.getCursor()).toBe(1);
+
+    const remoteOp3: ServerOpRecord = {
+      server_seq: 3,
+      received_at_ms: Date.now(),
+      envelope: {
+        protocol_version: PROTOCOL_VERSION,
+        op_id: 'remote-ws-op-3',
+        actor_id: USER_ID,
+        actor_type: 'human',
+        timestamp_ms: Date.now(),
+        client_seq: 2,
+        action: makeCreateTaskAction('task-ws-3', 'WS While Typing'),
+      },
+    };
+    MockWs.instances[0].open();
+    MockWs.instances[0].sendJson({
+      type: 'ops_available',
+      latest_seq: 3,
+      ops: [remoteOp3],
+    });
+    await vi.waitFor(() => {
+      expect(runtime.getSyncStatus().deferredRemoteCount).toBe(2);
+    });
+    expect(runtime.getSyncStatus().cursor).toBe(1);
+    expect(outbox.getCursor()).toBe(1);
+
+    // Blur -> both deferred ops apply and durable cursor persists to 3
+    input.blur();
+    document.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(runtime.getSyncStatus().cursor).toBe(3);
+    });
+    expect(outbox.getCursor()).toBe(3);
+    expect(raw.getSnapshot().tasks.map((t) => t.title)).toEqual([
+      'Snapshot Task 1',
+      'Pulled While Typing',
+      'WS While Typing',
+    ]);
+
+    input.remove();
+    runtime.dispose();
+  });
+
+  it('aligns wrapped dispatch actor_id and getUserId with remoteConfig.userId', async () => {
+    const LOCAL_ANON_ID = '99999999-9999-4999-8999-999999999999';
+    const AUTH_USER_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const pushed: PushRequest[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/sync/snapshot')) return jsonResponse(emptyServerSnapshot(0));
+      if (url.endsWith('/api/v1/sync/push')) {
+        const req = JSON.parse(String(init?.body)) as PushRequest;
+        pushed.push(req);
+        return jsonResponse({
+          protocol_version: PROTOCOL_VERSION,
+          accepted_op_ids: req.ops.map((o) => o.op_id),
+          duplicate_op_ids: [],
+          rejected: [],
+          latest_seq: req.ops.length,
+          acks: [],
+          server_cursor: req.ops.length,
+          server_time_ms: Date.now(),
+        } satisfies PushResponse);
+      }
+      return jsonResponse({
+        protocol_version: PROTOCOL_VERSION,
+        ops: [],
+        revoked_scopes: [],
+        next_seq: 1,
+        next_cursor: 1,
+        has_more: false,
+        latest_seq: 1,
+        server_time_ms: Date.now(),
+      } satisfies PullResponse);
+    });
+
+    const raw = new InMemoryEngineClient(LOCAL_ANON_ID);
+    const runtime = new SyncRuntime({
+      outbox: new SyncOutbox({ dbName: 'rt_actor_align', indexedDB: new IDBFactory() }),
+      fetch: fetchMock,
+      WebSocket: MockWs,
+      EventSource: MockSse,
+      pushDebounceMs: 10_000,
+    });
+    const engine = runtime.wrapEngine(raw);
+    await engine.init();
+    expect(engine.getUserId()).toBe(LOCAL_ANON_ID);
+
+    await runtime.configureRemote({ baseUrl: 'http://sync.local', userId: AUTH_USER_ID });
+    expect(engine.getUserId()).toBe(AUTH_USER_ID);
+
+    const res = await engine.dispatch(makeCreateTaskAction('task-actor-1', 'Signed-in task'));
+    expect(res.op.meta.actor_id).toBe(AUTH_USER_ID);
+
+    await runtime.triggerSync();
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0].ops[0].actor_id).toBe(AUTH_USER_ID);
+    runtime.dispose();
+  });
+
+  it('ignores stale mid-flight performSyncPass completion and failures after configureRemote(null)', async () => {
+    let resolveSnapshot!: (resp: Response) => void;
+    let rejectSnapshot!: (err: Error) => void;
+    let callIdx = 0;
+
+    const fetchMock = vi.fn(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveSnapshot = resolve;
+        });
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        rejectSnapshot = reject;
+      });
+    });
+
+    const raw = new InMemoryEngineClient();
+    const runtime = new SyncRuntime({
+      outbox: new SyncOutbox({ dbName: 'rt_stale_guard', indexedDB: new IDBFactory() }),
+      fetch: fetchMock,
+      WebSocket: MockWs,
+      EventSource: MockSse,
+    });
+    const engine = runtime.wrapEngine(raw);
+    await engine.init();
+
+    // Case 1: configureRemote(null) while snapshot fetch is in flight -> resolved response ignored
+    const pending1 = runtime.configureRemote({ baseUrl: 'http://sync.local' });
+    await vi.waitFor(() => {
+      expect(typeof resolveSnapshot).toBe('function');
+    });
+    await runtime.configureRemote(null);
+    expect(runtime.getSyncStatus().state).toEqual({ kind: 'local_only' });
+
+    resolveSnapshot(jsonResponse(emptyServerSnapshot(5)));
+    await pending1;
+
+    expect(runtime.getSyncStatus().state).toEqual({ kind: 'local_only' });
+    expect(runtime.getSyncStatus().transport).toBe('disconnected');
+    expect(MockWs.instances).toHaveLength(0);
+
+    // Case 2: configureRemote(null) while failing fetch is in flight -> rejection ignored
+    const pending2 = runtime.configureRemote({ baseUrl: 'http://sync.local' });
+    await vi.waitFor(() => {
+      expect(typeof rejectSnapshot).toBe('function');
+    });
+    await runtime.configureRemote(null);
+    rejectSnapshot(new Error('network reset'));
+    await pending2;
+
+    expect(runtime.getSyncStatus().state).toEqual({ kind: 'local_only' });
+    expect(MockWs.instances).toHaveLength(0);
+    runtime.dispose();
+  });
+
+  it('stops pull paging early without regressing cursor when ingestRemoteOps triggers needsResync', async () => {
+    let snapshotCalls = 0;
+    let pullCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/sync/snapshot')) {
+        snapshotCalls += 1;
+        if (snapshotCalls === 1) {
+          return jsonResponse(emptyServerSnapshot(5));
+        }
+        return jsonResponse(
+          emptyServerSnapshot(50, [makeTask('task-resynced', 'Authoritative After Resync')]),
+        );
+      }
+      if (url.includes('/api/v1/sync/pull')) {
+        pullCalls += 1;
+        if (pullCalls === 1) {
+          return jsonResponse({
+            protocol_version: PROTOCOL_VERSION,
+            ops: [],
+            revoked_scopes: [],
+            next_seq: 5,
+            next_cursor: 5,
+            has_more: false,
+            latest_seq: 5,
+            server_time_ms: Date.now(),
+          } satisfies PullResponse);
+        }
+        // Page 1 returns an update for a missing task -> triggers needsResync -> snapshot at seq 50
+        return jsonResponse({
+          protocol_version: PROTOCOL_VERSION,
+          ops: [
+            {
+              server_seq: 10,
+              received_at_ms: Date.now(),
+              envelope: {
+                protocol_version: PROTOCOL_VERSION,
+                op_id: 'remote-missing-target-op',
+                actor_id: USER_ID,
+                actor_type: 'human',
+                timestamp_ms: Date.now(),
+                client_seq: 1,
+                action: {
+                  type: 'update_task_content',
+                  task_id: 'nonexistent-task',
+                  title: 'Will trigger resync',
+                  notes: null,
+                  assignee_id: 'unchanged',
+                  source_url: 'unchanged',
+                },
+              },
+            },
+          ],
+          revoked_scopes: [],
+          next_seq: 10,
+          next_cursor: 10,
+          has_more: true,
+          latest_seq: 50,
+          server_time_ms: Date.now(),
+        } satisfies PullResponse);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const raw = new InMemoryEngineClient();
+    const outbox = new SyncOutbox({ dbName: 'rt_resync_pull', indexedDB: new IDBFactory() });
+    const runtime = new SyncRuntime({
+      outbox,
+      fetch: fetchMock,
+      WebSocket: MockWs,
+      EventSource: MockSse,
+    });
+    const engine = runtime.wrapEngine(raw);
+    await engine.init();
+
+    await runtime.configureRemote({ baseUrl: 'http://sync.local' });
+    expect(pullCalls).toBe(1);
+    expect(runtime.getSyncStatus().cursor).toBe(5);
+
+    await runtime.triggerSync();
+
+    // Must stop after page 1 resync (total 2 pull calls, NOT 3+) and keep cursor at 50 (NOT regressed to 10)
+    expect(pullCalls).toBe(2);
+    expect(snapshotCalls).toBe(2);
+    expect(runtime.getSyncStatus().cursor).toBe(50);
+    expect(outbox.getCursor()).toBe(50);
+    expect(raw.getSnapshot().tasks.map((t) => t.title)).toEqual(['Authoritative After Resync']);
+    runtime.dispose();
+  });
+
+  it('emits full local snapshot entities in strict dependency order during mergeLocalOnSignIn', () => {
+    const snap: Snapshot = {
+      areas: [
+        {
+          id: 'area-1',
+          name: 'Work',
+          tag_ids: [],
+          created_by: USER_ID,
+          updated_by: USER_ID,
+          created_at: 10,
+          updated_at: 10,
+        },
+      ],
+      projects: [
+        {
+          id: 'proj-1',
+          title: 'Launch',
+          notes: '',
+          area_id: 'area-1',
+          planning: 'active',
+          deadline: null,
+          evening_intent: false,
+          lifecycle: { status: 'open' },
+          logged_at: null,
+          trashed_at: null,
+          tag_ids: [],
+          created_by: USER_ID,
+          updated_by: USER_ID,
+          created_at: 20,
+          updated_at: 20,
+        },
+      ],
+      headings: [
+        {
+          id: 'head-1',
+          project_id: 'proj-1',
+          title: 'Phase 1',
+          archived_at: 25,
+          created_at: 22,
+          updated_at: 25,
+        },
+      ],
+      tasks: [
+        makeTask('task-1', 'Ship v1', {
+          parent: { project: { project_id: 'proj-1', heading_id: 'head-1' } },
+          processing: 'processed',
+        }),
+      ],
+      checklist_items: [
+        {
+          id: 'chk-1',
+          task_id: 'task-1',
+          text: 'Verify checklist',
+          completed: true,
+          created_at: 30,
+          updated_at: 30,
+        },
+      ],
+      tags: [{ id: 'tag-1', name: 'Urgent', parent_id: null, shortcut_slot: 1 }],
+      reminders: [
+        {
+          id: 'rem-1',
+          task_id: 'task-1',
+          time: '09:00',
+          timezone: 'UTC',
+          state: { status: 'snoozed', until: 1_700_000_999_000 },
+          updated_at: 40,
+        },
+      ],
+      repeat_templates: [
+        {
+          id: 'rep-1',
+          target_kind: 'task',
+          title: 'Weekly review',
+          notes: '',
+          parent: null,
+          mode: 'fixed_schedule',
+          cadence: { kind: 'weekly', interval: 1, weekdays: ['mon'] },
+          deadline_offset_days: null,
+          reminder_time: null,
+          end_date: null,
+          paused: true,
+          stopped_at: null,
+          created_by: USER_ID,
+          updated_at: 50,
+        },
+      ],
+      external_refs: [
+        {
+          id: 'ext-1',
+          task_id: 'task-1',
+          provider: 'github',
+          external_id: '42',
+          external_url: 'https://github.com/org/repo/issues/42',
+          remote_status: 'open',
+          sync_mode: 'link_only',
+          last_synced_at: 60,
+        },
+      ],
+      user_task_plans: [
+        {
+          user_id: 'old-local-user',
+          task_id: 'task-1',
+          planning: { scheduled: '2026-11-28' },
+          evening_intent: false,
+          today_order: 'a0',
+          updated_at: 70,
+        },
+      ],
+      order_entries: [
+        {
+          context: { personal_today: 'old-local-user' },
+          item_id: 'task-1',
+          position: 'a0',
+          updated_at: 80,
+        },
+      ],
+      share_grants: [],
+    };
+
+    const ops = buildMergeEnvelopesFromSnapshot(snap, USER_ID);
+    const types = ops.map((o) => o.action.type);
+    expect(types).toEqual([
+      'create_area',
+      'create_project',
+      'create_heading',
+      'archive_heading',
+      'create_task',
+      'upsert_checklist_item',
+      'upsert_tag',
+      'upsert_reminder',
+      'snooze_reminder',
+      'upsert_repeat_template',
+      'pause_repeat_template',
+      'upsert_external_ref',
+      'assign_personal_plan',
+      'reorder_item',
+    ]);
   });
 });

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick, type Snippet } from 'svelte';
+  import { onMount, tick, untrack, type Snippet } from 'svelte';
   import {
     ChecklistEditor,
     extractChecklistItems,
@@ -135,7 +135,16 @@
     type HeadingDropPayload,
     type RowReorderPayload,
   } from './features/dnd';
+  import { AuthScreen, authStore } from './features/auth';
   import {
+    InviteAcceptView,
+    parseInviteTokenFromPath,
+    ShareSheet,
+    sharingStore,
+    type ResourceType,
+  } from './features/sharing';
+  import {
+    createEmptySnapshot,
     createEngineClient,
     localTodayIso,
     type Area,
@@ -223,6 +232,17 @@
   let shortcutsHubOpen = $state(false);
   let preferencesOpen = $state(false);
   let quotaExportBusy = $state(false);
+  let inviteToken = $state<string | null>(
+    typeof window !== 'undefined' ? parseInviteTokenFromPath(window.location.pathname) : null,
+  );
+  let shareSheetOpen = $state(false);
+  let shareSheetAnchor = $state<HTMLElement | null>(null);
+  let shareSheetTarget = $state<{
+    resourceType: ResourceType;
+    resourceId: string;
+    resourceName: string;
+    parentAreaId: string | null;
+  } | null>(null);
 
   let optionsAnchor = $state<HTMLElement | null>(null);
   let nestedThemeAnchor = $state<HTMLElement | null>(null);
@@ -242,6 +262,8 @@
   let engineReady = $state(false);
   let engineError = $state<string | null>(null);
   let engineUserId = $state('');
+  let hasBootstrapSyncOverride = $state(false);
+  let wiredAuthSyncKey: string | null = null;
 
   let captureTitle = $state('');
   let captureBusy = $state(false);
@@ -319,7 +341,112 @@
   const areaById = $derived(
     Object.fromEntries(allAreas.map((a) => [a.id, a])) as Record<string, Area>,
   );
-  const planByTask = $derived(buildPlanMap(allPlans, engineUserId || undefined));
+  const activeUserId = $derived(authStore.user?.id || engineUserId);
+  const planByTask = $derived(buildPlanMap(allPlans, activeUserId || undefined));
+  const sharedResourceKeys = $derived(sharingStore.getSharedResourceKeys(allProjects));
+
+  const activeRouteReadOnly = $derived.by(() => {
+    const r = viewRouter.current;
+    if (r.kind === 'project') {
+      const proj = projectById[r.id];
+      return sharingStore.getUserRole('project', r.id, activeUserId, proj?.area_id ?? null) === 'viewer';
+    }
+    if (r.kind === 'area') {
+      return sharingStore.getUserRole('area', r.id, activeUserId) === 'viewer';
+    }
+    return false;
+  });
+
+  function getCurrentActorId(): string {
+    return authStore.user?.id || engineClient?.getUserId() || engineUserId;
+  }
+
+  const VIEWER_LOCK_TOAST = 'Read-only (Viewer) — shared items cannot be modified';
+
+  function isTaskReadOnly(taskId: string): boolean {
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return false;
+    return sharingStore.getTaskSharingState(task, allProjects, activeUserId).readOnly;
+  }
+
+  function isTargetContainerReadOnly(parent: TaskParent | null): boolean {
+    if (!parent) return false;
+    if ('project' in parent) {
+      const proj = projectById[parent.project.project_id];
+      return (
+        sharingStore.getUserRole(
+          'project',
+          parent.project.project_id,
+          activeUserId,
+          proj?.area_id ?? null,
+        ) === 'viewer'
+      );
+    }
+    return sharingStore.getUserRole('area', parent.area, activeUserId) === 'viewer';
+  }
+
+  function blockReadOnlyTask(taskId: string): boolean {
+    if (!isTaskReadOnly(taskId)) return false;
+    toast.show(VIEWER_LOCK_TOAST);
+    return true;
+  }
+
+  function blockReadOnlyRoute(): boolean {
+    if (!activeRouteReadOnly) return false;
+    toast.show(VIEWER_LOCK_TOAST);
+    return true;
+  }
+
+  function filterEditableTaskIds(ids: readonly string[]): string[] {
+    const editable = ids.filter((id) => !isTaskReadOnly(id));
+    if (editable.length < ids.length) {
+      toast.show(VIEWER_LOCK_TOAST);
+    }
+    return editable;
+  }
+
+  $effect(() => {
+    const u = authStore.user;
+    if (u) {
+      untrack(() => {
+        sharingStore.registerUser({
+          id: u.id,
+          displayName: u.display_name,
+          username: u.username,
+          email: u.email,
+        });
+      });
+    }
+  });
+
+  $effect(() => {
+    const uid = activeUserId;
+    const ready = engineReady;
+    if (ready && uid) {
+      untrack(() => {
+        if (engineClient) {
+          void refreshSnapshot();
+        }
+      });
+    }
+  });
+
+  $effect(() => {
+    const r = viewRouter.current;
+    const isAuthed = authStore.isAuthenticated;
+    if (!isAuthed) return;
+    untrack(() => {
+      if (r.kind === 'project') {
+        void sharingStore.loadMembers('project', r.id).catch(() => {});
+        const proj = projectById[r.id];
+        if (proj?.area_id) {
+          void sharingStore.loadMembers('area', proj.area_id).catch(() => {});
+        }
+      } else if (r.kind === 'area') {
+        void sharingStore.loadMembers('area', r.id).catch(() => {});
+      }
+    });
+  });
 
   const overdueTodayCount = $derived(
     allTasks.filter((task) => {
@@ -610,9 +737,11 @@
   });
 
   const showQuickCapture = $derived(
-    !tagManagerOpen &&
+    !inviteToken &&
+      !tagManagerOpen &&
       !shortcutsHubOpen &&
       !preferencesOpen &&
+      !activeRouteReadOnly &&
       viewRouter.current.kind !== 'logbook' &&
       viewRouter.current.kind !== 'trash',
   );
@@ -702,7 +831,7 @@
   }
 
   async function handleMobileCompleteAndLog(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     try {
@@ -710,7 +839,7 @@
         await engineClient.dispatch({
           type: 'complete_task',
           task_id: taskId,
-          completed_by: engineClient.getUserId(),
+          completed_by: getCurrentActorId(),
         });
       }
       await engineClient.dispatch({
@@ -800,7 +929,7 @@
         }
         await engineClient.dispatch({
           type: 'assign_personal_plan',
-          user_id: engineClient.getUserId(),
+          user_id: getCurrentActorId(),
           task_id: taskId,
           planning,
           evening_intent: evening,
@@ -827,7 +956,12 @@
     processing: ProcessingState,
   ): Promise<void> {
     if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    const ids = [...mobileSelectedIds];
+    if (isTargetContainerReadOnly(parent)) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return;
+    }
+    const ids = filterEditableTaskIds(mobileSelectedIds);
+    if (ids.length === 0) return;
     try {
       for (const taskId of ids) {
         await engineClient.dispatch({
@@ -847,6 +981,8 @@
 
   async function handleMobileBatchCreateProjectAndMove(projectTitle: string): Promise<void> {
     if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
+    const ids = filterEditableTaskIds(mobileSelectedIds);
+    if (ids.length === 0) return;
     const cleanTitle = projectTitle.trim();
     if (!cleanTitle) return;
     const projectId = crypto.randomUUID();
@@ -872,7 +1008,8 @@
 
   async function handleMobileBatchComplete(): Promise<void> {
     if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    const ids = [...mobileSelectedIds];
+    const ids = filterEditableTaskIds(mobileSelectedIds);
+    if (ids.length === 0) return;
     try {
       for (const taskId of ids) {
         const task = allTasks.find((t) => t.id === taskId);
@@ -880,7 +1017,7 @@
         await engineClient.dispatch({
           type: 'complete_task',
           task_id: taskId,
-          completed_by: engineClient.getUserId(),
+          completed_by: getCurrentActorId(),
         });
       }
       if (logMode === 'immediate') {
@@ -900,7 +1037,8 @@
 
   async function handleMobileBatchTrash(): Promise<void> {
     if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    const ids = [...mobileSelectedIds];
+    const ids = filterEditableTaskIds(mobileSelectedIds);
+    if (ids.length === 0) return;
     try {
       for (const taskId of ids) {
         await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
@@ -970,7 +1108,11 @@
   async function refreshSnapshot(): Promise<void> {
     if (!engineClient || !engineReady) return;
     const [viewSnap, exportedJson] = await Promise.all([
-      engineClient.queryView({ view: 'all', today: todayIso }),
+      engineClient.queryView({
+        view: 'all',
+        today: todayIso,
+        user_id: activeUserId || undefined,
+      }),
       engineClient.exportJson(),
     ]);
     const full = JSON.parse(exportedJson) as Snapshot;
@@ -986,6 +1128,82 @@
     allRepeatTemplates = extractRepeatTemplates(full.repeat_templates);
     engineCounts = viewSnap.counts;
     bumpUndo();
+  }
+
+  function openShareForProject(project: Project, anchor: HTMLElement | null): void {
+    shareSheetTarget = {
+      resourceType: 'project',
+      resourceId: project.id,
+      resourceName: project.title,
+      parentAreaId: project.area_id,
+    };
+    shareSheetAnchor = anchor;
+    shareSheetOpen = true;
+  }
+
+  function openShareForArea(area: Area, anchor: HTMLElement | null): void {
+    shareSheetTarget = {
+      resourceType: 'area',
+      resourceId: area.id,
+      resourceName: area.name,
+      parentAreaId: null,
+    };
+    shareSheetAnchor = anchor;
+    shareSheetOpen = true;
+  }
+
+  function dismissInviteView(): void {
+    inviteToken = null;
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/invite/')) {
+      window.history.replaceState({}, '', '/');
+    }
+  }
+
+  function handleInviteAccepted(target: {
+    resourceType: ResourceType;
+    resourceId: string;
+  }): void {
+    dismissInviteView();
+    preferencesOpen = false;
+    shortcutsHubOpen = false;
+    tagManagerOpen = false;
+    if (target.resourceType === 'project') {
+      navigateTo({ kind: 'project', id: target.resourceId });
+    } else {
+      navigateTo({ kind: 'area', id: target.resourceId });
+    }
+  }
+
+  async function handleWipeLocalCache(): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    await engineClient.importJson(JSON.stringify(createEmptySnapshot()));
+    sharingStore.clear();
+    await refreshSnapshot();
+    toast.show('Local workspace cache wiped');
+  }
+
+  async function handleEditorSelectAssignee(
+    taskId: string,
+    assigneeId: string | null,
+  ): Promise<void> {
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
+    const prev = allTasks.find((t) => t.id === taskId);
+    if (!prev || prev.assignee_id === assigneeId) return;
+    try {
+      await engineClient.dispatch({
+        type: 'update_task_content',
+        task_id: taskId,
+        title: null,
+        notes: null,
+        assignee_id: assigneeId ? { set: assigneeId } : 'clear',
+        source_url: 'unchanged',
+      });
+      await refreshSnapshot();
+      const label = assigneeId ? sharingStore.resolveAssigneeLabel(assigneeId) : null;
+      toast.show(label ? `Assigned to ${label}` : 'Cleared assignee');
+    } catch (err) {
+      toast.show(`Assignee update failed: ${formatError(err)}`);
+    }
   }
 
   async function focusQuickCapture(): Promise<void> {
@@ -1025,6 +1243,9 @@
       }
 
       const route = viewRouter.current;
+      if ((route.kind === 'project' || route.kind === 'area') && blockReadOnlyRoute()) {
+        return;
+      }
       const parent =
         route.kind === 'project'
           ? { project: { project_id: route.id, heading_id: null } }
@@ -1050,7 +1271,7 @@
       if (planning !== null) {
         await engineClient.dispatch({
           type: 'assign_personal_plan',
-          user_id: engineClient.getUserId(),
+          user_id: getCurrentActorId(),
           task_id: taskId,
           planning,
           evening_intent: eveningIntent,
@@ -1082,7 +1303,7 @@
   }
 
   async function handleToggleComplete(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const isCompleted = task.lifecycle.status === 'completed';
@@ -1093,7 +1314,7 @@
         await engineClient.dispatch({
           type: 'complete_task',
           task_id: taskId,
-          completed_by: engineClient.getUserId(),
+          completed_by: getCurrentActorId(),
         });
         if (logMode === 'immediate') {
           await engineClient.dispatch({
@@ -1122,7 +1343,7 @@
   }
 
   async function handleProjectNotesChange(notes: string): Promise<void> {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project') return;
+    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || activeRouteReadOnly) return;
     try {
       await engineClient.dispatch({
         type: 'update_project',
@@ -1141,7 +1362,7 @@
   }
 
   async function handleMobileProjectAction(action: MobileProjectAction): Promise<void> {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project') return;
+    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || blockReadOnlyRoute()) return;
     const project = projectById[activeRoute.id];
     if (!project) return;
     try {
@@ -1214,7 +1435,7 @@
       });
       await engineClient.dispatch({
         type: 'assign_personal_plan',
-        user_id: engineClient.getUserId(),
+        user_id: getCurrentActorId(),
         task_id: taskId,
         planning,
         evening_intent: evening,
@@ -1238,7 +1459,7 @@
       undoStack,
       tasks: allTasks,
       planByTask,
-      userId: engineClient.getUserId(),
+      userId: getCurrentActorId(),
     };
   }
 
@@ -1293,7 +1514,7 @@
       });
       await engineClient.dispatch({
         type: 'assign_personal_plan',
-        user_id: engineClient.getUserId(),
+        user_id: getCurrentActorId(),
         task_id: taskId,
         planning: { scheduled: todayIso },
         evening_intent: true,
@@ -1325,7 +1546,7 @@
       });
       await engineClient.dispatch({
         type: 'assign_personal_plan',
-        user_id: engineClient.getUserId(),
+        user_id: getCurrentActorId(),
         task_id: taskId,
         planning: { scheduled: dateIso },
         evening_intent: false,
@@ -1448,7 +1669,7 @@
     taskId: string,
     patch: { title: string; notes: string },
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const prev = allTasks.find((t) => t.id === taskId);
     if (!prev) return;
     if (prev.title === patch.title && prev.notes === patch.notes) return;
@@ -1491,7 +1712,7 @@
     const prevPlan = planByTask.get(taskId);
     try {
       const inverseActions: ExtendedDomainAction[] = [];
-      if (task.processing === 'inbox') {
+      if (task.processing === 'inbox' && !isTaskReadOnly(taskId)) {
         await engineClient.dispatch({
           type: 'move_task',
           task_id: taskId,
@@ -1507,7 +1728,7 @@
       }
       await engineClient.dispatch({
         type: 'assign_personal_plan',
-        user_id: engineClient.getUserId(),
+        user_id: getCurrentActorId(),
         task_id: taskId,
         planning,
         evening_intent: evening,
@@ -1515,7 +1736,7 @@
       });
       inverseActions.push({
         type: 'assign_personal_plan',
-        user_id: engineClient.getUserId(),
+        user_id: getCurrentActorId(),
         task_id: taskId,
         planning: prevPlan?.planning ?? 'active',
         evening_intent: prevPlan?.evening_intent ?? false,
@@ -1538,7 +1759,7 @@
     taskId: string,
     deadlineIso: string | null,
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const prevDeadline = task.deadline;
@@ -1570,7 +1791,11 @@
     parent: TaskParent | null,
     processing: ProcessingState,
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
+    if (isTargetContainerReadOnly(parent)) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return;
+    }
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const prevParent = task.parent;
@@ -1603,7 +1828,7 @@
     taskId: string,
     projectTitle: string,
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const cleanTitle = projectTitle.trim();
     if (!cleanTitle) return;
     const projectId = crypto.randomUUID();
@@ -1630,7 +1855,7 @@
   }
 
   async function handleEditorToggleTag(taskId: string, tagId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const prevTags = [...task.tag_ids];
@@ -1663,7 +1888,7 @@
     taskId: string,
     rawNames: readonly string[],
   ): Promise<void> {
-    if (!engineClient || !engineReady || rawNames.length === 0) return;
+    if (!engineClient || !engineReady || rawNames.length === 0 || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
 
@@ -1735,7 +1960,7 @@
     taskId: string,
     minutes: number | null,
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const prevMinutes = task.effort_minutes;
@@ -1765,7 +1990,7 @@
     taskId: string,
     time: string | null,
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const existing = reminderByTask.get(taskId);
     try {
       if (!time) {
@@ -1794,7 +2019,7 @@
     taskId: string,
     config: { cadence: RepeatCadencePreset; interval: number; mode: RepeatModeOption },
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const existingTemplate = resolveTaskRepeatTemplate(task);
@@ -1834,7 +2059,7 @@
   }
 
   async function handleEditorPauseRepeat(taskId: string, paused: boolean): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const existingTemplate = resolveTaskRepeatTemplate(task);
@@ -1853,7 +2078,7 @@
   }
 
   async function handleEditorStopRepeat(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const existingTemplate = resolveTaskRepeatTemplate(task);
@@ -1871,7 +2096,7 @@
   }
 
   async function handleEditorDuplicate(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const plan = planByTask.get(taskId);
@@ -1893,7 +2118,7 @@
       if (plan) {
         await engineClient.dispatch({
           type: 'assign_personal_plan',
-          user_id: engineClient.getUserId(),
+          user_id: getCurrentActorId(),
           task_id: copyId,
           planning: plan.planning,
           evening_intent: plan.evening_intent,
@@ -1908,7 +2133,7 @@
   }
 
   async function handleEditorConvertToProject(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const plan = planByTask.get(taskId);
@@ -1943,7 +2168,7 @@
   }
 
   async function handleEditorToggleCancel(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const wasCanceled = task.lifecycle.status === 'canceled';
@@ -1969,7 +2194,7 @@
   }
 
   async function handleEditorTrash(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     try {
@@ -2203,8 +2428,14 @@
   ): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || !selectionStore.hasSelection) return;
+    if (isTargetContainerReadOnly(parent)) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return;
+    }
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     try {
-      const result = await executeBatchMove(ctx, selectionStore.ids, parent, processing);
+      const result = await executeBatchMove(ctx, editableIds, parent, processing);
       if (result.affectedCount === 0) return;
       bumpUndo();
       await refreshSnapshot();
@@ -2216,6 +2447,8 @@
 
   async function handleBatchCreateProjectAndMove(projectTitle: string): Promise<void> {
     if (!engineClient || !engineReady || !selectionStore.hasSelection) return;
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     const cleanTitle = projectTitle.trim();
     if (!cleanTitle) return;
     const projectId = crypto.randomUUID();
@@ -2242,8 +2475,10 @@
   async function handleBatchDone(): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || !selectionStore.hasSelection) return;
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     try {
-      const result = await executeBatchComplete(ctx, selectionStore.ids);
+      const result = await executeBatchComplete(ctx, editableIds);
       if (result.affectedCount === 0) return;
       bumpUndo();
       await refreshSnapshot();
@@ -2257,8 +2492,10 @@
   async function handleBatchDuplicate(): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || !selectionStore.hasSelection) return;
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     try {
-      const result = await executeBatchDuplicate(ctx, selectionStore.ids);
+      const result = await executeBatchDuplicate(ctx, editableIds);
       if (result.affectedCount === 0) return;
       bumpUndo();
       await refreshSnapshot();
@@ -2271,8 +2508,10 @@
   async function handleBatchTrash(): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || !selectionStore.hasSelection) return;
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     try {
-      const result = await executeBatchTrash(ctx, selectionStore.ids);
+      const result = await executeBatchTrash(ctx, editableIds);
       if (result.affectedCount === 0) return;
       selectionStore.clear();
       bumpUndo();
@@ -2284,7 +2523,7 @@
   }
 
   async function handleCreateHeading(title: string): Promise<void> {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project') return;
+    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || blockReadOnlyRoute()) return;
     const trimmed = title.trim();
     if (!trimmed) return;
     const headingId = crypto.randomUUID();
@@ -2304,6 +2543,13 @@
 
   async function handleReorderRow(payload: RowReorderPayload): Promise<void> {
     if (!engineClient || !engineReady || payload.draggedIds.length === 0) return;
+    // Block reordering inside read-only shared Projects/Areas while still allowing personal Today reorder.
+    if (
+      (activeRoute.kind === 'project' || activeRoute.kind === 'area') &&
+      blockReadOnlyRoute()
+    ) {
+      return;
+    }
     const targetTask = allTasks.find((t) => t.id === payload.targetTaskId);
     if (!targetTask) return;
 
@@ -2335,7 +2581,7 @@
           if (wasEvening !== wantEvening) {
             await engineClient.dispatch({
               type: 'assign_personal_plan',
-              user_id: engineClient.getUserId(),
+              user_id: getCurrentActorId(),
               task_id: id,
               planning: { scheduled: todayIso },
               evening_intent: wantEvening,
@@ -2343,7 +2589,7 @@
             });
             inverseActions.push({
               type: 'assign_personal_plan',
-              user_id: engineClient.getUserId(),
+              user_id: getCurrentActorId(),
               task_id: id,
               planning: prevPlan?.planning ?? 'active',
               evening_intent: prevPlan?.evening_intent ?? false,
@@ -2430,10 +2676,13 @@
   async function handleDropHeading(payload: HeadingDropPayload): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || activeRoute.kind !== 'project' || payload.draggedIds.length === 0) return;
+    if (blockReadOnlyRoute()) return;
+    const editableIds = filterEditableTaskIds(payload.draggedIds);
+    if (editableIds.length === 0) return;
     try {
       const result = await executeBatchMove(
         ctx,
-        payload.draggedIds,
+        editableIds,
         { project: { project_id: activeRoute.id, heading_id: payload.headingId } },
         'processed',
       );
@@ -2461,17 +2710,21 @@
 
     try {
       if (target.kind === 'trash') {
-        await executeBatchTrash(ctx, resolvedIds);
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
+        await executeBatchTrash(ctx, editableIds);
       } else if (target.kind === 'logbook') {
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
         const logbookIds: string[] = [];
-        for (const taskId of resolvedIds) {
+        for (const taskId of editableIds) {
           const task = allTasks.find((t) => t.id === taskId);
           if (!task) continue;
           if (task.lifecycle.status === 'open') {
             await engineClient.dispatch({
               type: 'complete_task',
               task_id: taskId,
-              completed_by: engineClient.getUserId(),
+              completed_by: getCurrentActorId(),
             });
           }
           logbookIds.push(taskId);
@@ -2484,7 +2737,9 @@
           });
         }
       } else if (target.kind === 'inbox') {
-        await executeBatchMove(ctx, resolvedIds, null, 'inbox');
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
+        await executeBatchMove(ctx, editableIds, null, 'inbox');
       } else if (target.kind === 'today') {
         await executeBatchWhen(ctx, resolvedIds, { scheduled: todayIso }, false);
       } else if (target.kind === 'upcoming') {
@@ -2494,14 +2749,23 @@
       } else if (target.kind === 'someday') {
         await executeBatchWhen(ctx, resolvedIds, 'someday', false);
       } else if (target.kind === 'area') {
-        await executeBatchMove(ctx, resolvedIds, { area: target.id }, 'processed');
+        const targetParent: TaskParent = { area: target.id };
+        if (isTargetContainerReadOnly(targetParent)) {
+          toast.show(VIEWER_LOCK_TOAST);
+          return;
+        }
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
+        await executeBatchMove(ctx, editableIds, targetParent, 'processed');
       } else if (target.kind === 'project') {
-        await executeBatchMove(
-          ctx,
-          resolvedIds,
-          { project: { project_id: target.id, heading_id: null } },
-          'processed',
-        );
+        const targetParent: TaskParent = { project: { project_id: target.id, heading_id: null } };
+        if (isTargetContainerReadOnly(targetParent)) {
+          toast.show(VIEWER_LOCK_TOAST);
+          return;
+        }
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
+        await executeBatchMove(ctx, editableIds, targetParent, 'processed');
       }
       await refreshSnapshot();
     } catch (err) {
@@ -2723,6 +2987,25 @@
     }
   });
 
+  $effect(() => {
+    if (!engineReady || hasBootstrapSyncOverride) return;
+    const signedInUser = authStore.isAuthenticated ? authStore.user : null;
+    const serverUrl = authStore.serverUrl;
+    if (signedInUser && serverUrl) {
+      const nextKey = `${signedInUser.id}@${serverUrl}`;
+      if (wiredAuthSyncKey !== nextKey) {
+        wiredAuthSyncKey = nextKey;
+        void syncRuntime.configureRemote({
+          baseUrl: serverUrl,
+          userId: signedInUser.id,
+        });
+      }
+    } else if (wiredAuthSyncKey !== null) {
+      wiredAuthSyncKey = null;
+      void syncRuntime.configureRemote(null);
+    }
+  });
+
   onMount(() => {
     const keyboard = createKeyboardRouter();
     const noOverlayOpen = (): boolean => !quickFindOpen && getSurfaceStackSize() === 0;
@@ -2886,6 +3169,12 @@
     };
     window.addEventListener('keydown', handleTypeToSearch);
 
+    const handlePopState = (): void => {
+      inviteToken = parseInviteTokenFromPath(window.location.pathname);
+    };
+    window.addEventListener('popstate', handlePopState);
+    void authStore.restoreSessionIfPreviouslySignedIn();
+
     const stopOnlineSync = pwaStore.syncOnlineStatus();
     let swController: SwController | null = null;
     void registerServiceWorker({
@@ -2929,7 +3218,9 @@
 
     void (async () => {
       try {
-        await client.init();
+        const bootstrapSync = readBootstrapRemoteSyncConfig();
+        hasBootstrapSyncOverride = bootstrapSync !== null;
+        await client.init(bootstrapSync?.userId ? { userId: bootstrapSync.userId } : undefined);
         if (disposed) {
           await client.close();
           return;
@@ -2941,7 +3232,6 @@
           void refreshSnapshot();
         });
         await refreshSnapshot();
-        const bootstrapSync = readBootstrapRemoteSyncConfig();
         if (bootstrapSync && !disposed) {
           void syncRuntime.configureRemote(bootstrapSync);
         }
@@ -2954,6 +3244,7 @@
 
     return () => {
       disposed = true;
+      window.removeEventListener('popstate', handlePopState);
       stopOnlineSync();
       swController?.dispose();
       window.removeEventListener('keydown', handleTypeToSearch);
@@ -2988,6 +3279,7 @@
 {#snippet defaultNotesSlot(slot: NotesSlotProps)}
   <MarkdownNotes
     value={slot.notes}
+    readonly={slot.readOnly ?? false}
     placeholder="Notes"
     ariaLabel="Task notes"
     testId="task-editor-notes"
@@ -2999,8 +3291,103 @@
   />
 {/snippet}
 
-{#snippet mobileTaskRow(ctx: TaskRowContext)}
+{#snippet defaultTaskRow(ctx: TaskRowContext)}
+  {@const taskSharing = sharingStore.getTaskSharingState(ctx.task, allProjects, activeUserId)}
+  {@const assigneeLabel = taskSharing.isShared
+    ? sharingStore.resolveAssigneeLabel(ctx.task.assignee_id, taskSharing.members)
+    : null}
+  {@const completedByLabel = taskSharing.isShared && ctx.task.completed_by
+    ? sharingStore.resolveDisplayName(ctx.task.completed_by)
+    : null}
   {#if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
+    <TaskEditorCard
+      task={ctx.task}
+      plan={ctx.plan}
+      {todayIso}
+      allTags={allTags}
+      projects={allProjects}
+      areas={allAreas}
+      headings={allHeadings}
+      checklistItems={checklistByTask[ctx.task.id] ?? []}
+      reminder={reminderByTask.get(ctx.task.id)}
+      repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
+      isShared={taskSharing.isShared}
+      readOnly={taskSharing.readOnly}
+      shareMembers={taskSharing.members}
+      onSelectAssignee={handleEditorSelectAssignee}
+      onSaveContent={handleSaveTaskContent}
+      onToggleComplete={handleToggleComplete}
+      onSelectWhen={handleEditorSelectWhen}
+      onClearWhen={handleEditorClearWhen}
+      onSelectDeadline={handleEditorSelectDeadline}
+      onMoveTask={handleEditorMoveTask}
+      onCreateProjectAndMove={handleEditorCreateProjectAndMove}
+      onToggleTag={handleEditorToggleTag}
+      onCreateAndAttachTag={handleEditorCreateAndAttachTag}
+      onCreateAndAttachTags={handleEditorCreateAndAttachTags}
+      onSetEffort={handleEditorSetEffort}
+      onSetReminder={handleEditorSetReminder}
+      onSaveRepeat={handleEditorSaveRepeat}
+      onPauseRepeat={handleEditorPauseRepeat}
+      onStopRepeat={handleEditorStopRepeat}
+      onDuplicate={handleEditorDuplicate}
+      onConvertToProject={handleEditorConvertToProject}
+      onToggleCancel={handleEditorToggleCancel}
+      onTrash={handleEditorTrash}
+      onUndo={handleUndo}
+      onClose={() => {
+        if (editingTaskId === ctx.task.id) {
+          editingTaskId = null;
+        }
+      }}
+      notesSlot={notesSlot ?? defaultNotesSlot}
+      checklistSlot={checklistSlot ?? defaultChecklistSlot}
+    />
+  {:else}
+    <EditorTaskRow
+      context={ctx}
+      {todayIso}
+      allTags={allTags}
+      projects={allProjects}
+      areas={allAreas}
+      headings={allHeadings}
+      checklistItems={checklistByTask[ctx.task.id] ?? []}
+      reminder={reminderByTask.get(ctx.task.id)}
+      repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
+      isShared={taskSharing.isShared}
+      readOnly={taskSharing.readOnly}
+      {assigneeLabel}
+      {completedByLabel}
+      isSelected={selectionStore.isSelected(ctx.task.id)}
+      onSelect={(id) => {
+        if (suppressNextFocusSelect) return;
+        if (selectionStore.count > 1 && selectionStore.isSelected(id)) return;
+        selectionStore.selectOnly(id);
+      }}
+      onExpand={(id) => {
+        selectionStore.selectOnly(id);
+        editingTaskId = id;
+      }}
+      onToggleComplete={(id) => void handleToggleComplete(id)}
+      onMoveToEvening={handleMoveToEvening}
+      onMoveToDaytime={handleMoveToDaytime}
+      onScheduleInboxTask={handleInboxSchedule}
+      onRestoreTask={handleRestoreTask}
+      onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
+      onOpenProject={(id) => navigateTo({ kind: 'project', id })}
+      onOpenArea={(id) => navigateTo({ kind: 'area', id })}
+      onNavigateRow={handleNavigateRow}
+      onQuickFind={() => toggleQuickFind()}
+      onDragTaskStart={(id, e) => prepareTaskDragTransfer(id, selectionStore.ids, e)}
+      checklistPeek={checklistPeek ?? defaultChecklistPeek}
+    />
+  {/if}
+{/snippet}
+
+{#snippet mobileTaskRow(ctx: TaskRowContext)}
+  {#if sharingStore.getTaskSharingState(ctx.task, allProjects, activeUserId).isShared}
+    {@render defaultTaskRow(ctx)}
+  {:else if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
     <MobileTaskEditor
       task={ctx.task}
       plan={ctx.plan}
@@ -3108,6 +3495,7 @@
       areas={allAreas}
       projects={allProjects}
       tasks={allTasks}
+      sharedKeys={sharedResourceKeys}
       onNavigate={navigateTo}
       onOpenQuickFind={toggleQuickFind}
       onCreateProject={handleCreateProject}
@@ -3246,6 +3634,48 @@
               onProjectNotesChange={(notes) => void handleProjectNotesChange(notes)}
               onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
             />
+
+            {#if !inviteToken && activeRoute.kind === 'project' && projectById[activeRoute.id]}
+              {@const mProj = projectById[activeRoute.id]!}
+              {@const mProjShared = sharingStore.isShared('project', mProj.id, mProj.area_id)}
+              {@const mProjCount = sharingStore.getMemberCount('project', mProj.id, mProj.area_id)}
+              <div class="mob-share-row">
+                <button
+                  type="button"
+                  class="mob-share-btn"
+                  class:is-shared={mProjShared}
+                  data-testid="project-share-btn"
+                  aria-label={mProjShared ? `Share project (${mProjCount} members)` : 'Share project'}
+                  onclick={(e) => openShareForProject(mProj, e.currentTarget)}
+                >
+                  <Icon name="share" size={14} />
+                  <span>Share</span>
+                  {#if mProjShared && mProjCount > 0}
+                    <span class="mob-share-count" data-testid="share-member-count">{mProjCount}</span>
+                  {/if}
+                </button>
+              </div>
+            {:else if !inviteToken && activeRoute.kind === 'area' && areaById[activeRoute.id]}
+              {@const mArea = areaById[activeRoute.id]!}
+              {@const mAreaShared = sharingStore.isShared('area', mArea.id)}
+              {@const mAreaCount = sharingStore.getMemberCount('area', mArea.id)}
+              <div class="mob-share-row">
+                <button
+                  type="button"
+                  class="mob-share-btn"
+                  class:is-shared={mAreaShared}
+                  data-testid="area-share-btn"
+                  aria-label={mAreaShared ? `Share area (${mAreaCount} members)` : 'Share area'}
+                  onclick={(e) => openShareForArea(mArea, e.currentTarget)}
+                >
+                  <Icon name="share" size={14} />
+                  <span>Share</span>
+                  {#if mAreaShared && mAreaCount > 0}
+                    <span class="mob-share-count" data-testid="share-member-count">{mAreaCount}</span>
+                  {/if}
+                </button>
+              </div>
+            {/if}
           {/if}
 
           {#if mobileShell.viewOptions.selectMode && !preferencesOpen}
@@ -3264,7 +3694,7 @@
               repeatTemplates={allRepeatTemplates}
               {calendarEvents}
               {calendarVisible}
-              userId={engineUserId || undefined}
+              userId={activeUserId || undefined}
             />
           {/if}
         {:else if showQuickCapture}
@@ -3313,85 +3743,13 @@
           </form>
         {/if}
 
-        {#snippet defaultTaskRow(ctx: TaskRowContext)}
-          {#if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
-            <TaskEditorCard
-              task={ctx.task}
-              plan={ctx.plan}
-              {todayIso}
-              allTags={allTags}
-              projects={allProjects}
-              areas={allAreas}
-              headings={allHeadings}
-              checklistItems={checklistByTask[ctx.task.id] ?? []}
-              reminder={reminderByTask.get(ctx.task.id)}
-              repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
-              onSaveContent={handleSaveTaskContent}
-              onToggleComplete={handleToggleComplete}
-              onSelectWhen={handleEditorSelectWhen}
-              onClearWhen={handleEditorClearWhen}
-              onSelectDeadline={handleEditorSelectDeadline}
-              onMoveTask={handleEditorMoveTask}
-              onCreateProjectAndMove={handleEditorCreateProjectAndMove}
-              onToggleTag={handleEditorToggleTag}
-              onCreateAndAttachTag={handleEditorCreateAndAttachTag}
-              onCreateAndAttachTags={handleEditorCreateAndAttachTags}
-              onSetEffort={handleEditorSetEffort}
-              onSetReminder={handleEditorSetReminder}
-              onSaveRepeat={handleEditorSaveRepeat}
-              onPauseRepeat={handleEditorPauseRepeat}
-              onStopRepeat={handleEditorStopRepeat}
-              onDuplicate={handleEditorDuplicate}
-              onConvertToProject={handleEditorConvertToProject}
-              onToggleCancel={handleEditorToggleCancel}
-              onTrash={handleEditorTrash}
-              onUndo={handleUndo}
-              onClose={() => {
-                if (editingTaskId === ctx.task.id) {
-                  editingTaskId = null;
-                }
-              }}
-              notesSlot={notesSlot ?? defaultNotesSlot}
-              checklistSlot={checklistSlot ?? defaultChecklistSlot}
-            />
-          {:else}
-            <EditorTaskRow
-              context={ctx}
-              {todayIso}
-              allTags={allTags}
-              projects={allProjects}
-              areas={allAreas}
-              headings={allHeadings}
-              checklistItems={checklistByTask[ctx.task.id] ?? []}
-              reminder={reminderByTask.get(ctx.task.id)}
-              repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
-              isSelected={selectionStore.isSelected(ctx.task.id)}
-              onSelect={(id) => {
-                if (suppressNextFocusSelect) return;
-                if (selectionStore.count > 1 && selectionStore.isSelected(id)) return;
-                selectionStore.selectOnly(id);
-              }}
-              onExpand={(id) => {
-                selectionStore.selectOnly(id);
-                editingTaskId = id;
-              }}
-              onToggleComplete={(id) => void handleToggleComplete(id)}
-              onMoveToEvening={handleMoveToEvening}
-              onMoveToDaytime={handleMoveToDaytime}
-              onScheduleInboxTask={handleInboxSchedule}
-              onRestoreTask={handleRestoreTask}
-              onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
-              onOpenProject={(id) => navigateTo({ kind: 'project', id })}
-              onOpenArea={(id) => navigateTo({ kind: 'area', id })}
-              onNavigateRow={handleNavigateRow}
-              onQuickFind={() => toggleQuickFind()}
-              onDragTaskStart={(id, e) => prepareTaskDragTransfer(id, selectionStore.ids, e)}
-              checklistPeek={checklistPeek ?? defaultChecklistPeek}
-            />
-          {/if}
-        {/snippet}
-
-        {#if preferencesOpen}
+        {#if inviteToken}
+          <InviteAcceptView
+            token={inviteToken}
+            onAccepted={handleInviteAccepted}
+            onDismiss={dismissInviteView}
+          />
+        {:else if preferencesOpen}
           <PreferencesView
             backLabel={`Back to ${activeTitle}`}
             {engineClient}
@@ -3408,6 +3766,8 @@
             onChangeLogMode={(next) => setLogMode(next)}
             onImported={refreshSnapshot}
             onApplyUpdate={() => pwaStore.applyUpdate()}
+            onOpenAuth={() => authStore.openAuthSheet()}
+            onWipeLocalCache={handleWipeLocalCache}
           />
         {:else if shortcutsHubOpen}
           <ShortcutsHub
@@ -3435,7 +3795,7 @@
             areas={allAreas}
             tags={allTags}
             {todayIso}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             processedItems={processedInboxItems}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onScheduleTask={handleInboxSchedule}
@@ -3453,7 +3813,7 @@
             areas={allAreas}
             tags={allTags}
             {todayIso}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             bind:groupByProject={groupTodayByProject}
             bind:logMode
             bind:calendarVisible
@@ -3482,7 +3842,7 @@
             {calendarEvents}
             {calendarVisible}
             {todayIso}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onPlanOnDate={handlePlanOnDate}
             onDropOnDate={(dateIso, ids) => void handleDropOnDate(dateIso, ids)}
@@ -3499,7 +3859,7 @@
             areas={allAreas}
             tags={allTags}
             {todayIso}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
@@ -3514,7 +3874,7 @@
             areas={allAreas}
             tags={allTags}
             {todayIso}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
@@ -3528,7 +3888,7 @@
             projects={allProjects}
             areas={allAreas}
             tags={allTags}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onLogCompleted={handleLogCompleted}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
@@ -3543,7 +3903,7 @@
             projects={allProjects}
             areas={allAreas}
             tags={allTags}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             onRestoreTask={handleRestoreTask}
             onEmptyTrash={handleEmptyTrash}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
@@ -3551,8 +3911,9 @@
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
         {:else if activeRoute.kind === 'project'}
+          {@const activeProj = projectById[activeRoute.id]}
           <ProjectView
-            project={projectById[activeRoute.id]}
+            project={activeProj}
             tasks={viewTasks}
             plans={allPlans}
             projects={allProjects}
@@ -3562,7 +3923,7 @@
             checklistItems={allChecklistItems}
             orderEntries={allOrderEntries}
             {todayIso}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             {engineClient}
             onMutated={refreshSnapshot}
             onToggleComplete={(id) => void handleToggleComplete(id)}
@@ -3570,11 +3931,24 @@
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             onNavigateAfterTrash={() => selectBuiltIn('today')}
+            isShared={activeProj
+              ? sharingStore.isShared('project', activeProj.id, activeProj.area_id)
+              : false}
+            memberCount={activeProj
+              ? sharingStore.getMemberCount('project', activeProj.id, activeProj.area_id)
+              : 0}
+            shareRole={activeProj
+              ? sharingStore.getUserRole('project', activeProj.id, activeUserId, activeProj.area_id)
+              : null}
+            onOpenShare={!viewport.isMobile && activeProj
+              ? (anchor) => openShareForProject(activeProj, anchor)
+              : undefined}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
         {:else if activeRoute.kind === 'area'}
+          {@const activeAreaObj = areaById[activeRoute.id]}
           <AreaView
-            area={areaById[activeRoute.id]}
+            area={activeAreaObj}
             tasks={viewTasks}
             plans={allPlans}
             projects={allProjects}
@@ -3583,13 +3957,21 @@
             checklistItems={allChecklistItems}
             orderEntries={allOrderEntries}
             {todayIso}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             {engineClient}
             onMutated={refreshSnapshot}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
+            isShared={activeAreaObj ? sharingStore.isShared('area', activeAreaObj.id) : false}
+            memberCount={activeAreaObj ? sharingStore.getMemberCount('area', activeAreaObj.id) : 0}
+            shareRole={activeAreaObj
+              ? sharingStore.getUserRole('area', activeAreaObj.id, activeUserId)
+              : null}
+            onOpenShare={!viewport.isMobile && activeAreaObj
+              ? (anchor) => openShareForArea(activeAreaObj, anchor)
+              : undefined}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
         {:else}
@@ -3603,7 +3985,7 @@
             headings={allHeadings}
             repeatTemplates={allRepeatTemplates}
             {todayIso}
-            userId={engineUserId || undefined}
+            userId={activeUserId || undefined}
             canGoBack={viewRouter.canGoBack}
             onBack={() => {
               cancelEditingTask();
@@ -3741,7 +4123,7 @@
     tags={allTags}
     checklistItems={allChecklistItems}
     {todayIso}
-    userId={engineUserId || undefined}
+    userId={activeUserId || undefined}
     resolvedTheme={theme.resolved}
     focusMode={viewRouter.focusMode}
     {unloggedCompletedCount}
@@ -4053,6 +4435,40 @@
   </div>
 </FloatingSurface>
 
+{#if shareSheetTarget}
+  <ShareSheet
+    bind:open={shareSheetOpen}
+    anchor={shareSheetAnchor}
+    resourceType={shareSheetTarget.resourceType}
+    resourceId={shareSheetTarget.resourceId}
+    resourceName={shareSheetTarget.resourceName}
+    parentAreaId={shareSheetTarget.parentAreaId}
+    onRequireAuth={() => authStore.openAuthSheet()}
+    onLeftResource={() => {
+      shareSheetOpen = false;
+      selectBuiltIn('today');
+    }}
+  />
+{/if}
+
+<FloatingSurface
+  bind:open={authStore.authSheetOpen}
+  align="center"
+  label="Sign in to OpenDing Server"
+  mobileTitle="Sign In"
+  testId="auth-sheet-surface"
+>
+  <AuthScreen
+    onAuthenticated={() => {
+      toast.show(`Signed in as ${authStore.user?.display_name ?? 'user'}`);
+      void refreshSnapshot();
+    }}
+    onContinueOffline={() => {
+      toast.show('Continuing offline (local-only)');
+    }}
+  />
+</FloatingSurface>
+
 <Toast />
 
 <style>
@@ -4141,6 +4557,38 @@
     display: flex;
     justify-content: flex-end;
     margin-bottom: 8px;
+  }
+
+  .mob-share-row {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    margin: 4px 0 6px;
+  }
+
+  .mob-share-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 34px;
+    padding: 0 11px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 560;
+    color: var(--muted);
+    background: var(--input);
+    border: 1px solid var(--line);
+  }
+
+  .mob-share-btn.is-shared {
+    color: var(--ink-soft);
+  }
+
+  .mob-share-count {
+    font-size: 11px;
+    font-weight: 620;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
   }
 
   .mob-footer-capture {

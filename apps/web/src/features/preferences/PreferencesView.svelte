@@ -14,6 +14,10 @@
     formatMarkdownFilename,
     triggerFileDownload,
   } from './download';
+  import {
+    AccountSettingsSection,
+    PatManagerSection,
+  } from '../auth';
   import { exportSnapshotToMarkdown } from './markdownExport';
 
   interface Props {
@@ -33,6 +37,8 @@
     onImported: () => Promise<void> | void;
     onApplyUpdate?: () => void;
     onDownloadFile?: (filename: string, content: string, mimeType: string) => void;
+    onOpenAuth?: () => void;
+    onWipeLocalCache?: () => Promise<void> | void;
   }
 
   let {
@@ -52,6 +58,8 @@
     onImported,
     onApplyUpdate,
     onDownloadFile = triggerFileDownload,
+    onOpenAuth,
+    onWipeLocalCache,
   }: Props = $props();
 
   let fileInputEl = $state<HTMLInputElement | null>(null);
@@ -389,6 +397,10 @@
         </div>
       {/if}
     </section>
+
+    <AccountSettingsSection {onOpenAuth} {onWipeLocalCache} />
+
+    <PatManagerSection />
   </div>
 </section>
 

@@ -35,6 +35,7 @@
     type TagEntity,
     type TaskRowContext,
   } from '../views/model';
+  import type { ShareRole } from '../sharing';
   import {
     computeProjectHealth,
     dispatchArchiveHeading,
@@ -68,6 +69,10 @@
     onOpenProject?: (projectId: string) => void;
     onOpenArea?: (areaId: string) => void;
     onNavigateAfterTrash?: () => void;
+    isShared?: boolean;
+    memberCount?: number;
+    shareRole?: ShareRole | null;
+    onOpenShare?: (anchor: HTMLElement | null) => void;
     taskRow?: Snippet<[TaskRowContext]>;
   }
 
@@ -90,6 +95,10 @@
     onOpenProject,
     onOpenArea,
     onNavigateAfterTrash,
+    isShared = false,
+    memberCount = 0,
+    shareRole = null,
+    onOpenShare,
     taskRow,
   }: Props = $props();
 
@@ -234,6 +243,7 @@
   const isDeadlineOverdue = $derived(
     Boolean(activeProject?.deadline && activeProject.deadline < todayIso),
   );
+  const isReadOnly = $derived(shareRole === 'viewer');
 
   function buildContext(
     task: Task,
@@ -261,14 +271,14 @@
   }
 
   function startTitleEdit(): void {
-    if (!activeProject) return;
+    if (!activeProject || isReadOnly) return;
     titleDraft = activeProject.title;
     editingTitle = true;
   }
 
   async function saveTitleEdit(event?: SubmitEvent): Promise<void> {
     event?.preventDefault();
-    if (!activeProject) return;
+    if (!activeProject || isReadOnly) return;
     const clean = titleDraft.trim();
     editingTitle = false;
     if (!clean || clean === activeProject.title) return;
@@ -289,7 +299,7 @@
   }
 
   async function handleCommitNotes(nextNotes: string): Promise<void> {
-    if (!activeProject) return;
+    if (!activeProject || isReadOnly) return;
     if (nextNotes === activeProject.notes) return;
     try {
       const dispatched = await dispatchUpdateProject(engineClient, {
@@ -422,6 +432,7 @@
   }
 
   async function openInlineHeadingCreator(): Promise<void> {
+    if (isReadOnly) return;
     moreMenuOpen = false;
     addingHeading = true;
     newHeadingTitle = '';
@@ -460,6 +471,7 @@
   }
 
   function startRenameHeading(heading: HeadingEntity): void {
+    if (isReadOnly) return;
     renamingHeadingId = heading.id;
     renameHeadingDraft = heading.title;
   }
@@ -487,6 +499,7 @@
   }
 
   async function handleArchiveHeading(heading: HeadingEntity): Promise<void> {
+    if (isReadOnly) return;
     try {
       const dispatched = await dispatchArchiveHeading(engineClient, heading.id);
       if (dispatched) {
@@ -674,12 +687,30 @@
             type="button"
             class="proj-title-btn"
             class:is-done={isCompletedProject}
-            title="Click to rename project"
+            disabled={isReadOnly}
+            title={isReadOnly ? 'Read-only (Viewer)' : 'Click to rename project'}
             onclick={startTitleEdit}
           >
             {activeProject?.title ?? 'Project'}
           </button>
         </h1>
+      {/if}
+
+      {#if onOpenShare && activeProject}
+        <button
+          type="button"
+          class="share-hdr-btn"
+          class:is-shared={isShared}
+          data-testid="project-share-btn"
+          title={isShared ? `Shared (${memberCount})` : 'Share project'}
+          aria-label={isShared ? `Share project (${memberCount} members)` : 'Share project'}
+          onclick={(e) => onOpenShare?.(e.currentTarget)}
+        >
+          <Icon name="share" size={14} />
+          {#if isShared && memberCount > 0}
+            <span class="share-count-badge" data-testid="share-member-count">{memberCount}</span>
+          {/if}
+        </button>
       {/if}
     </div>
 
@@ -690,7 +721,9 @@
         class="proj-pill"
         class:active={activeProject?.planning !== 'active'}
         data-testid="proj-plan-pill"
+        disabled={isReadOnly}
         onclick={(e) => {
+          if (isReadOnly) return;
           planAnchor = e.currentTarget;
           planMenuOpen = !planMenuOpen;
         }}
@@ -705,7 +738,9 @@
         class:active={Boolean(activeProject?.deadline)}
         class:overdue={isDeadlineOverdue}
         data-testid="proj-deadline-pill"
+        disabled={isReadOnly}
         onclick={(e) => {
+          if (isReadOnly) return;
           deadlineAnchor = e.currentTarget;
           deadlineMenuOpen = !deadlineMenuOpen;
         }}
@@ -719,7 +754,9 @@
         class="proj-pill"
         class:active={projectTags.length > 0}
         data-testid="proj-tags-pill"
+        disabled={isReadOnly}
         onclick={(e) => {
+          if (isReadOnly) return;
           tagsAnchor = e.currentTarget;
           tagsMenuOpen = !tagsMenuOpen;
         }}
@@ -745,33 +782,35 @@
         <span>{effortLabel}</span>
       </span>
 
-      <div class="proj-more-wrap">
-        <button
-          type="button"
-          class="proj-pill proj-add-heading-pill"
-          data-testid="proj-add-heading-inline"
-          title="Insert section heading inline"
-          onclick={() => void openInlineHeadingCreator()}
-        >
-          <Icon name="plus" size={12.5} />
-          <span>Heading</span>
-        </button>
+      {#if !isReadOnly}
+        <div class="proj-more-wrap">
+          <button
+            type="button"
+            class="proj-pill proj-add-heading-pill"
+            data-testid="proj-add-heading-inline"
+            title="Insert section heading inline"
+            onclick={() => void openInlineHeadingCreator()}
+          >
+            <Icon name="plus" size={12.5} />
+            <span>Heading</span>
+          </button>
 
-        <button
-          type="button"
-          class="proj-more-btn"
-          class:is-open={moreMenuOpen}
-          data-testid="proj-more-btn"
-          aria-label="Project options"
-          aria-expanded={moreMenuOpen}
-          onclick={(e) => {
-            moreAnchor = e.currentTarget;
-            moreMenuOpen = !moreMenuOpen;
-          }}
-        >
-          <Icon name="more-dots" size={15} />
-        </button>
-      </div>
+          <button
+            type="button"
+            class="proj-more-btn"
+            class:is-open={moreMenuOpen}
+            data-testid="proj-more-btn"
+            aria-label="Project options"
+            aria-expanded={moreMenuOpen}
+            onclick={(e) => {
+              moreAnchor = e.currentTarget;
+              moreMenuOpen = !moreMenuOpen;
+            }}
+          >
+            <Icon name="more-dots" size={15} />
+          </button>
+        </div>
+      {/if}
     </div>
 
     {#if confirmCompleteOpen && activeProject}
@@ -817,12 +856,20 @@
     <MarkdownNotes
       bind:value={notesDraft}
       spineAligned={true}
+      readonly={isReadOnly}
       testId="proj-notes"
       ariaLabel="Project notes"
       placeholder="Write project notes — supports **bold**, *italic*, `code`, lists, and https:// links…"
       onCommit={(next) => void handleCommitNotes(next)}
     />
   </header>
+
+  {#if isReadOnly}
+    <div class="viewer-lock-banner" data-testid="viewer-readonly-banner" role="status">
+      <strong>Read-only (Viewer)</strong> — Shared project details are locked. You can still
+      schedule tasks into your own private Today &amp; This Evening plan.
+    </div>
+  {/if}
 
   {#if addingHeading}
     <form
@@ -933,15 +980,17 @@
           </h2>
         {/if}
 
-        <button
-          type="button"
-          class="archive-heading-btn"
-          data-archive-heading={heading.id}
-          data-testid={`archive-heading-${heading.id}`}
-          onclick={() => void handleArchiveHeading(heading)}
-        >
-          Archive heading
-        </button>
+        {#if !isReadOnly}
+          <button
+            type="button"
+            class="archive-heading-btn"
+            data-archive-heading={heading.id}
+            data-testid={`archive-heading-${heading.id}`}
+            onclick={() => void handleArchiveHeading(heading)}
+          >
+            Archive heading
+          </button>
+        {/if}
       </div>
 
       {#if hTasks.length === 0}
@@ -1263,6 +1312,45 @@
 </FloatingSurface>
 
 <style>
+  .share-hdr-btn {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid transparent;
+    font-size: 12px;
+    font-weight: 560;
+    flex: none;
+  }
+
+  .share-hdr-btn:hover,
+  .share-hdr-btn.is-shared {
+    color: var(--ink-soft);
+    background: var(--row-hover);
+    border-color: var(--line);
+  }
+
+  .share-count-badge {
+    font-size: 11px;
+    font-weight: 620;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+
+  .viewer-lock-banner {
+    padding: 8px 11px;
+    border-radius: 9px;
+    background: var(--input);
+    border: 1px solid var(--line);
+    color: var(--ink-soft);
+    font-size: 12.4px;
+    line-height: 1.4;
+  }
   .proj-page-head {
     margin-bottom: 10px;
   }

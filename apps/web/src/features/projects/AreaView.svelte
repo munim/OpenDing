@@ -28,6 +28,7 @@
     type TagEntity,
     type TaskRowContext,
   } from '../views/model';
+  import type { ShareRole } from '../sharing';
   import {
     dispatchSetItemTags,
     dispatchUpdateArea,
@@ -52,6 +53,10 @@
     onSelectTag?: (tagName: string) => void;
     onOpenProject?: (projectId: string) => void;
     onOpenArea?: (areaId: string) => void;
+    isShared?: boolean;
+    memberCount?: number;
+    shareRole?: ShareRole | null;
+    onOpenShare?: (anchor: HTMLElement | null) => void;
     taskRow?: Snippet<[TaskRowContext]>;
   }
 
@@ -72,8 +77,14 @@
     onSelectTag,
     onOpenProject,
     onOpenArea,
+    isShared = false,
+    memberCount = 0,
+    shareRole = null,
+    onOpenShare,
     taskRow,
   }: Props = $props();
+
+  const isReadOnly = $derived(shareRole === 'viewer');
 
   let editingName = $state(false);
   let nameDraft = $state('');
@@ -139,14 +150,14 @@
   }
 
   function startRename(): void {
-    if (!activeArea) return;
+    if (!activeArea || isReadOnly) return;
     nameDraft = activeArea.name;
     editingName = true;
   }
 
   async function saveRename(event?: SubmitEvent): Promise<void> {
     event?.preventDefault();
-    if (!activeArea) return;
+    if (!activeArea || isReadOnly) return;
     const clean = nameDraft.trim();
     editingName = false;
     if (!clean || clean === activeArea.name) return;
@@ -247,12 +258,30 @@
           <button
             type="button"
             class="area-title-btn"
-            title="Click to rename area"
+            disabled={isReadOnly}
+            title={isReadOnly ? 'Read-only (Viewer)' : 'Click to rename area'}
             onclick={startRename}
           >
             {activeArea?.name ?? 'Area'}
           </button>
         </h1>
+      {/if}
+
+      {#if onOpenShare && activeArea}
+        <button
+          type="button"
+          class="share-hdr-btn"
+          class:is-shared={isShared}
+          data-testid="area-share-btn"
+          title={isShared ? `Shared (${memberCount})` : 'Share area'}
+          aria-label={isShared ? `Share area (${memberCount} members)` : 'Share area'}
+          onclick={(e) => onOpenShare?.(e.currentTarget)}
+        >
+          <Icon name="share" size={14} />
+          {#if isShared && memberCount > 0}
+            <span class="share-count-badge" data-testid="share-member-count">{memberCount}</span>
+          {/if}
+        </button>
       {/if}
     </div>
 
@@ -268,20 +297,29 @@
         </button>
       {/each}
 
-      <button
-        type="button"
-        class="area-tag-add-btn"
-        data-testid="area-tags-btn"
-        onclick={(e) => {
-          tagsAnchor = e.currentTarget;
-          tagsMenuOpen = !tagsMenuOpen;
-        }}
-      >
-        <Icon name="tag" size={12} />
-        <span>{directAreaTags.length > 0 ? '+ Tag' : 'Add area tag'}</span>
-      </button>
+      {#if !isReadOnly}
+        <button
+          type="button"
+          class="area-tag-add-btn"
+          data-testid="area-tags-btn"
+          onclick={(e) => {
+            tagsAnchor = e.currentTarget;
+            tagsMenuOpen = !tagsMenuOpen;
+          }}
+        >
+          <Icon name="tag" size={12} />
+          <span>{directAreaTags.length > 0 ? '+ Tag' : 'Add area tag'}</span>
+        </button>
+      {/if}
     </div>
   </header>
+
+  {#if isReadOnly}
+    <div class="viewer-lock-banner" data-testid="viewer-readonly-banner" role="status">
+      <strong>Read-only (Viewer)</strong> — Shared area details are locked. You can still
+      schedule tasks into your own private Today &amp; This Evening plan.
+    </div>
+  {/if}
 
   <div class="sec-head">
     <h2>Active Projects ({areaActiveProjects.length})</h2>
@@ -389,6 +427,47 @@
 </FloatingSurface>
 
 <style>
+  .share-hdr-btn {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid transparent;
+    font-size: 12px;
+    font-weight: 560;
+    flex: none;
+  }
+
+  .share-hdr-btn:hover,
+  .share-hdr-btn.is-shared {
+    color: var(--ink-soft);
+    background: var(--row-hover);
+    border-color: var(--line);
+  }
+
+  .share-count-badge {
+    font-size: 11px;
+    font-weight: 620;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+  }
+
+  .viewer-lock-banner {
+    margin-top: 8px;
+    padding: 8px 11px;
+    border-radius: 9px;
+    background: var(--input);
+    border: 1px solid var(--line);
+    color: var(--ink-soft);
+    font-size: 12.4px;
+    line-height: 1.4;
+  }
+
   .head-ico {
     display: inline-flex;
     align-items: center;

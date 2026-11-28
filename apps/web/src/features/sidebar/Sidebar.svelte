@@ -43,6 +43,7 @@
     areas: readonly Area[];
     projects: readonly Project[];
     tasks: readonly Task[];
+    sharedKeys?: ReadonlySet<string>;
     onNavigate: (route: AppRoute) => void;
     onOpenQuickFind: (anchor: HTMLElement | null) => void;
     onCreateProject: (payload: { title: string; areaId: string | null }) => void | Promise<void>;
@@ -62,6 +63,7 @@
     areas,
     projects,
     tasks,
+    sharedKeys,
     onNavigate,
     onOpenQuickFind,
     onCreateProject,
@@ -262,6 +264,15 @@
       >
         <ProgressPie value={prog.ratio} size={16} />
         <span class="label">{project.title}</span>
+        {#if sharedKeys?.has(`project:${project.id}`)}
+          <span
+            class="nav-shared-ico"
+            data-testid={`shared-indicator-project-${project.id}`}
+            title="Shared project"
+          >
+            <Icon name="user" size={12} />
+          </span>
+        {/if}
         {#if prog.open > 0}
           <span class="nav-count">{prog.open}</span>
         {/if}
@@ -318,6 +329,15 @@
               <Icon name="folder" size={15.5} />
             </span>
             <span class="label">{area.name}</span>
+            {#if sharedKeys?.has(`area:${area.id}`)}
+              <span
+                class="nav-shared-ico"
+                data-testid={`shared-indicator-area-${area.id}`}
+                title="Shared area"
+              >
+                <Icon name="user" size={12} />
+              </span>
+            {/if}
           </button>
         </div>
 
@@ -342,6 +362,15 @@
               >
                 <ProgressPie value={prog.ratio} size={15.5} />
                 <span class="label">{project.title}</span>
+                {#if sharedKeys?.has(`project:${project.id}`)}
+                  <span
+                    class="nav-shared-ico"
+                    data-testid={`shared-indicator-project-${project.id}`}
+                    title="Shared project"
+                  >
+                    <Icon name="user" size={12} />
+                  </span>
+                {/if}
                 {#if prog.open > 0}
                   <span class="nav-count">{prog.open}</span>
                 {/if}
@@ -473,6 +502,15 @@
     justify-content: center;
     flex: none;
     color: var(--muted);
+  }
+
+  .nav-shared-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    color: var(--muted-faint);
+    margin-left: 2px;
   }
 
   .tone-inbox {
