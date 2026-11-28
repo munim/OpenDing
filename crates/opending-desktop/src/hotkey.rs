@@ -930,6 +930,7 @@ impl HotkeyEngine {
             parse_and_normalize_shortcut(&other_existing).ok()
         };
 
+        let mut registrar_mutated = false;
         if let Some(reg) = registrar {
             let unchanged = match (&old_norm, &validated_new) {
                 (Some(a), Some(b)) => a.canonical == b.canonical,
@@ -957,6 +958,7 @@ impl HotkeyEngine {
                     ));
                     return Err(failure_msg);
                 }
+                registrar_mutated = true;
             }
         }
 
@@ -974,6 +976,15 @@ impl HotkeyEngine {
         }
 
         if let Err(err) = save_hotkey_bindings(&self.config_path, &updated) {
+            // Roll back OS registrar mutation if persistence failed so runtime state matches disk.
+            if registrar_mutated && let Some(reg) = registrar {
+                if let Some(ref next) = validated_new {
+                    let _ = reg.unregister(next);
+                }
+                if let Some(ref old) = old_norm {
+                    let _ = reg.register(slot, old);
+                }
+            }
             return Err(format!("failed to persist hotkey config: {err}"));
         }
 
@@ -982,11 +993,25 @@ impl HotkeyEngine {
         }
 
         if let Some(reg) = registrar {
-            self.set_status(HotkeyStatus::Active {
-                backend: reg.backend_kind(),
-                registered_quick_entry: updated.quick_entry.clone(),
-                registered_context: updated.quick_entry_with_context.clone(),
-            });
+            let prev_status = self.status();
+            let sibling_error = match prev_status {
+                HotkeyStatus::Conflict { slot: err_slot, .. }
+                | HotkeyStatus::RegistrationFailed { slot: err_slot, .. }
+                    if err_slot != slot =>
+                {
+                    Some(prev_status)
+                }
+                _ => None,
+            };
+            if let Some(err_status) = sibling_error {
+                self.set_status(err_status);
+            } else {
+                self.set_status(HotkeyStatus::Active {
+                    backend: reg.backend_kind(),
+                    registered_quick_entry: updated.quick_entry.clone(),
+                    registered_context: updated.quick_entry_with_context.clone(),
+                });
+            }
         } else if self.wayland_detected {
             // Preserve Wayland portal/fallback status while reflecting persisted preference.
             let current_status = self.status();
@@ -1561,5 +1586,87 @@ mod tests {
         assert_eq!(snap.compositor_snippets.len(), 4);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn update_binding_preserves_sibling_conflict_and_rolls_back_on_save_failure() {
+        // 1. Sibling slot conflict is preserved when updating the other slot.
+        let path = temp_config_path("sibling-conflict");
+        let secondary_default = default_quick_entry_with_context_shortcut();
+        let engine = HotkeyEngine::with_environment(path.clone(), false, "macos");
+        let registrar = MockRegistrar::with_conflict(secondary_default);
+
+        let initial = engine.register_current_with(&registrar);
+        assert!(matches!(
+            initial,
+            HotkeyStatus::Conflict {
+                slot: HotkeySlot::QuickEntryWithContext,
+                ..
+            }
+        ));
+
+        let after_primary_update = engine
+            .update_binding_with(
+                HotkeySlot::QuickEntry,
+                Some("Ctrl+Shift+O"),
+                Some(&registrar),
+            )
+            .unwrap();
+        assert_eq!(after_primary_update.bindings.quick_entry, "Ctrl+Shift+O");
+        assert!(
+            matches!(
+                after_primary_update.status,
+                HotkeyStatus::Conflict {
+                    slot: HotkeySlot::QuickEntryWithContext,
+                    ..
+                }
+            ),
+            "updating QuickEntry must not mask existing conflict on QuickEntryWithContext"
+        );
+
+        // Resolving the conflicting secondary slot transitions status cleanly to Active.
+        let resolved = engine
+            .update_binding_with(
+                HotkeySlot::QuickEntryWithContext,
+                Some("Ctrl+Alt+Y"),
+                Some(&registrar),
+            )
+            .unwrap();
+        assert!(matches!(resolved.status, HotkeyStatus::Active { .. }));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+
+        // 2. Persistence failure rolls back the OS registrar mutation cleanly.
+        let fail_path = temp_config_path("save-fail");
+        fs::create_dir_all(&fail_path).unwrap();
+        // Put a child file inside `fail_path` so `rename(tmp, fail_path)` always fails on Unix & Windows.
+        fs::write(fail_path.join("blocker"), b"dir").unwrap();
+
+        let fail_engine = HotkeyEngine::with_environment(fail_path.clone(), false, "macos");
+        let fail_reg = MockRegistrar::default();
+        assert!(matches!(
+            fail_engine.register_current_with(&fail_reg),
+            HotkeyStatus::Active { .. }
+        ));
+        assert!(fail_reg.registered_list().contains("Ctrl+Space"));
+
+        let err = fail_engine
+            .update_binding_with(
+                HotkeySlot::QuickEntry,
+                Some("Ctrl+Shift+Z"),
+                Some(&fail_reg),
+            )
+            .unwrap_err();
+        assert!(err.contains("failed to persist hotkey config"));
+        assert!(
+            fail_reg.registered_list().contains("Ctrl+Space"),
+            "previous shortcut must be re-registered after save failure"
+        );
+        assert!(
+            !fail_reg.registered_list().contains("Ctrl+Shift+Z"),
+            "unpersisted shortcut must be unregistered after save failure"
+        );
+        assert_eq!(fail_engine.bindings().quick_entry, "Ctrl+Space");
+
+        let _ = fs::remove_dir_all(fail_path.parent().unwrap());
     }
 }

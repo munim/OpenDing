@@ -206,6 +206,7 @@
   let loading = $state(false);
   let savingSlot = $state<HotkeySlot | null>(null);
   let recordingSlot = $state<HotkeySlot | null>(null);
+  let recorderEl = $state<HTMLButtonElement | null>(null);
   let conflictError = $state<string | null>(null);
   let copiedKey = $state<string | null>(null);
 
@@ -213,6 +214,20 @@
     if (initialSnapshot && !snapshot) {
       snapshot = initialSnapshot;
     }
+  });
+
+  $effect(() => {
+    if (!recordingSlot) return;
+    if (recorderEl) {
+      recorderEl.focus();
+    }
+    const listener = (event: KeyboardEvent) => {
+      handleRecorderKeydown(event);
+    };
+    window.addEventListener('keydown', listener, true);
+    return () => {
+      window.removeEventListener('keydown', listener, true);
+    };
   });
 
   onMount(() => {
@@ -398,12 +413,12 @@
         <div class="hotkey-row-controls">
           {#if recordingSlot === 'quick_entry'}
             <button
+              bind:this={recorderEl}
               type="button"
               class="recorder-pill recording"
               data-testid="hotkey-recorder-quick-entry"
               aria-label="Press new Quick Entry shortcut, or Escape to cancel"
-              onkeydown={handleRecorderKeydown}
-              onblur={cancelRecording}
+              onclick={cancelRecording}
             >
               Press shortcut… (Esc to cancel)
             </button>
@@ -432,12 +447,12 @@
         <div class="hotkey-row-controls">
           {#if recordingSlot === 'quick_entry_with_context'}
             <button
+              bind:this={recorderEl}
               type="button"
               class="recorder-pill recording"
               data-testid="hotkey-recorder-context"
               aria-label="Press new Quick Entry with Context shortcut, or Escape to cancel"
-              onkeydown={handleRecorderKeydown}
-              onblur={cancelRecording}
+              onclick={cancelRecording}
             >
               Press shortcut… (Esc to cancel)
             </button>

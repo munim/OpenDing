@@ -236,4 +236,65 @@ describe('DesktopHotkeySettings', () => {
       ),
     ).toBe('Ctrl+Alt+Shift+J');
   });
+
+  it('auto-focuses recorder pill and captures window/document.body keydown and Escape even if focus moves', async () => {
+    const updateBinding = vi.fn().mockResolvedValue({
+      ...ACTIVE_SNAPSHOT,
+      bindings: {
+        quick_entry: 'Ctrl+Space',
+        quick_entry_with_context: 'Ctrl+Alt+J',
+      },
+      status: {
+        kind: 'active',
+        backend: 'mac_os',
+        registered_quick_entry: 'Ctrl+Space',
+        registered_context: 'Ctrl+Alt+J',
+      },
+    } satisfies HotkeyStatusSnapshot);
+
+    render(DesktopHotkeySettings, {
+      props: {
+        forceVisible: true,
+        initialSnapshot: ACTIVE_SNAPSHOT,
+        updateBinding,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('hotkey-record-quick-entry'));
+    const primaryRecorder = screen.getByTestId('hotkey-recorder-quick-entry');
+    await waitFor(() => {
+      expect(document.activeElement).toBe(primaryRecorder);
+    });
+
+    // Move focus away to document.body and press Escape on window -> cancels cleanly.
+    primaryRecorder.blur();
+    document.body.focus();
+    await fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('hotkey-recorder-quick-entry')).toBeNull();
+    });
+    expect(updateBinding).not.toHaveBeenCalled();
+
+    // Start recording secondary slot, verify auto-focus, then dispatch shortcut on document.body.
+    await fireEvent.click(screen.getByTestId('hotkey-record-context'));
+    const contextRecorder = screen.getByTestId('hotkey-recorder-context');
+    await waitFor(() => {
+      expect(document.activeElement).toBe(contextRecorder);
+    });
+
+    contextRecorder.blur();
+    await fireEvent.keyDown(document.body, {
+      key: 'j',
+      code: 'KeyJ',
+      ctrlKey: true,
+      altKey: true,
+    });
+
+    await waitFor(() => {
+      expect(updateBinding).toHaveBeenCalledWith('quick_entry_with_context', 'Ctrl+Alt+J');
+      expect(screen.getByTestId('hotkey-value-context').textContent?.trim()).toBe(
+        'Ctrl+Option+J',
+      );
+    });
+  });
 });
