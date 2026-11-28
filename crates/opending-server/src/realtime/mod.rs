@@ -1,0 +1,14 @@
+//! Real-time pub/sub fan-out hub, WebSocket endpoint, and SSE fallback transport.
+
+pub mod hub;
+pub mod routes;
+
+#[cfg(test)]
+mod tests;
+
+pub use hub::{
+    DEFAULT_BROADCAST_CAPACITY, DEFAULT_HEARTBEAT_INTERVAL, LiveDeltaEvent, RealtimeConfig,
+    RealtimeHub, ScopeSubscription, UserEventStream, is_op_visible_to_user,
+    is_personal_plan_action, personal_plan_owner,
+};
+pub use routes::{RealtimeQuery, realtime_router};

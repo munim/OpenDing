@@ -12,16 +12,17 @@ postgres = ["sqlx/postgres"]
 [dependencies]
 argon2 = "0.5"
 async-trait.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
 base64 = "0.22"
 ciborium = "0.2"
 data-encoding = "2.6"
+futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 opending-core.workspace = true
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand = "0.8"
-reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls", "stream"] }
 rsa = { version = "0.9", features = ["sha2"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -30,12 +31,18 @@ sha2 = "0.10"
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 subtle = "2.6"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "time"] }
+tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "request-id", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
 http-body-util = "0.1"
+tokio-tungstenite = "0.28"
 tower = { version = "0.5", features = ["util"] }
 
 [lints]
