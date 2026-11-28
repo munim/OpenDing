@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use opending_server::app::{AppState, STATIC_DIR_ENV, build_app};
 use opending_server::auth::AuthConfig;
+use opending_server::backup::cli::{resolve_sqlite_source_path, run_from_args as run_backup_cli};
+use opending_server::backup::{BackupConfig, BackupMetrics, BackupService};
 use opending_server::config::ServerConfig;
 use opending_server::db::connect_repository;
 use opending_server::realtime::RealtimeHub;
@@ -32,8 +34,15 @@ fn init_tracing() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("backup") {
+        run_backup_cli(&args[1..]).await?;
+        return Ok(());
+    }
+
     let server_config = ServerConfig::from_env()?;
     let auth_config = AuthConfig::from_env(&server_config)?;
+    let backup_config = BackupConfig::from_env()?;
     let static_dir = std::env::var(STATIC_DIR_ENV)
         .ok()
         .map(|s| s.trim().to_string())
@@ -68,7 +77,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&state.sync),
         scheduler_shutdown_rx.clone(),
     );
-    let calendar_poller_handle = state.calendar_sync.spawn_poller(scheduler_shutdown_rx);
+    let calendar_poller_handle = state
+        .calendar_sync
+        .spawn_poller(scheduler_shutdown_rx.clone());
+    let backup_scheduler_handle = if backup_config.is_enabled() {
+        match resolve_sqlite_source_path(&server_config) {
+            Ok(sqlite_path) => {
+                let backup_service = Arc::new(BackupService::from_config(
+                    sqlite_path,
+                    backup_config,
+                    Arc::new(BackupMetrics::new()),
+                )?);
+                Some(backup_service.spawn_scheduler(scheduler_shutdown_rx))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "backup destination configured but SQLite hot backup scheduler cannot run on this database"
+                );
+                None
+            }
+        }
+    } else {
+        if backup_config.cron_configured {
+            tracing::warn!(
+                "OPENDING_BACKUP_CRON is set without OPENDING_BACKUP_LOCAL_DIR or OPENDING_BACKUP_S3_BUCKET; skipping backup scheduler"
+            );
+        }
+        None
+    };
 
     let app = build_app(state);
     let listener = TcpListener::bind(server_config.bind_addr).await?;
@@ -94,6 +131,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Err(err) = calendar_poller_handle.await {
         tracing::warn!(error = %err, "calendar sync poller task join error during shutdown");
+    }
+    if let Some(handle) = backup_scheduler_handle
+        && let Err(err) = handle.await
+    {
+        tracing::warn!(error = %err, "backup scheduler task join error during shutdown");
     }
 
     tracing::info!("opending-server shut down cleanly");
