@@ -18,6 +18,7 @@
     AccountSettingsSection,
     PatManagerSection,
   } from '../auth';
+  import { ImportWizard } from '../import-export';
   import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
   import { exportSnapshotToMarkdown } from './markdownExport';
 
@@ -375,6 +376,8 @@
         </div>
       {/if}
     </section>
+
+    <ImportWizard {engineClient} {todayIso} {onImported} />
 
     <section class="pref-card pref-card-wide" aria-label="Offline & Storage">
       <div class="pref-card-head">

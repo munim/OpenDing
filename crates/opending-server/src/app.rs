@@ -29,6 +29,7 @@ use crate::auth::{
 };
 use crate::config::ServerConfig;
 use crate::db::Repository;
+use crate::import_export::import_export_router;
 use crate::realtime::{RealtimeHub, realtime_router};
 use crate::sharing::{RemoveMemberResponse, SharingActor, SharingService, sharing_router};
 use crate::sync::{SyncService, sync_router};
@@ -163,13 +164,15 @@ pub fn build_app(state: AppState) -> Router {
 
     let sync_routes = sync_router::<AppState>().with_state(state.clone());
     let realtime_routes = realtime_router::<AppState>().with_state(state.clone());
+    let import_export_routes = import_export_router::<AppState>().with_state(state.clone());
 
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
         .merge(auth_routes)
         .merge(sharing_routes)
         .merge(sync_routes)
-        .merge(realtime_routes);
+        .merge(realtime_routes)
+        .merge(import_export_routes);
 
     if let Some(static_dir) = state.static_dir.as_ref().filter(|dir| dir.is_dir()) {
         let dir = static_dir.clone();
