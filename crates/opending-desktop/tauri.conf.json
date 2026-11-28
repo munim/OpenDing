@@ -36,6 +36,13 @@
       "csp": null
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["opending"]
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",

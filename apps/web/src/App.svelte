@@ -164,6 +164,11 @@
   import Icon from './lib/icons/Icon.svelte';
   import type { IconName } from './lib/icons/icons';
   import { readBootstrapRemoteSyncConfig, syncRuntime } from './lib/sync';
+  import {
+    canTriggerNewBelowSelection,
+    createDesktopKeyAdapter,
+    isDesktopRuntime,
+  } from './lib/keyboard/desktop-map';
   import { createKeyboardRouter } from './lib/keyboard/router';
   import FloatingSurface from './lib/ui/FloatingSurface.svelte';
   import { getSurfaceStackSize } from './lib/ui/surfaceStack';
@@ -1302,7 +1307,13 @@
     event.preventDefault();
     const raw = captureTitle.trim();
     if (!raw || !engineClient || !engineReady || captureBusy) return;
+    const draft = pendingDeepLinkDraft;
+    pendingDeepLinkDraft = null;
     captureTitle = '';
+    if (draft) {
+      await createTaskFromDeepLink({ ...draft, title: raw });
+      return;
+    }
     await submitQuickEntry(raw);
   }
 
@@ -2789,8 +2800,25 @@
     }
   }
 
+  function invokeTauriCommand<T = unknown>(
+    cmd: string,
+    args?: Record<string, unknown>,
+  ): Promise<T | undefined> {
+    if (!isDesktopRuntime()) return Promise.resolve(undefined);
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__?: {
+          invoke?: <R = unknown>(command: string, payload?: Record<string, unknown>) => Promise<R>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    if (!internals?.invoke) return Promise.resolve(undefined);
+    return internals.invoke<T>(cmd, args).catch(() => undefined);
+  }
+
   function toggleFocusMode(): void {
     const enabled = viewRouter.toggleFocusMode();
+    void invokeTauriCommand('set_window_focus_mode', { enabled });
     toast.show(enabled ? 'Focus Mode enabled' : 'Sidebar restored');
   }
 
@@ -3010,8 +3038,310 @@
     }
   });
 
+  type DeepLinkAddEventPayload = {
+    action: 'add';
+    title: string;
+    notes?: string;
+    when?: string;
+    deadline?: string;
+    tags?: readonly string[];
+    list?: string;
+    checklist?: readonly string[];
+    source_url?: string;
+    requires_confirmation?: boolean;
+  };
+
+  type DeepLinkEventPayload =
+    | DeepLinkAddEventPayload
+    | {
+        action: 'show';
+        id: string;
+      }
+    | {
+        action: 'search';
+        query: string;
+      };
+
+  let pendingDeepLinkDraft = $state<DeepLinkAddEventPayload | null>(null);
+  const queuedDeepLinksBeforeReady: DeepLinkEventPayload[] = [];
+
+  function resolveDeepLinkParent(listName?: string): TaskParent | null {
+    const trimmed = listName?.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'inbox') return null;
+    const lower = trimmed.toLowerCase();
+    const matchedProject = allProjects.find(
+      (p) => !p.trashed_at && p.title.trim().toLowerCase() === lower,
+    );
+    if (matchedProject) {
+      return { project: { project_id: matchedProject.id, heading_id: null } };
+    }
+    const matchedArea = allAreas.find((a) => a.name.trim().toLowerCase() === lower);
+    if (matchedArea) {
+      return { area: matchedArea.id };
+    }
+    return null;
+  }
+
+  function resolveDeepLinkWhen(rawWhen?: string): {
+    planning: PlanningBucket | null;
+    eveningIntent: boolean;
+  } {
+    const normalized = rawWhen?.trim().toLowerCase() ?? '';
+    if (!normalized) return { planning: null, eveningIntent: false };
+    if (normalized === 'today') {
+      return { planning: { scheduled: todayIso }, eveningIntent: false };
+    }
+    if (normalized === 'evening' || normalized === 'this evening' || normalized === 'tonight') {
+      return { planning: { scheduled: todayIso }, eveningIntent: true };
+    }
+    if (normalized === 'tomorrow') {
+      return { planning: { scheduled: offsetIsoDate(todayIso, 1) }, eveningIntent: false };
+    }
+    if (normalized === 'anytime') {
+      return { planning: 'active', eveningIntent: false };
+    }
+    if (normalized === 'someday') {
+      return { planning: 'someday', eveningIntent: false };
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(normalized)) {
+      return { planning: { scheduled: normalized }, eveningIntent: false };
+    }
+    return { planning: null, eveningIntent: false };
+  }
+
+  async function resolveDeepLinkTagIds(rawTags?: readonly string[]): Promise<string[]> {
+    if (!engineClient || !rawTags || rawTags.length === 0) return [];
+    const tagIds: string[] = [];
+    const createdByLower: Record<string, string> = {};
+
+    for (const raw of rawTags) {
+      const clean = cleanTagName(raw);
+      if (!clean) continue;
+      const lower = clean.toLowerCase();
+      const existing = allTags.find((t) => cleanTagName(t.name).toLowerCase() === lower);
+      let tagId = existing?.id ?? createdByLower[lower];
+      if (!tagId) {
+        tagId = crypto.randomUUID();
+        await engineClient.dispatch({
+          type: 'upsert_tag',
+          tag_id: tagId,
+          name: clean,
+          parent_id: null,
+          shortcut_slot: null,
+        });
+        createdByLower[lower] = tagId;
+      }
+      if (!tagIds.includes(tagId)) {
+        tagIds.push(tagId);
+      }
+    }
+    return tagIds;
+  }
+
+  async function createTaskFromDeepLink(payload: DeepLinkAddEventPayload): Promise<void> {
+    if (!engineClient || !engineReady || captureBusy) return;
+    const title = payload.title.trim();
+    if (!title) return;
+
+    captureBusy = true;
+    try {
+      const taskId = crypto.randomUUID();
+      let { planning, eveningIntent } = resolveDeepLinkWhen(payload.when);
+
+      if (planning === null && payload.when?.trim()) {
+        const parsedWhen = await engineClient.parseQuickEntry(payload.when.trim(), todayIso);
+        planning = parsedWhen.planning;
+        eveningIntent = parsedWhen.evening_intent;
+      }
+
+      if (planning === null && capturePreset !== 'inbox') {
+        if (capturePreset === 'today') {
+          planning = { scheduled: todayIso };
+        } else if (capturePreset === 'evening') {
+          planning = { scheduled: todayIso };
+          eveningIntent = true;
+        } else if (capturePreset === 'someday') {
+          planning = 'someday';
+        }
+      }
+
+      const route = viewRouter.current;
+      const listParent = resolveDeepLinkParent(payload.list);
+      const fallbackRouteParent: TaskParent | null =
+        route.kind === 'project'
+          ? { project: { project_id: route.id, heading_id: null } }
+          : route.kind === 'area'
+            ? { area: route.id }
+            : null;
+      const parent = payload.list?.trim() ? listParent : fallbackRouteParent;
+
+      if (isTargetContainerReadOnly(parent)) {
+        toast.show(VIEWER_LOCK_TOAST);
+        return;
+      }
+
+      const processing: ProcessingState =
+        parent !== null || planning !== null ? 'processed' : 'inbox';
+      const tagIds = await resolveDeepLinkTagIds(payload.tags);
+
+      await engineClient.dispatch({
+        type: 'create_task',
+        task_id: taskId,
+        title,
+        notes: payload.notes ?? '',
+        processing,
+        parent,
+        deadline: payload.deadline ?? null,
+        effort_minutes: null,
+        assignee_id: null,
+        source_url: payload.source_url ?? null,
+        tag_ids: tagIds,
+      });
+
+      if (planning !== null) {
+        await engineClient.dispatch({
+          type: 'assign_personal_plan',
+          user_id: getCurrentActorId(),
+          task_id: taskId,
+          planning,
+          evening_intent: eveningIntent,
+          today_order: 'unchanged',
+        });
+      }
+
+      if (payload.checklist && payload.checklist.length > 0) {
+        for (const stepText of payload.checklist) {
+          const trimmedStep = stepText.trim();
+          if (!trimmedStep) continue;
+          await engineClient.dispatch({
+            type: 'upsert_checklist_item',
+            item_id: crypto.randomUUID(),
+            task_id: taskId,
+            text: trimmedStep,
+            completed: false,
+          } as unknown as DomainAction);
+        }
+      }
+
+      capturePreset = 'inbox';
+      if (processing === 'inbox' && viewRouter.current.kind !== 'inbox') {
+        viewRouter.navigate('inbox');
+      }
+      await refreshSnapshot();
+      toast.show(`Captured "${title}"`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      engineError = msg;
+      toast.show(`Save failed: ${msg}`);
+    } finally {
+      captureBusy = false;
+    }
+  }
+
+  async function handleDeepLinkAction(payload: DeepLinkEventPayload): Promise<void> {
+    if (!payload || typeof payload !== 'object') return;
+    if (!engineReady) {
+      queuedDeepLinksBeforeReady.push(payload);
+      return;
+    }
+    if (payload.action === 'search') {
+      const q = payload.query?.trim() ?? '';
+      if (q) {
+        openQuickFindWithSeed(q);
+      }
+      return;
+    }
+    if (payload.action === 'show') {
+      const targetTask = allTasks.find((t) => t.id === payload.id);
+      if (targetTask) {
+        handlePaletteSelectTask(targetTask.id);
+        return;
+      }
+      const targetProject = allProjects.find((p) => p.id === payload.id);
+      if (targetProject) {
+        navigateTo({ kind: 'project', id: targetProject.id });
+        return;
+      }
+      const targetArea = allAreas.find((a) => a.id === payload.id);
+      if (targetArea) {
+        navigateTo({ kind: 'area', id: targetArea.id });
+        return;
+      }
+      toast.show('Item not found');
+      return;
+    }
+    if (payload.action === 'add') {
+      const title = payload.title?.trim() ?? '';
+      if (!title) return;
+      if (payload.requires_confirmation === false) {
+        await createTaskFromDeepLink(payload);
+      } else {
+        pendingDeepLinkDraft = payload;
+        const whenLower = payload.when?.trim().toLowerCase() ?? '';
+        if (whenLower === 'today') {
+          capturePreset = 'today';
+        } else if (whenLower === 'evening' || whenLower === 'this evening' || whenLower === 'tonight') {
+          capturePreset = 'evening';
+        } else if (whenLower === 'someday') {
+          capturePreset = 'someday';
+        } else {
+          capturePreset = 'inbox';
+        }
+        const listParent = resolveDeepLinkParent(payload.list);
+        if (listParent && 'project' in listParent) {
+          navigateTo({ kind: 'project', id: listParent.project.project_id });
+          await tick();
+        } else if (listParent && 'area' in listParent) {
+          navigateTo({ kind: 'area', id: listParent.area });
+          await tick();
+        }
+        captureTitle = title;
+        await focusQuickCapture();
+      }
+    }
+  }
+
+  function getActiveTaskIdForDesktopShortcut(): string | null {
+    return editingTaskId ?? primarySelectedTask?.id ?? null;
+  }
+
+  async function handleDesktopReorder(direction: 'up' | 'down'): Promise<void> {
+    const activeId = getActiveTaskIdForDesktopShortcut();
+    if (!activeId) return;
+    const orderedIds = getVisibleTaskIds();
+    const idx = orderedIds.indexOf(activeId);
+    if (idx === -1) return;
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    const targetTaskId = orderedIds[targetIdx];
+    if (!targetTaskId) return;
+    await handleReorderRow({
+      draggedIds: selectionStore.isSelected(activeId) && selectionStore.count > 1 ? [...selectionStore.ids] : [activeId],
+      targetTaskId,
+      edge: direction === 'up' ? 'above' : 'below',
+      orderedIds,
+      targetZone: null,
+    });
+  }
+
+  function handleDesktopShowParentList(): void {
+    const activeId = getActiveTaskIdForDesktopShortcut();
+    if (!activeId) return;
+    const task = allTasks.find((t) => t.id === activeId);
+    if (!task) return;
+    if (task.parent && 'project' in task.parent) {
+      navigateTo({ kind: 'project', id: task.parent.project.project_id });
+    } else if (task.parent && 'area' in task.parent) {
+      navigateTo({ kind: 'area', id: task.parent.area });
+    } else if (task.processing === 'inbox') {
+      navigateTo({ kind: 'inbox' });
+    } else {
+      navigateTo({ kind: 'anytime' });
+    }
+  }
+
   onMount(() => {
-    const keyboard = createKeyboardRouter();
+    const desktopRuntime = isDesktopRuntime();
+    const keyboard = createKeyboardRouter(createDesktopKeyAdapter({ isDesktop: desktopRuntime }));
     const noOverlayOpen = (): boolean => !quickFindOpen && getSurfaceStackSize() === 0;
 
     keyboard.register({
@@ -3151,7 +3481,299 @@
       });
     });
 
+    if (desktopRuntime) {
+      keyboard.register({
+        id: 'new-task',
+        keys: 'Mod+n',
+        when: noOverlayOpen,
+        handler: () => void focusQuickCapture(),
+      });
+
+      keyboard.register({
+        id: 'new-below-selection',
+        keys: 'Space',
+        when: () => {
+          if (!noOverlayOpen() || Boolean(editingTaskId)) return false;
+          const activeEl = document.activeElement;
+          const rowTaskId = activeEl?.getAttribute('data-task-id') ?? null;
+          const rowTask = rowTaskId ? allTasks.find((t) => t.id === rowTaskId) : undefined;
+          return canTriggerNewBelowSelection(activeEl, {
+            isReadOnly: activeRouteReadOnly || (rowTaskId ? isTaskReadOnly(rowTaskId) : false),
+            isTrashed:
+              activeRoute.kind === 'trash' ||
+              activeRoute.kind === 'logbook' ||
+              Boolean(rowTask?.trashed_at),
+          });
+        },
+        handler: () => void focusQuickCapture(),
+      });
+
+      keyboard.register({
+        id: 'new-project',
+        keys: 'Alt+Mod+n',
+        when: noOverlayOpen,
+        handler: () => void openSidebarCreator('project'),
+      });
+
+      keyboard.register({
+        id: 'new-heading',
+        keys: 'Shift+Mod+n',
+        when: () => noOverlayOpen() && activeRoute.kind === 'project',
+        handler: () => void handleCreateHeading('New Heading'),
+      });
+
+      keyboard.register({
+        id: 'add-checklist',
+        keys: 'Shift+Mod+c',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'schedule-today',
+        keys: 'Mod+t',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchWhen({ scheduled: todayIso }, false);
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorSelectWhen(activeId, { scheduled: todayIso }, false);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'schedule-evening',
+        keys: 'Mod+e',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchEvening();
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleMoveToEvening(activeId);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'schedule-anytime',
+        keys: 'Mod+r',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchWhen('active', false);
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorSelectWhen(activeId, 'active', false);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'schedule-someday',
+        keys: 'Mod+o',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchWhen('someday', false);
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorSelectWhen(activeId, 'someday', false);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'edit-deadline',
+        keys: 'Shift+Mod+d',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'edit-repeat',
+        keys: 'Shift+Mod+r',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'edit-tags',
+        keys: 'Shift+Mod+t',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          } else {
+            openTagManager();
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'complete-task',
+        keys: 'Mod+k',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchDone();
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleToggleComplete(activeId);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'cancel-task',
+        keys: 'Alt+Mod+k',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorToggleCancel(activeId);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'move-task',
+        keys: 'Shift+Mod+m',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'duplicate-task',
+        keys: 'Mod+d',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchDuplicate();
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorDuplicate(activeId);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'reorder-up',
+        keys: 'Mod+ArrowUp',
+        when: noOverlayOpen,
+        handler: () => void handleDesktopReorder('up'),
+      });
+
+      keyboard.register({
+        id: 'reorder-down',
+        keys: 'Mod+ArrowDown',
+        when: noOverlayOpen,
+        handler: () => void handleDesktopReorder('down'),
+      });
+
+      keyboard.register({
+        id: 'show-parent-list',
+        keys: 'Mod+l',
+        when: noOverlayOpen,
+        handler: () => handleDesktopShowParentList(),
+      });
+    }
+
     const detach = keyboard.attach(window);
+
+    const handleDeepLinkDomEvent = (event: Event): void => {
+      const detail = (event as CustomEvent<DeepLinkEventPayload>).detail;
+      if (detail) {
+        void handleDeepLinkAction(detail);
+      }
+    };
+    window.addEventListener('opending:deeplink', handleDeepLinkDomEvent);
+
+    let unlistenTauriDeepLink: (() => void) | null = null;
+    let tauriDeepLinkListenReady: Promise<void> = Promise.resolve();
+    if (desktopRuntime) {
+      void invokeTauriCommand<boolean>('get_window_focus_mode').then((savedFocusMode) => {
+        if (!disposed && typeof savedFocusMode === 'boolean') {
+          viewRouter.setFocusMode(savedFocusMode);
+        }
+      });
+
+      const tauriInternals = (
+        window as unknown as {
+          __TAURI_INTERNALS__?: {
+            invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+            transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number;
+          };
+        }
+      ).__TAURI_INTERNALS__;
+      if (tauriInternals?.invoke && tauriInternals?.transformCallback) {
+        const callbackId = tauriInternals.transformCallback((rawEvent) => {
+          const wrapped = rawEvent as { payload?: DeepLinkEventPayload } | DeepLinkEventPayload;
+          const payload =
+            wrapped && typeof wrapped === 'object' && 'payload' in wrapped
+              ? wrapped.payload
+              : (wrapped as DeepLinkEventPayload);
+          if (payload) {
+            void handleDeepLinkAction(payload);
+          }
+        });
+        tauriDeepLinkListenReady = tauriInternals
+          .invoke<number>('plugin:event|listen', {
+            event: 'opending:deeplink',
+            target: { kind: 'Any' },
+            handler: callbackId,
+          })
+          .then((eventId) => {
+            if (disposed) {
+              void tauriInternals
+                .invoke?.('plugin:event|unlisten', { event: 'opending:deeplink', eventId })
+                ?.catch(() => undefined);
+            } else {
+              unlistenTauriDeepLink = () => {
+                void tauriInternals
+                  .invoke?.('plugin:event|unlisten', { event: 'opending:deeplink', eventId })
+                  ?.catch(() => undefined);
+              };
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
 
     const handleTypeToSearch = (event: KeyboardEvent): void => {
       if (
@@ -3236,6 +3858,22 @@
           void refreshSnapshot();
         });
         await refreshSnapshot();
+        if (desktopRuntime && !disposed) {
+          await tauriDeepLinkListenReady;
+          while (!disposed) {
+            const pending = await invokeTauriCommand<DeepLinkEventPayload | null>(
+              'take_pending_deep_link',
+            );
+            if (!pending) break;
+            await handleDeepLinkAction(pending);
+          }
+        }
+        while (!disposed && queuedDeepLinksBeforeReady.length > 0) {
+          const queued = queuedDeepLinksBeforeReady.shift();
+          if (queued) {
+            await handleDeepLinkAction(queued);
+          }
+        }
         if (bootstrapSync && !disposed) {
           void syncRuntime.configureRemote(bootstrapSync);
         }
@@ -3248,6 +3886,8 @@
 
     return () => {
       disposed = true;
+      window.removeEventListener('opending:deeplink', handleDeepLinkDomEvent);
+      unlistenTauriDeepLink?.();
       window.removeEventListener('popstate', handlePopState);
       stopOnlineSync();
       swController?.dispose();
