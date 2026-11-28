@@ -18,6 +18,7 @@ axum = { workspace = true, features = ["ws", "multipart"] }
 base64 = "0.22"
 ciborium = "0.2"
 data-encoding = "2.6"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 hex = "0.4"
 hkdf = "0.12"

@@ -3,6 +3,7 @@
 pub mod api;
 pub mod app;
 pub mod auth;
+pub mod backup;
 pub mod calendar_sync;
 pub mod config;
 pub mod db;
