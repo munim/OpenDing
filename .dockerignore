@@ -1,0 +1,34 @@
+# Version control & CI
+.git
+.gitignore
+.github
+.worktrees
+
+# Rust & Node build artifacts
+target
+**/target
+node_modules
+**/node_modules
+apps/web/dist
+apps/web/src/lib/wasm-pkg
+
+# Test & local runtime state
+playwright-report
+test-results
+data
+*.db
+*.db-shm
+*.db-wal
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Documentation, deployment manifests & editor junk
+docs
+deploy
+*.log
+.DS_Store
+Dockerfile
+.dockerignore

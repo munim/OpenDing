@@ -1,0 +1,53 @@
+# OpenDing — Traefik v3 Docker Compose Override Labels
+#
+# Usage (SQLite):
+#   docker compose -f deploy/compose.sqlite.yml -f deploy/traefik-labels.example.yml up -d
+#
+# Usage (PostgreSQL):
+#   docker compose -f deploy/compose.postgres.yml -f deploy/traefik-labels.example.yml up -d
+#
+# Prerequisites:
+# - An external Docker network named `traefik` connected to your Traefik v3 container.
+# - A Traefik entrypoint named `websecure` (port 443) and certresolver named `letsencrypt`.
+# - Replace `tasks.example.com` (or set `OPENDING_DOMAIN` in your `.env`).
+# - Traefik v3 natively proxies WebSocket upgrades (`/api/v1/realtime/ws`);
+#   `responseforwarding.flushinterval=-1` ensures real-time SSE (`/api/v1/realtime/sse`)
+#   streams without proxy buffering.
+
+services:
+  opending:
+    environment:
+      OPENDING_PUBLIC_URL: "https://${OPENDING_DOMAIN:-tasks.example.com}"
+      OPENDING_TRUST_PROXY_HEADERS: "true"
+    networks:
+      - default
+      - traefik
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik"
+
+      # HTTPS router
+      - "traefik.http.routers.opending.rule=Host(`${OPENDING_DOMAIN:-tasks.example.com}`)"
+      - "traefik.http.routers.opending.entrypoints=websecure"
+      - "traefik.http.routers.opending.tls=true"
+      - "traefik.http.routers.opending.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.opending.middlewares=opending-headers@docker"
+      - "traefik.http.routers.opending.service=opending"
+
+      # Backend service (port 8080 + unbuffered SSE + WebSocket support)
+      - "traefik.http.services.opending.loadbalancer.server.port=8080"
+      - "traefik.http.services.opending.loadbalancer.passhostheader=true"
+      - "traefik.http.services.opending.loadbalancer.responseforwarding.flushinterval=-1"
+
+      # Forwarded headers & browser security headers middleware
+      - "traefik.http.middlewares.opending-headers.headers.customrequestheaders.X-Forwarded-Proto=https"
+      - "traefik.http.middlewares.opending-headers.headers.stsSeconds=63072000"
+      - "traefik.http.middlewares.opending-headers.headers.stsIncludeSubdomains=true"
+      - "traefik.http.middlewares.opending-headers.headers.stsPreload=true"
+      - "traefik.http.middlewares.opending-headers.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.opending-headers.headers.frameDeny=true"
+      - "traefik.http.middlewares.opending-headers.headers.referrerPolicy=strict-origin-when-cross-origin"
+
+networks:
+  traefik:
+    external: true
