@@ -55,6 +55,7 @@
     type SwController,
   } from './features/pwa';
   import { Sidebar, type SidebarDropTarget } from './features/sidebar';
+  import { SyncStatusPill } from './features/sync-status';
   import {
     buildRepeatCadence,
     cleanTagName,
@@ -153,6 +154,7 @@
   } from './lib/engine';
   import Icon from './lib/icons/Icon.svelte';
   import type { IconName } from './lib/icons/icons';
+  import { readBootstrapRemoteSyncConfig, syncRuntime } from './lib/sync';
   import { createKeyboardRouter } from './lib/keyboard/router';
   import FloatingSurface from './lib/ui/FloatingSurface.svelte';
   import { getSurfaceStackSize } from './lib/ui/surfaceStack';
@@ -2910,7 +2912,19 @@
 
     let disposed = false;
     let unsubscribeEngine: (() => void) | null = null;
-    const client = wrapEngineWithQuotaMonitor(createEngineClient());
+    const unsubscribeScopeRevoked = syncRuntime.onScopeRevoked(
+      ({ resourceType, resourceId, evictedProjectIds }) => {
+        const current = viewRouter.current;
+        const viewingRevoked =
+          (current.kind === 'project' && evictedProjectIds.includes(current.id)) ||
+          (resourceType === 'area' && current.kind === 'area' && current.id === resourceId);
+        if (viewingRevoked) {
+          navigateTo({ kind: 'today' });
+          toast.show('Access to this shared list was removed');
+        }
+      },
+    );
+    const client = syncRuntime.wrapEngine(wrapEngineWithQuotaMonitor(createEngineClient()));
     engineClient = client;
 
     void (async () => {
@@ -2927,6 +2941,10 @@
           void refreshSnapshot();
         });
         await refreshSnapshot();
+        const bootstrapSync = readBootstrapRemoteSyncConfig();
+        if (bootstrapSync && !disposed) {
+          void syncRuntime.configureRemote(bootstrapSync);
+        }
       } catch (err) {
         if (!disposed) {
           engineError = err instanceof Error ? err.message : String(err);
@@ -2940,6 +2958,7 @@
       swController?.dispose();
       window.removeEventListener('keydown', handleTypeToSearch);
       detach();
+      unsubscribeScopeRevoked();
       unsubscribeEngine?.();
       void client.close();
       engineClient = null;
@@ -3098,7 +3117,20 @@
       onOpenShortcuts={() => openShortcutsHub()}
       onOpenPreferences={toggleOptions}
       onDropTask={(target, ids) => void handleSidebarDrop(target, ids)}
-    />
+    >
+      {#snippet syncStatus()}
+        <SyncStatusPill
+          syncState={syncRuntime.status}
+          pendingOps={syncRuntime.pendingOps}
+          lastSyncedAt={syncRuntime.lastSyncedAt}
+          transport={syncRuntime.transport}
+          rejectedOps={syncRuntime.rejectedOps}
+          remoteConfigured={syncRuntime.remoteConfigured}
+          onSyncNow={() => syncRuntime.triggerSync()}
+          onClearRejected={() => syncRuntime.clearRejectedOps()}
+        />
+      {/snippet}
+    </Sidebar>
   {/if}
 
   <main>
@@ -3820,7 +3852,21 @@
       nestedThemeAnchor = anchorEl;
       nestedThemeOpen = !nestedThemeOpen;
     }}
-  />
+  >
+    {#snippet syncStatus()}
+      <SyncStatusPill
+        variant="row"
+        syncState={syncRuntime.status}
+        pendingOps={syncRuntime.pendingOps}
+        lastSyncedAt={syncRuntime.lastSyncedAt}
+        transport={syncRuntime.transport}
+        rejectedOps={syncRuntime.rejectedOps}
+        remoteConfigured={syncRuntime.remoteConfigured}
+        onSyncNow={() => syncRuntime.triggerSync()}
+        onClearRejected={() => syncRuntime.clearRejectedOps()}
+      />
+    {/snippet}
+  </MobileViewOptionsSheet>
 
   <MobileQuickEntryHost
     bind:open={mobileShell.quickEntryOpen}

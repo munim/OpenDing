@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import Icon from '../../lib/icons/Icon.svelte';
   import FloatingSurface from '../../lib/ui/FloatingSurface.svelte';
   import { theme } from '../../lib/ui/theme.svelte';
@@ -23,6 +24,7 @@
     onToggleCalendar?: () => void;
     onProjectAction?: (action: MobileProjectAction) => void;
     onOpenThemePicker?: (anchor: HTMLElement | null) => void;
+    syncStatus?: Snippet;
   }
 
   let {
@@ -39,6 +41,7 @@
     onToggleCalendar,
     onProjectAction,
     onOpenThemePicker,
+    syncStatus,
   }: Props = $props();
 
   const isProjectView = $derived(project !== null);
@@ -208,6 +211,13 @@
       </span>
       <Icon name="more-dots" size={15} />
     </button>
+
+    {#if syncStatus}
+      <div class="mopt-divider"></div>
+      <div data-testid="mobile-sync-overflow">
+        {@render syncStatus()}
+      </div>
+    {/if}
   </div>
 </FloatingSurface>
 
