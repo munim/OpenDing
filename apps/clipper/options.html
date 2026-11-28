@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenDing Web Clipper — Options</title>
+    <link rel="stylesheet" href="./src/styles/clipper.css" />
+  </head>
+  <body class="options-body">
+    <main class="options-shell">
+      <header class="options-header">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span>OpenDing Web Clipper</span>
+        </div>
+        <h1 class="options-title">Clipper Settings</h1>
+        <p class="options-subtitle">
+          Minimal-permission capture into OpenDing Inbox via scoped PAT or offline Desktop handoff.
+        </p>
+      </header>
+
+      <form class="options-card" id="options-form" novalidate>
+        <div class="field-group">
+          <label class="field-label" for="server-url">OpenDing Server URL</label>
+          <input
+            id="server-url"
+            name="serverUrl"
+            type="url"
+            class="field-input"
+            placeholder="https://tasks.example.com"
+            autocomplete="url"
+            spellcheck="false"
+          />
+          <span class="field-help">
+            Strictly http:// or https://. Host permission is requested only for this origin.
+          </span>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="pat-input">Personal Access Token (capture_inbox)</label>
+          <div class="input-row">
+            <input
+              id="pat-input"
+              name="pat"
+              type="password"
+              class="field-input"
+              placeholder="od_pat_…"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="btn" id="toggle-pat-btn" aria-pressed="false">
+              Show
+            </button>
+          </div>
+          <span class="field-help">
+            Stored locally in extension storage (never synced). Use a least-privilege
+            <strong>capture_inbox</strong> token — full read/admin scopes are not required.
+          </span>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">Delivery Mode</span>
+          <div class="radio-group">
+            <label class="radio-card">
+              <input type="radio" name="deliveryMode" value="pat" id="mode-pat" checked />
+              <div>
+                <strong>Server PAT (HTTP Capture)</strong>
+                <span>POST /api/v1/inbox/capture directly to your OpenDing server.</span>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="deliveryMode" value="desktop" id="mode-desktop" />
+              <div>
+                <strong>Desktop Handoff (opending://)</strong>
+                <span>Opens the local Quick Entry HUD offline without sending network requests.</span>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="checkbox-row">
+            <input type="checkbox" id="strip-tracking-default" checked />
+            <span>Strip tracking parameters (utm_*, fbclid, gclid, mc_cid, igsh) by default</span>
+          </label>
+        </div>
+
+        <div class="status-banner" id="options-status" role="status" aria-live="polite" hidden></div>
+
+        <div class="actions-row">
+          <button type="button" class="btn" id="test-connection-btn">
+            Test Connection
+          </button>
+          <div class="actions-group">
+            <button type="submit" class="btn btn-primary" id="save-options-btn">
+              Save Settings
+            </button>
+          </div>
+        </div>
+
+        <div class="privacy-note">
+          Permissions: strictly <strong>activeTab</strong> and <strong>storage</strong>. OpenDing
+          Web Clipper never reads browsing history, background tabs, or unrelated websites.
+        </div>
+      </form>
+    </main>
+    <script type="module" src="./src/options/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenDing Web Clipper</title>
+    <link rel="stylesheet" href="./src/styles/clipper.css" />
+  </head>
+  <body class="popup-body">
+    <main class="popup-shell" id="clipper-popup">
+      <header class="popup-header">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span>Clip to Inbox</span>
+        </div>
+        <div class="header-actions">
+          <span class="mode-badge" id="mode-badge">Server PAT</span>
+          <button type="button" class="icon-btn" id="open-options-btn" title="Clipper Options">
+            Options
+          </button>
+        </div>
+      </header>
+
+      <form class="composer-card" id="clip-form" novalidate>
+        <div class="field-group">
+          <label class="field-label" for="clip-title">Task Title</label>
+          <input
+            id="clip-title"
+            name="title"
+            type="text"
+            class="title-input"
+            placeholder="What needs attention? (tomorrow, tonight, #tag, ~15m, @project, !2026-12-01)"
+            autocomplete="off"
+          />
+          <div class="token-strip" id="token-strip" aria-live="polite"></div>
+          <div class="shorthand-hint">
+            Shorthand: tomorrow · tonight · #tag · ~15m · @project · !YYYY-MM-DD
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="clip-notes">Notes / Highlighted Quote</label>
+          <textarea
+            id="clip-notes"
+            name="notes"
+            class="field-textarea"
+            placeholder="Highlighted page text appears here automatically…"
+          ></textarea>
+        </div>
+
+        <div class="url-box" id="url-box">
+          <div class="url-row">
+            <span class="field-label">Source URL</span>
+            <span class="stripped-pill" id="stripped-badge" hidden></span>
+          </div>
+          <div class="url-text" id="url-preview">No clippable HTTP(S) URL</div>
+          <div class="url-meta">
+            <label class="checkbox-row">
+              <input type="checkbox" id="strip-tracking-toggle" checked />
+              <span>Strip tracking params (utm_*, fbclid, gclid)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="status-banner" id="status-banner" role="status" aria-live="polite" hidden></div>
+
+        <div class="footer-bar">
+          <div class="footer-left">
+            <button type="button" class="btn btn-ghost" id="handoff-btn">
+              Desktop HUD
+            </button>
+          </div>
+          <button type="submit" class="btn btn-primary" id="save-btn">
+            Save to Inbox
+          </button>
+        </div>
+      </form>
+    </main>
+    <script type="module" src="./src/popup/main.ts"></script>
+  </body>
+</html>
