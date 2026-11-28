@@ -28,7 +28,7 @@ use crate::email_ingest::crypto::{
 };
 use crate::email_ingest::dedup::{StoredEmailSettings, StoredImapConfig};
 use crate::email_ingest::error::EmailIngestError;
-use crate::email_ingest::imap::DEFAULT_IMAP_TLS_PORT;
+use crate::email_ingest::imap::{DEFAULT_IMAP_TLS_PORT, validate_imap_host_syntax};
 use crate::email_ingest::parse::{
     MAX_RAW_PAYLOAD_BYTES, MultipartEmailFields, matches_sender_allowlist, parse_json_webhook,
     parse_multipart_fields, parse_rfc822,
@@ -615,80 +615,33 @@ async fn update_email_settings_handler(
 
     let now = now_timestamp();
     let existing_list = state.repo.list_email_inboxes(auth.user_id).await?;
-    let mut inbox = if let Some(existing) = existing_list.into_iter().next() {
-        existing
-    } else {
-        // Lazily initialize an inbox if user updates settings (e.g. IMAP-only) before rotating webhook.
-        let generated = generate_webhook_slug();
-        let created = EmailInbox {
-            id: Uuid::now_v7(),
-            user_id: auth.user_id,
-            address_token_hash: generated.hash,
-            label: "Default Email-to-Inbox".to_string(),
-            target_project_id: None,
-            enabled: true,
-            created_at: now,
-            updated_at: now,
-        };
-        state.repo.upsert_email_inbox(&created).await?;
-        let init_settings = StoredEmailSettings::new(auth.user_id, generated.masked_preview);
-        state
-            .email_ingest
-            .store
-            .upsert_settings(created.id, &init_settings)
-            .await?;
-        created
+    let existing_inbox = existing_list.into_iter().next();
+
+    let existing_settings = match existing_inbox.as_ref() {
+        Some(existing) => state.email_ingest.store.get_settings(existing.id).await?,
+        None => None,
     };
 
-    if let Some(label) = req.label {
-        let trimmed = label.trim();
-        if !trimmed.is_empty() {
-            inbox.label = trimmed.to_string();
-        }
-    }
-    if let Some(enabled) = req.enabled {
-        inbox.enabled = enabled;
-    }
-    if let Some(target_project) = req.target_project_id {
-        inbox.target_project_id = target_project;
-    }
-    inbox.updated_at = now;
-    state.repo.upsert_email_inbox(&inbox).await?;
-
-    let mut settings = state
-        .email_ingest
-        .store
-        .get_settings(inbox.id)
-        .await?
-        .unwrap_or_else(|| StoredEmailSettings::new(auth.user_id, "od_eml_••••".to_string()));
-    settings.user_id = auth.user_id;
-
-    if let Some(allowlist) = req.sender_allowlist {
-        settings.sender_allowlist = normalize_allowlist(allowlist);
-    }
-    if let Some(strip) = req.strip_reply_forward_prefixes {
-        settings.strip_reply_forward_prefixes = strip;
-    }
-    if let Some(parse_tokens) = req.parse_capture_tokens {
-        settings.parse_capture_tokens = parse_tokens;
-    }
-    if let Some(webhook_secret) = req.webhook_secret {
-        let trimmed = webhook_secret.trim();
-        if trimmed.is_empty() {
-            settings.webhook_secret_enc = None;
-        } else {
-            settings.webhook_secret_enc = Some(state.email_ingest.crypto.encrypt_secret(trimmed)?);
-        }
-    }
-
-    if let Some(imap_update) = req.imap {
-        if imap_update.enabled {
-            if imap_update.host.trim().is_empty() {
-                return Err(EmailIngestError::bad_request(
-                    "invalid_imap_host",
-                    "IMAP host is required when IMAP polling is enabled",
-                ));
+    // 1. Validate ALL inputs (including IMAP host SSRF rules & required credentials) BEFORE
+    //    performing any database write so invalid requests never leave partial writes.
+    let validated_webhook_secret_enc = match req.webhook_secret {
+        Some(secret) => {
+            let trimmed = secret.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(state.email_ingest.crypto.encrypt_secret(trimmed)?))
             }
+        }
+        None => None,
+    };
+
+    let validated_imap = if let Some(imap_update) = req.imap {
+        let trimmed_host = imap_update.host.trim();
+        if !trimmed_host.is_empty() || imap_update.enabled {
+            validate_imap_host_syntax(trimmed_host, &state.email_ingest.ssrf_policy)?;
+        }
+        if imap_update.enabled {
             if imap_update.username.trim().is_empty() {
                 return Err(EmailIngestError::bad_request(
                     "invalid_imap_username",
@@ -703,9 +656,9 @@ async fn update_email_settings_handler(
             }
         }
 
-        let existing_password_enc = settings
-            .imap
+        let existing_password_enc = existing_settings
             .as_ref()
+            .and_then(|s| s.imap.as_ref())
             .and_then(|existing| existing.password_enc.clone());
 
         let password_enc = match imap_update.password {
@@ -739,9 +692,9 @@ async fn update_email_settings_handler(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        settings.imap = Some(StoredImapConfig {
+        Some(StoredImapConfig {
             enabled: imap_update.enabled,
-            host: imap_update.host.trim().to_string(),
+            host: trimmed_host.to_string(),
             port: imap_update.port,
             username: imap_update.username.trim().to_string(),
             password_enc,
@@ -750,14 +703,71 @@ async fn update_email_settings_handler(
             plus_address_filter,
             poll_interval_secs: imap_update.poll_interval_secs.clamp(15, 900),
             use_idle: imap_update.use_idle,
-        });
+        })
+    } else {
+        None
+    };
+
+    // 2. All validation passed — apply updates to EmailInbox and StoredEmailSettings.
+    let (mut inbox, mut settings) = if let Some(existing) = existing_inbox {
+        let s = existing_settings
+            .unwrap_or_else(|| StoredEmailSettings::new(auth.user_id, "od_eml_••••".to_string()));
+        (existing, s)
+    } else {
+        let generated = generate_webhook_slug();
+        let created = EmailInbox {
+            id: Uuid::now_v7(),
+            user_id: auth.user_id,
+            address_token_hash: generated.hash,
+            label: "Default Email-to-Inbox".to_string(),
+            target_project_id: None,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let init_settings = StoredEmailSettings::new(auth.user_id, generated.masked_preview);
+        (created, init_settings)
+    };
+
+    if let Some(label) = req.label {
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            inbox.label = trimmed.to_string();
+        }
+    }
+    if let Some(enabled) = req.enabled {
+        inbox.enabled = enabled;
+    }
+    if let Some(target_project) = req.target_project_id {
+        inbox.target_project_id = target_project;
+    }
+    inbox.updated_at = now;
+
+    settings.user_id = auth.user_id;
+    if let Some(allowlist) = req.sender_allowlist {
+        settings.sender_allowlist = normalize_allowlist(allowlist);
+    }
+    if let Some(strip) = req.strip_reply_forward_prefixes {
+        settings.strip_reply_forward_prefixes = strip;
+    }
+    if let Some(parse_tokens) = req.parse_capture_tokens {
+        settings.parse_capture_tokens = parse_tokens;
+    }
+    if let Some(next_wh) = validated_webhook_secret_enc {
+        settings.webhook_secret_enc = next_wh;
+    }
+    if let Some(imap_cfg) = validated_imap {
+        settings.imap = Some(imap_cfg);
     }
 
+    state.repo.upsert_email_inbox(&inbox).await?;
     state
         .email_ingest
         .store
         .upsert_settings(inbox.id, &settings)
         .await?;
+
+    state.email_ingest.notify_imap_config_changed();
 
     Ok(Json(build_inbox_view(
         &state.config.public_url,
@@ -790,6 +800,7 @@ async fn delete_email_integration_handler(
 
     let _ = state.repo.delete_email_inbox(id).await?;
     state.email_ingest.store.delete_settings(id).await?;
+    state.email_ingest.notify_imap_config_changed();
     Ok(StatusCode::NO_CONTENT)
 }
 

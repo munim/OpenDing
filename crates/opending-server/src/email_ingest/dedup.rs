@@ -5,7 +5,7 @@
 //! for fast, deterministic unit tests.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use opending_core::{TaskId, Timestamp, UserId};
@@ -18,6 +18,12 @@ use uuid::Uuid;
 use crate::auth::crypto::{now_timestamp, sha256_hex};
 use crate::email_ingest::error::EmailIngestError;
 use crate::email_ingest::parse::normalize_message_id;
+
+/// Optional environment variable overriding the durable email-ingest SQLite file path.
+pub const EMAIL_INGEST_DB_PATH_ENV: &str = "OPENDING_EMAIL_INGEST_DB_PATH";
+
+/// Default durable sidecar SQLite file path used when the primary database is PostgreSQL.
+pub const DEFAULT_EMAIL_INGEST_DB_PATH: &str = "./data/opending_email_ingest.db";
 
 /// Outcome of attempting to claim a `(user_id, message_id)` key for ingestion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,14 +165,40 @@ impl EmailIngestStore {
         Ok(store)
     }
 
-    /// Derives a sidecar SQLite store URL from the server's `database_url`, falling back to
-    /// in-memory storage when the main database is `:memory:` or a remote PostgreSQL DSN.
+    /// Derives a durable sidecar SQLite store from the server's `database_url` (or
+    /// `OPENDING_EMAIL_INGEST_DB_PATH`).
+    ///
+    /// - File-backed `sqlite://...`: `<parent>/opending_email_ingest.db`
+    /// - `postgres://` / `postgresql://`: durable `./data/opending_email_ingest.db` (or `OPENDING_EMAIL_INGEST_DB_PATH`)
+    /// - `:memory:` / `mode=memory`: pure in-memory store (isolated for unit tests)
     #[must_use]
     pub fn from_server_database_url(database_url: &str) -> Self {
-        if let Some(sidecar_url) = derive_sidecar_sqlite_url(database_url) {
-            Self::lazy_sqlite(sidecar_url)
+        let env_override = std::env::var(EMAIL_INGEST_DB_PATH_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self::from_server_database_url_with_override(database_url, env_override.as_deref())
+    }
+
+    /// Deterministic constructor taking an explicit optional DB path override.
+    #[must_use]
+    pub fn from_server_database_url_with_override(
+        database_url: &str,
+        explicit_path: Option<&str>,
+    ) -> Self {
+        if let Some(path) = derive_sidecar_sqlite_path(database_url, explicit_path) {
+            Self::lazy_sqlite(format!("sqlite://{}?mode=rwc", path.display()))
         } else {
             Self::in_memory()
+        }
+    }
+
+    /// Returns the durable sidecar SQLite file path if this store is file-backed, or `None` for in-memory.
+    #[must_use]
+    pub fn file_path(&self) -> Option<PathBuf> {
+        match &self.backend {
+            StoreBackend::Memory { .. } => None,
+            StoreBackend::Sqlite { database_url, .. } => extract_sqlite_file_path(database_url),
         }
     }
 
@@ -175,6 +207,21 @@ impl EmailIngestStore {
             unreachable!("sqlite_pool only called for Sqlite backend");
         };
         pool.get_or_try_init(|| async {
+            let db_file_path = extract_sqlite_file_path(database_url);
+            if let Some(ref path) = db_file_path
+                && let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    EmailIngestError::Storage(format!(
+                        "failed to create email ingest dir '{}': {err}",
+                        parent.display()
+                    ))
+                })?;
+                set_restrictive_unix_permissions(parent, 0o700);
+            }
+
             let options = SqliteConnectOptions::from_str(database_url)
                 .map_err(|err| EmailIngestError::Storage(format!("invalid sqlite url: {err}")))?
                 .create_if_missing(true)
@@ -223,6 +270,10 @@ impl EmailIngestStore {
             .map_err(|err| {
                 EmailIngestError::Storage(format!("failed to create email_inbox_settings: {err}"))
             })?;
+
+            if let Some(ref path) = db_file_path {
+                harden_sqlite_files(path);
+            }
 
             Ok(sqlite)
         })
@@ -490,22 +541,95 @@ impl EmailIngestStore {
     }
 }
 
-fn derive_sidecar_sqlite_url(database_url: &str) -> Option<String> {
+/// Derives the sidecar SQLite file path for a server database URL (plus optional env override).
+///
+/// Returns `None` only when explicitly in-memory (`:memory:` / `mode=memory`).
+#[must_use]
+pub fn derive_sidecar_sqlite_path(
+    database_url: &str,
+    explicit_path: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = explicit_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains(":memory:") || lower.contains("mode=memory") {
+            return None;
+        }
+        return Some(PathBuf::from(raw));
+    }
+
     let trimmed = database_url.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("sqlite:") || lower.contains(":memory:") || lower.contains("mode=memory")
-    {
+    if lower.contains(":memory:") || lower.contains("mode=memory") {
+        return None;
+    }
+
+    if lower.starts_with("sqlite:") {
+        let without_scheme = trimmed
+            .strip_prefix("sqlite://")
+            .or_else(|| trimmed.strip_prefix("sqlite:"))?;
+        let path_part = without_scheme.split('?').next().unwrap_or("");
+        if path_part.is_empty() {
+            return None;
+        }
+        let db_path = Path::new(path_part);
+        let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+        return Some(parent.join("opending_email_ingest.db"));
+    }
+
+    if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+        return Some(PathBuf::from(DEFAULT_EMAIL_INGEST_DB_PATH));
+    }
+
+    None
+}
+
+fn extract_sqlite_file_path(database_url: &str) -> Option<PathBuf> {
+    let trimmed = database_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains(":memory:") || lower.contains("mode=memory") {
         return None;
     }
     let without_scheme = trimmed
         .strip_prefix("sqlite://")
-        .or_else(|| trimmed.strip_prefix("sqlite:"))?;
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .unwrap_or(trimmed);
     let path_part = without_scheme.split('?').next().unwrap_or("");
     if path_part.is_empty() {
         return None;
     }
-    let db_path = Path::new(path_part);
-    let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
-    let sidecar = parent.join("opending_email_ingest.db");
-    Some(format!("sqlite://{}?mode=rwc", sidecar.display()))
+    Some(PathBuf::from(path_part))
+}
+
+/// Applies restrictive Unix file/directory permissions (`0o600` for files, `0o700` for dirs).
+#[cfg(unix)]
+pub(crate) fn set_restrictive_unix_permissions(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        tracing::warn!(
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            error = %err,
+            "failed to apply restrictive Unix permissions"
+        );
+    }
+}
+
+/// No-op permission helper on non-Unix platforms.
+#[cfg(not(unix))]
+pub(crate) fn set_restrictive_unix_permissions(_path: &Path, _mode: u32) {}
+
+fn harden_sqlite_files(db_path: &Path) {
+    set_restrictive_unix_permissions(db_path, 0o600);
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let wal_path = PathBuf::from(wal);
+    if wal_path.exists() {
+        set_restrictive_unix_permissions(&wal_path, 0o600);
+    }
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let shm_path = PathBuf::from(shm);
+    if shm_path.exists() {
+        set_restrictive_unix_permissions(&shm_path, 0o600);
+    }
 }

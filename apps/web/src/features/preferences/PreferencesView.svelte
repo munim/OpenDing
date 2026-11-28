@@ -19,7 +19,9 @@
     PatManagerSection,
   } from '../auth';
   import EmailSettings from '../integrations/EmailSettings.svelte';
+  import { ImportWizard } from '../import-export';
   import McpSettings from '../integrations/McpSettings.svelte';
+  import { PushNotificationsSettings } from '../push';
   import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
   import { exportSnapshotToMarkdown } from './markdownExport';
 
@@ -378,6 +380,8 @@
       {/if}
     </section>
 
+    <ImportWizard {engineClient} {todayIso} {onImported} />
+
     <section class="pref-card pref-card-wide" aria-label="Offline & Storage">
       <div class="pref-card-head">
         <h2 class="pref-card-title">Offline &amp; App Shell</h2>
@@ -406,6 +410,8 @@
     </section>
 
     <AccountSettingsSection {onOpenAuth} {onWipeLocalCache} />
+
+    <PushNotificationsSettings />
 
     <McpSettings />
 

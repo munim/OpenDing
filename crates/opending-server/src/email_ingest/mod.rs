@@ -22,7 +22,7 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opending_core::parser::ProjectRef;
 use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION};
@@ -31,6 +31,9 @@ use opending_core::{
     TaskId, TaskParent,
 };
 use time::OffsetDateTime;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use crate::auth::crypto::now_timestamp;
 use crate::auth::{AuthContext, Scope, ScopeSet};
@@ -40,6 +43,7 @@ use crate::email_ingest::crypto::EmailCrypto;
 use crate::email_ingest::dedup::{DedupOutcome, EmailIngestStore, StoredEmailSettings};
 use crate::email_ingest::error::EmailIngestError;
 use crate::email_ingest::parse::{InboundEmail, ParseOptions, email_to_task};
+use crate::reminders::channels::ssrf::SsrfPolicy;
 use crate::sync::{PushRequest, SyncService};
 
 pub use crypto::{
@@ -49,12 +53,14 @@ pub use crypto::{
     verify_hmac_sha256_signature, verify_webhook_slug,
 };
 pub use dedup::{
-    DedupOutcome as EmailDedupOutcome, EmailIngestStore as DedupStore, StoredImapConfig,
+    DEFAULT_EMAIL_INGEST_DB_PATH, DedupOutcome as EmailDedupOutcome, EMAIL_INGEST_DB_PATH_ENV,
+    EmailIngestStore as DedupStore, StoredImapConfig, derive_sidecar_sqlite_path,
 };
 pub use error::{EmailErrorBody, EmailIngestError as Error};
 pub use imap::{
     DEFAULT_IDLE_TIMEOUT, DEFAULT_IMAP_TLS_PORT, ImapClient, ImapPollContext, ImapPollReport,
-    ReconnectBackoff, TlsImapClient, poll_imap_mailbox_once, run_imap_worker_loop,
+    MAX_IMAP_LINE_BYTES, ReconnectBackoff, TlsImapClient, poll_imap_mailbox_once,
+    run_imap_worker_loop, validate_and_resolve_imap_host, validate_imap_host_syntax,
 };
 pub use parse::{
     InboundEmail as ParsedInboundEmail, MAX_BODY_BYTES, MAX_RAW_PAYLOAD_BYTES,
@@ -95,8 +101,15 @@ pub struct EmailIngestState {
     pub crypto: Arc<EmailCrypto>,
     /// Durable `Message-ID` deduplication and extended settings store.
     pub store: Arc<EmailIngestStore>,
+    /// Outbound SSRF policy applied to IMAP TLS targets.
+    pub ssrf_policy: SsrfPolicy,
+    /// Wakeup signal notifying the IMAP supervisor immediately when settings change.
+    imap_notify: Arc<Notify>,
     client_seq: Arc<AtomicU64>,
 }
+
+/// Default reconciliation interval for the background IMAP worker supervisor.
+const IMAP_SUPERVISOR_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 impl EmailIngestState {
     /// Constructs [`EmailIngestState`] from explicit crypto & store handles.
@@ -105,22 +118,156 @@ impl EmailIngestState {
         Self {
             crypto: Arc::new(crypto),
             store: Arc::new(store),
+            ssrf_policy: SsrfPolicy::default(),
+            imap_notify: Arc::new(Notify::new()),
             client_seq: Arc::new(AtomicU64::new(1)),
         }
     }
 
-    /// Constructs [`EmailIngestState`] from [`ServerConfig`] and `OPENDING_SECRET_KEY`.
+    /// Overrides the outbound [`SsrfPolicy`] applied to IMAP connections.
+    #[must_use]
+    pub fn with_ssrf_policy(mut self, ssrf_policy: SsrfPolicy) -> Self {
+        self.ssrf_policy = ssrf_policy;
+        self
+    }
+
+    /// Constructs [`EmailIngestState`] from [`ServerConfig`], `OPENDING_SECRET_KEY` (with a
+    /// persistent `0o600` key file fallback in the data directory when unset), and [`SsrfPolicy::from_env`].
     #[must_use]
     pub fn from_server_config(config: &ServerConfig) -> Self {
-        let crypto = EmailCrypto::from_env();
         let store = EmailIngestStore::from_server_database_url(&config.database_url);
-        Self::new(crypto, store)
+        let fallback_key_dir = store
+            .file_path()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let crypto = EmailCrypto::from_env_with_fallback_dir(fallback_key_dir.as_deref());
+        Self::new(crypto, store).with_ssrf_policy(SsrfPolicy::from_env())
     }
 
     /// Constructs an isolated in-memory [`EmailIngestState`] with a deterministic secret key (for tests).
     pub fn in_memory_with_secret(secret_key: &[u8]) -> Result<Self, EmailIngestError> {
         let crypto = EmailCrypto::from_secret_key(secret_key)?;
         Ok(Self::new(crypto, EmailIngestStore::in_memory()))
+    }
+
+    /// Wakes the background IMAP supervisor immediately to reconcile newly saved/deleted IMAP configs.
+    pub fn notify_imap_config_changed(&self) {
+        self.imap_notify.notify_one();
+    }
+
+    /// Spawns a background IMAP supervisor task that reconciles `store.list_imap_enabled()`
+    /// periodically and on immediate config-change notifications, managing one TLS IDLE/polling
+    /// worker per enabled mailbox and shutting down cleanly when `shutdown` becomes `true`.
+    #[must_use]
+    pub fn spawn_imap_supervisor(
+        &self,
+        repo: Arc<dyn Repository>,
+        sync: Arc<SyncService>,
+        shutdown: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            state.run_imap_supervisor(repo, sync, shutdown).await;
+        })
+    }
+
+    async fn run_imap_supervisor(
+        self,
+        repo: Arc<dyn Repository>,
+        sync: Arc<SyncService>,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        struct ActiveWorker {
+            config: StoredImapConfig,
+            stop_tx: watch::Sender<bool>,
+            handle: JoinHandle<()>,
+        }
+
+        let mut active: HashMap<Uuid, ActiveWorker> = HashMap::new();
+
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+
+            match self.store.list_imap_enabled().await {
+                Ok(enabled_entries) => {
+                    let mut desired: HashMap<Uuid, (opending_core::UserId, StoredImapConfig)> =
+                        HashMap::new();
+                    for (inbox_id, settings) in enabled_entries {
+                        if let Some(imap_cfg) = settings.imap.filter(|c| c.enabled) {
+                            desired.insert(inbox_id, (settings.user_id, imap_cfg));
+                        }
+                    }
+
+                    // Stop workers that were removed, disabled, or whose IMAP config changed.
+                    let to_stop: Vec<Uuid> = active
+                        .iter()
+                        .filter_map(|(id, worker)| match desired.get(id) {
+                            None => Some(*id),
+                            Some((_, cfg)) if cfg != &worker.config => Some(*id),
+                            Some(_) => None,
+                        })
+                        .collect();
+
+                    for id in to_stop {
+                        if let Some(worker) = active.remove(&id) {
+                            let _ = worker.stop_tx.send(true);
+                            let _ = worker.handle.await;
+                        }
+                    }
+
+                    // Spawn workers for newly enabled or reconfigured inboxes.
+                    for (inbox_id, (user_id, imap_cfg)) in desired {
+                        if active.contains_key(&inbox_id) {
+                            continue;
+                        }
+                        let (stop_tx, stop_rx) = watch::channel(false);
+                        let poll_ctx = ImapPollContext {
+                            ingest: self.clone(),
+                            repo: Arc::clone(&repo),
+                            sync: Arc::clone(&sync),
+                        };
+                        let policy = self.ssrf_policy;
+                        let handle = tokio::spawn(run_imap_worker_loop(
+                            poll_ctx,
+                            user_id,
+                            inbox_id,
+                            stop_rx,
+                            ReconnectBackoff::default(),
+                            move |host, port| async move {
+                                let client =
+                                    TlsImapClient::connect_with_policy(&host, port, &policy)
+                                        .await?;
+                                Ok(Box::new(client) as Box<dyn ImapClient>)
+                            },
+                        ));
+                        active.insert(
+                            inbox_id,
+                            ActiveWorker {
+                                config: imap_cfg,
+                                stop_tx,
+                                handle,
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "IMAP supervisor failed to list enabled mailboxes");
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(IMAP_SUPERVISOR_RECONCILE_INTERVAL) => {}
+                _ = self.imap_notify.notified() => {}
+                _ = shutdown.changed() => break,
+            }
+        }
+
+        // Graceful shutdown: stop and join all active IMAP worker tasks.
+        for (_, worker) in active {
+            let _ = worker.stop_tx.send(true);
+            let _ = worker.handle.await;
+        }
     }
 
     /// Sanitizes, deduplicates, and ingests `email` for `inbox` strictly through `SyncService::push`

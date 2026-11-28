@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use opending_server::app::{AppState, STATIC_DIR_ENV, build_app};
 use opending_server::auth::AuthConfig;
@@ -57,6 +58,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .with_static_dir(static_dir);
 
+    let (scheduler_shutdown_tx, scheduler_shutdown_rx) = tokio::sync::watch::channel(false);
+    let scheduler_handle = state
+        .reminders
+        .spawn_scheduler(scheduler_shutdown_rx.clone());
+    let imap_supervisor_handle = state.email_ingest.spawn_imap_supervisor(
+        Arc::clone(&state.repo),
+        Arc::clone(&state.sync),
+        scheduler_shutdown_rx,
+    );
+
     let app = build_app(state);
     let listener = TcpListener::bind(server_config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -68,6 +79,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+
+    let _ = scheduler_shutdown_tx.send(true);
+    if let Err(err) = scheduler_handle.await {
+        tracing::warn!(error = %err, "reminder scheduler task join error during shutdown");
+    }
+    if let Err(err) = imap_supervisor_handle.await {
+        tracing::warn!(error = %err, "IMAP supervisor task join error during shutdown");
+    }
 
     tracing::info!("opending-server shut down cleanly");
     Ok(())

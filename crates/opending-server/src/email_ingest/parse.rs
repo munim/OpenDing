@@ -806,10 +806,31 @@ pub fn html_to_clean_markdown(html: &str) -> String {
                 continue;
             }
 
-            // Locate closing '>' respecting quoted attributes.
-            let Some(tag_end_rel) = find_tag_end(&html[i..]) else {
-                // Unclosed '<tag...' at EOF — drop defensively so no raw HTML leaks.
-                break;
+            // A genuine HTML tag starts with `<` followed immediately by ASCII letter, `/`, `!`, or `?`.
+            // Bare `<` before space/digits (e.g. "Budget < 5000") is literal text, never a tag.
+            let is_tag_start = bytes
+                .get(i + 1)
+                .is_some_and(|&b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'));
+
+            // Locate closing '>' respecting quoted attributes (without swallowing another unquoted '<').
+            let tag_end_opt = if is_tag_start {
+                find_tag_end(&html[i..])
+            } else {
+                None
+            };
+            let Some(tag_end_rel) = tag_end_opt else {
+                // Literal or unclosed '<': never truncate body; emit escaped "&lt;"
+                // (unless inside a skipped dangerous container).
+                if skip_tag.is_none() {
+                    push_to_target(
+                        &mut out,
+                        &mut active_link_text,
+                        active_link_href.is_some(),
+                        "&lt;",
+                    );
+                }
+                i += 1;
+                continue;
             };
             let raw_tag = &html[i + 1..i + tag_end_rel];
             i += tag_end_rel + 1;
@@ -983,7 +1004,9 @@ pub fn html_to_clean_markdown(html: &str) -> String {
             let next_lt = html[i..].find('<').map_or(len, |rel| i + rel);
             if skip_tag.is_none() {
                 let raw_text = &html[i..next_lt];
-                let decoded = decode_html_entities(raw_text);
+                // Preserve `&lt;` / `&gt;` safely so HTML-escaped tags like `&lt;script&gt;`
+                // never turn into raw `<script>` tags in Markdown output.
+                let decoded = decode_html_entities_preserving_angles(raw_text);
                 if in_pre {
                     out.push_str(&decoded);
                 } else {
@@ -1054,6 +1077,9 @@ fn find_tag_end(s: &str) -> Option<usize> {
             }
         } else if b == b'"' || b == b'\'' {
             quote = Some(b);
+        } else if b == b'<' {
+            // Encountered a new unquoted '<' before closing '>': treat the outer '<' as unclosed.
+            return None;
         } else if b == b'>' {
             return Some(idx);
         }
@@ -1110,6 +1136,14 @@ fn sanitize_link_url(raw: &str) -> Option<String> {
 }
 
 fn decode_html_entities(input: &str) -> String {
+    decode_html_entities_inner(input, false)
+}
+
+fn decode_html_entities_preserving_angles(input: &str) -> String {
+    decode_html_entities_inner(input, true)
+}
+
+fn decode_html_entities_inner(input: &str, preserve_angles: bool) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
@@ -1123,7 +1157,7 @@ fn decode_html_entities(input: &str) -> String {
             && semi <= 12
         {
             let entity = &after[..semi];
-            if let Some(decoded) = decode_single_entity(entity) {
+            if let Some(decoded) = decode_single_entity(entity, preserve_angles) {
                 out.push_str(&decoded);
                 rest = &after[semi + 1..];
                 continue;
@@ -1136,11 +1170,11 @@ fn decode_html_entities(input: &str) -> String {
     out
 }
 
-fn decode_single_entity(entity: &str) -> Option<String> {
+fn decode_single_entity(entity: &str, preserve_angles: bool) -> Option<String> {
     match entity {
         "amp" => Some("&".to_string()),
-        "lt" => Some("<".to_string()),
-        "gt" => Some(">".to_string()),
+        "lt" => Some(if preserve_angles { "&lt;" } else { "<" }.to_string()),
+        "gt" => Some(if preserve_angles { "&gt;" } else { ">" }.to_string()),
         "quot" => Some("\"".to_string()),
         "apos" => Some("'".to_string()),
         "nbsp" => Some(" ".to_string()),
@@ -1150,14 +1184,26 @@ fn decode_single_entity(entity: &str) -> Option<String> {
             u32::from_str_radix(&entity[2..], 16)
                 .ok()
                 .and_then(char::from_u32)
-                .map(|c| c.to_string())
+                .map(|c| map_decoded_char(c, preserve_angles))
         }
         _ if entity.starts_with('#') => entity[1..]
             .parse::<u32>()
             .ok()
             .and_then(char::from_u32)
-            .map(|c| c.to_string()),
+            .map(|c| map_decoded_char(c, preserve_angles)),
         _ => None,
+    }
+}
+
+fn map_decoded_char(c: char, preserve_angles: bool) -> String {
+    if preserve_angles {
+        match c {
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            other => other.to_string(),
+        }
+    } else {
+        c.to_string()
     }
 }
 

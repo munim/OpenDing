@@ -1,8 +1,10 @@
 //! Async IMAP TLS poller / IDLE worker with testable [`ImapClient`] trait,
-//! strict TLS-only [`TlsImapClient`] adapter, exponential reconnect backoff,
-//! optional plus-address filtering, `Message-ID` dedup, `\Seen` marking, and Archive move.
+//! strict TLS-only [`TlsImapClient`] adapter with SSRF IP validation, bounded line reading,
+//! exponential reconnect backoff, optional plus-address filtering, `Message-ID` dedup,
+//! `\Seen` marking, and Archive move.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +12,7 @@ use async_trait::async_trait;
 use opending_core::{CalendarDate, UserId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
@@ -25,6 +27,7 @@ use crate::email_ingest::parse::{
     MAX_RAW_PAYLOAD_BYTES, matches_plus_address, matches_sender_allowlist, parse_rfc822,
 };
 use crate::email_ingest::{EmailIngestState, IngestEmailResult, current_utc_calendar_date};
+use crate::reminders::channels::ssrf::SsrfPolicy;
 use crate::sync::SyncService;
 
 /// Default IMAP over TLS port (IMAPS).
@@ -37,7 +40,126 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const IMAP_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum single IMAP response line length (64 KiB) to prevent memory abuse.
-const MAX_IMAP_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_IMAP_LINE_BYTES: usize = 64 * 1024;
+
+/// Synchronously validates IMAP hostname syntax and literal IP / metadata hostname SSRF rules.
+pub fn validate_imap_host_syntax(host: &str, policy: &SsrfPolicy) -> Result<(), EmailIngestError> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err(EmailIngestError::bad_request(
+            "invalid_imap_host",
+            "IMAP host must not be empty",
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '@')
+    {
+        return Err(EmailIngestError::bad_request(
+            "invalid_imap_host",
+            "IMAP host contains invalid characters",
+        ));
+    }
+
+    let host_lower = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    let unbracketed = host_lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host_lower);
+
+    if unbracketed.is_empty() {
+        return Err(EmailIngestError::bad_request(
+            "invalid_imap_host",
+            "IMAP host must not be empty",
+        ));
+    }
+
+    // Always block well-known cloud metadata hostnames even when private LAN is enabled.
+    if unbracketed == "metadata.google.internal"
+        || unbracketed == "metadata.goog"
+        || unbracketed == "instance-data"
+    {
+        return Err(EmailIngestError::bad_request(
+            "ssrf_blocked",
+            format!("IMAP host '{trimmed}' is blocked by SSRF policy (cloud metadata hostname)"),
+        ));
+    }
+
+    if !policy.allow_private_lan
+        && (unbracketed == "localhost"
+            || unbracketed.ends_with(".localhost")
+            || unbracketed.ends_with(".local")
+            || unbracketed.ends_with(".internal"))
+    {
+        return Err(EmailIngestError::bad_request(
+            "ssrf_blocked",
+            format!(
+                "IMAP host '{trimmed}' is blocked by SSRF policy (set OPENDING_ALLOW_PRIVATE_WEBHOOKS=true to allow private LAN)"
+            ),
+        ));
+    }
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        policy.validate_ip(ip).map_err(|err| {
+            EmailIngestError::bad_request("ssrf_blocked", format!("IMAP host blocked: {err}"))
+        })?;
+    }
+
+    Ok(())
+}
+
+/// Validates IMAP host syntax, resolves DNS, and validates every resolved IP address against
+/// [`SsrfPolicy`] before returning safe [`SocketAddr`] targets for direct connection (preventing
+/// DNS rebinding TOCTOU).
+pub async fn validate_and_resolve_imap_host(
+    host: &str,
+    port: u16,
+    policy: &SsrfPolicy,
+) -> Result<Vec<SocketAddr>, EmailIngestError> {
+    validate_imap_host_syntax(host, policy)?;
+    if port == 0 {
+        return Err(EmailIngestError::bad_request(
+            "invalid_imap_port",
+            "IMAP TLS port must be between 1 and 65535",
+        ));
+    }
+
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        policy.validate_ip(ip).map_err(|err| {
+            EmailIngestError::bad_request("ssrf_blocked", format!("IMAP host blocked: {err}"))
+        })?;
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let resolved: Vec<SocketAddr> = timeout(
+        IMAP_COMMAND_TIMEOUT,
+        tokio::net::lookup_host((unbracketed, port)),
+    )
+    .await
+    .map_err(|_| EmailIngestError::Imap(format!("DNS lookup timed out for '{trimmed}'")))?
+    .map_err(|err| EmailIngestError::Imap(format!("DNS lookup failed for '{trimmed}': {err}")))?
+    .collect();
+
+    if resolved.is_empty() {
+        return Err(EmailIngestError::Imap(format!(
+            "DNS lookup returned no addresses for '{trimmed}'"
+        )));
+    }
+
+    for addr in &resolved {
+        policy.validate_ip(addr.ip()).map_err(|err| {
+            EmailIngestError::bad_request("ssrf_blocked", format!("IMAP host blocked: {err}"))
+        })?;
+    }
+
+    Ok(resolved)
+}
 
 /// Exponential reconnect backoff policy for long-running IMAP IDLE / polling workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +268,9 @@ pub trait ImapClient: Send + Sync {
 
 /// Real TLS-required IMAP4rev1 client using `tokio-rustls` + `webpki-roots`.
 ///
-/// Plaintext (non-TLS) IMAP connections are intentionally unsupported.
+/// Plaintext (non-TLS) IMAP connections are intentionally unsupported. Every connection validates
+/// the resolved peer IP against [`SsrfPolicy`] and connects directly to the validated [`SocketAddr`]
+/// while supplying the original hostname for TLS SNI certificate verification.
 pub struct TlsImapClient {
     reader: BufReader<tokio::io::ReadHalf<TlsStream<TcpStream>>>,
     writer: tokio::io::WriteHalf<TlsStream<TcpStream>>,
@@ -162,19 +286,21 @@ impl fmt::Debug for TlsImapClient {
 }
 
 impl TlsImapClient {
-    /// Connects over mandatory TLS (IMAPS) to `host:port` and validates the server greeting.
+    /// Connects over mandatory TLS (IMAPS) using [`SsrfPolicy::from_env`].
     pub async fn connect(host: &str, port: u16) -> Result<Self, EmailIngestError> {
+        let policy = SsrfPolicy::from_env();
+        Self::connect_with_policy(host, port, &policy).await
+    }
+
+    /// Connects over mandatory TLS (IMAPS) enforcing `policy` on resolved IP addresses and
+    /// connecting directly to a validated [`SocketAddr`] while verifying TLS SNI against `host`.
+    pub async fn connect_with_policy(
+        host: &str,
+        port: u16,
+        policy: &SsrfPolicy,
+    ) -> Result<Self, EmailIngestError> {
         let trimmed_host = host.trim();
-        if trimmed_host.is_empty() {
-            return Err(EmailIngestError::Imap(
-                "IMAP host must not be empty".to_string(),
-            ));
-        }
-        if port == 0 {
-            return Err(EmailIngestError::Imap(
-                "IMAP port must be non-zero".to_string(),
-            ));
-        }
+        let validated_addrs = validate_and_resolve_imap_host(trimmed_host, port, policy).await?;
 
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -188,19 +314,35 @@ impl TlsImapClient {
         .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(tls_config));
 
-        let server_name = ServerName::try_from(trimmed_host.to_string()).map_err(|err| {
+        let sni_host = trimmed_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed_host);
+        let server_name = ServerName::try_from(sni_host.to_string()).map_err(|err| {
             EmailIngestError::Imap(format!("invalid TLS server name '{trimmed_host}': {err}"))
         })?;
 
-        let tcp = timeout(
-            IMAP_COMMAND_TIMEOUT,
-            TcpStream::connect((trimmed_host, port)),
-        )
-        .await
-        .map_err(|_| {
-            EmailIngestError::Imap(format!("TCP connect timed out for {trimmed_host}:{port}"))
-        })?
-        .map_err(|err| EmailIngestError::Imap(format!("TCP connect failed: {err}")))?;
+        let mut last_err = None;
+        let mut connected_tcp = None;
+        for addr in validated_addrs {
+            match timeout(IMAP_COMMAND_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    connected_tcp = Some(stream);
+                    break;
+                }
+                Ok(Err(err)) => {
+                    last_err = Some(format!("TCP connect to {addr} failed: {err}"));
+                }
+                Err(_) => {
+                    last_err = Some(format!("TCP connect timed out for {addr}"));
+                }
+            }
+        }
+        let tcp = connected_tcp.ok_or_else(|| {
+            EmailIngestError::Imap(
+                last_err.unwrap_or_else(|| format!("TCP connect failed for {trimmed_host}:{port}")),
+            )
+        })?;
 
         let tls_stream = timeout(IMAP_COMMAND_TIMEOUT, connector.connect(server_name, tcp))
             .await
@@ -243,25 +385,12 @@ impl TlsImapClient {
     }
 
     async fn read_line_bounded(&mut self) -> Result<String, EmailIngestError> {
-        let mut buf = Vec::new();
-        let bytes_read = timeout(
+        timeout(
             IMAP_COMMAND_TIMEOUT,
-            self.reader.read_until(b'\n', &mut buf),
+            read_line_with_cap(&mut self.reader, MAX_IMAP_LINE_BYTES),
         )
         .await
         .map_err(|_| EmailIngestError::Imap("IMAP read timed out".to_string()))?
-        .map_err(|err| EmailIngestError::Imap(format!("IMAP read failed: {err}")))?;
-        if bytes_read == 0 {
-            return Err(EmailIngestError::Imap(
-                "IMAP connection closed unexpectedly".to_string(),
-            ));
-        }
-        if buf.len() > MAX_IMAP_LINE_BYTES {
-            return Err(EmailIngestError::Imap(
-                "IMAP response line exceeded limit".to_string(),
-            ));
-        }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
     async fn read_exact_bytes(&mut self, len: usize) -> Result<Vec<u8>, EmailIngestError> {
@@ -313,6 +442,49 @@ impl TlsImapClient {
             lines.push(trimmed.to_string());
         }
     }
+}
+
+/// Reads a single newline-terminated line while strictly enforcing `max_bytes` BEFORE allocating
+/// beyond the cap (prevents unbounded buffering from malicious/corrupt IMAP peers).
+pub(crate) async fn read_line_with_cap<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, EmailIngestError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|err| EmailIngestError::Imap(format!("IMAP read failed: {err}")))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Err(EmailIngestError::Imap(
+                    "IMAP connection closed unexpectedly".to_string(),
+                ));
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len() + take > max_bytes {
+                return Err(EmailIngestError::Imap(
+                    "IMAP response line exceeded limit".to_string(),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        if buf.len() + available.len() > max_bytes {
+            return Err(EmailIngestError::Imap(
+                "IMAP response line exceeded limit".to_string(),
+            ));
+        }
+        buf.extend_from_slice(available);
+        let len = available.len();
+        reader.consume(len);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[async_trait]
@@ -400,17 +572,9 @@ impl ImapClient for TlsImapClient {
         let mut got_update = false;
         let wait_res = timeout(wait_duration, async {
             loop {
-                let mut buf = Vec::new();
-                let n = self.reader.read_until(b'\n', &mut buf).await?;
-                if n == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "IMAP IDLE stream closed",
-                    ));
-                }
-                let line = String::from_utf8_lossy(&buf);
+                let line = read_line_with_cap(&mut self.reader, MAX_IMAP_LINE_BYTES).await?;
                 if line.contains("EXISTS") || line.contains("RECENT") {
-                    return Ok(true);
+                    return Ok::<bool, EmailIngestError>(true);
                 }
             }
         })
@@ -419,9 +583,7 @@ impl ImapClient for TlsImapClient {
         match wait_res {
             Ok(Ok(updated)) => got_update = updated,
             Ok(Err(err)) => {
-                return Err(EmailIngestError::Imap(format!(
-                    "IMAP IDLE I/O error: {err}"
-                )));
+                return Err(err);
             }
             Err(_) => {
                 // Normal IDLE timeout — send DONE and refresh.
@@ -484,12 +646,10 @@ pub struct ImapPollContext {
     pub sync: Arc<SyncService>,
 }
 
-/// Polls an IMAP mailbox once using an injected [`ImapClient`]:
-/// decrypts the stored AES-256-GCM IMAP password, logs in, selects folder, fetches unseen UIDs,
-/// applies optional plus-address & sender allowlist filters, ingests each message through
-/// [`EmailIngestState::ingest_email_for_inbox`] (with `Message-ID` dedup + `SyncService::push`),
+/// Polls an already-authenticated and selected IMAP client for unseen messages,
+/// applies plus-address & sender allowlist filters, ingests via [`EmailIngestState`],
 /// marks `\Seen`, and moves to `archive_folder` if configured.
-pub async fn poll_imap_mailbox_once(
+async fn poll_selected_mailbox_once(
     ctx: &ImapPollContext,
     inbox: &EmailInbox,
     settings: &StoredEmailSettings,
@@ -497,24 +657,6 @@ pub async fn poll_imap_mailbox_once(
     client: &mut dyn ImapClient,
     local_today: CalendarDate,
 ) -> Result<ImapPollReport, EmailIngestError> {
-    if !inbox.enabled || !imap_cfg.enabled {
-        return Ok(ImapPollReport::default());
-    }
-
-    let encrypted_pw = imap_cfg
-        .password_enc
-        .as_deref()
-        .ok_or_else(|| EmailIngestError::Imap("IMAP password is not configured".to_string()))?;
-    let password = ctx.ingest.crypto.decrypt_secret(encrypted_pw)?;
-
-    client.login(&imap_cfg.username, &password).await?;
-    let folder = if imap_cfg.folder.trim().is_empty() {
-        "INBOX"
-    } else {
-        imap_cfg.folder.trim()
-    };
-    client.select(folder).await?;
-
     let uids = client.uid_search_unseen().await?;
     let mut report = ImapPollReport {
         unseen_found: uids.len(),
@@ -591,14 +733,52 @@ pub async fn poll_imap_mailbox_once(
         }
     }
 
+    Ok(report)
+}
+
+/// Polls an IMAP mailbox once using an injected [`ImapClient`]:
+/// decrypts the stored AES-256-GCM IMAP password, logs in, selects folder, fetches unseen UIDs,
+/// applies optional plus-address & sender allowlist filters, ingests each message through
+/// [`EmailIngestState::ingest_email_for_inbox`] (with `Message-ID` dedup + `SyncService::push`),
+/// marks `\Seen`, moves to `archive_folder` if configured, and logs out cleanly.
+pub async fn poll_imap_mailbox_once(
+    ctx: &ImapPollContext,
+    inbox: &EmailInbox,
+    settings: &StoredEmailSettings,
+    imap_cfg: &StoredImapConfig,
+    client: &mut dyn ImapClient,
+    local_today: CalendarDate,
+) -> Result<ImapPollReport, EmailIngestError> {
+    if !inbox.enabled || !imap_cfg.enabled {
+        return Ok(ImapPollReport::default());
+    }
+
+    let encrypted_pw = imap_cfg
+        .password_enc
+        .as_deref()
+        .ok_or_else(|| EmailIngestError::Imap("IMAP password is not configured".to_string()))?;
+    let password = ctx.ingest.crypto.decrypt_secret(encrypted_pw)?;
+
+    client.login(&imap_cfg.username, &password).await?;
+    let folder = if imap_cfg.folder.trim().is_empty() {
+        "INBOX"
+    } else {
+        imap_cfg.folder.trim()
+    };
+    client.select(folder).await?;
+
+    let report =
+        poll_selected_mailbox_once(ctx, inbox, settings, imap_cfg, client, local_today).await?;
+
     let _ = client.logout().await;
     Ok(report)
 }
 
 /// Long-running IMAP TLS IDLE/polling loop with exponential reconnect backoff and clean shutdown.
 ///
-/// Uses `connect_client` factory so both production (`TlsImapClient::connect`) and tests can
-/// drive the reconnect/IDLE lifecycle deterministically.
+/// When `imap_cfg.use_idle` is `true`, maintains the authenticated IMAP session across cycles,
+/// calls [`ImapClient::idle_wait`] between scans, and wakes immediately on `* N EXISTS` push
+/// updates. Falls back to reconnect with exponential backoff on transport/IDLE errors.
 pub async fn run_imap_worker_loop<F, Fut>(
     ctx: ImapPollContext,
     user_id: UserId,
@@ -644,36 +824,120 @@ pub async fn run_imap_worker_loop<F, Fut>(
             break;
         };
 
+        let encrypted_pw = match imap_cfg.password_enc.as_deref() {
+            Some(enc) => enc,
+            None => {
+                tracing::warn!(%inbox_id, "IMAP worker stopping: password not configured");
+                break;
+            }
+        };
+        let password = match ctx.ingest.crypto.decrypt_secret(encrypted_pw) {
+            Ok(pw) => pw,
+            Err(err) => {
+                tracing::warn!(error = %err, %inbox_id, "IMAP worker failed to decrypt password");
+                let delay = backoff.next_delay();
+                tokio::select! {
+                    _ = sleep(delay) => continue,
+                    _ = shutdown.changed() => break,
+                }
+            }
+        };
+
         match connect_client(imap_cfg.host.clone(), imap_cfg.port).await {
             Ok(mut client) => {
-                let today = current_utc_calendar_date();
-                match poll_imap_mailbox_once(
-                    &ctx,
-                    &inbox,
-                    &settings,
-                    &imap_cfg,
-                    client.as_mut(),
-                    today,
-                )
-                .await
-                {
-                    Ok(report) => {
-                        backoff.reset();
-                        tracing::debug!(
-                            %inbox_id,
-                            ingested = report.ingested,
-                            deduplicated = report.deduplicated,
-                            archived = report.archived,
-                            "IMAP poll cycle completed"
-                        );
+                let folder = if imap_cfg.folder.trim().is_empty() {
+                    "INBOX"
+                } else {
+                    imap_cfg.folder.trim()
+                };
+
+                let init_res = async {
+                    client.login(&imap_cfg.username, &password).await?;
+                    client.select(folder).await?;
+                    Ok::<(), EmailIngestError>(())
+                }
+                .await;
+
+                if let Err(err) = init_res {
+                    tracing::warn!(error = %err, %inbox_id, "IMAP login/select failed");
+                    let _ = client.logout().await;
+                    let delay = backoff.next_delay();
+                    tokio::select! {
+                        _ = sleep(delay) => continue,
+                        _ = shutdown.changed() => break,
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, %inbox_id, "IMAP poll cycle failed");
-                        let delay = backoff.next_delay();
-                        tokio::select! {
-                            _ = sleep(delay) => continue,
-                            _ = shutdown.changed() => break,
+                }
+
+                // Active session loop: scan unseen, then either IDLE or logout+sleep.
+                let mut session_healthy = true;
+                while !*shutdown.borrow() {
+                    let today = current_utc_calendar_date();
+                    match poll_selected_mailbox_once(
+                        &ctx,
+                        &inbox,
+                        &settings,
+                        &imap_cfg,
+                        client.as_mut(),
+                        today,
+                    )
+                    .await
+                    {
+                        Ok(report) => {
+                            backoff.reset();
+                            tracing::debug!(
+                                %inbox_id,
+                                ingested = report.ingested,
+                                deduplicated = report.deduplicated,
+                                archived = report.archived,
+                                "IMAP poll cycle completed"
+                            );
                         }
+                        Err(err) => {
+                            tracing::warn!(error = %err, %inbox_id, "IMAP poll cycle failed");
+                            session_healthy = false;
+                            break;
+                        }
+                    }
+
+                    if !imap_cfg.use_idle {
+                        break;
+                    }
+
+                    let idle_timeout =
+                        Duration::from_secs(imap_cfg.poll_interval_secs.clamp(5, 900))
+                            .min(DEFAULT_IDLE_TIMEOUT);
+                    let idle_res = tokio::select! {
+                        res = client.idle_wait(idle_timeout) => Some(res),
+                        _ = shutdown.changed() => None,
+                    };
+
+                    match idle_res {
+                        None => {
+                            // Shutdown requested.
+                            break;
+                        }
+                        Some(Ok(_updated)) => {
+                            // Server pushed EXISTS/RECENT or IDLE refreshed — scan again.
+                            continue;
+                        }
+                        Some(Err(err)) => {
+                            tracing::warn!(error = %err, %inbox_id, "IMAP IDLE wait failed; reconnecting");
+                            session_healthy = false;
+                            break;
+                        }
+                    }
+                }
+
+                let _ = client.logout().await;
+                if *shutdown.borrow() {
+                    break;
+                }
+
+                if !session_healthy {
+                    let delay = backoff.next_delay();
+                    tokio::select! {
+                        _ = sleep(delay) => continue,
+                        _ = shutdown.changed() => break,
                     }
                 }
 

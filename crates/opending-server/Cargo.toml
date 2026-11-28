@@ -10,6 +10,7 @@ default = ["postgres"]
 postgres = ["sqlx/postgres"]
 
 [dependencies]
+aes = "0.8"
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 argon2 = "0.5"
 async-trait.workspace = true
@@ -21,9 +22,10 @@ futures-util = "0.3"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 mail-parser = "1.0"
 opending-core.workspace = true
-p256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 rand = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls", "stream"] }
 rsa = { version = "0.9", features = ["sha2"] }

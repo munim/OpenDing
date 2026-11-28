@@ -2,6 +2,7 @@
 //! webhook slug generation & constant-time SHA-256 verification, and HMAC-SHA256 webhook signing.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -16,7 +17,11 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
 use crate::auth::crypto::{constant_time_str_eq, generate_random_token, sha256_hex};
+use crate::email_ingest::dedup::set_restrictive_unix_permissions;
 use crate::email_ingest::error::EmailIngestError;
+
+/// Default filename for the persisted fallback secret key when `OPENDING_SECRET_KEY` is unset.
+const FALLBACK_SECRET_KEY_FILENAME: &str = ".opending_email_secret.key";
 
 /// Environment variable holding the master secret key used for HKDF-SHA256 key derivation.
 pub const OPENDING_SECRET_KEY_ENV: &str = "OPENDING_SECRET_KEY";
@@ -91,11 +96,19 @@ impl EmailCrypto {
 
     /// Loads `OPENDING_SECRET_KEY` from the process environment and derives the AES-256-GCM key.
     ///
-    /// When `OPENDING_SECRET_KEY` is unset (e.g. local dev or ephemeral tests), generates a
-    /// cryptographically random ephemeral key and emits a warning.
+    /// When `OPENDING_SECRET_KEY` is unset and `fallback_key_dir` is `Some(dir)`, loads or
+    /// generates a stable `0o600` key file in `dir` so encrypted IMAP/HMAC credentials remain
+    /// decryptable across server restarts. Falls back to an ephemeral CSPRNG key only when
+    /// `fallback_key_dir` is `None` (in-memory/test mode).
+    #[must_use]
+    pub fn from_env_with_fallback_dir(fallback_key_dir: Option<&Path>) -> Self {
+        Self::from_lookup_with_fallback_dir(|k| std::env::var(k).ok(), fallback_key_dir)
+    }
+
+    /// Loads `OPENDING_SECRET_KEY` from the process environment without disk persistence.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup_with_fallback_dir(|k| std::env::var(k).ok(), None)
     }
 
     /// Loads the secret key via a custom lookup function (for deterministic tests).
@@ -104,12 +117,50 @@ impl EmailCrypto {
     where
         F: Fn(&str) -> Option<String>,
     {
-        if let Some(secret) = lookup(OPENDING_SECRET_KEY_ENV)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            && let Ok(crypto) = Self::from_secret_key(secret.as_bytes())
-        {
-            return crypto;
+        Self::from_lookup_with_fallback_dir(lookup, None)
+    }
+
+    /// Loads the secret key via a custom lookup function with an optional persistent `0o600` key file directory.
+    #[must_use]
+    pub fn from_lookup_with_fallback_dir<F>(lookup: F, fallback_key_dir: Option<&Path>) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(mut raw_secret) = lookup(OPENDING_SECRET_KEY_ENV) {
+            let trimmed = raw_secret.trim();
+            if !trimmed.is_empty() {
+                let derived = Self::from_secret_key(trimmed.as_bytes());
+                raw_secret.zeroize();
+                if let Ok(crypto) = derived {
+                    return crypto;
+                }
+            } else {
+                raw_secret.zeroize();
+            }
+        }
+
+        if let Some(dir) = fallback_key_dir {
+            let key_path = dir.join(FALLBACK_SECRET_KEY_FILENAME);
+            match load_or_create_persisted_key(&key_path) {
+                Ok(mut key_material) => {
+                    tracing::warn!(
+                        env_var = OPENDING_SECRET_KEY_ENV,
+                        key_file = %key_path.display(),
+                        "OPENDING_SECRET_KEY is not set; using persisted 0600 fallback key file"
+                    );
+                    let crypto = Self::from_secret_key(&key_material)
+                        .expect("32-byte persisted key always derives a valid HKDF key");
+                    key_material.zeroize();
+                    return crypto;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        key_file = %key_path.display(),
+                        "failed to load/create persisted fallback email secret key; falling back to ephemeral key"
+                    );
+                }
+            }
         }
 
         tracing::warn!(
@@ -286,4 +337,71 @@ pub fn verify_hmac_sha256_signature(secret: &str, body: &[u8], header_value: &st
         return false;
     }
     bool::from(provided_bytes.as_slice().ct_eq(expected.as_slice()))
+}
+
+fn load_or_create_persisted_key(key_path: &Path) -> Result<Vec<u8>, std::io::Error> {
+    if key_path.exists() {
+        set_restrictive_unix_permissions(key_path, 0o600);
+        let mut raw = std::fs::read_to_string(key_path)?;
+        let decoded = URL_SAFE_NO_PAD.decode(raw.trim()).ok();
+        raw.zeroize();
+        if let Some(bytes) = decoded
+            && bytes.len() >= 32
+        {
+            return Ok(bytes);
+        }
+    }
+
+    if let Some(parent) = key_path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)?;
+        set_restrictive_unix_permissions(parent, 0o700);
+    }
+
+    let mut random = [0u8; 32];
+    OsRng.fill_bytes(&mut random);
+    let mut encoded = URL_SAFE_NO_PAD.encode(random);
+
+    let write_res = write_secret_file_0600(key_path, encoded.as_bytes());
+    encoded.zeroize();
+
+    if let Err(err) = write_res {
+        random.zeroize();
+        return Err(err);
+    }
+
+    let out = random.to_vec();
+    random.zeroize();
+    Ok(out)
+}
+
+fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    let tmp_path: PathBuf = path.with_extension("key.tmp");
+
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, path)?;
+    set_restrictive_unix_permissions(path, 0o600);
+    Ok(())
 }

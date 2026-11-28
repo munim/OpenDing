@@ -22,6 +22,10 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::api::{
+    ApiRateLimitConfig, ApiRateLimiter, ApiState, IDEMPOTENCY_KEY_HEADER, X_RATELIMIT_LIMIT,
+    X_RATELIMIT_REMAINING, X_RATELIMIT_RESET, api_rate_limit_middleware, api_router,
+};
 use crate::auth::extractor::resolve_auth_context;
 use crate::auth::passkey::normalize_origin;
 use crate::auth::{
@@ -30,8 +34,10 @@ use crate::auth::{
 use crate::config::ServerConfig;
 use crate::db::Repository;
 use crate::email_ingest::{EmailIngestState, email_ingest_router};
+use crate::import_export::import_export_router;
 use crate::mcp::mcp_router;
 use crate::realtime::{RealtimeHub, realtime_router};
+use crate::reminders::{ReminderService, reminders_router};
 use crate::sharing::{RemoveMemberResponse, SharingActor, SharingService, sharing_router};
 use crate::sync::{SyncService, sync_router};
 
@@ -61,6 +67,10 @@ pub struct AppState {
     pub realtime: RealtimeHub,
     /// Email-to-Inbox ingestion subsystem state (crypto, dedup, settings).
     pub email_ingest: EmailIngestState,
+    /// Authoritative reminder scheduler and multi-channel push dispatcher.
+    pub reminders: Arc<ReminderService>,
+    /// Public REST API rate limiter, idempotency cache, and docs settings.
+    pub api: ApiState,
     /// Optional static frontend asset directory (`OPENDING_STATIC_DIR`).
     pub static_dir: Option<PathBuf>,
 }
@@ -81,6 +91,12 @@ impl AppState {
             realtime.clone(),
         ));
         let email_ingest = EmailIngestState::from_server_config(&config);
+        let reminders = Arc::new(ReminderService::from_server_config(
+            &config,
+            Arc::clone(&repo),
+            Arc::clone(&sync),
+            realtime.clone(),
+        ));
         Ok(Self {
             config,
             repo,
@@ -89,6 +105,8 @@ impl AppState {
             sync,
             realtime,
             email_ingest,
+            reminders,
+            api: ApiState::default(),
             static_dir: None,
         })
     }
@@ -116,6 +134,20 @@ impl AppState {
         self.email_ingest = email_ingest;
         self
     }
+
+    /// Overrides the REST API rate limiter configuration.
+    #[must_use]
+    pub fn with_api_rate_limit(mut self, rate_limit: ApiRateLimitConfig) -> Self {
+        self.api.rate_limiter = ApiRateLimiter::new(rate_limit);
+        self
+    }
+
+    /// Toggles `GET /api/v1/docs` HTML documentation serving.
+    #[must_use]
+    pub fn with_api_docs_enabled(mut self, enabled: bool) -> Self {
+        self.api.enable_docs = enabled;
+        self
+    }
 }
 
 impl FromRef<AppState> for AuthState {
@@ -139,6 +171,12 @@ impl FromRef<AppState> for RealtimeHub {
 impl FromRef<AppState> for Arc<SharingService<dyn Repository>> {
     fn from_ref(input: &AppState) -> Self {
         Arc::clone(&input.sharing)
+    }
+}
+
+impl FromRef<AppState> for Arc<ReminderService> {
+    fn from_ref(input: &AppState) -> Self {
+        Arc::clone(&input.reminders)
     }
 }
 
@@ -178,6 +216,15 @@ pub fn build_app(state: AppState) -> Router {
     let realtime_routes = realtime_router::<AppState>().with_state(state.clone());
     let mcp_routes = mcp_router().with_state(state.clone());
     let email_routes = email_ingest_router().with_state(state.clone());
+    let reminders_routes = reminders_router::<AppState>().with_state(state.clone());
+    let rest_api_routes =
+        api_router()
+            .with_state(state.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                api_rate_limit_middleware,
+            ));
+    let import_export_routes = import_export_router::<AppState>().with_state(state.clone());
 
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
@@ -186,7 +233,10 @@ pub fn build_app(state: AppState) -> Router {
         .merge(sync_routes)
         .merge(realtime_routes)
         .merge(mcp_routes)
-        .merge(email_routes);
+        .merge(email_routes)
+        .merge(reminders_routes)
+        .merge(rest_api_routes)
+        .merge(import_export_routes);
 
     if let Some(static_dir) = state.static_dir.as_ref().filter(|dir| dir.is_dir()) {
         let dir = static_dir.clone();
@@ -321,7 +371,18 @@ fn build_cors_layer(config: &ServerConfig) -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT, X_REQUEST_ID_HEADER])
-        .expose_headers([X_REQUEST_ID_HEADER])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            ACCEPT,
+            X_REQUEST_ID_HEADER,
+            IDEMPOTENCY_KEY_HEADER,
+        ])
+        .expose_headers([
+            X_REQUEST_ID_HEADER,
+            X_RATELIMIT_LIMIT,
+            X_RATELIMIT_REMAINING,
+            X_RATELIMIT_RESET,
+        ])
         .allow_credentials(true)
 }

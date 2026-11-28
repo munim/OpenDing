@@ -1486,6 +1486,7 @@ dependencies = [
  "ff",
  "generic-array",
  "group",
+ "hkdf",
  "pem-rfc7468",
  "pkcs8",
  "rand_core 0.6.4",
@@ -3680,12 +3681,15 @@ dependencies = [
  "libc",
  "opending-core",
  "opending-desktop",
+ "opending-server",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -3740,6 +3744,7 @@ dependencies = [
 name = "opending-server"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "argon2",
  "async-trait",
@@ -3752,6 +3757,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "http-body-util",
+ "jiff 1.0.3",
  "mail-parser",
  "opending-core",
  "p256",
