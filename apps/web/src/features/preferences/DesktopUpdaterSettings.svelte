@@ -32,6 +32,13 @@
     message: string;
   }
 
+  export interface InstallUpdateResult {
+    version: string;
+    staged_path: string;
+    verified: boolean;
+    message: string;
+  }
+
   interface TauriInvokeWindow extends Window {
     __TAURI_INTERNALS__?: {
       invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -62,6 +69,10 @@
     return requireTauriInvoke()<UpdateCheckOutcome>('updater_check_now');
   }
 
+  async function defaultInstallUpdate(update: UpdateInfo): Promise<InstallUpdateResult> {
+    return requireTauriInvoke()<InstallUpdateResult>('updater_install_update', { update });
+  }
+
   async function defaultInstallCliCommand(): Promise<CliInstallResult> {
     return requireTauriInvoke()<CliInstallResult>('updater_install_cli_command');
   }
@@ -88,7 +99,9 @@
     checkNow?: () => Promise<UpdateCheckOutcome>;
     /** Injectable CLI installer (defaults to Tauri `updater_install_cli_command`). */
     installCliCommand?: () => Promise<CliInstallResult>;
-    /** Optional handler invoked when the user clicks "Restart to Update". */
+    /** Injectable update installer (defaults to Tauri `updater_install_update`). */
+    installUpdate?: (info: UpdateInfo) => Promise<InstallUpdateResult>;
+    /** Optional override handler invoked when the user clicks "Restart to Update". */
     onRestartToUpdate?: (info: UpdateInfo) => Promise<void> | void;
   }
 
@@ -100,6 +113,7 @@
     setAutoCheck = defaultSetAutoCheck,
     checkNow = defaultCheckNow,
     installCliCommand = defaultInstallCliCommand,
+    installUpdate = defaultInstallUpdate,
     onRestartToUpdate,
   }: Props = $props();
 
@@ -206,7 +220,8 @@
       if (onRestartToUpdate) {
         await onRestartToUpdate(info);
       } else {
-        toast.show(`Restarting to apply OpenDing v${info.version}…`);
+        const staged = await installUpdate(info);
+        toast.show(staged.message || `Restarting to apply OpenDing v${info.version}…`);
       }
     } catch (err) {
       errorMessage = err instanceof Error ? err.message : String(err);

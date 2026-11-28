@@ -465,6 +465,7 @@ pub fn run() {
             updater::updater_get_preferences,
             updater::updater_set_auto_check,
             updater::updater_check_now,
+            updater::updater_install_update,
             updater::updater_install_cli_command,
         ])
         .run(tauri::generate_context!())

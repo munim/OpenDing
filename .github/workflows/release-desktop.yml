@@ -11,7 +11,7 @@ on:
         type: boolean
         default: true
       tag_name:
-        description: "Optional version tag label for dry-run artifacts (e.g. v0.1.0-dryrun)"
+        description: "Version tag label for workflow_dispatch release or dry-run artifacts (e.g. v0.1.0-dryrun)"
         type: string
         default: "v0.1.0-dryrun"
 
@@ -55,6 +55,26 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve release mode & tag label
+        id: release_meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "publish_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag_label=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            TAG_VAL="${{ inputs.tag_name }}"
+            if [ -z "$TAG_VAL" ]; then
+              TAG_VAL="v0.1.0-dryrun"
+            fi
+            echo "tag_label=${TAG_VAL}" >> "$GITHUB_OUTPUT"
+            if [ "${{ inputs.dry_run }}" = "false" ]; then
+              echo "publish_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "publish_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - name: Install Linux Tauri system dependencies
         if: matrix.runner == 'ubuntu-22.04'
@@ -109,11 +129,14 @@ jobs:
           cargo build --release -p opending-cli --target aarch64-apple-darwin
           cargo build --release -p opending-cli --target x86_64-apple-darwin
           mkdir -p dist-sidecar
+          cp target/aarch64-apple-darwin/release/opending dist-sidecar/opending-aarch64-apple-darwin
+          cp target/x86_64-apple-darwin/release/opending dist-sidecar/opending-x86_64-apple-darwin
           lipo -create \
             target/aarch64-apple-darwin/release/opending \
             target/x86_64-apple-darwin/release/opending \
-            -output dist-sidecar/opending
-          chmod +x dist-sidecar/opending
+            -output dist-sidecar/opending-universal-apple-darwin
+          cp dist-sidecar/opending-universal-apple-darwin dist-sidecar/opending
+          chmod +x dist-sidecar/opending*
 
       - name: Build opending CLI sidecar (Linux)
         if: matrix.runner == 'ubuntu-22.04'
@@ -121,8 +144,9 @@ jobs:
         run: |
           cargo build --release -p opending-cli --target ${{ matrix.cli_target }}
           mkdir -p dist-sidecar
+          cp "target/${{ matrix.cli_target }}/release/opending" "dist-sidecar/opending-${{ matrix.cli_target }}"
           cp "target/${{ matrix.cli_target }}/release/opending" dist-sidecar/opending
-          chmod +x dist-sidecar/opending
+          chmod +x dist-sidecar/opending*
           desktop-file-validate deploy/flatpak/io.github.munim.OpenDing.desktop
 
       - name: Build opending CLI sidecar (Windows)
@@ -131,21 +155,38 @@ jobs:
         run: |
           cargo build --release -p opending-cli --target ${{ matrix.cli_target }}
           New-Item -ItemType Directory -Force -Path dist-sidecar | Out-Null
+          Copy-Item "target\${{ matrix.cli_target }}\release\opending.exe" "dist-sidecar\opending-${{ matrix.cli_target }}.exe"
           Copy-Item "target\${{ matrix.cli_target }}\release\opending.exe" "dist-sidecar\opending.exe"
 
-      - name: Configure conditional Authenticode signing (Windows)
-        if: matrix.runner == 'windows-latest' && secrets.WINDOWS_CERTIFICATE != ''
-        shell: pwsh
+      - name: Generate CI Tauri bundle overlay (externalBin sidecar & conditional Windows Authenticode)
+        shell: bash
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          RUNNER_OS: ${{ runner.os }}
         run: |
-          $certPath = Join-Path $env:RUNNER_TEMP "opending-codesign.pfx"
-          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
-          "WINDOWS_CERT_PATH=$certPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const overlay = {
+              bundle: {
+                externalBin: ["../../dist-sidecar/opending"],
+              },
+            };
+            if (process.env.RUNNER_OS === "Windows" && process.env.WINDOWS_CERTIFICATE) {
+              const certPath = path.join(process.env.RUNNER_TEMP, "opending-codesign.pfx");
+              fs.writeFileSync(certPath, Buffer.from(process.env.WINDOWS_CERTIFICATE, "base64"));
+              overlay.bundle.windows = {
+                signCommand: `signtool sign /f "${certPath}" /p "%WINDOWS_CERTIFICATE_PASSWORD%" /fd sha256 /tr http://timestamp.digicert.com /td sha256 %1`,
+              };
+            }
+            const overlayPath = path.join(process.env.RUNNER_TEMP, "tauri-ci-overlay.json");
+            fs.writeFileSync(overlayPath, JSON.stringify(overlay, null, 2));
+            fs.appendFileSync(process.env.GITHUB_ENV, `TAURI_CI_OVERLAY=${overlayPath}\n`);
+          '
 
       - name: Build Tauri v2 desktop bundles (Signed Release)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: steps.release_meta.outputs.publish_release == 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -158,18 +199,19 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         with:
           projectPath: crates/opending-desktop
-          tagName: ${{ github.ref_name }}
-          releaseName: "OpenDing ${{ github.ref_name }}"
+          tagName: ${{ steps.release_meta.outputs.tag_label }}
+          releaseName: "OpenDing ${{ steps.release_meta.outputs.tag_label }}"
           releaseBody: "Signed OpenDing desktop release assets and Ed25519-verified updater manifest (`latest.json`)."
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-          args: ${{ matrix.tauri_args }}
+          args: ${{ matrix.tauri_args }} --config ${{ env.TAURI_CI_OVERLAY }}
 
       - name: Build Tauri v2 desktop bundles (Dry Run — no secrets required)
-        if: github.event_name == 'workflow_dispatch'
+        if: steps.release_meta.outputs.publish_release != 'true'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -178,12 +220,12 @@ jobs:
           OPENDING_UPDATER_PUBKEY: ${{ secrets.OPENDING_UPDATER_PUBKEY }}
         with:
           projectPath: crates/opending-desktop
-          args: ${{ matrix.tauri_args }}
+          args: ${{ matrix.tauri_args }} --config ${{ env.TAURI_CI_OVERLAY }}
 
       - name: Upload built desktop & CLI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: opending-desktop-${{ matrix.platform_key }}
+          name: opending-desktop-${{ steps.release_meta.outputs.tag_label }}-${{ matrix.platform_key }}
           if-no-files-found: warn
           path: |
             target/${{ matrix.target }}/release/bundle/**

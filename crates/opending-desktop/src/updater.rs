@@ -4,12 +4,13 @@
 //! - **Air-Gapped Zero Pings:** When `UpdaterPreferences::auto_check_updates` is `false`,
 //!   [`UpdaterService::check_for_update_if_auto`] makes zero network calls and immediately
 //!   returns [`UpdateCheckOutcome::Disabled`].
-//! - **Fail-Closed Ed25519 Signature Verification:** Both the `latest.json` release manifest
-//!   and downloaded update artifacts MUST verify against the pinned Ed25519 public key using
-//!   strict verification (`verify_strict`). Missing, malformed, tampered, or mismatched
-//!   signatures always fail closed with [`UpdaterError::InvalidSignature`].
-//! - **HTTPS-Only Artifacts:** Non-HTTPS URLs and URLs containing embedded credentials are
-//!   rejected with [`UpdaterError::InsecureUrl`].
+//! - **Fail-Closed Ed25519 Signature Verification:** Supports both standard Tauri minisign
+//!   signatures/public keys (`"Ed"` pure Ed25519 and `"ED"` BLAKE2b-512 prehashed Ed25519,
+//!   including key-ID and trusted-comment global signature verification) and raw 32B/64B
+//!   Ed25519 keys/signatures using strict verification (`verify_strict`). Missing, malformed,
+//!   tampered, or mismatched signatures always fail closed with [`UpdaterError::InvalidSignature`].
+//! - **HTTPS-Only Artifacts & Transport:** Non-HTTPS URLs, credential-bearing URLs, and
+//!   HTTPS -> HTTP redirects are rejected at both URL validation and `reqwest` transport layers.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -22,11 +23,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use blake2::{Blake2b512, Digest};
 use directories::{BaseDirs, ProjectDirs};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use thiserror::Error;
 use url::Url;
 
@@ -39,21 +41,41 @@ pub const UPDATER_PREFS_FILENAME: &str = "updater-preferences.json";
 pub const DEFAULT_UPDATE_ENDPOINT: &str =
     "https://github.com/munim/OpenDing/releases/latest/download/latest.json";
 
-/// Optional HTTP response header carrying the detached base64 Ed25519 signature of the manifest.
+/// Optional HTTP response header carrying a detached signature over the canonical manifest.
 pub const MANIFEST_SIGNATURE_HEADER: &str = "x-opending-signature";
 
-/// Pinned 32-byte Ed25519 release verifying key (base64-encoded).
-///
-/// Can be overridden at compile time via `OPENDING_UPDATER_PUBKEY` during official release builds.
+/// Tauri event emitted when a verified update artifact has been staged for restart/install.
+pub const UPDATE_STAGED_EVENT: &str = "opending://update-staged";
+
+/// Default pinned 32-byte Ed25519 release verifying key (base64-encoded).
+pub const DEFAULT_RELEASE_PUBLIC_KEY_BASE64: &str = "q5urfLNwI2GeSdwUK1jiX9KkxGEYH01rOyKoIpv5C4A=";
+
+/// Active pinned release verifying key (overridable at compile time via non-empty `OPENDING_UPDATER_PUBKEY`).
 pub const PINNED_RELEASE_PUBLIC_KEY_BASE64: &str = match option_env!("OPENDING_UPDATER_PUBKEY") {
-    Some(key) => key,
-    None => "q5urfLNwI2GeSdwUK1jiX9KkxGEYH01rOyKoIpv5C4A=",
+    Some(key) if !key.is_empty() => key,
+    _ => DEFAULT_RELEASE_PUBLIC_KEY_BASE64,
 };
+
+const MINISIGN_PUBKEY_PREFIX: &[u8; 2] = b"RW";
+const MINISIGN_ALG_PURE: &[u8; 2] = b"Ed";
+const MINISIGN_ALG_PREHASHED: &[u8; 2] = b"ED";
+const UNTRUSTED_COMMENT_PREFIX: &str = "untrusted comment:";
+const TRUSTED_COMMENT_PREFIX: &str = "trusted comment: ";
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const fn default_auto_check() -> bool {
     true
+}
+
+/// Resolves the active release public key, falling back to [`DEFAULT_RELEASE_PUBLIC_KEY_BASE64`]
+/// whenever `env_override` is `None`, empty, or whitespace-only.
+#[must_use]
+pub fn resolve_release_public_key(env_override: Option<&str>) -> &str {
+    env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_RELEASE_PUBLIC_KEY_BASE64)
 }
 
 /// Release channel tracked by the desktop auto-updater.
@@ -90,7 +112,7 @@ impl Default for UpdaterPreferences {
 /// Platform-specific release download entry inside `latest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleasePlatformAsset {
-    /// Base64-encoded 64-byte Ed25519 signature over the platform update artifact bytes.
+    /// Tauri minisign signature (base64 or 4-line text) or raw base64 64-byte Ed25519 signature.
     pub signature: String,
     /// Strict HTTPS URL pointing to the downloadable update artifact.
     pub url: String,
@@ -109,14 +131,16 @@ pub struct ReleaseManifest {
     pub pub_date: Option<String>,
     /// Per-platform signed download descriptors keyed by `<os>-<arch>`.
     pub platforms: BTreeMap<String, ReleasePlatformAsset>,
-    /// Optional embedded base64 Ed25519 signature over the canonical manifest payload.
+    /// Optional embedded signature over the canonical manifest payload.
     ///
-    /// If omitted, the caller must supply the detached signature via HTTP header.
+    /// Standard `tauri-action` `latest.json` manifests omit this field and sign each platform
+    /// artifact individually via `platforms.<target>.signature`. When present, this signature
+    /// is verified fail-closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_signature: Option<String>,
 }
 
-/// Canonical subset of [`ReleaseManifest`] hashed and verified by Ed25519.
+/// Canonical subset of [`ReleaseManifest`] hashed and verified when a manifest signature is supplied.
 #[derive(Debug, Serialize)]
 struct CanonicalManifestPayload<'a> {
     version: &'a str,
@@ -139,10 +163,23 @@ pub struct UpdateInfo {
     pub pub_date: Option<String>,
     /// Verified HTTPS download URL for the active platform.
     pub download_url: String,
-    /// Base64 Ed25519 signature for the platform artifact.
+    /// Tauri minisign or raw Ed25519 signature for the platform artifact.
     pub signature: String,
-    /// Platform key matched in `latest.json` (e.g. `darwin-aarch64`, `linux-x86_64`).
+    /// Platform key matched in `latest.json` (e.g. `darwin-universal`, `linux-x86_64`).
     pub platform_key: String,
+}
+
+/// Result of downloading, cryptographically verifying, and staging an update artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallUpdateResult {
+    /// Verified SemVer version staged on disk.
+    pub version: String,
+    /// Private (`0o600`) staged artifact file path.
+    pub staged_path: String,
+    /// Always `true` on `Ok(...)`; indicates Ed25519 signature verification succeeded.
+    pub verified: bool,
+    /// Human-readable status feedback.
+    pub message: String,
 }
 
 /// Result of checking for desktop updates.
@@ -151,14 +188,14 @@ pub struct UpdateInfo {
 pub enum UpdateCheckOutcome {
     /// Automatic update checks are disabled; zero network requests were made.
     Disabled,
-    /// The running version is already equal to or newer than the verified release manifest.
+    /// The running version is already equal to or newer than the release manifest.
     UpToDate {
         /// Currently running version.
         current_version: String,
-        /// Verified version published in the manifest.
+        /// Version published in the manifest.
         latest_version: String,
     },
-    /// A cryptographically verified newer release is available.
+    /// A newer release with a structurally valid signature and HTTPS artifact URL is available.
     UpdateAvailable(UpdateInfo),
 }
 
@@ -167,7 +204,7 @@ pub enum UpdateCheckOutcome {
 pub struct FetchedManifest {
     /// UTF-8 JSON body of `latest.json`.
     pub body: String,
-    /// Optional detached base64 Ed25519 signature sent via `X-OpenDing-Signature`.
+    /// Optional detached signature sent via `X-OpenDing-Signature`.
     pub signature_header: Option<String>,
 }
 
@@ -193,7 +230,7 @@ pub enum UpdaterError {
     /// JSON serialization or deserialization failure.
     #[error("updater JSON error: {0}")]
     Json(#[from] serde_json::Error),
-    /// HTTP transport failure while fetching a release manifest.
+    /// HTTP transport failure while fetching a release manifest or artifact.
     #[error("update request failed: {0}")]
     Http(String),
     /// Fail-closed cryptographic verification failure.
@@ -224,14 +261,17 @@ pub enum UpdaterError {
     },
 }
 
-/// Abstract transport used by [`UpdaterService`] to fetch `latest.json`.
+/// Abstract transport used by [`UpdaterService`] to fetch `latest.json` and release artifacts.
 #[async_trait]
 pub trait ManifestFetcher: Send + Sync + std::fmt::Debug {
     /// Fetches the release manifest JSON from `url`.
     async fn fetch_manifest(&self, url: &str) -> Result<FetchedManifest, UpdaterError>;
+
+    /// Downloads raw update artifact bytes from an HTTPS `url`.
+    async fn fetch_artifact(&self, url: &str) -> Result<Vec<u8>, UpdaterError>;
 }
 
-/// Production HTTPS manifest fetcher backed by `reqwest` (`rustls`).
+/// Production HTTPS-only manifest & artifact fetcher backed by `reqwest` (`rustls`).
 #[derive(Debug, Clone)]
 pub struct ReqwestManifestFetcher {
     client: reqwest::Client,
@@ -244,15 +284,16 @@ impl Default for ReqwestManifestFetcher {
 }
 
 impl ReqwestManifestFetcher {
-    /// Creates a new HTTPS-only manifest fetcher with conservative timeouts.
+    /// Creates a new strict HTTPS-only fetcher blocking `http://` requests and HTTPS->HTTP redirects.
     #[must_use]
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .https_only(true)
+            .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(8))
             .user_agent(concat!("OpenDing-Desktop/", env!("CARGO_PKG_VERSION")))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("reqwest rustls HTTPS-only client should build");
         Self { client }
     }
 }
@@ -293,6 +334,30 @@ impl ManifestFetcher for ReqwestManifestFetcher {
             signature_header,
         })
     }
+
+    async fn fetch_artifact(&self, url: &str) -> Result<Vec<u8>, UpdaterError> {
+        let validated = validate_https_url(url)?;
+        let response = self
+            .client
+            .get(validated)
+            .send()
+            .await
+            .map_err(|err| UpdaterError::Http(err.to_string()))?;
+
+        if !response.status().is_success() {
+            return Err(UpdaterError::Http(format!(
+                "artifact download returned HTTP {}",
+                response.status()
+            )));
+        }
+
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|err| UpdaterError::Http(err.to_string()))?;
+
+        Ok(bytes.to_vec())
+    }
 }
 
 /// Returns the platform-appropriate path for `updater-preferences.json`.
@@ -304,6 +369,15 @@ pub fn default_updater_prefs_path() -> PathBuf {
     std::env::temp_dir()
         .join("opending")
         .join(UPDATER_PREFS_FILENAME)
+}
+
+/// Returns the platform-appropriate cache directory for staged verified update artifacts.
+#[must_use]
+pub fn default_update_staging_dir() -> PathBuf {
+    if let Some(project_dirs) = ProjectDirs::from("dev", "opending", "OpenDing") {
+        return project_dirs.cache_dir().join("updates");
+    }
+    std::env::temp_dir().join("opending").join("updates")
 }
 
 /// Loads persisted [`UpdaterPreferences`] from `path`, returning defaults if absent.
@@ -324,16 +398,30 @@ pub fn save_preferences(path: &Path, prefs: &UpdaterPreferences) -> Result<(), U
     }
 
     let payload = serde_json::to_vec_pretty(prefs)?;
+    write_private_atomic_file(path, &payload, UPDATER_PREFS_FILENAME)
+}
+
+fn write_private_atomic_file(
+    path: &Path,
+    payload: &[u8],
+    fallback_name: &str,
+) -> Result<(), UpdaterError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(UPDATER_PREFS_FILENAME);
+        .unwrap_or(fallback_name);
     let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
 
     let write_result = (|| -> Result<(), UpdaterError> {
         let mut file = open_private_temp_file(&tmp_path)?;
-        file.write_all(&payload)?;
+        file.write_all(payload)?;
         file.sync_all()?;
         drop(file);
         enforce_private_permissions(&tmp_path)?;
@@ -405,45 +493,210 @@ pub fn validate_https_url(raw: &str) -> Result<Url, UpdaterError> {
     Ok(parsed)
 }
 
-/// Parses a base64-encoded 32-byte Ed25519 verifying key.
-pub fn parse_verifying_key(pubkey_b64: &str) -> Result<VerifyingKey, UpdaterError> {
-    let trimmed = pubkey_b64.trim();
+#[derive(Debug, Clone)]
+struct ParsedPublicKey {
+    verifying_key: VerifyingKey,
+    key_id: Option<[u8; 8]>,
+}
+
+#[derive(Debug, Clone)]
+enum ParsedSignature {
+    Raw(Signature),
+    Minisign {
+        prehashed: bool,
+        key_id: [u8; 8],
+        signature: Signature,
+        trusted_comment: String,
+        global_signature: Signature,
+    },
+}
+
+fn parse_minisign_pubkey_bytes(bytes: &[u8]) -> Result<ParsedPublicKey, UpdaterError> {
+    if bytes.len() != 42 || &bytes[0..2] != MINISIGN_PUBKEY_PREFIX {
+        return Err(UpdaterError::InvalidSignature(
+            "invalid minisign public key payload".to_owned(),
+        ));
+    }
+    let key_id: [u8; 8] = bytes[2..10].try_into().expect("8-byte minisign key id");
+    let pk_bytes: [u8; 32] = bytes[10..42]
+        .try_into()
+        .expect("32-byte Ed25519 public key");
+    let verifying_key = VerifyingKey::from_bytes(&pk_bytes).map_err(|err| {
+        UpdaterError::InvalidSignature(format!("invalid minisign Ed25519 public key: {err}"))
+    })?;
+    Ok(ParsedPublicKey {
+        verifying_key,
+        key_id: Some(key_id),
+    })
+}
+
+fn parse_minisign_pubkey_text(text: &str) -> Result<ParsedPublicKey, UpdaterError> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() != 2 || !lines[0].starts_with(UNTRUSTED_COMMENT_PREFIX) {
+        return Err(UpdaterError::InvalidSignature(
+            "malformed minisign public key text".to_owned(),
+        ));
+    }
+    let decoded = BASE64_STANDARD.decode(lines[1]).map_err(|err| {
+        UpdaterError::InvalidSignature(format!("invalid minisign public key base64: {err}"))
+    })?;
+    parse_minisign_pubkey_bytes(&decoded)
+}
+
+fn parse_public_key_any(pubkey: &str) -> Result<ParsedPublicKey, UpdaterError> {
+    let trimmed = pubkey.trim();
     if trimmed.is_empty() {
         return Err(UpdaterError::InvalidSignature(
             "Ed25519 public key is empty".to_owned(),
         ));
     }
+
+    if trimmed.contains('\n') {
+        return parse_minisign_pubkey_text(trimmed);
+    }
+
     let decoded = BASE64_STANDARD.decode(trimmed).map_err(|err| {
         UpdaterError::InvalidSignature(format!("invalid public key base64: {err}"))
     })?;
-    let bytes: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| {
+
+    if decoded.len() == 32 {
+        let bytes: [u8; 32] = decoded.try_into().expect("32-byte key");
+        let verifying_key = VerifyingKey::from_bytes(&bytes).map_err(|err| {
+            UpdaterError::InvalidSignature(format!("invalid Ed25519 public key: {err}"))
+        })?;
+        return Ok(ParsedPublicKey {
+            verifying_key,
+            key_id: None,
+        });
+    }
+
+    if decoded.len() == 42 && &decoded[0..2] == MINISIGN_PUBKEY_PREFIX {
+        return parse_minisign_pubkey_bytes(&decoded);
+    }
+
+    if let Ok(as_utf8) = std::str::from_utf8(&decoded)
+        && as_utf8.trim_start().starts_with(UNTRUSTED_COMMENT_PREFIX)
+    {
+        return parse_minisign_pubkey_text(as_utf8);
+    }
+
+    Err(UpdaterError::InvalidSignature(format!(
+        "unsupported Ed25519/minisign public key length ({} bytes)",
+        decoded.len()
+    )))
+}
+
+/// Parses either a raw 32-byte base64 Ed25519 verifying key or a Tauri minisign public key.
+pub fn parse_verifying_key(pubkey: &str) -> Result<VerifyingKey, UpdaterError> {
+    Ok(parse_public_key_any(pubkey)?.verifying_key)
+}
+
+fn parse_minisign_signature_text(text: &str) -> Result<ParsedSignature, UpdaterError> {
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
+    // Filter trailing empty lines only; minisign signatures have exactly 4 non-empty lines.
+    let non_empty: Vec<&str> = lines.into_iter().filter(|line| !line.is_empty()).collect();
+    if non_empty.len() != 4 {
+        return Err(UpdaterError::InvalidSignature(format!(
+            "minisign signature must have 4 lines, got {}",
+            non_empty.len()
+        )));
+    }
+    if !non_empty[0].starts_with(UNTRUSTED_COMMENT_PREFIX) {
+        return Err(UpdaterError::InvalidSignature(
+            "minisign signature missing untrusted comment header".to_owned(),
+        ));
+    }
+    let Some(trusted_comment) = non_empty[2].strip_prefix(TRUSTED_COMMENT_PREFIX) else {
+        return Err(UpdaterError::InvalidSignature(
+            "minisign signature missing trusted comment header".to_owned(),
+        ));
+    };
+
+    let sig_block = BASE64_STANDARD.decode(non_empty[1].trim()).map_err(|err| {
+        UpdaterError::InvalidSignature(format!("invalid minisign signature block base64: {err}"))
+    })?;
+    if sig_block.len() != 74 {
+        return Err(UpdaterError::InvalidSignature(format!(
+            "minisign signature block must be 74 bytes, got {}",
+            sig_block.len()
+        )));
+    }
+    let prehashed = match &sig_block[0..2] {
+        alg if alg == MINISIGN_ALG_PURE => false,
+        alg if alg == MINISIGN_ALG_PREHASHED => true,
+        _ => {
+            return Err(UpdaterError::InvalidSignature(
+                "unsupported minisign signature algorithm".to_owned(),
+            ));
+        }
+    };
+    let key_id: [u8; 8] = sig_block[2..10].try_into().expect("8-byte key id");
+    let sig_bytes: [u8; 64] = sig_block[10..74].try_into().expect("64-byte signature");
+    let signature = Signature::from_bytes(&sig_bytes);
+
+    let global_block = BASE64_STANDARD.decode(non_empty[3].trim()).map_err(|err| {
+        UpdaterError::InvalidSignature(format!("invalid minisign global signature base64: {err}"))
+    })?;
+    let global_bytes: [u8; 64] = global_block.try_into().map_err(|v: Vec<u8>| {
         UpdaterError::InvalidSignature(format!(
-            "Ed25519 public key must be 32 bytes, got {}",
+            "minisign global signature must be 64 bytes, got {}",
             v.len()
         ))
     })?;
-    VerifyingKey::from_bytes(&bytes)
-        .map_err(|err| UpdaterError::InvalidSignature(format!("invalid Ed25519 public key: {err}")))
+    let global_signature = Signature::from_bytes(&global_bytes);
+
+    Ok(ParsedSignature::Minisign {
+        prehashed,
+        key_id,
+        signature,
+        trusted_comment: trusted_comment.to_owned(),
+        global_signature,
+    })
 }
 
-/// Parses a base64-encoded 64-byte Ed25519 signature.
-pub fn parse_signature(signature_b64: &str) -> Result<Signature, UpdaterError> {
-    let trimmed = signature_b64.trim();
+fn parse_signature_any(signature_str: &str) -> Result<ParsedSignature, UpdaterError> {
+    let trimmed = signature_str.trim();
     if trimmed.is_empty() {
         return Err(UpdaterError::InvalidSignature(
             "signature is missing or empty".to_owned(),
         ));
     }
+
+    if trimmed.contains('\n') {
+        return parse_minisign_signature_text(trimmed);
+    }
+
     let decoded = BASE64_STANDARD.decode(trimmed).map_err(|err| {
         UpdaterError::InvalidSignature(format!("invalid signature base64: {err}"))
     })?;
-    let bytes: [u8; 64] = decoded.try_into().map_err(|v: Vec<u8>| {
-        UpdaterError::InvalidSignature(format!(
-            "Ed25519 signature must be 64 bytes, got {}",
-            v.len()
-        ))
-    })?;
-    Ok(Signature::from_bytes(&bytes))
+
+    if decoded.len() == 64 {
+        let bytes: [u8; 64] = decoded.try_into().expect("64-byte raw signature");
+        return Ok(ParsedSignature::Raw(Signature::from_bytes(&bytes)));
+    }
+
+    if let Ok(as_utf8) = std::str::from_utf8(&decoded)
+        && as_utf8.trim_start().starts_with(UNTRUSTED_COMMENT_PREFIX)
+    {
+        return parse_minisign_signature_text(as_utf8);
+    }
+
+    Err(UpdaterError::InvalidSignature(format!(
+        "unsupported Ed25519/minisign signature payload ({} bytes)",
+        decoded.len()
+    )))
+}
+
+/// Parses a raw base64 64-byte Ed25519 signature (or validates a Tauri minisign signature).
+pub fn parse_signature(signature_str: &str) -> Result<Signature, UpdaterError> {
+    match parse_signature_any(signature_str)? {
+        ParsedSignature::Raw(sig) => Ok(sig),
+        ParsedSignature::Minisign { signature, .. } => Ok(signature),
+    }
 }
 
 /// Produces deterministic canonical JSON bytes for signing and verifying [`ReleaseManifest`].
@@ -457,77 +710,218 @@ pub fn canonical_manifest_payload(manifest: &ReleaseManifest) -> Result<Vec<u8>,
     Ok(serde_json::to_vec(&canonical)?)
 }
 
-/// Signs arbitrary bytes with an Ed25519 [`SigningKey`], returning a base64 signature string.
+/// Signs arbitrary bytes with a raw Ed25519 [`SigningKey`], returning a base64 64-byte signature.
 #[must_use]
 pub fn sign_ed25519_bytes(payload: &[u8], signing_key: &SigningKey) -> String {
     let sig = signing_key.sign(payload);
     BASE64_STANDARD.encode(sig.to_bytes())
 }
 
-/// Verifies `payload` against a base64 Ed25519 signature and public key using strict verification.
+/// Encodes a [`VerifyingKey`] and 8-byte `key_id` in Tauri's base64-wrapped minisign `.pub` format.
+#[must_use]
+pub fn encode_tauri_minisign_pubkey(verifying_key: &VerifyingKey, key_id: [u8; 8]) -> String {
+    let mut raw = Vec::with_capacity(42);
+    raw.extend_from_slice(MINISIGN_PUBKEY_PREFIX);
+    raw.extend_from_slice(&key_id);
+    raw.extend_from_slice(verifying_key.as_bytes());
+    let key_line = BASE64_STANDARD.encode(raw);
+    let text = format!(
+        "untrusted comment: minisign public key: {:016X}\n{key_line}\n",
+        u64::from_le_bytes(key_id)
+    );
+    BASE64_STANDARD.encode(text.as_bytes())
+}
+
+/// Signs `payload` in standard Tauri minisign format (`base64` of 4-line minisign signature).
 ///
-/// Fails closed with [`UpdaterError::InvalidSignature`] on any mismatch or malformed input.
+/// Supports both pure Ed25519 (`prehashed = false`, alg `"Ed"`) and BLAKE2b-512 prehashed Ed25519
+/// (`prehashed = true`, alg `"ED"`, used by `tauri-action` / `minisign`).
+#[must_use]
+pub fn sign_tauri_minisign_bytes(
+    payload: &[u8],
+    signing_key: &SigningKey,
+    key_id: [u8; 8],
+    prehashed: bool,
+    trusted_comment: &str,
+) -> String {
+    let primary_sig = if prehashed {
+        let digest = Blake2b512::digest(payload);
+        signing_key.sign(&digest)
+    } else {
+        signing_key.sign(payload)
+    };
+
+    let mut sig_block = Vec::with_capacity(74);
+    sig_block.extend_from_slice(if prehashed {
+        MINISIGN_ALG_PREHASHED
+    } else {
+        MINISIGN_ALG_PURE
+    });
+    sig_block.extend_from_slice(&key_id);
+    sig_block.extend_from_slice(&primary_sig.to_bytes());
+
+    let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
+    global_msg.extend_from_slice(&primary_sig.to_bytes());
+    global_msg.extend_from_slice(trusted_comment.as_bytes());
+    let global_sig = signing_key.sign(&global_msg);
+
+    let minisign_text = format!(
+        "untrusted comment: signature from OpenDing release key\n{}\ntrusted comment: {trusted_comment}\n{}\n",
+        BASE64_STANDARD.encode(sig_block),
+        BASE64_STANDARD.encode(global_sig.to_bytes()),
+    );
+    BASE64_STANDARD.encode(minisign_text.as_bytes())
+}
+
+/// Verifies `payload` against either a standard Tauri minisign signature/key OR raw 32B/64B Ed25519.
+///
+/// Always fails closed with [`UpdaterError::InvalidSignature`] on any mismatch, key-ID mismatch,
+/// invalid trusted-comment global signature, corruption, or empty input.
+pub fn verify_tauri_minisign_or_raw_ed25519(
+    payload: &[u8],
+    signature_str: &str,
+    pubkey_str: &str,
+) -> Result<(), UpdaterError> {
+    let parsed_key = parse_public_key_any(pubkey_str)?;
+    let parsed_sig = parse_signature_any(signature_str)?;
+
+    match parsed_sig {
+        ParsedSignature::Raw(signature) => parsed_key
+            .verifying_key
+            .verify_strict(payload, &signature)
+            .map_err(|err| UpdaterError::InvalidSignature(format!("signature mismatch: {err}"))),
+        ParsedSignature::Minisign {
+            prehashed,
+            key_id,
+            signature,
+            trusted_comment,
+            global_signature,
+        } => {
+            if let Some(expected_key_id) = parsed_key.key_id
+                && expected_key_id != key_id
+            {
+                return Err(UpdaterError::InvalidSignature(
+                    "minisign key ID does not match pinned release public key".to_owned(),
+                ));
+            }
+
+            if prehashed {
+                let digest = Blake2b512::digest(payload);
+                parsed_key
+                    .verifying_key
+                    .verify_strict(&digest, &signature)
+                    .map_err(|err| {
+                        UpdaterError::InvalidSignature(format!(
+                            "minisign prehashed signature mismatch: {err}"
+                        ))
+                    })?;
+            } else {
+                parsed_key
+                    .verifying_key
+                    .verify_strict(payload, &signature)
+                    .map_err(|err| {
+                        UpdaterError::InvalidSignature(format!(
+                            "minisign signature mismatch: {err}"
+                        ))
+                    })?;
+            }
+
+            let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
+            global_msg.extend_from_slice(&signature.to_bytes());
+            global_msg.extend_from_slice(trusted_comment.as_bytes());
+            parsed_key
+                .verifying_key
+                .verify_strict(&global_msg, &global_signature)
+                .map_err(|err| {
+                    UpdaterError::InvalidSignature(format!(
+                        "minisign global signature mismatch: {err}"
+                    ))
+                })
+        }
+    }
+}
+
+/// Verifies `payload` against a signature and public key using strict Ed25519/minisign verification.
 pub fn verify_ed25519_bytes(
     payload: &[u8],
     signature_b64: &str,
     pubkey_b64: &str,
 ) -> Result<(), UpdaterError> {
-    let verifying_key = parse_verifying_key(pubkey_b64)?;
-    let signature = parse_signature(signature_b64)?;
-    verifying_key
-        .verify_strict(payload, &signature)
-        .map_err(|err| UpdaterError::InvalidSignature(format!("signature mismatch: {err}")))
+    verify_tauri_minisign_or_raw_ed25519(payload, signature_b64, pubkey_b64)
 }
 
-/// Verifies a [`ReleaseManifest`]'s Ed25519 signature and validates the active platform entry.
+fn lookup_platform_asset<'a>(
+    manifest: &'a ReleaseManifest,
+    platform_key: &str,
+) -> Option<(&'a str, &'a ReleasePlatformAsset)> {
+    if let Some((k, asset)) = manifest.platforms.get_key_value(platform_key) {
+        return Some((k.as_str(), asset));
+    }
+    if matches!(platform_key, "darwin-aarch64" | "darwin-x86_64")
+        && let Some((k, asset)) = manifest.platforms.get_key_value("darwin-universal")
+    {
+        return Some((k.as_str(), asset));
+    }
+    None
+}
+
+/// Validates a [`ReleaseManifest`] and extracts the active platform entry (with `darwin-universal`
+/// fallback on macOS).
 ///
-/// Requires a valid manifest signature either in `detached_sig_header` or
-/// `manifest.manifest_signature`. Also enforces strict HTTPS-only artifact URLs and a valid
-/// 64-byte base64 Ed25519 signature field on the platform entry.
+/// - If a manifest signature is supplied via `detached_sig_header` or `manifest.manifest_signature`,
+///   it is verified fail-closed against `pubkey`.
+/// - When neither is supplied (standard `tauri-action` `latest.json`), manifest-level signature is
+///   treated as optional while the platform artifact's signature is still strictly validated and
+///   verified fail-closed before installation via [`verify_artifact_signature`].
+/// - Always rejects empty/malformed artifact signatures and non-HTTPS artifact URLs.
 pub fn verify_manifest_and_extract_platform(
     manifest: &ReleaseManifest,
     detached_sig_header: Option<&str>,
     platform_key: &str,
-    pubkey_b64: &str,
+    pubkey: &str,
 ) -> Result<ReleasePlatformAsset, UpdaterError> {
-    let manifest_sig = detached_sig_header
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            manifest
-                .manifest_signature
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .ok_or_else(|| {
-            UpdaterError::InvalidSignature("release manifest signature is missing".to_owned())
-        })?;
+    let (_, asset) = verify_manifest_and_extract_platform_with_key(
+        manifest,
+        detached_sig_header,
+        platform_key,
+        pubkey,
+    )?;
+    Ok(asset)
+}
 
-    let canonical = canonical_manifest_payload(manifest)?;
-    verify_ed25519_bytes(&canonical, manifest_sig, pubkey_b64)?;
+fn verify_manifest_and_extract_platform_with_key(
+    manifest: &ReleaseManifest,
+    detached_sig_header: Option<&str>,
+    platform_key: &str,
+    pubkey: &str,
+) -> Result<(String, ReleasePlatformAsset), UpdaterError> {
+    // Validate the pinned public key itself fails closed even when manifest signature is omitted.
+    let _ = parse_public_key_any(pubkey)?;
 
-    let asset = manifest
-        .platforms
-        .get(platform_key)
+    if let Some(sig) = detached_sig_header.or(manifest.manifest_signature.as_deref()) {
+        let canonical = canonical_manifest_payload(manifest)?;
+        verify_tauri_minisign_or_raw_ed25519(&canonical, sig, pubkey)?;
+    }
+
+    let (matched_key, asset) = lookup_platform_asset(manifest, platform_key)
         .ok_or_else(|| UpdaterError::UnsupportedPlatform(platform_key.to_owned()))?;
 
-    // Validate the artifact signature is present and structurally valid Ed25519 (fail closed).
-    let _ = parse_signature(&asset.signature)?;
+    // Validate the artifact signature is present and structurally valid (Tauri minisign or raw Ed25519).
+    let _ = parse_signature_any(&asset.signature)?;
 
     // Reject any non-HTTPS or credential-bearing artifact download URL.
     let _ = validate_https_url(&asset.url)?;
 
-    Ok(asset.clone())
+    Ok((matched_key.to_owned(), asset.clone()))
 }
 
-/// Verifies downloaded artifact bytes against the Ed25519 signature in [`ReleasePlatformAsset`].
+/// Verifies downloaded artifact bytes fail-closed against the signature in [`ReleasePlatformAsset`].
 pub fn verify_artifact_signature(
     artifact_bytes: &[u8],
     asset: &ReleasePlatformAsset,
-    pubkey_b64: &str,
+    pubkey: &str,
 ) -> Result<(), UpdaterError> {
-    verify_ed25519_bytes(artifact_bytes, &asset.signature, pubkey_b64)
+    verify_tauri_minisign_or_raw_ed25519(artifact_bytes, &asset.signature, pubkey)
 }
 
 /// Parses a SemVer string, tolerating an optional leading `'v'` prefix (e.g. `v0.2.0`).
@@ -584,27 +978,28 @@ pub const fn current_platform_key() -> &'static str {
     }
 }
 
-/// Stateful desktop updater service managing preferences, manifest verification, and checks.
+/// Stateful desktop updater service managing preferences, manifest verification, and staging.
 #[derive(Debug)]
 pub struct UpdaterService {
     prefs_path: PathBuf,
     prefs: Mutex<UpdaterPreferences>,
     endpoint_url: String,
-    public_key_b64: String,
+    public_key: String,
     current_version: String,
     platform_key: String,
     fetcher: Arc<dyn ManifestFetcher>,
 }
 
 impl UpdaterService {
-    /// Creates a new [`UpdaterService`] using default paths, pinned Ed25519 key, and HTTPS fetcher.
+    /// Creates a new [`UpdaterService`] using default paths, pinned Ed25519 key, and HTTPS-only fetcher.
     #[must_use]
     pub fn new_default() -> Self {
         let prefs_path = default_updater_prefs_path();
+        let active_key = resolve_release_public_key(option_env!("OPENDING_UPDATER_PUBKEY"));
         Self::new(
             prefs_path,
             DEFAULT_UPDATE_ENDPOINT.to_owned(),
-            PINNED_RELEASE_PUBLIC_KEY_BASE64.to_owned(),
+            active_key.to_owned(),
             env!("CARGO_PKG_VERSION").to_owned(),
             current_platform_key().to_owned(),
             Arc::new(ReqwestManifestFetcher::new()),
@@ -616,7 +1011,7 @@ impl UpdaterService {
     pub fn new(
         prefs_path: PathBuf,
         endpoint_url: String,
-        public_key_b64: String,
+        public_key: String,
         current_version: String,
         platform_key: String,
         fetcher: Arc<dyn ManifestFetcher>,
@@ -626,7 +1021,7 @@ impl UpdaterService {
             prefs_path,
             prefs: Mutex::new(initial),
             endpoint_url,
-            public_key_b64,
+            public_key,
             current_version,
             platform_key,
             fetcher,
@@ -664,7 +1059,7 @@ impl UpdaterService {
         self.check_now().await
     }
 
-    /// Explicitly checks the configured release endpoint and verifies the Ed25519 signature.
+    /// Explicitly checks the configured release endpoint and validates signatures and HTTPS URLs.
     pub async fn check_now(&self) -> Result<UpdateCheckOutcome, UpdaterError> {
         let _ = validate_https_url(&self.endpoint_url)?;
         let fetched = self.fetcher.fetch_manifest(&self.endpoint_url).await?;
@@ -672,11 +1067,11 @@ impl UpdaterService {
             UpdaterError::InvalidManifest(format!("failed to parse latest.json: {err}"))
         })?;
 
-        let asset = verify_manifest_and_extract_platform(
+        let (matched_platform, asset) = verify_manifest_and_extract_platform_with_key(
             &manifest,
             fetched.signature_header.as_deref(),
             &self.platform_key,
-            &self.public_key_b64,
+            &self.public_key,
         )?;
 
         let newer = is_newer_version(&self.current_version, &manifest.version)?;
@@ -691,7 +1086,7 @@ impl UpdaterService {
                 pub_date: manifest.pub_date,
                 download_url: asset.url,
                 signature: asset.signature,
-                platform_key: self.platform_key.clone(),
+                platform_key: matched_platform,
             }))
         } else {
             Ok(UpdateCheckOutcome::UpToDate {
@@ -699,6 +1094,53 @@ impl UpdaterService {
                 latest_version,
             })
         }
+    }
+
+    /// Downloads `update.download_url` over HTTPS-only transport, verifies the artifact bytes
+    /// fail-closed via [`verify_artifact_signature`], and stages them atomically to a `0o600` file.
+    pub async fn download_and_stage_update(
+        &self,
+        update: &UpdateInfo,
+        staging_dir: &Path,
+    ) -> Result<InstallUpdateResult, UpdaterError> {
+        let _ = validate_https_url(&update.download_url)?;
+        let _ = parse_signature_any(&update.signature)?;
+        let version = parse_semver(&update.version)?.to_string();
+
+        let bytes = self.fetcher.fetch_artifact(&update.download_url).await?;
+        let asset = ReleasePlatformAsset {
+            signature: update.signature.clone(),
+            url: update.download_url.clone(),
+        };
+        // Fail closed BEFORE writing a single byte to disk!
+        verify_artifact_signature(&bytes, &asset, &self.public_key)?;
+
+        let safe_version: String = version
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let staged_filename = format!(
+            "opending-update-{safe_version}-{}-{seq}.bin",
+            std::process::id()
+        );
+        let staged_path = staging_dir.join(&staged_filename);
+        write_private_atomic_file(&staged_path, &bytes, &staged_filename)?;
+
+        Ok(InstallUpdateResult {
+            version: version.clone(),
+            staged_path: staged_path.display().to_string(),
+            verified: true,
+            message: format!(
+                "Verified Ed25519 signature and staged OpenDing v{version} for restart."
+            ),
+        })
     }
 }
 
@@ -718,6 +1160,8 @@ pub fn resolve_bundled_cli_binary_from(current_exe: &Path) -> Result<PathBuf, Up
             candidates.push(parent_dir.join("Resources").join(binary_name));
             // Linux / Flatpak layout (`bin/opending-desktop` -> `bin/opending`)
             candidates.push(parent_dir.join("bin").join(binary_name));
+            // Linux .deb / AppImage resource layouts
+            candidates.push(parent_dir.join("lib").join("OpenDing").join(binary_name));
         }
     }
 
@@ -949,6 +1393,31 @@ pub async fn updater_check_now(
         .map_err(|err| err.to_string())
 }
 
+/// Tauri IPC command downloading, verifying fail-closed via Ed25519/minisign, staging (`0o600`),
+/// and triggering a clean application restart to apply the verified update.
+#[tauri::command]
+pub async fn updater_install_update(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    update: UpdateInfo,
+) -> Result<InstallUpdateResult, String> {
+    let staging_dir = default_update_staging_dir();
+    let result = state
+        .updater()
+        .download_and_stage_update(&update, &staging_dir)
+        .await
+        .map_err(|err| err.to_string())?;
+
+    let _ = app.emit(UPDATE_STAGED_EVENT, &result);
+    let restart_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        restart_handle.restart();
+    });
+
+    Ok(result)
+}
+
 /// Tauri IPC command installing/updating the `opending` CLI command symlink.
 #[tauri::command]
 pub fn updater_install_cli_command(
@@ -1014,6 +1483,7 @@ mod tests {
     struct CountingMockFetcher {
         calls: Arc<AtomicUsize>,
         response: FetchedManifest,
+        artifact_bytes: Vec<u8>,
     }
 
     #[async_trait]
@@ -1022,12 +1492,34 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.response.clone())
         }
+
+        async fn fetch_artifact(&self, _url: &str) -> Result<Vec<u8>, UpdaterError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.artifact_bytes.clone())
+        }
     }
 
     #[test]
-    fn pinned_release_public_key_is_valid_ed25519() {
+    fn pinned_release_public_key_and_empty_env_guard_are_valid() {
         let key = parse_verifying_key(PINNED_RELEASE_PUBLIC_KEY_BASE64);
         assert!(key.is_ok(), "pinned public key must parse cleanly: {key:?}");
+
+        assert_eq!(
+            resolve_release_public_key(None),
+            DEFAULT_RELEASE_PUBLIC_KEY_BASE64
+        );
+        assert_eq!(
+            resolve_release_public_key(Some("")),
+            DEFAULT_RELEASE_PUBLIC_KEY_BASE64
+        );
+        assert_eq!(
+            resolve_release_public_key(Some("   \t\n ")),
+            DEFAULT_RELEASE_PUBLIC_KEY_BASE64
+        );
+        assert_eq!(
+            resolve_release_public_key(Some("  custom-key  ")),
+            "custom-key"
+        );
     }
 
     #[tokio::test]
@@ -1035,10 +1527,11 @@ mod tests {
         let dir = temp_dir("airgap");
         let prefs_path = dir.join(UPDATER_PREFS_FILENAME);
         let (signing_key, pubkey_b64) = test_keypair(0x11);
+        let artifact = b"artifact-bytes";
         let (manifest, sig) = build_signed_manifest(
             "0.2.0",
             "https://github.com/munim/OpenDing/releases/download/v0.2.0/OpenDing.AppImage",
-            b"artifact-bytes",
+            artifact,
             &signing_key,
             true,
         );
@@ -1050,6 +1543,7 @@ mod tests {
                 body: serde_json::to_string(&manifest).expect("serialize manifest"),
                 signature_header: Some(sig),
             },
+            artifact_bytes: artifact.to_vec(),
         });
 
         let service = UpdaterService::new(
@@ -1084,27 +1578,132 @@ mod tests {
     }
 
     #[test]
-    fn ed25519_valid_manifest_and_artifact_verify_cleanly() {
-        let (signing_key, pubkey_b64) = test_keypair(0x22);
-        let artifact = b"opending-desktop-binary-payload-v0.2.0";
-        let (manifest, sig_header) = build_signed_manifest(
-            "0.2.0",
-            "https://github.com/munim/OpenDing/releases/download/v0.2.0/OpenDing.AppImage",
-            artifact,
-            &signing_key,
-            false,
-        );
+    fn tauri_minisign_pure_and_prehashed_verify_and_fail_closed_on_tamper() {
+        let signing_key = SigningKey::from_bytes(&[0x55; 32]);
+        let key_id = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let minisign_pubkey = encode_tauri_minisign_pubkey(&signing_key.verifying_key(), key_id);
+        let payload = b"opending-tauri-bundle-v0.3.0.app.tar.gz";
 
+        // 1. Standard Tauri prehashed ("ED" / BLAKE2b-512) minisign signature verifies cleanly.
+        let prehashed_sig = sign_tauri_minisign_bytes(
+            payload,
+            &signing_key,
+            key_id,
+            true,
+            "timestamp:1764331200\tfile:OpenDing.app.tar.gz",
+        );
+        verify_tauri_minisign_or_raw_ed25519(payload, &prehashed_sig, &minisign_pubkey)
+            .expect("prehashed Tauri minisign signature must verify");
+
+        // 2. Pure Ed25519 ("Ed") minisign signature also verifies cleanly.
+        let pure_sig = sign_tauri_minisign_bytes(
+            payload,
+            &signing_key,
+            key_id,
+            false,
+            "timestamp:1764331200\tfile:OpenDing.msi",
+        );
+        verify_tauri_minisign_or_raw_ed25519(payload, &pure_sig, &minisign_pubkey)
+            .expect("pure Tauri minisign signature must verify");
+
+        // 3. Standard tauri-action latest.json (NO manifest_signature / NO custom header) verifies cleanly.
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            "darwin-universal".to_owned(),
+            ReleasePlatformAsset {
+                signature: prehashed_sig.clone(),
+                url:
+                    "https://github.com/munim/OpenDing/releases/download/v0.3.0/OpenDing.app.tar.gz"
+                        .to_owned(),
+            },
+        );
+        let tauri_manifest = ReleaseManifest {
+            version: "0.3.0".to_owned(),
+            notes: "Signed by tauri-action.".to_owned(),
+            pub_date: Some("2026-11-28T12:00:00Z".to_owned()),
+            platforms,
+            manifest_signature: None,
+        };
         let asset = verify_manifest_and_extract_platform(
+            &tauri_manifest,
+            None,
+            "darwin-aarch64",
+            &minisign_pubkey,
+        )
+        .expect("standard tauri-action latest.json must succeed with darwin-universal fallback");
+        verify_artifact_signature(payload, &asset, &minisign_pubkey)
+            .expect("artifact minisign verification must succeed");
+
+        // 4. Tampered artifact bytes -> fail closed.
+        let err = verify_artifact_signature(b"tampered-bundle", &asset, &minisign_pubkey)
+            .expect_err("tampered payload must fail closed");
+        assert!(matches!(err, UpdaterError::InvalidSignature(_)));
+
+        // 5. Tampered trusted comment -> global signature fails closed.
+        let decoded_sig_text =
+            String::from_utf8(BASE64_STANDARD.decode(&prehashed_sig).unwrap()).unwrap();
+        let tampered_comment_sig = BASE64_STANDARD.encode(
+            decoded_sig_text
+                .replace("OpenDing.app.tar.gz", "Evil.app.tar.gz")
+                .as_bytes(),
+        );
+        let err =
+            verify_tauri_minisign_or_raw_ed25519(payload, &tampered_comment_sig, &minisign_pubkey)
+                .expect_err("tampered trusted comment must fail closed");
+        assert!(matches!(err, UpdaterError::InvalidSignature(_)));
+
+        // 6. Wrong key ID -> fails closed even with same Ed25519 verifying key.
+        let wrong_id_pubkey = encode_tauri_minisign_pubkey(&signing_key.verifying_key(), [0xFF; 8]);
+        let err = verify_tauri_minisign_or_raw_ed25519(payload, &prehashed_sig, &wrong_id_pubkey)
+            .expect_err("mismatched minisign key ID must fail closed");
+        assert!(matches!(err, UpdaterError::InvalidSignature(_)));
+    }
+
+    #[test]
+    fn darwin_universal_fallback_works_for_macos_only() {
+        let (signing_key, pubkey_b64) = test_keypair(0x66);
+        let artifact = b"universal-macos-bundle";
+        let sig = sign_ed25519_bytes(artifact, &signing_key);
+
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            "darwin-universal".to_owned(),
+            ReleasePlatformAsset {
+                signature: sig,
+                url: "https://github.com/munim/OpenDing/releases/download/v0.2.0/OpenDing.dmg"
+                    .to_owned(),
+            },
+        );
+        let manifest = ReleaseManifest {
+            version: "0.2.0".to_owned(),
+            notes: "Universal macOS build".to_owned(),
+            pub_date: None,
+            platforms,
+            manifest_signature: None,
+        };
+
+        let (matched_arm, _) = verify_manifest_and_extract_platform_with_key(
             &manifest,
-            Some(&sig_header),
-            "linux-x86_64",
+            None,
+            "darwin-aarch64",
             &pubkey_b64,
         )
-        .expect("signed manifest must verify");
+        .expect("darwin-aarch64 should fall back to darwin-universal");
+        assert_eq!(matched_arm, "darwin-universal");
 
-        verify_artifact_signature(artifact, &asset, &pubkey_b64)
-            .expect("signed artifact must verify");
+        let (matched_x64, _) = verify_manifest_and_extract_platform_with_key(
+            &manifest,
+            None,
+            "darwin-x86_64",
+            &pubkey_b64,
+        )
+        .expect("darwin-x86_64 should fall back to darwin-universal");
+        assert_eq!(matched_x64, "darwin-universal");
+
+        let linux_err =
+            verify_manifest_and_extract_platform(&manifest, None, "linux-x86_64", &pubkey_b64)
+                .expect_err("linux-x86_64 must NOT fall back to darwin-universal");
+        assert!(matches!(linux_err, UpdaterError::UnsupportedPlatform(_)));
     }
 
     #[test]
@@ -1120,13 +1719,29 @@ mod tests {
             false,
         );
 
-        // 1. Missing signature -> fail closed
+        // 1. Explicitly empty manifest signature -> fail closed
         let err =
-            verify_manifest_and_extract_platform(&manifest, None, "linux-x86_64", &pubkey_b64)
-                .expect_err("missing signature must fail closed");
+            verify_manifest_and_extract_platform(&manifest, Some(""), "linux-x86_64", &pubkey_b64)
+                .expect_err("empty manifest signature must fail closed");
         assert!(matches!(err, UpdaterError::InvalidSignature(_)));
 
-        // 2. Corrupted/tampered signature -> fail closed
+        // 2. Missing platform artifact signature -> fail closed even when manifest signature is omitted
+        let mut empty_asset_sig_manifest = manifest.clone();
+        empty_asset_sig_manifest
+            .platforms
+            .get_mut("linux-x86_64")
+            .unwrap()
+            .signature = String::new();
+        let err = verify_manifest_and_extract_platform(
+            &empty_asset_sig_manifest,
+            None,
+            "linux-x86_64",
+            &pubkey_b64,
+        )
+        .expect_err("empty platform signature must fail closed");
+        assert!(matches!(err, UpdaterError::InvalidSignature(_)));
+
+        // 3. Corrupted/tampered manifest signature -> fail closed
         let mut bad_sig_bytes = BASE64_STANDARD.decode(&sig).expect("decode sig");
         bad_sig_bytes[0] ^= 0xFF;
         let bad_sig = BASE64_STANDARD.encode(bad_sig_bytes);
@@ -1139,7 +1754,7 @@ mod tests {
         .expect_err("tampered signature must fail closed");
         assert!(matches!(err, UpdaterError::InvalidSignature(_)));
 
-        // 3. Tampered manifest payload -> fail closed
+        // 4. Tampered manifest payload -> fail closed when manifest signature is present
         let mut tampered_manifest = manifest.clone();
         tampered_manifest.notes = "injected malicious notes".to_owned();
         let err = verify_manifest_and_extract_platform(
@@ -1151,7 +1766,7 @@ mod tests {
         .expect_err("tampered payload must fail closed");
         assert!(matches!(err, UpdaterError::InvalidSignature(_)));
 
-        // 4. Wrong public key -> fail closed
+        // 5. Wrong public key -> fail closed
         let err = verify_manifest_and_extract_platform(
             &manifest,
             Some(&sig),
@@ -1161,7 +1776,7 @@ mod tests {
         .expect_err("wrong public key must fail closed");
         assert!(matches!(err, UpdaterError::InvalidSignature(_)));
 
-        // 5. Tampered artifact bytes -> fail closed
+        // 6. Tampered artifact bytes -> fail closed
         let asset = verify_manifest_and_extract_platform(
             &manifest,
             Some(&sig),
@@ -1173,7 +1788,7 @@ mod tests {
             .expect_err("tampered artifact must fail closed");
         assert!(matches!(err, UpdaterError::InvalidSignature(_)));
 
-        // 6. Non-HTTPS URL -> rejected even if validly signed
+        // 7. Non-HTTPS URL -> rejected even if validly signed
         let (http_manifest, http_sig) = build_signed_manifest(
             "0.2.0",
             "http://releases.example.com/OpenDing.AppImage",
@@ -1190,10 +1805,101 @@ mod tests {
         .expect_err("HTTP URL must be rejected");
         assert!(matches!(err, UpdaterError::InsecureUrl(_)));
 
-        // 7. Credential-bearing HTTPS URL -> rejected
+        // 8. Credential-bearing HTTPS URL -> rejected
         let err = validate_https_url("https://user:pass@github.com/munim/OpenDing/latest.json")
             .expect_err("URL with credentials must be rejected");
         assert!(matches!(err, UpdaterError::InsecureUrl(_)));
+    }
+
+    #[tokio::test]
+    async fn download_and_stage_update_verifies_fail_closed_and_writes_0600_file() {
+        let dir = temp_dir("stage-update");
+        let prefs_path = dir.join(UPDATER_PREFS_FILENAME);
+        let staging_dir = dir.join("staging");
+        let signing_key = SigningKey::from_bytes(&[0x77; 32]);
+        let key_id = [1, 2, 3, 4, 5, 6, 7, 8];
+        let pubkey = encode_tauri_minisign_pubkey(&signing_key.verifying_key(), key_id);
+        let authentic_bytes = b"verified-opending-installer-binary".to_vec();
+        let valid_sig = sign_tauri_minisign_bytes(
+            &authentic_bytes,
+            &signing_key,
+            key_id,
+            true,
+            "file:OpenDing.dmg",
+        );
+
+        let update_info = UpdateInfo {
+            current_version: "0.1.0".to_owned(),
+            version: "0.2.0".to_owned(),
+            notes: "Verified release".to_owned(),
+            pub_date: None,
+            download_url: "https://github.com/munim/OpenDing/releases/download/v0.2.0/OpenDing.dmg"
+                .to_owned(),
+            signature: valid_sig,
+            platform_key: "darwin-universal".to_owned(),
+        };
+
+        // 1. Tampered artifact bytes MUST fail closed and leave zero files in staging_dir.
+        let tampered_fetcher = Arc::new(CountingMockFetcher {
+            calls: Arc::new(AtomicUsize::new(0)),
+            response: FetchedManifest {
+                body: "{}".to_owned(),
+                signature_header: None,
+            },
+            artifact_bytes: b"tampered-installer-binary".to_vec(),
+        });
+        let tampered_service = UpdaterService::new(
+            prefs_path.clone(),
+            DEFAULT_UPDATE_ENDPOINT.to_owned(),
+            pubkey.clone(),
+            "0.1.0".to_owned(),
+            "darwin-aarch64".to_owned(),
+            tampered_fetcher,
+        );
+        let err = tampered_service
+            .download_and_stage_update(&update_info, &staging_dir)
+            .await
+            .expect_err("tampered download must fail closed");
+        assert!(matches!(err, UpdaterError::InvalidSignature(_)));
+        assert!(
+            !staging_dir.exists(),
+            "staging dir must not contain any file after failed signature verification"
+        );
+
+        // 2. Authentic artifact bytes verify and stage with 0o600 permissions.
+        let valid_fetcher = Arc::new(CountingMockFetcher {
+            calls: Arc::new(AtomicUsize::new(0)),
+            response: FetchedManifest {
+                body: "{}".to_owned(),
+                signature_header: None,
+            },
+            artifact_bytes: authentic_bytes.clone(),
+        });
+        let valid_service = UpdaterService::new(
+            prefs_path,
+            DEFAULT_UPDATE_ENDPOINT.to_owned(),
+            pubkey,
+            "0.1.0".to_owned(),
+            "darwin-aarch64".to_owned(),
+            valid_fetcher,
+        );
+        let staged = valid_service
+            .download_and_stage_update(&update_info, &staging_dir)
+            .await
+            .expect("authentic signed artifact must stage cleanly");
+        assert!(staged.verified);
+        assert_eq!(staged.version, "0.2.0");
+        let staged_path = PathBuf::from(&staged.staged_path);
+        assert_eq!(fs::read(&staged_path).unwrap(), authentic_bytes);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&staged_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "staged update file must have 0600 permissions");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1214,7 +1920,6 @@ mod tests {
         let dir = temp_dir("prefs");
         let path = dir.join(UPDATER_PREFS_FILENAME);
 
-        // Missing file loads defaults (`auto_check_updates = true`).
         let initial = load_preferences(&path).expect("load default prefs");
         assert!(initial.auto_check_updates);
         assert_eq!(initial.channel, UpdateChannel::Stable);
@@ -1262,7 +1967,6 @@ mod tests {
             assert_eq!(target1, fs::canonicalize(&bin_v1).unwrap());
         }
 
-        // Re-installing over an existing symlink updates it cleanly.
         let res2 = install_cli_symlink(&bin_v2, &link_path).expect("update to v2 symlink");
         assert_eq!(PathBuf::from(&res2.installed_path), link_path);
         #[cfg(unix)]
@@ -1271,7 +1975,6 @@ mod tests {
             assert_eq!(target2, fs::canonicalize(&bin_v2).unwrap());
         }
 
-        // Missing source binary returns CliBinaryNotFound.
         let missing_err = install_cli_symlink(&dir.join("does-not-exist"), &link_path)
             .expect_err("missing binary must error");
         assert!(matches!(missing_err, UpdaterError::CliBinaryNotFound(_)));
@@ -1284,7 +1987,6 @@ mod tests {
         let icons_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("icons");
         let png_magic = b"\x89PNG\r\n\x1a\n";
 
-        // 1. Validate all required PNGs + exact IHDR dimensions.
         let expected_pngs = [
             ("32x32.png", 32u32, 32u32),
             ("128x128.png", 128u32, 128u32),
@@ -1304,7 +2006,6 @@ mod tests {
             assert_eq!((w, h), (exp_w, exp_h), "icons/{file} unexpected dimensions");
         }
 
-        // 2. Validate Windows multi-size icon.ico (16/32/48/256 PNG-in-ICO).
         let ico = fs::read(icons_dir.join("icon.ico")).expect("read icons/icon.ico");
         assert!(ico.len() >= 6 + 4 * 16, "icon.ico too small");
         assert_eq!(&ico[0..4], &[0, 0, 1, 0], "invalid ICO header");
@@ -1340,7 +2041,6 @@ mod tests {
         }
         assert_eq!(sizes, vec![16, 32, 48, 256]);
 
-        // 3. Validate macOS icon.icns (`icns` magic + ic07/ic08/ic09 PNG chunks).
         let icns = fs::read(icons_dir.join("icon.icns")).expect("read icons/icon.icns");
         assert!(icns.len() >= 8, "icon.icns too small");
         assert_eq!(&icns[0..4], b"icns", "invalid ICNS magic");

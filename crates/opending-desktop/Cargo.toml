@@ -20,6 +20,7 @@ custom-protocol = ["tauri/custom-protocol"]
 [dependencies]
 async-trait.workspace = true
 base64 = "0.22"
+blake2 = "0.10"
 directories = "6"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 futures-util = "0.3"

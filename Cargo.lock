@@ -3768,6 +3768,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "blake2",
  "directories",
  "ed25519-dalek",
  "futures-util",

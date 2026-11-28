@@ -141,6 +141,40 @@ describe('DesktopUpdaterSettings', () => {
     });
   });
 
+  it('invokes Tauri updater_install_update IPC on Restart to Update when no override is supplied', async () => {
+    const invoke = vi.fn().mockImplementation((cmd: string) => {
+      if (cmd === 'updater_get_preferences') {
+        return Promise.resolve(DEFAULT_PREFS);
+      }
+      if (cmd === 'updater_install_update') {
+        return Promise.resolve({
+          version: '0.2.0',
+          staged_path: '/tmp/opending-update-0.2.0.bin',
+          verified: true,
+          message: 'Verified Ed25519 signature and staged OpenDing v0.2.0 for restart.',
+        });
+      }
+      return Promise.reject(new Error(`unexpected command ${cmd}`));
+    });
+    (window as unknown as { __TAURI_INTERNALS__?: { invoke: typeof invoke } }).__TAURI_INTERNALS__ =
+      { invoke };
+
+    render(DesktopUpdaterSettings, {
+      props: {
+        initialPreferences: DEFAULT_PREFS,
+        initialOutcome: UPDATE_AVAILABLE_OUTCOME,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('updater-restart-btn'));
+
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith('updater_install_update', {
+        update: UPDATE_AVAILABLE_OUTCOME,
+      });
+    });
+  });
+
   it('contains zero {@html} directives in DesktopUpdaterSettings.svelte', () => {
     expect(updaterSource).not.toContain('{@html');
   });

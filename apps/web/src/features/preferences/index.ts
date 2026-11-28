@@ -25,6 +25,7 @@ export {
 export {
   default as DesktopUpdaterSettings,
   type CliInstallResult,
+  type InstallUpdateResult,
   type UpdateChannel,
   type UpdateCheckOutcome,
   type UpdateInfo,
