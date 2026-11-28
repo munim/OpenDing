@@ -129,7 +129,7 @@ Supported views: `inbox`, `today`, `upcoming`, `anytime`, `someday`, `logbook`, 
 
 ```bash
 opending ls today
-opending ls inbox --json | jq '.items[].title'
+opending ls inbox --json | jq '.tasks[].title'
 ```
 
 ### 4. Complete a Task (`opending done`)
