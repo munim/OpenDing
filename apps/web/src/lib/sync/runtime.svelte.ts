@@ -93,6 +93,7 @@ export class SyncRuntime {
   private rawUnsubscribe: (() => void) | null = null;
   private configGeneration = 0;
   private bootstrapped = false;
+  private forceSnapshot = false;
   private suppressEngineNotifications = false;
   private syncInFlight: Promise<void> | null = null;
   private syncAgainRequested = false;
@@ -312,6 +313,7 @@ export class SyncRuntime {
       this.remoteConfig = null;
       this.remoteConfigured = false;
       this.bootstrapped = false;
+      this.forceSnapshot = false;
       this.retryAttempt = 0;
       this.deferredRemoteOps = [];
       this.deferredLatestSeq = 0;
@@ -385,6 +387,21 @@ export class SyncRuntime {
   }
 
   /**
+   * Forces a fresh snapshot resync (preserving unpushed outbox ops) and reconnects
+   * the realtime stream so newly granted shared scopes are subscribed immediately.
+   */
+  async resyncFromSnapshot(): Promise<void> {
+    if (!this.remoteConfig || this.disposed) {
+      return;
+    }
+    this.forceSnapshot = true;
+    await this.triggerSync();
+    if (this.remoteConfig && !this.disposed && this.status.kind !== 'auth_expired') {
+      this.realtime.connect(this.remoteConfig);
+    }
+  }
+
+  /**
    * Triggers an immediate push + pull synchronization pass (coalesced if already running).
    */
   async triggerSync(): Promise<void> {
@@ -441,10 +458,11 @@ export class SyncRuntime {
     };
 
     try {
-      // Fresh bootstrap if we have never fetched a snapshot or cursor yet.
-      if (!this.bootstrapped && this.cursor === 0) {
+      // Fresh bootstrap if we have never fetched a snapshot or an explicit resync was requested.
+      if (this.forceSnapshot || (!this.bootstrapped && this.cursor === 0)) {
         await this.bootstrapFromSnapshot(config, gen);
         if (this.isStale(gen, config)) return;
+        this.forceSnapshot = false;
       }
 
       // 1. Flush durable outbox in <=200-op batches.

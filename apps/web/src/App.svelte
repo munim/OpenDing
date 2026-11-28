@@ -1159,14 +1159,18 @@
     }
   }
 
-  function handleInviteAccepted(target: {
+  async function handleInviteAccepted(target: {
     resourceType: ResourceType;
     resourceId: string;
-  }): void {
+  }): Promise<void> {
     dismissInviteView();
     preferencesOpen = false;
     shortcutsHubOpen = false;
     tagManagerOpen = false;
+    if (syncRuntime.remoteConfigured) {
+      await syncRuntime.resyncFromSnapshot();
+    }
+    await refreshSnapshot();
     if (target.resourceType === 'project') {
       navigateTo({ kind: 'project', id: target.resourceId });
     } else {
