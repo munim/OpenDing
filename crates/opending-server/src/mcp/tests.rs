@@ -32,8 +32,8 @@ use crate::auth::extractor::SESSION_COOKIE_NAME;
 use crate::config::ServerConfig;
 use crate::db::{PersonalAccessToken, Repository, SqliteRepository, User, UserRole, UserSession};
 use crate::mcp::protocol::{
-    JSONRPC_FORBIDDEN, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
-    MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
+    JSONRPC_FORBIDDEN, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND,
+    JSONRPC_PARSE_ERROR, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
 };
 use crate::mcp::resources::{
     RESOURCE_PROJECTS, RESOURCE_TAGS, RESOURCE_VIEWS_INBOX, RESOURCE_VIEWS_TODAY,
@@ -1071,4 +1071,152 @@ async fn capture_and_schedule_stamp_agent_actor_and_fan_out_live_ws_deltas() {
     }
 
     let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn unauthorized_manage_checklist_does_not_leak_item_existence() {
+    let h = McpHarness::new().await;
+    let alice = h.create_user("alice_cl").await;
+    let bob = h.create_user("bob_cl").await;
+
+    let alice_tok = h
+        .mint_pat(alice, &["mcp", "read", "capture_inbox", "write_tasks"])
+        .await;
+    let bob_tok = h
+        .mint_pat(bob, &["mcp", "read", "capture_inbox", "write_tasks"])
+        .await;
+
+    let (status, cap) = h
+        .call_tool(
+            &alice_tok,
+            "capture_to_inbox",
+            json!({
+                "title": "Private checklist task",
+                "checklist": ["Secret step"]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = parse_tool_payload(&cap);
+    let task_id = payload["task_id"].as_str().unwrap().to_string();
+    let real_item_id = payload["checklist_item_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fake_item_id = Uuid::now_v7().to_string();
+    let nonexistent_task_id = TaskId::new().to_string();
+
+    // Unauthorized caller receives identical 403 permission_denied whether item_id exists,
+    // does not exist, or task_id itself does not exist — zero existence oracle.
+    for (target_task, op, item_id) in [
+        (task_id.as_str(), "update", real_item_id.as_str()),
+        (task_id.as_str(), "update", fake_item_id.as_str()),
+        (task_id.as_str(), "toggle", real_item_id.as_str()),
+        (task_id.as_str(), "toggle", fake_item_id.as_str()),
+        (task_id.as_str(), "delete", real_item_id.as_str()),
+        (task_id.as_str(), "delete", fake_item_id.as_str()),
+        (
+            nonexistent_task_id.as_str(),
+            "toggle",
+            fake_item_id.as_str(),
+        ),
+    ] {
+        let (resp_status, body) = h
+            .call_tool(
+                &bob_tok,
+                "manage_checklist",
+                json!({
+                    "task_id": target_task,
+                    "operation": op,
+                    "item_id": item_id,
+                    "text": "Tampered",
+                    "completed": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            resp_status,
+            StatusCode::FORBIDDEN,
+            "expected 403 for op={op} item={item_id}"
+        );
+        assert_eq!(body["error"]["code"], JSONRPC_FORBIDDEN);
+        assert_eq!(body["error"]["data"]["code"], "permission_denied");
+    }
+
+    // Verify Alice's checklist item was never modified.
+    let tid: TaskId = task_id.parse().unwrap();
+    let items = h.repo.list_checklist_items(tid).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "Secret step");
+    assert!(!items[0].completed);
+}
+
+#[tokio::test]
+async fn update_task_invalid_assignee_does_not_partially_apply_other_fields() {
+    let h = McpHarness::new().await;
+    let alice = h.create_user("alice_atom").await;
+    let outsider = h.create_user("outsider_atom").await;
+
+    let alice_tok = h
+        .mint_pat(alice, &["mcp", "read", "capture_inbox", "write_tasks"])
+        .await;
+
+    let now = now_timestamp();
+    let tag_id = TagId::new();
+    h.repo
+        .upsert_tag(
+            alice,
+            &Tag {
+                id: tag_id,
+                name: "Atomic".to_string(),
+                parent_id: None,
+                shortcut_slot: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (status, cap) = h
+        .call_tool(
+            &alice_tok,
+            "capture_to_inbox",
+            json!({ "title": "Original title" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let task_id_str = parse_tool_payload(&cap)["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Passing an invalid assignee alongside deadline, effort_minutes, and tag_ids must
+    // fail upfront before pushing ANY ops in the batch.
+    let (status, body) = h
+        .call_tool(
+            &alice_tok,
+            "update_task",
+            json!({
+                "task_id": task_id_str,
+                "title": "Mutated title",
+                "assignee_id": outsider.to_string(),
+                "deadline": "2026-12-31",
+                "effort_minutes": 90,
+                "tag_ids": [tag_id.to_string()]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["error"]["code"], JSONRPC_INVALID_PARAMS);
+    assert_eq!(body["error"]["data"]["code"], "invalid_assignee");
+
+    // Confirm zero partial commits landed in the repository.
+    let tid: TaskId = task_id_str.parse().unwrap();
+    let task = h.repo.get_task(tid).await.unwrap().unwrap();
+    assert_eq!(task.title, "Original title");
+    assert_eq!(task.assignee_id, None);
+    assert_eq!(task.deadline, None);
+    assert_eq!(task.effort_minutes, None);
+    assert!(task.tag_ids.is_empty());
 }

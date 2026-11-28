@@ -749,6 +749,11 @@ async fn handle_update_task(
         }
     };
 
+    let assignee_to_validate = match &assignee_patch {
+        FieldPatch::Set(uid) => Some(*uid),
+        FieldPatch::Unchanged | FieldPatch::Clear => None,
+    };
+
     let mut actions = Vec::new();
     if title.is_some()
         || notes.is_some()
@@ -821,6 +826,34 @@ async fn handle_update_task(
             target: TagTarget::Task(task_id),
             tag_ids,
         });
+    }
+
+    if actions.is_empty() {
+        return Err(McpError::invalid_params(
+            "no_mutations",
+            "at least one field change is required",
+        ));
+    }
+
+    // Pre-validate task write permission and assignee membership BEFORE pushing a multi-op batch
+    // so an invalid assignee can never leave deadline/effort/tags partially committed.
+    if !state
+        .sync
+        .acl()
+        .can_write_shared(auth.user_id, EntityRef::Task(task_id))
+        .await?
+    {
+        return Err(McpError::forbidden(
+            "permission_denied",
+            "not authorized to update this task",
+        ));
+    }
+    if let Some(assignee_id) = assignee_to_validate {
+        state
+            .sync
+            .acl()
+            .validate_task_assignee(task_id, assignee_id)
+            .await?;
     }
 
     let push_resp = push_agent_actions(state, auth, false, actions).await?;
@@ -1104,6 +1137,20 @@ async fn handle_manage_checklist(
     let args: ManageChecklistArgs = parse_args(arguments)?;
     let task_id = parse_task_id(&args.task_id)?;
     let op = args.operation.trim().to_ascii_lowercase();
+
+    // Verify task write authorization BEFORE inspecting checklist items so unauthorized
+    // callers receive a uniform `403 permission_denied` without leaking item existence.
+    if !state
+        .sync
+        .acl()
+        .can_write_shared(auth.user_id, EntityRef::Task(task_id))
+        .await?
+    {
+        return Err(McpError::forbidden(
+            "permission_denied",
+            "not authorized to mutate checklist items on this task",
+        ));
+    }
 
     let (item_id, domain_action) = match op.as_str() {
         "add" => {
