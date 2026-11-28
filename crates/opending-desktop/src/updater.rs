@@ -56,7 +56,7 @@ pub const PINNED_RELEASE_PUBLIC_KEY_BASE64: &str = match option_env!("OPENDING_U
     _ => DEFAULT_RELEASE_PUBLIC_KEY_BASE64,
 };
 
-const MINISIGN_PUBKEY_PREFIX: &[u8; 2] = b"RW";
+const MINISIGN_PUBKEY_PREFIX: &[u8; 2] = b"Ed";
 const MINISIGN_ALG_PURE: &[u8; 2] = b"Ed";
 const MINISIGN_ALG_PREHASHED: &[u8; 2] = b"ED";
 const UNTRUSTED_COMMENT_PREFIX: &str = "untrusted comment:";
@@ -1582,9 +1582,17 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[0x55; 32]);
         let key_id = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
         let minisign_pubkey = encode_tauri_minisign_pubkey(&signing_key.verifying_key(), key_id);
+        let decoded_pub_text =
+            String::from_utf8(BASE64_STANDARD.decode(&minisign_pubkey).unwrap()).unwrap();
+        let rw_key_line = decoded_pub_text.lines().nth(1).expect("minisign key line");
+        assert!(
+            rw_key_line.starts_with("RW"),
+            "decoded minisign pubkey line must start with 'RW' (base64 of b\"Ed\" || keyid || pubkey), got {rw_key_line}"
+        );
         let payload = b"opending-tauri-bundle-v0.3.0.app.tar.gz";
 
-        // 1. Standard Tauri prehashed ("ED" / BLAKE2b-512) minisign signature verifies cleanly.
+        // 1. Standard Tauri prehashed ("ED" / BLAKE2b-512) minisign signature verifies cleanly
+        // against both base64-wrapped .pub and direct "RW..." single-line public key.
         let prehashed_sig = sign_tauri_minisign_bytes(
             payload,
             &signing_key,
@@ -1594,6 +1602,8 @@ mod tests {
         );
         verify_tauri_minisign_or_raw_ed25519(payload, &prehashed_sig, &minisign_pubkey)
             .expect("prehashed Tauri minisign signature must verify");
+        verify_tauri_minisign_or_raw_ed25519(payload, &prehashed_sig, rw_key_line)
+            .expect("prehashed Tauri minisign signature must verify with direct RW... pubkey");
 
         // 2. Pure Ed25519 ("Ed") minisign signature also verifies cleanly.
         let pure_sig = sign_tauri_minisign_bytes(
