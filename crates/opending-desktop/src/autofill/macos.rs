@@ -11,12 +11,37 @@ use tokio::process::Command;
 
 use crate::autofill::{AutofillError, CapturedContext, parse_applescript_probe_output};
 
-/// Targeted AppleScript probing frontmost application, active browser tab URL/title (Safari,
+/// AppleScript helper that strips embedded ASCII `0x1F` (`\x1f`) delimiters from untrusted
+/// window/tab/subject strings before joining fields so no column shifting or URL spoofing can occur.
+pub(crate) const MACOS_SANITIZE_FIELD_HELPER: &str = r#"
+on sanitizeField(rawVal)
+    set sepChar to character id 31
+    set txt to ""
+    try
+        set txt to rawVal as text
+    on error
+        return ""
+    end try
+    if txt contains sepChar then
+        set prevDelims to AppleScript's text item delimiters
+        try
+            set AppleScript's text item delimiters to sepChar
+            set parts to text items of txt
+            set AppleScript's text item delimiters to " "
+            set txt to parts as text
+        end try
+        set AppleScript's text item delimiters to prevDelims
+    end if
+    return txt
+end sanitizeField
+"#;
+
+/// Targeted AppleScript body probing frontmost application, active browser tab URL/title (Safari,
 /// Google Chrome, Arc, Brave Browser, Firefox), Mail subject, or Finder selection.
 ///
 /// Outputs 5 fields delimited by ASCII Unit Separator (`character id 31`):
 /// `app_name`, `bundle_id`, `title`, `url`, `selection`.
-const MACOS_CONTEXT_SCRIPT: &str = r#"
+const MACOS_CONTEXT_SCRIPT_BODY: &str = r#"
 set sep to character id 31
 set appName to ""
 set bundleId to ""
@@ -113,13 +138,13 @@ else if bundleId is "com.apple.finder" then
     end try
 end if
 
-return appName & sep & bundleId & sep & itemTitle & sep & itemUrl & sep & itemSel
+return my sanitizeField(appName) & sep & my sanitizeField(bundleId) & sep & my sanitizeField(itemTitle) & sep & my sanitizeField(itemUrl) & sep & my sanitizeField(itemSel)
 "#;
 
 /// Probes the frontmost macOS application via `osascript`, killing the child strictly on timeout.
 pub async fn probe_active_context(timeout: Duration) -> Result<CapturedContext, AutofillError> {
-    let stdout =
-        run_command_with_timeout("osascript", &["-e", MACOS_CONTEXT_SCRIPT], timeout).await?;
+    let script = format!("{MACOS_SANITIZE_FIELD_HELPER}\n{MACOS_CONTEXT_SCRIPT_BODY}");
+    let stdout = run_command_with_timeout("osascript", &["-e", &script], timeout).await?;
     parse_applescript_probe_output(&stdout)
 }
 

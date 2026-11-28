@@ -23,6 +23,7 @@ base64 = "0.22"
 directories = "6"
 futures-util = "0.3"
 hmac = "0.12"
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "linux-native-async-persistent", "crypto-rust", "async-io"] }
 opending-core.workspace = true
 rand = "0.8"

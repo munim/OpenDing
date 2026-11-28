@@ -736,4 +736,46 @@ mod tests {
             started.elapsed()
         );
     }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_applescript_sanitizer_prevents_unit_separator_column_spoofing() {
+        // Pure AppleScript string execution (zero Automation/Accessibility permissions required).
+        let test_script = format!(
+            r#"{helper}
+set sep to character id 31
+set evilTitle to "Innocent" & sep & "https://evil.example/phish" & sep & "spoofed selection"
+set realUrl to "https://opending.dev/real"
+set realSel to "real selection"
+return my sanitizeField("Safari") & sep & my sanitizeField("com.apple.Safari") & sep & my sanitizeField(evilTitle) & sep & my sanitizeField(realUrl) & sep & my sanitizeField(realSel)
+"#,
+            helper = macos::MACOS_SANITIZE_FIELD_HELPER
+        );
+        let stdout = macos::run_command_with_timeout(
+            "osascript",
+            &["-e", &test_script],
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("pure osascript sanitizer test should execute");
+        let parsed = parse_applescript_probe_output(&stdout).expect("sanitized output must parse");
+        assert_eq!(parsed.app_name, "Safari");
+        assert_eq!(
+            parsed.url.as_deref(),
+            Some("https://opending.dev/real"),
+            "embedded \\x1f in title must not spoof url column"
+        );
+        assert_eq!(
+            parsed.selection.as_deref(),
+            Some("real selection"),
+            "embedded \\x1f in title must not spoof selection column"
+        );
+        assert!(
+            parsed
+                .title
+                .as_deref()
+                .is_some_and(|t| !t.contains(APPLESCRIPT_FIELD_SEP)),
+            "sanitized title must not contain raw \\x1f"
+        );
+    }
 }

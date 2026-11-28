@@ -10,6 +10,9 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use jiff::Timestamp as JiffTimestamp;
+use jiff::civil::Date as JiffDate;
+use jiff::tz::{Offset as JiffOffset, TimeZone as JiffTimeZone};
 use opending_core::reducer::ActionContext;
 use opending_core::{
     ActionMetadata, ActorId, ActorType, CalendarDate, DomainAction, IanaTz, LocalWallTime, OpId,
@@ -281,6 +284,18 @@ impl ReminderDeduplicator {
         true
     }
 
+    /// Removes a previously marked `(reminder_id, fire_epoch_secs)` key (for example, to roll back
+    /// deduplication after a transient OS notification delivery error so retries are not suppressed).
+    pub fn unmark(&self, reminder_id: ReminderId, fire_epoch_secs: i64) {
+        let key = ReminderFireKey {
+            reminder_id,
+            fire_epoch_secs,
+        };
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.entries.remove(&key);
+        }
+    }
+
     /// Convenience wrapper using the current wall-clock UTC time.
     #[must_use]
     pub fn should_fire(&self, reminder_id: ReminderId, fire_epoch_secs: i64) -> bool {
@@ -332,7 +347,35 @@ pub enum SnoozePreset {
 }
 
 impl SnoozePreset {
-    /// Computes the exact target UTC [`Timestamp`] for this preset given `now` and `utc_offset_secs`.
+    /// Computes the exact target UTC [`Timestamp`] for this preset in a real IANA or fixed [`JiffTimeZone`],
+    /// preserving DST transitions for [`Self::Tomorrow9am`].
+    #[must_use]
+    pub fn compute_target_in_timezone(self, now: Timestamp, tz: &JiffTimeZone) -> Timestamp {
+        match self {
+            Self::Min15 => Timestamp::from_millis(now.as_millis().saturating_add(15 * 60 * 1_000)),
+            Self::Hour1 => Timestamp::from_millis(now.as_millis().saturating_add(60 * 60 * 1_000)),
+            Self::Hour3 => {
+                Timestamp::from_millis(now.as_millis().saturating_add(3 * 60 * 60 * 1_000))
+            }
+            Self::Tomorrow9am => {
+                if let Ok(jts) = JiffTimestamp::from_millisecond(now.as_millis()) {
+                    let local_dt = tz.to_datetime(jts);
+                    if let Ok(tomorrow) = local_dt.date().tomorrow() {
+                        let target_local = tomorrow.at(9, 0, 0, 0);
+                        if let Ok(target_ts) = tz.to_timestamp(target_local) {
+                            return Timestamp::from_millis(target_ts.as_millisecond());
+                        }
+                    }
+                }
+                let fallback_offset = JiffTimestamp::from_millisecond(now.as_millis())
+                    .map(|jts| tz.to_offset(jts).seconds())
+                    .unwrap_or(0);
+                self.compute_target(now, fallback_offset)
+            }
+        }
+    }
+
+    /// Computes the exact target UTC [`Timestamp`] for this preset given `now` and fixed `utc_offset_secs`.
     #[must_use]
     pub fn compute_target(self, now: Timestamp, utc_offset_secs: i32) -> Timestamp {
         match self {
@@ -402,6 +445,9 @@ pub struct NotificationActionResult {
 
 /// Delivers a single reminder notification if `(reminder_id, fire_epoch_secs)` has not yet fired.
 ///
+/// Rolls back the deduplication mark if `backend.send(payload)` fails so transient OS delivery
+/// errors do not permanently suppress retries.
+///
 /// Shared by both server WebSocket reminder pushes and the local offline SQLite scheduler.
 pub fn dispatch_reminder_notification(
     deduplicator: &ReminderDeduplicator,
@@ -412,19 +458,25 @@ pub fn dispatch_reminder_notification(
     if !deduplicator.check_and_mark(payload.reminder_id, payload.fire_epoch_secs, now_secs) {
         return Ok(false);
     }
-    backend.send(payload)?;
+    if let Err(err) = backend.send(payload) {
+        deduplicator.unmark(payload.reminder_id, payload.fire_epoch_secs);
+        return Err(err);
+    }
     Ok(true)
 }
 
 /// Scans local SQLite `Reminder` records for active open tasks whose resolved `remind_at <= now`
 /// (with `state == ReminderState::Pending` or expired `ReminderState::Snoozed`) and delivers
 /// deduplicated notifications through `backend`.
+///
+/// `fallback_utc_offset_secs` is only used if a reminder specifies an unrecognized timezone string;
+/// passing `None` falls back to the host OS local timezone (`TimeZone::system()`).
 pub async fn check_due_offline_reminders(
     storage: &SqliteStorage,
     deduplicator: &ReminderDeduplicator,
     backend: &dyn NotificationBackend,
     now: Timestamp,
-    default_utc_offset_secs: i32,
+    fallback_utc_offset_secs: Option<i32>,
 ) -> Result<Vec<FiredReminder>, NotificationError> {
     let snapshot = {
         let tx = storage
@@ -471,7 +523,7 @@ pub async fn check_due_offline_reminders(
             task_plans,
             local_user_id,
             now,
-            default_utc_offset_secs,
+            fallback_utc_offset_secs,
         ) else {
             continue;
         };
@@ -511,19 +563,18 @@ pub fn resolve_reminder_fire_timestamp(
     plans: &[&UserTaskPlan],
     local_user_id: Option<UserId>,
     now: Timestamp,
-    default_utc_offset_secs: i32,
+    fallback_utc_offset_secs: Option<i32>,
 ) -> Option<Timestamp> {
     match reminder.state {
         ReminderState::Dismissed { .. } | ReminderState::Delivered { .. } => None,
         ReminderState::Snoozed { until } => Some(until),
         ReminderState::Pending => {
-            let offset_secs = parse_fixed_tz_offset_secs(reminder.timezone.as_str())
-                .unwrap_or(default_utc_offset_secs);
-            let date = resolve_pending_reminder_date(task, plans, local_user_id, now, offset_secs);
-            Some(timestamp_from_local_date_time(
+            let tz = resolve_timezone(reminder.timezone.as_str(), fallback_utc_offset_secs);
+            let date = resolve_pending_reminder_date(task, plans, local_user_id, now, &tz);
+            Some(timestamp_from_local_date_time_in_tz(
                 date,
                 reminder.time,
-                offset_secs,
+                &tz,
             ))
         }
     }
@@ -534,7 +585,7 @@ fn resolve_pending_reminder_date(
     plans: &[&UserTaskPlan],
     local_user_id: Option<UserId>,
     now: Timestamp,
-    offset_secs: i32,
+    tz: &JiffTimeZone,
 ) -> CalendarDate {
     if let Some(uid) = local_user_id
         && let Some(PlanningBucket::Scheduled(date)) =
@@ -558,7 +609,7 @@ fn resolve_pending_reminder_date(
         return deadline;
     }
 
-    local_date_from_timestamp(now, offset_secs)
+    local_date_in_timezone(now, tz)
 }
 
 /// Executes an interactive [`NotificationAction`] against local SQLite storage and notifies
@@ -567,7 +618,7 @@ pub async fn handle_notification_action_with_hooks<FOpen, FNotify>(
     storage: &SqliteStorage,
     action: NotificationAction,
     now: Timestamp,
-    default_utc_offset_secs: i32,
+    fallback_utc_offset_secs: Option<i32>,
     on_open_task: FOpen,
     on_local_mutation: FNotify,
 ) -> Result<NotificationActionResult, NotificationError>
@@ -681,13 +732,15 @@ where
                     .map_err(|err| NotificationError::Storage(err.to_string()))?
                     .map(|r| r.timezone)
             };
-            let timezone = existing_tz
-                .unwrap_or_else(|| IanaTz::new("UTC").expect("static UTC timezone is valid"));
-            let effective_offset =
-                parse_fixed_tz_offset_secs(timezone.as_str()).unwrap_or(default_utc_offset_secs);
+            let timezone = existing_tz.unwrap_or_else(|| {
+                fallback_utc_offset_secs
+                    .and_then(format_fixed_offset_tz)
+                    .unwrap_or_else(system_local_iana_tz)
+            });
+            let resolved_tz = resolve_timezone(timezone.as_str(), fallback_utc_offset_secs);
 
-            let target_ts = preset.compute_target(now, effective_offset);
-            let target_time = local_wall_time_from_timestamp(target_ts, effective_offset);
+            let target_ts = preset.compute_target_in_timezone(now, &resolved_tz);
+            let target_time = local_wall_time_in_timezone(target_ts, &resolved_tz);
 
             let upsert_meta = ActionMetadata {
                 op_id: OpId::new(),
@@ -814,6 +867,113 @@ async fn emit_mutation_event<FNotify>(
     });
 }
 
+/// Resolves an IANA timezone name (e.g., `"America/New_York"`, `"Europe/Berlin"`, `"Asia/Tokyo"`)
+/// or fixed offset (`"+05:30"`, `"-04:00"`, `"UTC"`) into a DST-aware [`JiffTimeZone`].
+///
+/// If `tz` is unrecognized, falls back to `fallback_utc_offset_secs` when supplied, or otherwise
+/// to the host OS local timezone ([`JiffTimeZone::system`]).
+#[must_use]
+pub fn resolve_timezone(tz: &str, fallback_utc_offset_secs: Option<i32>) -> JiffTimeZone {
+    let trimmed = tz.trim();
+    if !trimmed.is_empty() {
+        if let Ok(iana) = JiffTimeZone::get(trimmed) {
+            return iana;
+        }
+        if let Some(secs) = parse_fixed_tz_offset_secs(trimmed)
+            && let Ok(offset) = JiffOffset::from_seconds(secs)
+        {
+            return JiffTimeZone::fixed(offset);
+        }
+    }
+
+    if let Some(secs) = fallback_utc_offset_secs
+        && let Ok(offset) = JiffOffset::from_seconds(secs)
+    {
+        return JiffTimeZone::fixed(offset);
+    }
+
+    JiffTimeZone::system()
+}
+
+/// Returns the host OS local timezone as an [`IanaTz`] (e.g., `"America/New_York"`), falling back
+/// to a fixed `±HH:MM` offset or `"UTC"` when no IANA name is available.
+#[must_use]
+pub fn system_local_iana_tz() -> IanaTz {
+    let sys = JiffTimeZone::system();
+    if let Some(name) = sys.iana_name()
+        && let Ok(iana) = IanaTz::new(name)
+    {
+        return iana;
+    }
+    let now_jiff = JiffTimestamp::from_millisecond(now_timestamp().as_millis())
+        .unwrap_or(JiffTimestamp::UNIX_EPOCH);
+    let offset_secs = sys.to_offset(now_jiff).seconds();
+    format_fixed_offset_tz(offset_secs)
+        .unwrap_or_else(|| IanaTz::new("UTC").expect("static UTC timezone is valid"))
+}
+
+fn format_fixed_offset_tz(offset_secs: i32) -> Option<IanaTz> {
+    if offset_secs == 0 {
+        return IanaTz::new("UTC").ok();
+    }
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs = offset_secs.unsigned_abs();
+    let hours = abs / 3_600;
+    let mins = (abs % 3_600) / 60;
+    IanaTz::new(format!("{sign}{hours:02}:{mins:02}")).ok()
+}
+
+/// Converts a UTC [`Timestamp`] into a local [`CalendarDate`] in `tz`.
+#[must_use]
+pub fn local_date_in_timezone(ts: Timestamp, tz: &JiffTimeZone) -> CalendarDate {
+    if let Ok(jts) = JiffTimestamp::from_millisecond(ts.as_millis()) {
+        let date = tz.to_datetime(jts).date();
+        if let Ok(cal) = CalendarDate::new(
+            i32::from(date.year()),
+            date.month().unsigned_abs(),
+            date.day().unsigned_abs(),
+        ) {
+            return cal;
+        }
+    }
+    local_date_from_timestamp(ts, 0)
+}
+
+/// Converts a UTC [`Timestamp`] into a local [`LocalWallTime`] in `tz`.
+#[must_use]
+pub fn local_wall_time_in_timezone(ts: Timestamp, tz: &JiffTimeZone) -> LocalWallTime {
+    if let Ok(jts) = JiffTimestamp::from_millisecond(ts.as_millis()) {
+        let time = tz.to_datetime(jts).time();
+        if let Ok(wall) =
+            LocalWallTime::new(time.hour().unsigned_abs(), time.minute().unsigned_abs())
+        {
+            return wall;
+        }
+    }
+    local_wall_time_from_timestamp(ts, 0)
+}
+
+/// Combines a local [`CalendarDate`] and [`LocalWallTime`] into an exact DST-aware UTC [`Timestamp`]
+/// in `tz`.
+#[must_use]
+pub fn timestamp_from_local_date_time_in_tz(
+    date: CalendarDate,
+    time: LocalWallTime,
+    tz: &JiffTimeZone,
+) -> Timestamp {
+    if let Ok(year) = i16::try_from(date.year())
+        && let Ok(month) = i8::try_from(date.month())
+        && let Ok(day) = i8::try_from(date.day())
+        && let Ok(hour) = i8::try_from(time.hour())
+        && let Ok(minute) = i8::try_from(time.minute())
+        && let Ok(jdate) = JiffDate::new(year, month, day)
+        && let Ok(jts) = tz.to_timestamp(jdate.at(hour, minute, 0, 0))
+    {
+        return Timestamp::from_millis(jts.as_millisecond());
+    }
+    timestamp_from_local_date_time(date, time, 0)
+}
+
 /// Parses fixed UTC offset specifications (`UTC`, `GMT`, `+HH:MM`, `-HH:MM`, `UTC+HH:MM`).
 #[must_use]
 pub fn parse_fixed_tz_offset_secs(tz: &str) -> Option<i32> {
@@ -929,6 +1089,7 @@ fn civil_from_days(z: i64) -> (i32, u8, u8) {
 #[tauri::command]
 pub async fn notification_handle_action(
     action: NotificationAction,
+    utc_offset_secs: Option<i32>,
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<NotificationActionResult, NotificationError> {
@@ -937,7 +1098,7 @@ pub async fn notification_handle_action(
         state.storage(),
         action,
         now,
-        0,
+        utc_offset_secs,
         |task_id| {
             tray::show_main_window(&app);
             app.emit(EVENT_OPEN_TASK, OpenTaskEvent { task_id })
@@ -953,6 +1114,7 @@ pub async fn notification_handle_action(
 /// Scans local SQLite reminders for due items and delivers deduplicated native notifications.
 #[tauri::command]
 pub async fn notification_check_due_reminders(
+    utc_offset_secs: Option<i32>,
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<FiredReminder>, NotificationError> {
@@ -962,7 +1124,7 @@ pub async fn notification_check_due_reminders(
         state.reminder_deduplicator(),
         &backend,
         now_timestamp(),
-        0,
+        utc_offset_secs,
     )
     .await
 }
@@ -1103,7 +1265,7 @@ mod tests {
 
         // 2. Local SQLite offline fallback poll runs 5 seconds later for the same due reminder.
         let poll_now = Timestamp::from_millis(fire_ts.as_millis() + 5_000);
-        let fired = check_due_offline_reminders(&storage, &dedup, &backend, poll_now, 0)
+        let fired = check_due_offline_reminders(&storage, &dedup, &backend, poll_now, None)
             .await
             .unwrap();
         assert!(
@@ -1115,7 +1277,7 @@ mod tests {
         // 3. Reverse order on a second reminder: offline poll fires first, then WS push duplicates.
         let (task_id_2, reminder_id_2, _) =
             seed_task_with_reminder(&storage, date, time, "UTC", created_at).await;
-        let fired_2 = check_due_offline_reminders(&storage, &dedup, &backend, poll_now, 0)
+        let fired_2 = check_due_offline_reminders(&storage, &dedup, &backend, poll_now, None)
             .await
             .unwrap();
         assert_eq!(fired_2.len(), 1);
@@ -1234,7 +1396,7 @@ mod tests {
             &storage,
             NotificationAction::OpenTask { task_id: task_id_1 },
             now,
-            0,
+            None,
             move |tid| {
                 *opened_clone.lock().unwrap() = Some(tid);
                 Ok(())
@@ -1263,7 +1425,7 @@ mod tests {
                 reminder_id: rem_id_1,
             },
             now,
-            0,
+            None,
             |_| Ok(()),
             move |_| {
                 wakes_clone.fetch_add(1, Ordering::SeqCst);
@@ -1297,7 +1459,7 @@ mod tests {
                 preset: SnoozePreset::Hour1,
             },
             now,
-            0,
+            None,
             |_| Ok(()),
             move |_| {
                 wakes_clone.fetch_add(1, Ordering::SeqCst);
@@ -1344,7 +1506,7 @@ mod tests {
                 reminder_id: rem_id_3,
             },
             now,
-            0,
+            None,
             |_| Ok(()),
             move |_| {
                 wakes_clone.fetch_add(1, Ordering::SeqCst);
@@ -1360,19 +1522,207 @@ mod tests {
         let dedup = ReminderDeduplicator::new();
         let backend = MockNotificationBackend::default();
         let before_snooze = Timestamp::from_millis(now.as_millis() + 30 * 60 * 1_000);
-        let early = check_due_offline_reminders(&storage, &dedup, &backend, before_snooze, 0)
+        let early = check_due_offline_reminders(&storage, &dedup, &backend, before_snooze, None)
             .await
             .unwrap();
         assert!(early.is_empty());
 
-        let at_snooze = check_due_offline_reminders(&storage, &dedup, &backend, expected_snooze, 0)
-            .await
-            .unwrap();
+        let at_snooze =
+            check_due_offline_reminders(&storage, &dedup, &backend, expected_snooze, None)
+                .await
+                .unwrap();
         assert_eq!(at_snooze.len(), 1);
         assert_eq!(at_snooze[0].reminder_id, rem_id_2);
         assert_eq!(
             at_snooze[0].fire_epoch_secs,
             expected_snooze.as_millis().div_euclid(1_000)
         );
+    }
+
+    #[tokio::test]
+    async fn iana_timezone_resolution_for_offline_reminders_and_tomorrow_9am_snooze() {
+        let storage = SqliteStorage::open_in_memory().unwrap();
+        let winter_date = CalendarDate::new(2026, 11, 28).unwrap();
+        let created_at =
+            timestamp_from_local_date_time(winter_date, LocalWallTime::new(0, 0).unwrap(), 0);
+
+        // America/New_York in winter is EST (UTC-05:00): 09:00 local == 14:00 UTC (NOT 09:00 UTC!).
+        let (ny_task_id, ny_rem_id, _) = seed_task_with_reminder(
+            &storage,
+            winter_date,
+            LocalWallTime::new(9, 0).unwrap(),
+            "America/New_York",
+            created_at,
+        )
+        .await;
+
+        // Europe/Berlin in winter is CET (UTC+01:00): 09:00 local == 08:00 UTC.
+        let (_berlin_task_id, berlin_rem_id, _) = seed_task_with_reminder(
+            &storage,
+            winter_date,
+            LocalWallTime::new(9, 0).unwrap(),
+            "Europe/Berlin",
+            created_at,
+        )
+        .await;
+
+        // Asia/Tokyo is JST (UTC+09:00): 09:00 local == 00:00 UTC.
+        let (_tokyo_task_id, tokyo_rem_id, _) = seed_task_with_reminder(
+            &storage,
+            winter_date,
+            LocalWallTime::new(9, 0).unwrap(),
+            "Asia/Tokyo",
+            created_at,
+        )
+        .await;
+
+        let dedup = ReminderDeduplicator::new();
+        let backend = MockNotificationBackend::default();
+
+        // At 09:30 UTC: Tokyo (00:00Z) and Berlin (08:00Z) are due, while New York (14:00Z) is NOT due yet!
+        let at_0930_utc =
+            timestamp_from_local_date_time(winter_date, LocalWallTime::new(9, 30).unwrap(), 0);
+        let fired_early =
+            check_due_offline_reminders(&storage, &dedup, &backend, at_0930_utc, None)
+                .await
+                .unwrap();
+        let fired_early_ids: Vec<ReminderId> = fired_early.iter().map(|f| f.reminder_id).collect();
+        assert!(fired_early_ids.contains(&tokyo_rem_id));
+        assert!(fired_early_ids.contains(&berlin_rem_id));
+        assert!(
+            !fired_early_ids.contains(&ny_rem_id),
+            "America/New_York 09:00 EST (14:00 UTC) must NOT fire at 09:30 UTC"
+        );
+
+        // At 14:00 UTC (09:00 EST): New York reminder fires with exact 14:00 UTC fire_epoch_secs.
+        let at_1400_utc =
+            timestamp_from_local_date_time(winter_date, LocalWallTime::new(14, 0).unwrap(), 0);
+        let fired_ny = check_due_offline_reminders(&storage, &dedup, &backend, at_1400_utc, None)
+            .await
+            .unwrap();
+        assert_eq!(fired_ny.len(), 1);
+        assert_eq!(fired_ny[0].reminder_id, ny_rem_id);
+        assert_eq!(
+            fired_ny[0].fire_epoch_secs,
+            at_1400_utc.as_millis().div_euclid(1_000)
+        );
+
+        // Snooze America/New_York reminder with Tomorrow9am from 2026-11-29T02:00:00Z
+        // (which is still 2026-11-28 21:00 EST -> tomorrow 09:00 EST == 2026-11-29T14:00:00Z!).
+        let ny_evening_utc = timestamp_from_local_date_time(
+            CalendarDate::new(2026, 11, 29).unwrap(),
+            LocalWallTime::new(2, 0).unwrap(),
+            0,
+        );
+        let snooze_res = handle_notification_action_with_hooks(
+            &storage,
+            NotificationAction::Snooze {
+                task_id: ny_task_id,
+                reminder_id: ny_rem_id,
+                preset: SnoozePreset::Tomorrow9am,
+            },
+            ny_evening_utc,
+            None,
+            |_| Ok(()),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let expected_ny_tomorrow = timestamp_from_local_date_time(
+            CalendarDate::new(2026, 11, 29).unwrap(),
+            LocalWallTime::new(14, 0).unwrap(),
+            0,
+        );
+        assert_eq!(snooze_res.snoozed_until, Some(expected_ny_tomorrow));
+
+        // DST spring-forward check for America/New_York:
+        // 2026-03-07 15:00 EST (20:00 UTC) -> Tomorrow 09:00 on 2026-03-08 is EDT (UTC-04:00) == 13:00 UTC!
+        let ny_tz = resolve_timezone("America/New_York", None);
+        let before_dst = timestamp_from_local_date_time(
+            CalendarDate::new(2026, 3, 7).unwrap(),
+            LocalWallTime::new(20, 0).unwrap(),
+            0,
+        );
+        let expected_after_dst = timestamp_from_local_date_time(
+            CalendarDate::new(2026, 3, 8).unwrap(),
+            LocalWallTime::new(13, 0).unwrap(),
+            0,
+        );
+        assert_eq!(
+            SnoozePreset::Tomorrow9am.compute_target_in_timezone(before_dst, &ny_tz),
+            expected_after_dst
+        );
+
+        // Summer CEST check for Europe/Berlin (UTC+02:00): 09:00 local == 07:00 UTC.
+        let berlin_tz = resolve_timezone("Europe/Berlin", None);
+        let summer_berlin = timestamp_from_local_date_time_in_tz(
+            CalendarDate::new(2026, 7, 15).unwrap(),
+            LocalWallTime::new(9, 0).unwrap(),
+            &berlin_tz,
+        );
+        assert_eq!(
+            summer_berlin,
+            timestamp_from_local_date_time(
+                CalendarDate::new(2026, 7, 15).unwrap(),
+                LocalWallTime::new(7, 0).unwrap(),
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn dedup_rolls_back_on_transient_delivery_failure_allowing_retry() {
+        #[derive(Debug)]
+        struct FlakyBackend {
+            fail_next: std::sync::atomic::AtomicBool,
+            delivered: Mutex<Vec<NotificationPayload>>,
+        }
+
+        impl NotificationBackend for FlakyBackend {
+            fn send(&self, payload: &NotificationPayload) -> Result<(), NotificationError> {
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(NotificationError::DeliveryFailed(
+                        "transient notification daemon unavailable".to_string(),
+                    ));
+                }
+                self.delivered.lock().unwrap().push(payload.clone());
+                Ok(())
+            }
+        }
+
+        let dedup = ReminderDeduplicator::new();
+        let backend = FlakyBackend {
+            fail_next: std::sync::atomic::AtomicBool::new(true),
+            delivered: Mutex::new(Vec::new()),
+        };
+        let payload = NotificationPayload {
+            reminder_id: ReminderId::new(),
+            task_id: TaskId::new(),
+            title: "Retry me".to_string(),
+            body: "Reminder at 10:00".to_string(),
+            fire_epoch_secs: 1_764_324_000,
+        };
+
+        // Attempt 1 fails transiently -> must return Err and roll back dedup entry.
+        let err = dispatch_reminder_notification(&dedup, &backend, &payload, 1_764_324_001)
+            .expect_err("first attempt must fail transiently");
+        assert!(matches!(err, NotificationError::DeliveryFailed(_)));
+        assert!(!dedup.has_fired(payload.reminder_id, payload.fire_epoch_secs, 1_764_324_002));
+        assert!(backend.delivered.lock().unwrap().is_empty());
+
+        // Attempt 2 retries and succeeds cleanly.
+        assert!(
+            dispatch_reminder_notification(&dedup, &backend, &payload, 1_764_324_005)
+                .expect("retry after transient failure must succeed")
+        );
+        assert_eq!(backend.delivered.lock().unwrap().len(), 1);
+        assert!(dedup.has_fired(payload.reminder_id, payload.fire_epoch_secs, 1_764_324_006));
+
+        // Attempt 3 is suppressed as duplicate once delivery succeeded.
+        assert!(
+            !dispatch_reminder_notification(&dedup, &backend, &payload, 1_764_324_010)
+                .expect("duplicate after success should return Ok(false)")
+        );
+        assert_eq!(backend.delivered.lock().unwrap().len(), 1);
     }
 }
