@@ -173,6 +173,18 @@ export class SyncRuntime {
     return this.disposed || this.configGeneration !== gen || this.remoteConfig !== config;
   }
 
+  private async advanceCursor(
+    seq: number,
+    config: RemoteSyncConfig,
+    gen: number,
+  ): Promise<void> {
+    if (this.isStale(gen, config)) return;
+    const next = Math.max(0, Math.floor(seq));
+    if (next <= this.cursor) return;
+    this.cursor = next;
+    await this.outbox.setCursor(next);
+  }
+
   private emitToWrappedListeners(event: EngineEvent): void {
     for (const listener of this.wrappedListeners) {
       listener(event);
@@ -637,9 +649,8 @@ export class SyncRuntime {
         if (deferred || this.deferredRefreshPending || this.deferredRemoteOps.length > 0) {
           this.deferredLatestSeq = Math.max(this.deferredLatestSeq, nextSeq);
         } else {
-          await this.outbox.setCursor(nextSeq);
+          await this.advanceCursor(nextSeq, config, gen);
           if (this.isStale(gen, config)) return;
-          this.cursor = nextSeq;
         }
 
         hasMore = Boolean(page.has_more) && nextSeq < (page.latest_seq ?? nextSeq + 1);
@@ -685,12 +696,8 @@ export class SyncRuntime {
         return;
       }
 
-      const nextCursor = Math.max(this.cursor, event.latest_seq);
-      if (nextCursor > this.cursor) {
-        this.cursor = nextCursor;
-        await this.outbox.setCursor(nextCursor);
-        if (this.isStale(gen, config)) return;
-      }
+      await this.advanceCursor(event.latest_seq, config, gen);
+      if (this.isStale(gen, config)) return;
       const syncedAt = this.now();
       this.lastSyncedAt = syncedAt;
       await this.outbox.setLastSyncedAt(syncedAt);
@@ -808,9 +815,8 @@ export class SyncRuntime {
       }
 
       this.emitSnapshotRefreshed();
-      await this.outbox.setCursor(appliedCursor);
+      await this.advanceCursor(appliedCursor, config, gen);
       if (this.isStale(gen, config)) return;
-      this.cursor = appliedCursor;
       this.bootstrapped = true;
       return;
     }
@@ -835,11 +841,8 @@ export class SyncRuntime {
       return;
     }
 
-    if (latestSeq > this.cursor) {
-      await this.outbox.setCursor(latestSeq);
-      if (this.isStale(gen, config)) return;
-      this.cursor = latestSeq;
-    }
+    await this.advanceCursor(latestSeq, config, gen);
+    if (this.isStale(gen, config)) return;
 
     if (outcome.appliedCount > 0) {
       this.emitSnapshotRefreshed();

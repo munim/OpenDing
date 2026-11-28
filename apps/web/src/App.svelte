@@ -591,7 +591,7 @@
         })
         .map((entry) => entry.task);
     }
-    const ctx = resolveOrderContextForRoute(route, engineUserId);
+    const ctx = resolveOrderContextForRoute(route, activeUserId);
     return sortTasksByOrderContext(allTasks, allOrderEntries, ctx);
   });
 
@@ -2628,7 +2628,7 @@
         }
       }
 
-      const orderContext = resolveOrderContextForRoute(activeRoute, engineUserId, targetTask);
+      const orderContext = resolveOrderContextForRoute(activeRoute, activeUserId, targetTask);
       if (orderContext) {
         const existingPositions = buildOrderMapForContext(allOrderEntries, orderContext);
         const updates = computeReorderPositions({
