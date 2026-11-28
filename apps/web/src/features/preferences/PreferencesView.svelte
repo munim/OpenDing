@@ -18,6 +18,7 @@
     AccountSettingsSection,
     PatManagerSection,
   } from '../auth';
+  import { PushNotificationsSettings } from '../push';
   import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
   import { exportSnapshotToMarkdown } from './markdownExport';
 
@@ -404,6 +405,8 @@
     </section>
 
     <AccountSettingsSection {onOpenAuth} {onWipeLocalCache} />
+
+    <PushNotificationsSettings />
 
     <PatManagerSection />
   </div>

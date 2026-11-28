@@ -5,5 +5,6 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod realtime;
+pub mod reminders;
 pub mod sharing;
 pub mod sync;
