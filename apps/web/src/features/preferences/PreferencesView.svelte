@@ -18,6 +18,7 @@
     AccountSettingsSection,
     PatManagerSection,
   } from '../auth';
+  import { ImportWizard } from '../import-export';
   import McpSettings from '../integrations/McpSettings.svelte';
   import { PushNotificationsSettings } from '../push';
   import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
@@ -377,6 +378,8 @@
         </div>
       {/if}
     </section>
+
+    <ImportWizard {engineClient} {todayIso} {onImported} />
 
     <section class="pref-card pref-card-wide" aria-label="Offline & Storage">
       <div class="pref-card-head">

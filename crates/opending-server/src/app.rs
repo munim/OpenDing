@@ -33,6 +33,7 @@ use crate::auth::{
 };
 use crate::config::ServerConfig;
 use crate::db::Repository;
+use crate::import_export::import_export_router;
 use crate::mcp::mcp_router;
 use crate::realtime::{RealtimeHub, realtime_router};
 use crate::reminders::{ReminderService, reminders_router};
@@ -210,6 +211,7 @@ pub fn build_app(state: AppState) -> Router {
                 state.clone(),
                 api_rate_limit_middleware,
             ));
+    let import_export_routes = import_export_router::<AppState>().with_state(state.clone());
 
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
@@ -219,7 +221,8 @@ pub fn build_app(state: AppState) -> Router {
         .merge(realtime_routes)
         .merge(mcp_routes)
         .merge(reminders_routes)
-        .merge(rest_api_routes);
+        .merge(rest_api_routes)
+        .merge(import_export_routes);
 
     if let Some(static_dir) = state.static_dir.as_ref().filter(|dir| dir.is_dir()) {
         let dir = static_dir.clone();
