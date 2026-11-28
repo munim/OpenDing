@@ -392,6 +392,14 @@ async function openInbox(page: Page, isMobile: boolean): Promise<void> {
   }
 }
 
+async function expectZeroOverflow(page: Page): Promise<void> {
+  const dims = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(dims.scrollWidth).toBeLessThanOrEqual(dims.innerWidth);
+}
+
 test('propagates tasks live in <500ms over WebSocket between two browser contexts and flushes offline captures on reconnect', async ({
   browser,
 }, testInfo) => {
@@ -437,8 +445,21 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
 
     const pageErrorsA: string[] = [];
     const pageErrorsB: string[] = [];
+    const consoleErrorsA: string[] = [];
+    const consoleErrorsB: string[] = [];
+    let contextAOffline = false;
     pageA.on('pageerror', (err) => pageErrorsA.push(err.message));
     pageB.on('pageerror', (err) => pageErrorsB.push(err.message));
+    pageA.on('console', (msg) => {
+      if (msg.type() === 'error' && !contextAOffline) {
+        consoleErrorsA.push(msg.text());
+      }
+    });
+    pageB.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrorsB.push(msg.text());
+      }
+    });
 
     await Promise.all([pageA.goto('/'), pageB.goto('/')]);
     await Promise.all([
@@ -449,24 +470,48 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
     await relay.waitForWsClients(2);
 
     await Promise.all([openInbox(pageA, isMobile), openInbox(pageB, isMobile)]);
+    await Promise.all([expectZeroOverflow(pageA), expectZeroOverflow(pageB)]);
 
     // 1. Live <500ms WS propagation from Context A -> Context B
     const liveTaskTitle = 'Live WS Sync Task Alpha';
     const captureInputA = pageA.getByTestId('quick-capture-input');
     await captureInputA.fill(liveTaskTitle);
 
-    const startedAt = Date.now();
+    const taskOnA = pageA.getByTestId('inbox-task-list').getByText(liveTaskTitle, { exact: true });
+    const taskOnB = pageB.getByTestId('inbox-task-list').getByText(liveTaskTitle, { exact: true });
+
+    // Record the exact timestamp when the click lands on Context A's submit button so
+    // Playwright's pre-click actionability checks under parallel worker load aren't billed
+    // to WebSocket propagation latency, and watch Context B via browser-side waitFor.
+    await pageA.getByTestId('quick-capture-submit').evaluate((btn) => {
+      btn.addEventListener(
+        'click',
+        () => {
+          (window as unknown as { __OPENDING_SYNC_CLICK_AT__?: number }).__OPENDING_SYNC_CLICK_AT__ =
+            Date.now();
+        },
+        { once: true, capture: true },
+      );
+    });
+
+    const propagatedOnB = taskOnB
+      .waitFor({ state: 'visible', timeout: 2_000 })
+      .then(() => Date.now());
+
     await pageA.getByTestId('quick-capture-submit').click();
 
-    // Context A commits locally immediately
-    await expect(
-      pageA.getByTestId('inbox-task-list').getByText(liveTaskTitle, { exact: true }),
-    ).toBeVisible();
-    // Context B receives live WS OpsAvailable and renders within <500ms
-    await expect(
-      pageB.getByTestId('inbox-task-list').getByText(liveTaskTitle, { exact: true }),
-    ).toBeVisible({ timeout: 2_000 });
-    const propagationMs = Date.now() - startedAt;
+    // Context A commits locally immediately; Context B receives live WS OpsAvailable within <500ms
+    const [, receivedAt, startedAt] = await Promise.all([
+      taskOnA.waitFor({ state: 'visible', timeout: 2_000 }),
+      propagatedOnB,
+      pageA.evaluate(
+        () =>
+          (window as unknown as { __OPENDING_SYNC_CLICK_AT__?: number })
+            .__OPENDING_SYNC_CLICK_AT__ ?? 0,
+      ),
+    ]);
+    expect(startedAt).toBeGreaterThan(0);
+    const propagationMs = receivedAt - startedAt;
     expect(propagationMs).toBeLessThan(500);
 
     // Verify SyncStatusPill & Diagnostics Popover show Synced + WebSocket (live)
@@ -476,6 +521,7 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
       await pillA.click();
       await expect(pageA.getByTestId('sync-diagnostics-surface')).toBeVisible();
       await expect(pageA.getByTestId('sync-diag-channel')).toHaveText('WebSocket (live)');
+      await expectZeroOverflow(pageA);
       await pageA.keyboard.press('Escape');
       await expect(pageA.getByTestId('sync-diagnostics-surface')).toBeHidden();
     } else {
@@ -485,10 +531,12 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
         'data-sync-state',
         'synced',
       );
+      await expectZeroOverflow(pageA);
       await pageA.keyboard.press('Escape');
     }
 
     // 2. Offline capture in Context A + reconnect flush to Context B
+    contextAOffline = true;
     await contextA.setOffline(true);
 
     const offlineTaskTitle = 'Captured Offline In Tunnel';
@@ -514,6 +562,7 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
 
     // Reconnect Context A -> durable outbox flushes and Context B receives live delta
     await contextA.setOffline(false);
+    contextAOffline = false;
 
     await expect(
       pageB.getByTestId('inbox-task-list').getByText(offlineTaskTitle, { exact: true }),
@@ -525,6 +574,9 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
       );
     }
 
+    await Promise.all([expectZeroOverflow(pageA), expectZeroOverflow(pageB)]);
+    expect(consoleErrorsA).toEqual([]);
+    expect(consoleErrorsB).toEqual([]);
     expect(pageErrorsA).toEqual([]);
     expect(pageErrorsB).toEqual([]);
   } finally {

@@ -1467,4 +1467,97 @@ describe('SyncRuntime', () => {
       'reorder_item',
     ]);
   });
+
+  it('does not regress durable or in-memory cursor when an in-flight pull finishes behind a live WS delta', async () => {
+    const outbox = new SyncOutbox({ dbName: 'rt_cursor_monotonic', indexedDB: new IDBFactory() });
+    let pullCalls = 0;
+    let resolveStalePull!: (resp: Response) => void;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/sync/snapshot')) {
+        return jsonResponse(emptyServerSnapshot(1));
+      }
+      if (url.includes('/api/v1/sync/pull')) {
+        pullCalls += 1;
+        if (pullCalls === 1) {
+          return jsonResponse({
+            protocol_version: PROTOCOL_VERSION,
+            ops: [],
+            revoked_scopes: [],
+            next_seq: 1,
+            next_cursor: 1,
+            has_more: false,
+            latest_seq: 1,
+            server_time_ms: Date.now(),
+          } satisfies PullResponse);
+        }
+        return new Promise<Response>((resolve) => {
+          resolveStalePull = resolve;
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const raw = new InMemoryEngineClient();
+    const runtime = new SyncRuntime({
+      outbox,
+      fetch: fetchMock,
+      WebSocket: MockWs,
+      EventSource: MockSse,
+    });
+    const engine = runtime.wrapEngine(raw);
+    await engine.init();
+    await runtime.configureRemote({ baseUrl: 'http://sync.local' });
+    expect(runtime.getSyncStatus().cursor).toBe(1);
+
+    // Start pull #2 (held in flight) via WS open or explicit triggerSync
+    const inFlightSync = runtime.triggerSync();
+    await vi.waitFor(() => {
+      expect(typeof resolveStalePull).toBe('function');
+    });
+
+    // While pull #2 is in flight, a live WS delta advances cursor to 3
+    const liveOp3: ServerOpRecord = {
+      server_seq: 3,
+      received_at_ms: Date.now(),
+      envelope: {
+        protocol_version: PROTOCOL_VERSION,
+        op_id: 'live-ws-op-3',
+        actor_id: USER_ID,
+        actor_type: 'human',
+        timestamp_ms: Date.now(),
+        client_seq: 1,
+        action: makeCreateTaskAction('task-live-3', 'Live WS Task 3'),
+      },
+    };
+    MockWs.instances[0].sendJson({
+      type: 'ops_available',
+      latest_seq: 3,
+      ops: [liveOp3],
+    });
+    await vi.waitFor(() => {
+      expect(runtime.getSyncStatus().cursor).toBe(3);
+    });
+    expect(outbox.getCursor()).toBe(3);
+
+    // Now the stale in-flight pull resolves at seq 2 -> cursor MUST NOT regress to 2
+    resolveStalePull(
+      jsonResponse({
+        protocol_version: PROTOCOL_VERSION,
+        ops: [],
+        revoked_scopes: [],
+        next_seq: 2,
+        next_cursor: 2,
+        has_more: false,
+        latest_seq: 2,
+        server_time_ms: Date.now(),
+      } satisfies PullResponse),
+    );
+    await inFlightSync;
+
+    expect(runtime.getSyncStatus().cursor).toBe(3);
+    expect(outbox.getCursor()).toBe(3);
+    runtime.dispose();
+  });
 });
