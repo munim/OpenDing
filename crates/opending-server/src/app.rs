@@ -186,7 +186,21 @@ pub fn build_app(state: AppState) -> Router {
     router
         .layer(cors)
         .layer(PropagateRequestIdLayer::new(X_REQUEST_ID_HEADER))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request| {
+                let request_id = request
+                    .headers()
+                    .get(&X_REQUEST_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
+                tracing::info_span!(
+                    "http_request",
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                    request_id = %request_id,
+                )
+            }),
+        )
         .layer(SetRequestIdLayer::new(X_REQUEST_ID_HEADER, UuidV7RequestId))
 }
 

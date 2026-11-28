@@ -1021,25 +1021,14 @@ impl SyncService {
             }
         }
 
-        // Also discover direct Area-parented tasks created by other collaborators in shared Areas.
+        // Also discover direct Area-parented tasks created by any workspace user (including
+        // former collaborators who later left or were removed from the shared Area).
         if !authorized_areas.is_empty() {
-            let mut candidate_owners = BTreeSet::new();
-            for &area_id in authorized_areas {
-                if let Some(area) = self.repo.get_area(area_id).await? {
-                    candidate_owners.insert(area.created_by);
+            for user in self.repo.list_users().await? {
+                if user.id == user_id {
+                    continue;
                 }
-                for grant in self
-                    .repo
-                    .list_resource_shares(ShareScope::Area(area_id))
-                    .await?
-                {
-                    candidate_owners.insert(grant.user_id);
-                }
-            }
-            candidate_owners.remove(&user_id);
-
-            for owner_id in candidate_owners {
-                for task in self.repo.list_tasks_by_owner(owner_id, true).await? {
+                for task in self.repo.list_tasks_by_owner(user.id, true).await? {
                     if let Some(TaskParent::Area(aid)) = task.parent
                         && authorized_areas.contains(&aid)
                     {
@@ -1270,8 +1259,16 @@ impl SyncService {
             },
 
             DomainAction::ConvertTaskToProject {
-                task_id, area_id, ..
+                task_id,
+                new_project_id,
+                area_id,
             } => {
+                if self.repo.get_project(*new_project_id).await?.is_some() {
+                    return Ok(Err(ApiError::new(
+                        "permission_denied",
+                        "target project id already exists",
+                    )));
+                }
                 if self.repo.get_task(*task_id).await?.is_some()
                     && !self
                         .acl
@@ -1415,7 +1412,29 @@ impl SyncService {
                 }
             }
 
-            DomainAction::CreateHeading { project_id, .. } => {
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                ..
+            } => {
+                if let Some(existing) = self.repo.get_heading(*heading_id).await? {
+                    if existing.project_id != *project_id {
+                        return Ok(Err(ApiError::new(
+                            "permission_denied",
+                            "cannot reassign existing heading to a different project",
+                        )));
+                    }
+                    if !self
+                        .acl
+                        .can_write_shared(user_id, EntityRef::Heading(*heading_id))
+                        .await?
+                    {
+                        return Ok(Err(ApiError::new(
+                            "permission_denied",
+                            "not authorized to mutate existing heading",
+                        )));
+                    }
+                }
                 if self.repo.get_project(*project_id).await?.is_some()
                     && !self
                         .acl
@@ -1444,7 +1463,9 @@ impl SyncService {
                 }
             }
 
-            DomainAction::UpsertChecklistItem { task_id, .. } => {
+            DomainAction::UpsertChecklistItem {
+                item_id, task_id, ..
+            } => {
                 if self.repo.get_task(*task_id).await?.is_some()
                     && !self
                         .acl
@@ -1454,6 +1475,23 @@ impl SyncService {
                     return Ok(Err(ApiError::new(
                         "permission_denied",
                         "not authorized to mutate checklist items on shared task",
+                    )));
+                }
+                let on_target_task = self
+                    .repo
+                    .list_checklist_items(*task_id)
+                    .await?
+                    .iter()
+                    .any(|item| item.id == *item_id);
+                if !on_target_task
+                    && self
+                        .find_any_checklist_item_owner(*item_id)
+                        .await?
+                        .is_some()
+                {
+                    return Ok(Err(ApiError::new(
+                        "permission_denied",
+                        "checklist item id already belongs to another task",
                     )));
                 }
             }
@@ -1622,7 +1660,29 @@ impl SyncService {
                 OrderContext::Tags => {}
             },
 
-            DomainAction::UpsertReminder { task_id, .. } => {
+            DomainAction::UpsertReminder {
+                reminder_id,
+                task_id,
+                ..
+            } => {
+                if let Some(existing) = self.repo.get_reminder(*reminder_id).await? {
+                    if existing.task_id != *task_id {
+                        return Ok(Err(ApiError::new(
+                            "permission_denied",
+                            "cannot reassign existing reminder to a different task",
+                        )));
+                    }
+                    if !self
+                        .acl
+                        .can_write_shared(user_id, EntityRef::Reminder(*reminder_id))
+                        .await?
+                    {
+                        return Ok(Err(ApiError::new(
+                            "permission_denied",
+                            "not authorized to mutate existing reminder",
+                        )));
+                    }
+                }
                 if self.repo.get_task(*task_id).await?.is_some()
                     && !self
                         .acl
@@ -1693,7 +1753,11 @@ impl SyncService {
                 }
             }
 
-            DomainAction::UpsertExternalRef { task_id, .. } => {
+            DomainAction::UpsertExternalRef {
+                external_ref_id,
+                task_id,
+                ..
+            } => {
                 if self.repo.get_task(*task_id).await?.is_some()
                     && !self
                         .acl
@@ -1703,6 +1767,23 @@ impl SyncService {
                     return Ok(Err(ApiError::new(
                         "permission_denied",
                         "not authorized to link external ref on shared task",
+                    )));
+                }
+                let on_target_task = self
+                    .repo
+                    .list_external_refs_by_task(*task_id)
+                    .await?
+                    .iter()
+                    .any(|ext| ext.id == *external_ref_id);
+                if !on_target_task
+                    && self
+                        .find_any_external_ref_owner(*external_ref_id)
+                        .await?
+                        .is_some()
+                {
+                    return Ok(Err(ApiError::new(
+                        "permission_denied",
+                        "external reference id already belongs to another task",
                     )));
                 }
             }
@@ -1747,6 +1828,38 @@ impl SyncService {
                 Ok(Ok(()))
             }
         }
+    }
+
+    async fn find_any_checklist_item_owner(
+        &self,
+        item_id: opending_core::ChecklistItemId,
+    ) -> Result<Option<TaskId>, SyncError> {
+        for user in self.repo.list_users().await? {
+            for task in self.repo.list_tasks_by_owner(user.id, true).await? {
+                for item in self.repo.list_checklist_items(task.id).await? {
+                    if item.id == item_id {
+                        return Ok(Some(task.id));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn find_any_external_ref_owner(
+        &self,
+        external_ref_id: opending_core::ExternalRefId,
+    ) -> Result<Option<TaskId>, SyncError> {
+        for user in self.repo.list_users().await? {
+            for task in self.repo.list_tasks_by_owner(user.id, true).await? {
+                for ext in self.repo.list_external_refs_by_task(task.id).await? {
+                    if ext.id == external_ref_id {
+                        return Ok(Some(task.id));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn find_checklist_item_owner(
@@ -2059,6 +2172,10 @@ impl SyncService {
                         clock_targets.insert((EntityKind::ChecklistItem, *item_id));
                         self.load_task_with_ancestors(&mut ws, &mut clock_targets, *tid)
                             .await?;
+                        for item in self.repo.list_checklist_items(*tid).await? {
+                            clock_targets.insert((EntityKind::ChecklistItem, item.id.as_uuid()));
+                            ws.checklist_items.insert(item.id, item);
+                        }
                     }
                     OrderContext::Inbox => {
                         clock_targets.insert((EntityKind::Task, *item_id));

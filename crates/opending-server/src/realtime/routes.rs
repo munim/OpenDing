@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRef, Query, State};
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, ORIGIN};
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -17,7 +17,9 @@ use futures_util::Stream;
 use serde::Deserialize;
 
 use crate::auth::crypto::now_timestamp;
-use crate::auth::extractor::resolve_auth_context;
+use crate::auth::extractor::{
+    SESSION_COOKIE_NAME, extract_cookie_value, resolve_auth_context, validate_csrf_origin,
+};
 use crate::auth::{AuthContext, AuthState, Error as AuthError, Scope};
 use crate::realtime::hub::{LiveDeltaEvent, RealtimeHub, UserEventStream};
 use crate::sharing::AclService;
@@ -49,9 +51,8 @@ async fn authenticate_realtime(
     headers: &HeaderMap,
     query: &RealtimeQuery,
 ) -> Result<AuthContext, AuthError> {
-    let auth = if headers.contains_key(AUTHORIZATION)
-        || headers.contains_key(axum::http::header::COOKIE)
-    {
+    let has_session_cookie = extract_cookie_value(headers, SESSION_COOKIE_NAME).is_some();
+    let auth = if headers.contains_key(AUTHORIZATION) || has_session_cookie {
         resolve_auth_context(auth_state, &Method::GET, headers).await?
     } else if let Some(token) = query
         .token
@@ -68,6 +69,10 @@ async fn authenticate_realtime(
     } else {
         resolve_auth_context(auth_state, &Method::GET, headers).await?
     };
+
+    if auth.via_cookie && headers.contains_key(ORIGIN) {
+        validate_csrf_origin(auth_state, headers)?;
+    }
 
     auth.require_scope(Scope::Sync)?;
     Ok(auth)

@@ -12,9 +12,10 @@ use opending_core::wire::{
     OpEnvelope, PROTOCOL_VERSION, PushOpStatus, SyncPullRequest, SyncPullResponse, SyncPushResponse,
 };
 use opending_core::{
-    ActorId, ActorType, Area, AreaId, CalendarDate, DomainAction, FieldPatch, LifecycleState, OpId,
+    ActorId, ActorType, Area, AreaId, CalendarDate, ChecklistItemId, DomainAction, ExternalRefId,
+    ExternalSyncMode, FieldPatch, HeadingId, IanaTz, LifecycleState, LocalWallTime, OpId,
     OrderContext, OrderKey, PlanningBucket, ProcessingState, Project, ProjectId, PurgeTarget,
-    ShareGrant, ShareRole, ShareScope, TaskId, TaskParent, Timestamp, UserId,
+    ReminderId, ShareGrant, ShareRole, ShareScope, TaskId, TaskParent, Timestamp, UserId,
 };
 use serde_json::Value;
 use tower::ServiceExt;
@@ -1144,4 +1145,419 @@ async fn push_enforces_field_level_lww_and_persists_purge_tombstone_protection()
     assert!(resp.accepted_op_ids.is_empty());
     assert_eq!(resp.rejected.len(), 1);
     assert_eq!(resp.rejected[0].code, "tombstone_conflict");
+}
+
+#[tokio::test]
+async fn cross_tenant_entity_id_hijack_rejected_for_checklist_heading_reminder_external_ref_and_convert()
+ {
+    let h = TestHarness::new().await;
+    let (alice, alice_pat) = h.create_user_with_pat("alice", &["sync"]).await;
+    let (bob, bob_pat) = h.create_user_with_pat("bob", &["sync"]).await;
+
+    // Alice creates her own private Project, Heading, Task, ChecklistItem, Reminder, ExternalRef.
+    let alice_project_id = ProjectId::new();
+    let alice_heading_id = HeadingId::new();
+    let alice_task_id = TaskId::new();
+    let alice_item_id = ChecklistItemId::new();
+    let alice_reminder_id = ReminderId::new();
+    let alice_ext_id = ExternalRefId::new();
+
+    let alice_ops = vec![
+        make_envelope(
+            alice,
+            1_800_001_000_000,
+            1,
+            DomainAction::CreateProject {
+                project_id: alice_project_id,
+                title: "Alice Secret Project".to_string(),
+                notes: String::new(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: Vec::new(),
+            },
+        ),
+        make_envelope(
+            alice,
+            1_800_001_000_001,
+            2,
+            DomainAction::CreateHeading {
+                heading_id: alice_heading_id,
+                project_id: alice_project_id,
+                title: "Alice Heading".to_string(),
+            },
+        ),
+        make_envelope(
+            alice,
+            1_800_001_000_002,
+            3,
+            create_task_action(
+                alice_task_id,
+                "Alice Task",
+                Some(TaskParent::Project {
+                    project_id: alice_project_id,
+                    heading_id: Some(alice_heading_id),
+                }),
+            ),
+        ),
+        make_envelope(
+            alice,
+            1_800_001_000_003,
+            4,
+            DomainAction::UpsertChecklistItem {
+                item_id: alice_item_id,
+                task_id: alice_task_id,
+                text: "Alice Step".to_string(),
+                completed: false,
+            },
+        ),
+        make_envelope(
+            alice,
+            1_800_001_000_004,
+            5,
+            DomainAction::UpsertReminder {
+                reminder_id: alice_reminder_id,
+                task_id: alice_task_id,
+                time: LocalWallTime::new(9, 0).unwrap(),
+                timezone: IanaTz::new("UTC").unwrap(),
+            },
+        ),
+        make_envelope(
+            alice,
+            1_800_001_000_005,
+            6,
+            DomainAction::UpsertExternalRef {
+                external_ref_id: alice_ext_id,
+                task_id: alice_task_id,
+                provider: "github".to_string(),
+                external_id: "alice/repo#1".to_string(),
+                external_url: "https://github.com/alice/repo/issues/1".to_string(),
+                remote_status: Some("open".to_string()),
+                sync_mode: ExternalSyncMode::LinkOnly,
+            },
+        ),
+    ];
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({ "ops": alice_ops })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(alice_resp.accepted_op_ids.len(), 6);
+
+    // Bob creates his own legitimate Project and Task.
+    let bob_project_id = ProjectId::new();
+    let bob_task_id = TaskId::new();
+    let (st, _, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&bob_pat),
+            Some(serde_json::json!({
+                "ops": [
+                    make_envelope(
+                        bob,
+                        1_800_001_001_000,
+                        1,
+                        DomainAction::CreateProject {
+                            project_id: bob_project_id,
+                            title: "Bob Project".to_string(),
+                            notes: String::new(),
+                            area_id: None,
+                            planning: PlanningBucket::Active,
+                            deadline: None,
+                            tag_ids: Vec::new(),
+                        },
+                    ),
+                    make_envelope(
+                        bob,
+                        1_800_001_001_001,
+                        2,
+                        create_task_action(bob_task_id, "Bob Task", None),
+                    ),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Bob tries to hijack Alice's entity IDs across all 5 vulnerable operations.
+    let hijack_ops = vec![
+        make_envelope(
+            bob,
+            1_800_001_002_000,
+            3,
+            DomainAction::CreateHeading {
+                heading_id: alice_heading_id,
+                project_id: bob_project_id,
+                title: "Hijacked Heading".to_string(),
+            },
+        ),
+        make_envelope(
+            bob,
+            1_800_001_002_001,
+            4,
+            DomainAction::UpsertChecklistItem {
+                item_id: alice_item_id,
+                task_id: bob_task_id,
+                text: "Hijacked Step".to_string(),
+                completed: true,
+            },
+        ),
+        make_envelope(
+            bob,
+            1_800_001_002_002,
+            5,
+            DomainAction::UpsertReminder {
+                reminder_id: alice_reminder_id,
+                task_id: bob_task_id,
+                time: LocalWallTime::new(10, 0).unwrap(),
+                timezone: IanaTz::new("UTC").unwrap(),
+            },
+        ),
+        make_envelope(
+            bob,
+            1_800_001_002_003,
+            6,
+            DomainAction::UpsertExternalRef {
+                external_ref_id: alice_ext_id,
+                task_id: bob_task_id,
+                provider: "github".to_string(),
+                external_id: "bob/evil#99".to_string(),
+                external_url: "https://github.com/bob/evil/issues/99".to_string(),
+                remote_status: None,
+                sync_mode: ExternalSyncMode::LinkOnly,
+            },
+        ),
+        make_envelope(
+            bob,
+            1_800_001_002_004,
+            7,
+            DomainAction::ConvertTaskToProject {
+                task_id: bob_task_id,
+                new_project_id: alice_project_id,
+                area_id: None,
+            },
+        ),
+    ];
+
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&bob_pat),
+            Some(serde_json::json!({ "ops": hijack_ops })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert!(resp.accepted_op_ids.is_empty());
+    assert_eq!(resp.rejected.len(), 5);
+    assert!(resp.rejected.iter().all(|r| r.code == "permission_denied"));
+
+    // Verify all of Alice's entities remain untouched.
+    assert_eq!(
+        h.repo
+            .get_heading(alice_heading_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "Alice Heading"
+    );
+    assert_eq!(
+        h.repo.list_checklist_items(alice_task_id).await.unwrap()[0].text,
+        "Alice Step"
+    );
+    assert_eq!(
+        h.repo
+            .get_reminder(alice_reminder_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .task_id,
+        alice_task_id
+    );
+    assert_eq!(
+        h.repo
+            .list_external_refs_by_task(alice_task_id)
+            .await
+            .unwrap()[0]
+            .external_id,
+        "alice/repo#1"
+    );
+    assert_eq!(
+        h.repo
+            .get_project(alice_project_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "Alice Secret Project"
+    );
+}
+
+#[tokio::test]
+async fn reorder_checklist_item_succeeds_end_to_end_via_sync_push() {
+    let h = TestHarness::new().await;
+    let (alice, alice_pat) = h.create_user_with_pat("alice", &["sync"]).await;
+
+    let task_id = TaskId::new();
+    let item1 = ChecklistItemId::new();
+    let item2 = ChecklistItemId::new();
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({
+                "ops": [
+                    make_envelope(alice, 1_800_002_000_000, 1, create_task_action(task_id, "Pack bag", None)),
+                    make_envelope(
+                        alice,
+                        1_800_002_000_001,
+                        2,
+                        DomainAction::UpsertChecklistItem {
+                            item_id: item1,
+                            task_id,
+                            text: "Passport".to_string(),
+                            completed: false,
+                        },
+                    ),
+                    make_envelope(
+                        alice,
+                        1_800_002_000_002,
+                        3,
+                        DomainAction::UpsertChecklistItem {
+                            item_id: item2,
+                            task_id,
+                            text: "Charger".to_string(),
+                            completed: false,
+                        },
+                    ),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let setup_resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(setup_resp.accepted_op_ids.len(), 3);
+
+    // Push checklist reorder in a separate request (tests DB hydration of checklist_items).
+    let op_reorder = make_envelope(
+        alice,
+        1_800_002_000_010,
+        4,
+        DomainAction::ReorderItem {
+            context: OrderContext::Checklist(task_id),
+            item_id: item2.as_uuid(),
+            position: OrderKey::new("a0").unwrap(),
+        },
+    );
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({ "ops": [op_reorder] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let reorder_resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(reorder_resp.accepted_op_ids, vec![op_reorder.op_id]);
+    assert!(reorder_resp.rejected.is_empty());
+
+    let entries = h
+        .repo
+        .list_order_entries(alice, OrderContext::Checklist(task_id))
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].item_id, item2.as_uuid());
+    assert_eq!(entries[0].position.as_str(), "a0");
+}
+
+#[tokio::test]
+async fn snapshot_includes_direct_area_tasks_created_by_former_area_member() {
+    let h = TestHarness::new().await;
+    let (alice, alice_pat) = h
+        .create_user_with_pat("alice", &["sync", "write_tasks"])
+        .await;
+    let (bob, bob_pat) = h.create_user_with_pat("bob", &["sync"]).await;
+
+    let now = now_timestamp();
+    let area_id = AreaId::new();
+    h.repo
+        .upsert_area(
+            alice,
+            &Area {
+                id: area_id,
+                name: "Ops".to_string(),
+                tag_ids: Vec::new(),
+                created_by: alice,
+                updated_by: alice,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Share Area with Bob as Editor.
+    let (st, _, _) = h
+        .send_json(
+            Method::POST,
+            &format!("/api/v1/shares/area/{area_id}/invites"),
+            Some(&alice_pat),
+            Some(serde_json::json!({ "role": "editor", "username": "bob" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Bob creates a direct Area-parented task.
+    let bob_area_task_id = TaskId::new();
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&bob_pat),
+            Some(serde_json::json!({
+                "ops": [make_envelope(
+                    bob,
+                    now.as_millis() + 1_000,
+                    1,
+                    create_task_action(bob_area_task_id, "Former Member Area Task", Some(TaskParent::Area(area_id))),
+                )]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let push_resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(push_resp.accepted_op_ids.len(), 1);
+
+    // Alice removes Bob from the Area.
+    let (st, _, _) = h
+        .send_json(
+            Method::DELETE,
+            &format!("/api/v1/shares/area/{area_id}/members/{bob}"),
+            Some(&alice_pat),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Alice's snapshot MUST still include the direct Area task created by former member Bob!
+    let (st, body, _) = h
+        .send_json(Method::GET, "/api/v1/sync/snapshot", Some(&alice_pat), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap: SyncSnapshotResponse = serde_json::from_value(body).unwrap();
+    assert!(
+        snap.entities.tasks.iter().any(|t| t.id == bob_area_task_id),
+        "Alice's snapshot must include direct Area tasks created by former collaborators"
+    );
 }

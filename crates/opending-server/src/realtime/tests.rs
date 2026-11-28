@@ -695,3 +695,69 @@ async fn ws_authenticates_via_session_cookie_and_delivers_live_ops() {
         other => panic!("expected OpsAvailable, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn ws_blocks_cross_origin_cookie_cswsh_and_allows_unrelated_cookie_with_query_token() {
+    use crate::auth::SESSION_COOKIE_NAME;
+
+    let server = LiveServer::start(Duration::from_secs(30)).await;
+    let (alice, alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (session_token, _session) = server
+        .state
+        .auth
+        .rotate_session(alice, None, None, None)
+        .await
+        .unwrap();
+
+    // 1. Cross-origin WebSocket upgrade with session cookie MUST be rejected (CSWSH guard).
+    let mut evil_req = server
+        .ws_url("/api/v1/realtime/ws")
+        .into_client_request()
+        .unwrap();
+    evil_req.headers_mut().insert(
+        "Cookie",
+        format!("{SESSION_COOKIE_NAME}={session_token}")
+            .parse()
+            .unwrap(),
+    );
+    evil_req
+        .headers_mut()
+        .insert("Origin", "https://evil.example.com".parse().unwrap());
+    let evil_res = connect_async(evil_req).await;
+    assert!(
+        evil_res.is_err(),
+        "cross-origin cookie WS upgrade must be rejected by CSRF Origin check"
+    );
+
+    // 2. Same-origin WebSocket upgrade with session cookie succeeds.
+    let mut allowed_req = server
+        .ws_url("/api/v1/realtime/ws")
+        .into_client_request()
+        .unwrap();
+    allowed_req.headers_mut().insert(
+        "Cookie",
+        format!("{SESSION_COOKIE_NAME}={session_token}")
+            .parse()
+            .unwrap(),
+    );
+    allowed_req
+        .headers_mut()
+        .insert("Origin", "http://localhost:8080".parse().unwrap());
+    let (mut allowed_ws, _) = connect_async(allowed_req)
+        .await
+        .expect("same-origin cookie WS upgrade should succeed");
+    let _ = allowed_ws.close(None).await;
+
+    // 3. Unrelated browser Cookie header alongside `?token=<pat>` falls back to PAT auth cleanly.
+    let mut unrelated_cookie_req = server
+        .ws_url(&format!("/api/v1/realtime/ws?token={alice_pat}"))
+        .into_client_request()
+        .unwrap();
+    unrelated_cookie_req
+        .headers_mut()
+        .insert("Cookie", "theme=dark; locale=en-US".parse().unwrap());
+    let (mut pat_ws, _) = connect_async(unrelated_cookie_req)
+        .await
+        .expect("unrelated cookie must not block ?token= PAT fallback");
+    let _ = pat_ws.close(None).await;
+}
