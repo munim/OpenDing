@@ -11,9 +11,10 @@ postgres = ["sqlx/postgres"]
 
 [dependencies]
 aes = "0.8"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 argon2 = "0.5"
 async-trait.workspace = true
-axum = { workspace = true, features = ["ws"] }
+axum = { workspace = true, features = ["ws", "multipart"] }
 base64 = "0.22"
 ciborium = "0.2"
 data-encoding = "2.6"
@@ -22,11 +23,14 @@ hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
+mail-parser = "1.0"
 opending-core.workspace = true
 p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 rand = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls", "stream"] }
 rsa = { version = "0.9", features = ["sha2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha1 = "0.10"
@@ -34,7 +38,9 @@ sha2 = "0.10"
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 subtle = "2.6"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
+time.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "signal", "sync", "time"] }
+tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "request-id", "trace"] }
@@ -42,6 +48,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
 uuid.workspace = true
+webpki-roots = "0.26"
+zeroize = "1"
 
 [dev-dependencies]
 http-body-util = "0.1"

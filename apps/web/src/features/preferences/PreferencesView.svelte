@@ -18,6 +18,7 @@
     AccountSettingsSection,
     PatManagerSection,
   } from '../auth';
+  import EmailSettings from '../integrations/EmailSettings.svelte';
   import { ImportWizard } from '../import-export';
   import McpSettings from '../integrations/McpSettings.svelte';
   import { PushNotificationsSettings } from '../push';
@@ -413,6 +414,8 @@
     <PushNotificationsSettings />
 
     <McpSettings />
+
+    <EmailSettings />
 
     <PatManagerSection />
   </div>
