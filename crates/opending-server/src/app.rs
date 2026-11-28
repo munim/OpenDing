@@ -39,8 +39,12 @@ use crate::import_export::import_export_router;
 use crate::mcp::mcp_router;
 use crate::realtime::{RealtimeHub, realtime_router};
 use crate::reminders::{ReminderService, reminders_router};
-use crate::sharing::{RemoveMemberResponse, SharingActor, SharingService, sharing_router};
+use crate::sharing::{
+    CreateInviteResult, RemoveMemberResponse, ShareGrantResponse, SharingActor, SharingService,
+    sharing_router,
+};
 use crate::sync::{SyncService, sync_router};
+use crate::webhooks::{WebhookConfig, WebhookService, webhooks_router};
 
 /// Canonical `X-Request-Id` header name.
 pub const X_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
@@ -72,6 +76,8 @@ pub struct AppState {
     pub reminders: Arc<ReminderService>,
     /// Read-only external ICS/CalDAV sync and secret outbound `.ics` feed service.
     pub calendar_sync: Arc<CalendarSyncService>,
+    /// Outbound event webhooks engine and persistent retry queue.
+    pub webhooks: Arc<WebhookService>,
     /// Public REST API rate limiter, idempotency cache, and docs settings.
     pub api: ApiState,
     /// Optional static frontend asset directory (`OPENDING_STATIC_DIR`).
@@ -86,13 +92,27 @@ impl AppState {
         auth_config: AuthConfig,
         realtime: RealtimeHub,
     ) -> Result<Self, AuthError> {
+        let webhook_config = WebhookConfig::from_server_config(&config);
+        Self::new_with_webhook_config(config, repo, auth_config, realtime, webhook_config)
+    }
+
+    /// Constructs a new [`AppState`] with an explicit [`WebhookConfig`] (useful in tests).
+    pub fn new_with_webhook_config(
+        config: ServerConfig,
+        repo: Arc<dyn Repository>,
+        auth_config: AuthConfig,
+        realtime: RealtimeHub,
+        webhook_config: WebhookConfig,
+    ) -> Result<Self, AuthError> {
         let auth = AuthState::new(Arc::clone(&repo), auth_config)?;
         let sharing = Arc::new(SharingService::new(Arc::clone(&repo)));
-        let sync = Arc::new(SyncService::new(
-            Arc::clone(&repo),
-            Arc::clone(&sharing),
-            realtime.clone(),
-        ));
+        let webhooks = Arc::new(WebhookService::new(Arc::clone(&repo), webhook_config));
+        let sync = Arc::new(
+            SyncService::new(Arc::clone(&repo), Arc::clone(&sharing), realtime.clone())
+                .with_post_commit_hook(
+                    Arc::clone(&webhooks) as Arc<dyn crate::sync::PostCommitHook>
+                ),
+        );
         let email_ingest = EmailIngestState::from_server_config(&config);
         let reminders = Arc::new(ReminderService::from_server_config(
             &config,
@@ -114,6 +134,7 @@ impl AppState {
             email_ingest,
             reminders,
             calendar_sync,
+            webhooks,
             api: ApiState::default(),
             static_dir: None,
         })
@@ -194,6 +215,12 @@ impl FromRef<AppState> for Arc<CalendarSyncService> {
     }
 }
 
+impl FromRef<AppState> for Arc<WebhookService> {
+    fn from_ref(input: &AppState) -> Self {
+        Arc::clone(&input.webhooks)
+    }
+}
+
 /// Health check response body returned by `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthResponse {
@@ -240,6 +267,7 @@ pub fn build_app(state: AppState) -> Router {
                 api_rate_limit_middleware,
             ));
     let import_export_routes = import_export_router::<AppState>().with_state(state.clone());
+    let webhook_routes = webhooks_router::<AppState>().with_state(state.clone());
 
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
@@ -252,7 +280,8 @@ pub fn build_app(state: AppState) -> Router {
         .merge(reminders_routes)
         .merge(calendar_routes)
         .merge(rest_api_routes)
-        .merge(import_export_routes);
+        .merge(import_export_routes)
+        .merge(webhook_routes);
 
     if let Some(static_dir) = state.static_dir.as_ref().filter(|dir| dir.is_dir()) {
         let dir = static_dir.clone();
@@ -303,6 +332,8 @@ async fn sharing_auth_and_revocation_middleware(
     }
 
     let is_member_delete = req.method() == Method::DELETE;
+    let is_invite_accept = req.method() == Method::POST && req.uri().path().ends_with("/accept");
+    let is_invite_create = req.method() == Method::POST && req.uri().path().ends_with("/invites");
     req.extensions_mut().insert(SharingActor {
         user_id: auth.user_id,
     });
@@ -324,6 +355,36 @@ async fn sharing_auth_and_revocation_middleware(
                     actor_id = %auth.user_id,
                     "failed to persist/broadcast scope revocation events"
                 );
+            }
+            return Ok(Response::from_parts(parts, Body::from(bytes)));
+        }
+        return Ok(Response::from_parts(parts, Body::empty()));
+    }
+
+    if is_invite_accept && response.status() == StatusCode::OK {
+        let (parts, body) = response.into_parts();
+        if let Ok(bytes) = to_bytes(body, MAX_REVOCATION_BODY_BYTES).await {
+            if let Ok(parsed) = serde_json::from_slice::<ShareGrantResponse>(&bytes) {
+                state.webhooks.notify_share_member_added(
+                    auth.user_id,
+                    auth.actor_type,
+                    parsed.grant,
+                );
+            }
+            return Ok(Response::from_parts(parts, Body::from(bytes)));
+        }
+        return Ok(Response::from_parts(parts, Body::empty()));
+    }
+
+    if is_invite_create && response.status() == StatusCode::CREATED {
+        let (parts, body) = response.into_parts();
+        if let Ok(bytes) = to_bytes(body, MAX_REVOCATION_BODY_BYTES).await {
+            if let Ok(CreateInviteResult::DirectGrant { grant }) =
+                serde_json::from_slice::<CreateInviteResult>(&bytes)
+            {
+                state
+                    .webhooks
+                    .notify_share_member_added(auth.user_id, auth.actor_type, grant);
             }
             return Ok(Response::from_parts(parts, Body::from(bytes)));
         }

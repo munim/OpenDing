@@ -62,6 +62,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let scheduler_handle = state
         .reminders
         .spawn_scheduler(scheduler_shutdown_rx.clone());
+    let webhook_worker_handle = state.webhooks.spawn_worker(scheduler_shutdown_rx.clone());
     let imap_supervisor_handle = state.email_ingest.spawn_imap_supervisor(
         Arc::clone(&state.repo),
         Arc::clone(&state.sync),
@@ -84,6 +85,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = scheduler_shutdown_tx.send(true);
     if let Err(err) = scheduler_handle.await {
         tracing::warn!(error = %err, "reminder scheduler task join error during shutdown");
+    }
+    if let Err(err) = webhook_worker_handle.await {
+        tracing::warn!(error = %err, "webhook worker task join error during shutdown");
     }
     if let Err(err) = imap_supervisor_handle.await {
         tracing::warn!(error = %err, "IMAP supervisor task join error during shutdown");

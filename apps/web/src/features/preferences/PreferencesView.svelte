@@ -22,6 +22,7 @@
   import { ImportWizard } from '../import-export';
   import CalendarSettings from '../integrations/CalendarSettings.svelte';
   import McpSettings from '../integrations/McpSettings.svelte';
+  import WebhooksSettings from '../integrations/WebhooksSettings.svelte';
   import { PushNotificationsSettings } from '../push';
   import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
   import { exportSnapshotToMarkdown } from './markdownExport';
@@ -417,6 +418,8 @@
     <CalendarSettings />
 
     <McpSettings />
+
+    <WebhooksSettings />
 
     <EmailSettings />
 
