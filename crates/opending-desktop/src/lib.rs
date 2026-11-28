@@ -4,10 +4,12 @@
 //! exposes Tauri IPC commands and system tray residency, runs the persistent background
 //! sync worker, and serves the local CLI IPC socket.
 
+pub mod autofill;
 pub mod commands;
 pub mod deep_link;
 pub mod hud;
 pub mod ipc;
+pub mod notifications;
 pub mod storage;
 pub mod sync_worker;
 pub mod tray;
@@ -22,9 +24,11 @@ use std::sync::{Arc, Mutex};
 use tauri::Manager;
 use tauri_plugin_deep_link::DeepLinkExt;
 
+use crate::autofill::AutofillPolicy;
 use crate::deep_link::{DeepLinkAction, DeepLinkPolicy};
 use crate::hud::HudController;
 use crate::ipc::{IpcRequest, IpcServerHandle, default_ipc_socket_path, spawn_ipc_server};
+use crate::notifications::ReminderDeduplicator;
 use crate::storage::{CredentialStore, KeyringCredentialStore, SYNC_TOKEN_ACCOUNT, SqliteStorage};
 use crate::sync_worker::{
     RealtimeTransportState, StateChangedEvent, SyncConfig, SyncLifecycleState, SyncStatusSnapshot,
@@ -41,6 +45,8 @@ pub struct DesktopState {
     sync_worker: Mutex<Option<Arc<SyncWorkerHandle>>>,
     hud: HudController,
     tray: TrayState,
+    autofill_policy: AutofillPolicy,
+    reminder_deduplicator: ReminderDeduplicator,
     allow_silent_deeplink_add: AtomicBool,
     focus_mode: AtomicBool,
     window_state_path: PathBuf,
@@ -65,6 +71,8 @@ impl DesktopState {
             sync_worker: Mutex::new(None),
             hud: HudController::new(),
             tray: TrayState::new(),
+            autofill_policy: AutofillPolicy::new(),
+            reminder_deduplicator: ReminderDeduplicator::new(),
             allow_silent_deeplink_add: AtomicBool::new(false),
             focus_mode: AtomicBool::new(false),
             window_state_path: window_state::default_window_state_path(),
@@ -96,6 +104,18 @@ impl DesktopState {
     #[must_use]
     pub fn tray(&self) -> &TrayState {
         &self.tray
+    }
+
+    /// Returns a reference to the opt-in OS active-window autofill policy (defaults to disabled).
+    #[must_use]
+    pub fn autofill_policy(&self) -> &AutofillPolicy {
+        &self.autofill_policy
+    }
+
+    /// Returns a reference to the reminder notification deduplication engine.
+    #[must_use]
+    pub fn reminder_deduplicator(&self) -> &ReminderDeduplicator {
+        &self.reminder_deduplicator
     }
 
     /// Returns whether closing the main window hides to the system tray instead of exiting.
@@ -291,6 +311,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(state)
         .setup(|app| {
             hud::prewarm_quick_entry(app)?;
@@ -396,6 +417,11 @@ pub fn run() {
             deep_link::take_pending_deep_link,
             window_state::get_window_focus_mode,
             window_state::set_window_focus_mode,
+            autofill::autofill_get_enabled,
+            autofill::autofill_set_enabled,
+            autofill::capture_active_context,
+            notifications::notification_handle_action,
+            notifications::notification_check_due_reminders,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenDing desktop application");
