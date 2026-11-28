@@ -1444,6 +1444,7 @@ dependencies = [
  "ff",
  "generic-array",
  "group",
+ "hkdf",
  "pem-rfc7468",
  "pkcs8",
  "rand_core 0.6.4",
@@ -3612,6 +3613,7 @@ dependencies = [
 name = "opending-server"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "argon2",
  "async-trait",
  "axum",
@@ -3620,8 +3622,10 @@ dependencies = [
  "data-encoding",
  "futures-util",
  "hex",
+ "hkdf",
  "hmac",
  "http-body-util",
+ "jiff 1.0.3",
  "opending-core",
  "p256",
  "rand 0.8.8",

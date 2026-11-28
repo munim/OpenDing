@@ -147,3 +147,147 @@ self.addEventListener('fetch', (event) => {
     })(),
   );
 });
+
+function parsePushPayload(event) {
+  const fallback = {
+    title: 'OpenDing Reminder',
+    body: '',
+    reminderId: '',
+    taskId: '',
+    url: '/',
+    tag: 'opending-reminder',
+    actions: [
+      { action: 'open', title: 'Open Task' },
+      { action: 'snooze_15m', title: 'Snooze 15m' },
+      { action: 'dismiss', title: 'Dismiss' },
+    ],
+  };
+
+  if (!event || !event.data) return fallback;
+  try {
+    const parsed = event.data.json();
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    const reminderId = typeof parsed.reminderId === 'string' ? parsed.reminderId : '';
+    const taskId = typeof parsed.taskId === 'string' ? parsed.taskId : '';
+    const defaultUrl = taskId ? `/?task=${encodeURIComponent(taskId)}` : '/';
+    return {
+      title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title : fallback.title,
+      body: typeof parsed.body === 'string' ? parsed.body : '',
+      reminderId,
+      taskId,
+      url: typeof parsed.url === 'string' && parsed.url.trim() ? parsed.url : defaultUrl,
+      tag:
+        (typeof parsed.tag === 'string' && parsed.tag.trim()) ||
+        reminderId ||
+        fallback.tag,
+      actions: Array.isArray(parsed.actions) && parsed.actions.length > 0 ? parsed.actions : fallback.actions,
+    };
+  } catch {
+    try {
+      const text = event.data.text();
+      return { ...fallback, body: typeof text === 'string' ? text : '' };
+    } catch {
+      return fallback;
+    }
+  }
+}
+
+self.addEventListener('push', (event) => {
+  const payload = parsePushPayload(event);
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      tag: payload.tag,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      data: {
+        taskId: payload.taskId,
+        reminderId: payload.reminderId,
+        url: payload.url,
+      },
+      actions: payload.actions,
+    }),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const data = (event.notification && event.notification.data) || {};
+  const reminderId = typeof data.reminderId === 'string' ? data.reminderId : '';
+  const taskId = typeof data.taskId === 'string' ? data.taskId : '';
+  const targetUrl =
+    typeof data.url === 'string' && data.url.trim()
+      ? data.url
+      : taskId
+        ? `/?task=${encodeURIComponent(taskId)}`
+        : '/';
+
+  if (event.action === 'dismiss' && reminderId) {
+    event.waitUntil(
+      fetch(`/api/v1/notifications/reminders/${encodeURIComponent(reminderId)}/dismiss`, {
+        method: 'POST',
+        credentials: 'include',
+      }).catch(() => undefined),
+    );
+    return;
+  }
+
+  if (event.action === 'snooze_15m' && reminderId) {
+    event.waitUntil(
+      fetch(`/api/v1/notifications/reminders/${encodeURIComponent(reminderId)}/snooze`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preset: '15m' }),
+      }).catch(() => undefined),
+    );
+    return;
+  }
+
+  event.waitUntil(
+    (async () => {
+      let resolvedTarget;
+      try {
+        resolvedTarget = new URL(targetUrl, self.location.origin);
+      } catch {
+        resolvedTarget = new URL('/', self.location.origin);
+      }
+      if (resolvedTarget.origin !== self.location.origin) {
+        resolvedTarget = new URL('/', self.location.origin);
+      }
+      const clientList = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+
+      for (const client of clientList) {
+        try {
+          const clientUrl = new URL(client.url);
+          if (clientUrl.origin === self.location.origin) {
+            if ('focus' in client) {
+              await client.focus();
+            }
+            if ('navigate' in client && clientUrl.href !== resolvedTarget.href) {
+              await client.navigate(resolvedTarget.href);
+            }
+            if ('postMessage' in client) {
+              client.postMessage({
+                type: 'OPEN_TASK_NOTIFICATION',
+                taskId,
+                reminderId,
+                url: resolvedTarget.href,
+              });
+            }
+            return;
+          }
+        } catch {
+          // Ignore malformed client URLs
+        }
+      }
+
+      if (self.clients.openWindow) {
+        await self.clients.openWindow(resolvedTarget.href);
+      }
+    })(),
+  );
+});

@@ -19,6 +19,7 @@
     PatManagerSection,
   } from '../auth';
   import McpSettings from '../integrations/McpSettings.svelte';
+  import { PushNotificationsSettings } from '../push';
   import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
   import { exportSnapshotToMarkdown } from './markdownExport';
 
@@ -405,6 +406,8 @@
     </section>
 
     <AccountSettingsSection {onOpenAuth} {onWipeLocalCache} />
+
+    <PushNotificationsSettings />
 
     <McpSettings />
 

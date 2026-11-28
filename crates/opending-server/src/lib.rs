@@ -6,5 +6,6 @@ pub mod config;
 pub mod db;
 pub mod mcp;
 pub mod realtime;
+pub mod reminders;
 pub mod sharing;
 pub mod sync;
