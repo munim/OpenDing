@@ -35,11 +35,6 @@ export interface WebExtApi {
       createProperties: { url: string },
       callback?: (tab: WebExtTab) => void,
     ) => Promise<WebExtTab> | void;
-    executeScript?: (
-      tabId: number,
-      details: { code: string },
-      callback?: (results: unknown[]) => void,
-    ) => Promise<unknown[]> | void;
   };
   scripting?: {
     executeScript?: <T>(injection: {

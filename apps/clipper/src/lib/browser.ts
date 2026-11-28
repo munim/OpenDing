@@ -39,48 +39,21 @@ async function queryActiveTab(api: WebExtApi): Promise<WebExtTab | null> {
 }
 
 async function extractTabSelection(api: WebExtApi, tabId: number): Promise<string> {
-  // Primary MV3 path (if browser exposes scripting on activeTab)
-  if (api.scripting?.executeScript) {
-    try {
-      const results = await api.scripting.executeScript<string>({
-        target: { tabId },
-        func: () => (window.getSelection ? window.getSelection()?.toString() ?? '' : ''),
-      });
-      const raw = results?.[0]?.result;
-      if (typeof raw === 'string') {
-        return normalizeSelectionText(raw);
-      }
-    } catch {
-      // Restricted pages (chrome://, about:, PDFs) deny script injection; degrade cleanly.
-    }
+  if (!api.scripting?.executeScript) {
+    return '';
   }
 
-  // Firefox / Safari compat fallback under activeTab
-  if (api.tabs?.executeScript) {
-    try {
-      const results = await new Promise<unknown[]>((resolve, reject) => {
-        const maybePromise = api.tabs!.executeScript!(
-          tabId,
-          { code: 'window.getSelection ? String(window.getSelection()) : ""' },
-          (res) => {
-            if (api.runtime?.lastError) {
-              reject(new Error(api.runtime.lastError.message ?? 'tabs.executeScript failed'));
-              return;
-            }
-            resolve(res ?? []);
-          },
-        );
-        if (maybePromise && typeof (maybePromise as Promise<unknown[]>).then === 'function') {
-          (maybePromise as Promise<unknown[]>).then(resolve, reject);
-        }
-      });
-      const raw = results?.[0];
-      if (typeof raw === 'string') {
-        return normalizeSelectionText(raw);
-      }
-    } catch {
-      // Gracefully ignore when page does not allow activeTab selection read.
+  try {
+    const results = await api.scripting.executeScript<string>({
+      target: { tabId },
+      func: () => (window.getSelection ? window.getSelection()?.toString() ?? '' : ''),
+    });
+    const raw = results?.[0]?.result;
+    if (typeof raw === 'string') {
+      return normalizeSelectionText(raw);
     }
+  } catch {
+    // Restricted pages (chrome://, about:, PDFs) deny script injection; degrade cleanly.
   }
 
   return '';
@@ -109,7 +82,9 @@ export async function getActiveTabContext(): Promise<ActiveTabContext> {
 
 /**
  * Requests optional host permission for the configured self-hosted server origin
- * when running inside a WebExtension context.
+ * when running inside a WebExtension context. Calls `permissions.request` directly
+ * without a preceding async `permissions.contains` check so Firefox/Safari MV3
+ * preserve the synchronous user-gesture context.
  */
 export async function ensureOriginPermission(serverUrl: string): Promise<boolean> {
   const pattern = serverOriginPattern(serverUrl);
@@ -123,26 +98,23 @@ export async function ensureOriginPermission(serverUrl: string): Promise<boolean
   }
 
   try {
-    if (api.permissions.contains) {
-      const already = await new Promise<boolean>((resolve) => {
-        const maybePromise = api.permissions!.contains!({ origins: [pattern] }, (granted) => {
-          resolve(Boolean(granted));
-        });
-        if (maybePromise && typeof (maybePromise as Promise<boolean>).then === 'function') {
-          (maybePromise as Promise<boolean>).then(resolve, () => resolve(false));
-        }
-      });
-      if (already) {
-        return true;
-      }
-    }
-
     return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (granted: boolean): void => {
+        if (!settled) {
+          settled = true;
+          resolve(Boolean(granted));
+        }
+      };
+
       const maybePromise = api.permissions!.request!({ origins: [pattern] }, (granted) => {
-        resolve(Boolean(granted));
+        done(Boolean(granted));
       });
       if (maybePromise && typeof (maybePromise as Promise<boolean>).then === 'function') {
-        (maybePromise as Promise<boolean>).then(resolve, () => resolve(false));
+        (maybePromise as Promise<boolean>).then(
+          (granted) => done(Boolean(granted)),
+          () => done(false),
+        );
       }
     });
   } catch {

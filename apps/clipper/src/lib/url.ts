@@ -144,12 +144,18 @@ export function validateServerUrl(rawUrl: string): ServerUrlValidation {
 
 /**
  * Returns the WebExtension match pattern for requesting optional_host_permissions
- * for a validated server URL.
+ * for a validated server URL. WebExtension match patterns forbid explicit ports,
+ * so the port is stripped while preserving scheme and IPv6 brackets.
  */
 export function serverOriginPattern(serverUrl: string): string | null {
   const validated = validateServerUrl(serverUrl);
   if (!validated.ok) {
     return null;
   }
-  return `${validated.origin}/*`;
+  const parsed = new URL(validated.origin);
+  const host =
+    parsed.hostname.includes(':') && !parsed.hostname.startsWith('[')
+      ? `[${parsed.hostname}]`
+      : parsed.hostname;
+  return `${parsed.protocol}//${host}/*`;
 }

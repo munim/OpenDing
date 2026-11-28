@@ -72,14 +72,19 @@ describe('URL tracking-param sanitizer', () => {
 });
 
 describe('Server URL validation', () => {
-  it('accepts clean http:// and https:// URLs and trims trailing slashes', () => {
+  it('accepts clean http:// and https:// URLs, trims trailing slashes, and strips ports in match patterns', () => {
     const res = validateServerUrl('https://tasks.example.com/opending///');
     expect(res).toEqual({
       ok: true,
       origin: 'https://tasks.example.com',
       baseUrl: 'https://tasks.example.com/opending',
     });
-    expect(serverOriginPattern('http://localhost:8080/')).toBe('http://localhost:8080/*');
+    expect(serverOriginPattern('http://localhost:8080/')).toBe('http://localhost/*');
+    expect(serverOriginPattern('https://tasks.example.com:8443/api')).toBe(
+      'https://tasks.example.com/*',
+    );
+    expect(serverOriginPattern('http://127.0.0.1:3000')).toBe('http://127.0.0.1/*');
+    expect(serverOriginPattern('http://[::1]:8080/')).toBe('http://[::1]/*');
   });
 
   it('rejects non-http(s) schemes and embedded credentials', () => {
