@@ -137,6 +137,10 @@
   } from './features/dnd';
   import { AuthScreen, authStore } from './features/auth';
   import {
+    CALENDAR_UPDATED_EVENT,
+    fetchCalendarAgendaEvents,
+  } from './features/integrations/calendarApi';
+  import {
     InviteAcceptView,
     parseInviteTokenFromPath,
     ShareSheet,
@@ -236,6 +240,13 @@
   let tagManagerOpen = $state(false);
   let shortcutsHubOpen = $state(false);
   let preferencesOpen = $state(false);
+  let fetchedCalendarEvents = $state<CalendarEvent[]>([]);
+  let calendarRefreshTick = $state(0);
+  const effectiveCalendarEvents = $derived<readonly CalendarEvent[]>(
+    fetchedCalendarEvents.length > 0
+      ? [...calendarEvents, ...fetchedCalendarEvents]
+      : calendarEvents,
+  );
   let quotaExportBusy = $state(false);
   let inviteToken = $state<string | null>(
     typeof window !== 'undefined' ? parseInviteTokenFromPath(window.location.pathname) : null,
@@ -3038,6 +3049,45 @@
     }
   });
 
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onCalendarUpdated = () => {
+      calendarRefreshTick += 1;
+    };
+    window.addEventListener(CALENDAR_UPDATED_EVENT, onCalendarUpdated);
+    return () => {
+      window.removeEventListener(CALENDAR_UPDATED_EVENT, onCalendarUpdated);
+    };
+  });
+
+  $effect(() => {
+    const isAuthed = authStore.isAuthenticated;
+    const serverUrl = authStore.serverUrl;
+    const activeToday = todayIso;
+    const _tick = calendarRefreshTick;
+    void _tick;
+
+    if (!isAuthed || !serverUrl) {
+      fetchedCalendarEvents = [];
+      return;
+    }
+
+    let cancelled = false;
+    void fetchCalendarAgendaEvents({
+      isAuthenticated: isAuthed,
+      serverUrl,
+      todayIso: activeToday,
+    }).then((events) => {
+      if (!cancelled) {
+        fetchedCalendarEvents = events;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  });
+
   type DeepLinkAddEventPayload = {
     action: 'add';
     title: string;
@@ -4336,7 +4386,7 @@
               tasks={viewTasks}
               plans={allPlans}
               repeatTemplates={allRepeatTemplates}
-              {calendarEvents}
+              calendarEvents={effectiveCalendarEvents}
               {calendarVisible}
               userId={activeUserId || undefined}
             />
@@ -4461,7 +4511,7 @@
             bind:groupByProject={groupTodayByProject}
             bind:logMode
             bind:calendarVisible
-            {calendarEvents}
+            calendarEvents={effectiveCalendarEvents}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onMoveToEvening={handleMoveToEvening}
             onMoveToDaytime={handleMoveToDaytime}
@@ -4483,7 +4533,7 @@
             areas={allAreas}
             tags={allTags}
             repeatTemplates={allRepeatTemplates}
-            {calendarEvents}
+            calendarEvents={effectiveCalendarEvents}
             {calendarVisible}
             {todayIso}
             userId={activeUserId || undefined}

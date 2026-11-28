@@ -31,6 +31,7 @@ use crate::auth::passkey::normalize_origin;
 use crate::auth::{
     ApiErrorBody, AuthConfig, AuthState, Error as AuthError, Scope, auth_router, tokens_router,
 };
+use crate::calendar_sync::{CalendarSyncService, calendar_sync_router};
 use crate::config::ServerConfig;
 use crate::db::Repository;
 use crate::email_ingest::{EmailIngestState, email_ingest_router};
@@ -69,6 +70,8 @@ pub struct AppState {
     pub email_ingest: EmailIngestState,
     /// Authoritative reminder scheduler and multi-channel push dispatcher.
     pub reminders: Arc<ReminderService>,
+    /// Read-only external ICS/CalDAV sync and secret outbound `.ics` feed service.
+    pub calendar_sync: Arc<CalendarSyncService>,
     /// Public REST API rate limiter, idempotency cache, and docs settings.
     pub api: ApiState,
     /// Optional static frontend asset directory (`OPENDING_STATIC_DIR`).
@@ -97,6 +100,10 @@ impl AppState {
             Arc::clone(&sync),
             realtime.clone(),
         ));
+        let calendar_sync = Arc::new(CalendarSyncService::from_server_config(
+            &config,
+            Arc::clone(&repo),
+        ));
         Ok(Self {
             config,
             repo,
@@ -106,6 +113,7 @@ impl AppState {
             realtime,
             email_ingest,
             reminders,
+            calendar_sync,
             api: ApiState::default(),
             static_dir: None,
         })
@@ -180,6 +188,12 @@ impl FromRef<AppState> for Arc<ReminderService> {
     }
 }
 
+impl FromRef<AppState> for Arc<CalendarSyncService> {
+    fn from_ref(input: &AppState) -> Self {
+        Arc::clone(&input.calendar_sync)
+    }
+}
+
 /// Health check response body returned by `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthResponse {
@@ -217,6 +231,7 @@ pub fn build_app(state: AppState) -> Router {
     let mcp_routes = mcp_router().with_state(state.clone());
     let email_routes = email_ingest_router().with_state(state.clone());
     let reminders_routes = reminders_router::<AppState>().with_state(state.clone());
+    let calendar_routes = calendar_sync_router::<AppState>().with_state(state.clone());
     let rest_api_routes =
         api_router()
             .with_state(state.clone())
@@ -235,6 +250,7 @@ pub fn build_app(state: AppState) -> Router {
         .merge(mcp_routes)
         .merge(email_routes)
         .merge(reminders_routes)
+        .merge(calendar_routes)
         .merge(rest_api_routes)
         .merge(import_export_routes);
 

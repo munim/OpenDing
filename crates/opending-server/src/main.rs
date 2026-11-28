@@ -65,8 +65,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let imap_supervisor_handle = state.email_ingest.spawn_imap_supervisor(
         Arc::clone(&state.repo),
         Arc::clone(&state.sync),
-        scheduler_shutdown_rx,
+        scheduler_shutdown_rx.clone(),
     );
+    let calendar_poller_handle = state.calendar_sync.spawn_poller(scheduler_shutdown_rx);
 
     let app = build_app(state);
     let listener = TcpListener::bind(server_config.bind_addr).await?;
@@ -86,6 +87,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Err(err) = imap_supervisor_handle.await {
         tracing::warn!(error = %err, "IMAP supervisor task join error during shutdown");
+    }
+    if let Err(err) = calendar_poller_handle.await {
+        tracing::warn!(error = %err, "calendar sync poller task join error during shutdown");
     }
 
     tracing::info!("opending-server shut down cleanly");
