@@ -238,6 +238,110 @@ describe('ShareSheet', () => {
       expect(screen.queryByTestId(`share-member-${BOB_ID}`)).not.toBeInTheDocument();
     });
   });
+
+  it('clears generated invite link and invite input when resourceId changes or sheet closes', async () => {
+    const OTHER_PROJ_ID = 'qqqqqqqq-qqqq-qqqq-qqqq-qqqqqqqqqqqq';
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/members') && method === 'GET') {
+        return jsonResponse({ members: [makeMember(ALICE_ID, 'alice', 'Alice', 'owner')] });
+      }
+      if (url.includes('/invites') && method === 'POST') {
+        return jsonResponse(
+          {
+            kind: 'token_invite',
+            token: 'secret_link_proj_a',
+            invite: {
+              id: 'inv-clear-1',
+              scope: { project: PROJ_ID },
+              role: 'editor',
+              token_hash: 'h',
+              created_by: ALICE_ID,
+              max_uses: 1,
+              use_count: 0,
+              expires_at: Date.now() + 86_400_000,
+              revoked_at: null,
+              created_at: Date.now(),
+            },
+          },
+          201,
+        );
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const auth = new AuthStore(fetchMock as typeof fetch);
+    auth.reset('https://tasks.example.com');
+    auth.mode = 'authenticated';
+    auth.user = makeUser(ALICE_ID, 'alice', 'Alice');
+
+    const store = new SharingStore({
+      auth,
+      getBaseUrl: () => auth.serverUrl,
+      fetchImpl: fetchMock as typeof fetch,
+    });
+
+    const { rerender } = render(ShareSheet, {
+      props: {
+        open: true,
+        resourceType: 'project',
+        resourceId: PROJ_ID,
+        resourceName: 'Project A',
+        auth,
+        store,
+      },
+    });
+
+    await fireEvent.input(screen.getByTestId('share-invite-input'), {
+      target: { value: 'carol' },
+    });
+    await fireEvent.click(screen.getByTestId('share-generate-link-btn'));
+    expect(await screen.findByTestId('share-generated-link')).toHaveTextContent('secret_link_proj_a');
+
+    // Switch to another project -> link and input must reset immediately
+    await rerender({
+      open: true,
+      resourceType: 'project',
+      resourceId: OTHER_PROJ_ID,
+      resourceName: 'Project B',
+      auth,
+      store,
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('share-generated-link-box')).not.toBeInTheDocument();
+      expect((screen.getByTestId('share-invite-input') as HTMLInputElement).value).toBe('');
+    });
+  });
+
+  it('clears sharingStore members and userDirectory on sign-out even without wipeLocalCache', async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+    const auth = new AuthStore(fetchMock as typeof fetch);
+    auth.reset('https://tasks.example.com');
+    auth.mode = 'authenticated';
+    auth.user = makeUser(ALICE_ID, 'alice', 'Alice');
+
+    const store = new SharingStore({
+      auth,
+      getBaseUrl: () => auth.serverUrl,
+      fetchImpl: fetchMock as typeof fetch,
+    });
+    store.seedMembers('project', PROJ_ID, [
+      makeMember(ALICE_ID, 'alice', 'Alice', 'owner'),
+      makeMember(BOB_ID, 'bob', 'Bob', 'viewer'),
+    ]);
+
+    expect(store.isShared('project', PROJ_ID)).toBe(true);
+    expect(store.resolveDisplayName(BOB_ID)).toBe('Bob');
+
+    // Sign out WITHOUT wiping local cache
+    await auth.logout({ wipeLocalCache: false });
+
+    expect(store.isShared('project', PROJ_ID)).toBe(false);
+    expect(store.getDirectMembers('project', PROJ_ID)).toEqual([]);
+    expect(store.resolveDisplayName(BOB_ID)).toBeNull();
+  });
 });
 
 describe('InviteAcceptView', () => {

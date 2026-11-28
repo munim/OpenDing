@@ -82,6 +82,38 @@ describe('AuthScreen', () => {
     });
   });
 
+  it('rejects unsafe javascript: OIDC redirect URLs and shows an error', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/providers')) {
+        return jsonResponse(
+          makeProviders({
+            oidc: { enabled: true, provider: 'evil', display_name: 'Unsafe SSO' },
+          }),
+        );
+      }
+      if (url.endsWith('/api/v1/auth/oidc/login?format=json')) {
+        return jsonResponse({
+          authorization_url: 'javascript:alert(1)',
+          state: 'xss',
+        });
+      }
+      return jsonResponse({ code: 'not_found', message: 'not found' }, 404);
+    });
+
+    const store = new AuthStore(fetchMock as typeof fetch);
+    store.reset('https://tasks.example.com');
+    const onOidcRedirect = vi.fn();
+
+    render(AuthScreen, { props: { store, onOidcRedirect } });
+
+    const oidcBtn = await screen.findByTestId('auth-oidc-btn');
+    await fireEvent.click(oidcBtn);
+
+    expect(await screen.findByTestId('auth-error')).toHaveTextContent('unsafe OIDC');
+    expect(onOidcRedirect).not.toHaveBeenCalled();
+  });
+
   it('handles local login with MFA TOTP prompt and succeeds on code submission', async () => {
     const user = makeUser({ totp_enabled: true });
     let loginAttempts = 0;

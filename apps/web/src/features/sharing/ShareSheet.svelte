@@ -53,6 +53,7 @@
   let confirmRemoveUserId = $state<string | null>(null);
   let mutatingUserId = $state<string | null>(null);
   let sheetError = $state<string | null>(null);
+  let lastResourceKey = $state<string>('');
 
   const key = $derived(shareResourceKey(resourceType, resourceId));
   const members = $derived(store.getEffectiveMembers(resourceType, resourceId, parentAreaId));
@@ -71,20 +72,22 @@
     const isAuthed = auth.isAuthenticated;
     const rType = resourceType;
     const rId = resourceId;
-    if (isOpen && isAuthed && rId) {
-      untrack(() => {
-        sheetError = null;
+    const nextKey = shareResourceKey(rType, rId);
+    untrack(() => {
+      if (!isOpen || nextKey !== lastResourceKey) {
+        generatedLink = null;
+        generatedLinkExpiresAt = null;
+        inviteTarget = '';
         confirmRemoveUserId = null;
+        sheetError = null;
+      }
+      lastResourceKey = nextKey;
+      if (isOpen && isAuthed && rId) {
         void store.loadMembers(rType, rId).catch(() => {
           // Keep existing cached list on transient error
         });
-      });
-    } else if (!isOpen) {
-      untrack(() => {
-        confirmRemoveUserId = null;
-        sheetError = null;
-      });
-    }
+      }
+    });
   });
 
   function buildInviteUrl(token: string): string {

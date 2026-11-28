@@ -1,6 +1,6 @@
 import { SvelteSet } from 'svelte/reactivity';
 import type { Project, Task } from '../../lib/engine/client';
-import { authStore, type FetchLike } from '../auth';
+import { authStore, type AuthStore, type FetchLike } from '../auth';
 import { SharingApiClient } from './api';
 import {
   extractShareScopeTarget,
@@ -73,11 +73,15 @@ export class SharingStore {
   private api: SharingApiClient;
   private getBaseUrl: () => string;
 
-  constructor(options: { getBaseUrl?: () => string; fetchImpl?: FetchLike } = {}) {
-    this.getBaseUrl = options.getBaseUrl ?? (() => authStore.serverUrl);
+  constructor(options: { auth?: AuthStore; getBaseUrl?: () => string; fetchImpl?: FetchLike } = {}) {
+    const auth = options.auth ?? authStore;
+    this.getBaseUrl = options.getBaseUrl ?? (() => auth.serverUrl);
     this.api = new SharingApiClient({
       getBaseUrl: this.getBaseUrl,
       fetchImpl: options.fetchImpl,
+    });
+    auth.onSessionCleared(() => {
+      this.clear();
     });
   }
 

@@ -357,10 +357,48 @@
     return authStore.user?.id || engineClient?.getUserId() || engineUserId;
   }
 
+  const VIEWER_LOCK_TOAST = 'Read-only (Viewer) — shared items cannot be modified';
+
   function isTaskReadOnly(taskId: string): boolean {
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return false;
     return sharingStore.getTaskSharingState(task, allProjects, activeUserId).readOnly;
+  }
+
+  function isTargetContainerReadOnly(parent: TaskParent | null): boolean {
+    if (!parent) return false;
+    if ('project' in parent) {
+      const proj = projectById[parent.project.project_id];
+      return (
+        sharingStore.getUserRole(
+          'project',
+          parent.project.project_id,
+          activeUserId,
+          proj?.area_id ?? null,
+        ) === 'viewer'
+      );
+    }
+    return sharingStore.getUserRole('area', parent.area, activeUserId) === 'viewer';
+  }
+
+  function blockReadOnlyTask(taskId: string): boolean {
+    if (!isTaskReadOnly(taskId)) return false;
+    toast.show(VIEWER_LOCK_TOAST);
+    return true;
+  }
+
+  function blockReadOnlyRoute(): boolean {
+    if (!activeRouteReadOnly) return false;
+    toast.show(VIEWER_LOCK_TOAST);
+    return true;
+  }
+
+  function filterEditableTaskIds(ids: readonly string[]): string[] {
+    const editable = ids.filter((id) => !isTaskReadOnly(id));
+    if (editable.length < ids.length) {
+      toast.show(VIEWER_LOCK_TOAST);
+    }
+    return editable;
   }
 
   $effect(() => {
@@ -789,7 +827,7 @@
   }
 
   async function handleMobileCompleteAndLog(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     try {
@@ -914,7 +952,12 @@
     processing: ProcessingState,
   ): Promise<void> {
     if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    const ids = [...mobileSelectedIds];
+    if (isTargetContainerReadOnly(parent)) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return;
+    }
+    const ids = filterEditableTaskIds(mobileSelectedIds);
+    if (ids.length === 0) return;
     try {
       for (const taskId of ids) {
         await engineClient.dispatch({
@@ -934,6 +977,8 @@
 
   async function handleMobileBatchCreateProjectAndMove(projectTitle: string): Promise<void> {
     if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
+    const ids = filterEditableTaskIds(mobileSelectedIds);
+    if (ids.length === 0) return;
     const cleanTitle = projectTitle.trim();
     if (!cleanTitle) return;
     const projectId = crypto.randomUUID();
@@ -959,7 +1004,8 @@
 
   async function handleMobileBatchComplete(): Promise<void> {
     if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    const ids = [...mobileSelectedIds];
+    const ids = filterEditableTaskIds(mobileSelectedIds);
+    if (ids.length === 0) return;
     try {
       for (const taskId of ids) {
         const task = allTasks.find((t) => t.id === taskId);
@@ -987,7 +1033,8 @@
 
   async function handleMobileBatchTrash(): Promise<void> {
     if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    const ids = [...mobileSelectedIds];
+    const ids = filterEditableTaskIds(mobileSelectedIds);
+    if (ids.length === 0) return;
     try {
       for (const taskId of ids) {
         await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
@@ -1135,7 +1182,7 @@
     taskId: string,
     assigneeId: string | null,
   ): Promise<void> {
-    if (!engineClient || !engineReady || isTaskReadOnly(taskId)) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const prev = allTasks.find((t) => t.id === taskId);
     if (!prev || prev.assignee_id === assigneeId) return;
     try {
@@ -1192,6 +1239,9 @@
       }
 
       const route = viewRouter.current;
+      if ((route.kind === 'project' || route.kind === 'area') && blockReadOnlyRoute()) {
+        return;
+      }
       const parent =
         route.kind === 'project'
           ? { project: { project_id: route.id, heading_id: null } }
@@ -1249,7 +1299,7 @@
   }
 
   async function handleToggleComplete(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady || isTaskReadOnly(taskId)) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const isCompleted = task.lifecycle.status === 'completed';
@@ -1308,7 +1358,7 @@
   }
 
   async function handleMobileProjectAction(action: MobileProjectAction): Promise<void> {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project') return;
+    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || blockReadOnlyRoute()) return;
     const project = projectById[activeRoute.id];
     if (!project) return;
     try {
@@ -1615,7 +1665,7 @@
     taskId: string,
     patch: { title: string; notes: string },
   ): Promise<void> {
-    if (!engineClient || !engineReady || isTaskReadOnly(taskId)) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const prev = allTasks.find((t) => t.id === taskId);
     if (!prev) return;
     if (prev.title === patch.title && prev.notes === patch.notes) return;
@@ -1658,7 +1708,7 @@
     const prevPlan = planByTask.get(taskId);
     try {
       const inverseActions: ExtendedDomainAction[] = [];
-      if (task.processing === 'inbox') {
+      if (task.processing === 'inbox' && !isTaskReadOnly(taskId)) {
         await engineClient.dispatch({
           type: 'move_task',
           task_id: taskId,
@@ -1705,7 +1755,7 @@
     taskId: string,
     deadlineIso: string | null,
   ): Promise<void> {
-    if (!engineClient || !engineReady || isTaskReadOnly(taskId)) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const prevDeadline = task.deadline;
@@ -1737,7 +1787,11 @@
     parent: TaskParent | null,
     processing: ProcessingState,
   ): Promise<void> {
-    if (!engineClient || !engineReady || isTaskReadOnly(taskId)) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
+    if (isTargetContainerReadOnly(parent)) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return;
+    }
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const prevParent = task.parent;
@@ -1770,7 +1824,7 @@
     taskId: string,
     projectTitle: string,
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const cleanTitle = projectTitle.trim();
     if (!cleanTitle) return;
     const projectId = crypto.randomUUID();
@@ -1797,7 +1851,7 @@
   }
 
   async function handleEditorToggleTag(taskId: string, tagId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const prevTags = [...task.tag_ids];
@@ -1830,7 +1884,7 @@
     taskId: string,
     rawNames: readonly string[],
   ): Promise<void> {
-    if (!engineClient || !engineReady || rawNames.length === 0) return;
+    if (!engineClient || !engineReady || rawNames.length === 0 || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
 
@@ -1902,7 +1956,7 @@
     taskId: string,
     minutes: number | null,
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const prevMinutes = task.effort_minutes;
@@ -1932,7 +1986,7 @@
     taskId: string,
     time: string | null,
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const existing = reminderByTask.get(taskId);
     try {
       if (!time) {
@@ -1961,7 +2015,7 @@
     taskId: string,
     config: { cadence: RepeatCadencePreset; interval: number; mode: RepeatModeOption },
   ): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const existingTemplate = resolveTaskRepeatTemplate(task);
@@ -2001,7 +2055,7 @@
   }
 
   async function handleEditorPauseRepeat(taskId: string, paused: boolean): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const existingTemplate = resolveTaskRepeatTemplate(task);
@@ -2020,7 +2074,7 @@
   }
 
   async function handleEditorStopRepeat(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const existingTemplate = resolveTaskRepeatTemplate(task);
@@ -2038,7 +2092,7 @@
   }
 
   async function handleEditorDuplicate(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const plan = planByTask.get(taskId);
@@ -2075,7 +2129,7 @@
   }
 
   async function handleEditorConvertToProject(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const plan = planByTask.get(taskId);
@@ -2110,7 +2164,7 @@
   }
 
   async function handleEditorToggleCancel(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const wasCanceled = task.lifecycle.status === 'canceled';
@@ -2136,7 +2190,7 @@
   }
 
   async function handleEditorTrash(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     try {
@@ -2370,8 +2424,14 @@
   ): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || !selectionStore.hasSelection) return;
+    if (isTargetContainerReadOnly(parent)) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return;
+    }
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     try {
-      const result = await executeBatchMove(ctx, selectionStore.ids, parent, processing);
+      const result = await executeBatchMove(ctx, editableIds, parent, processing);
       if (result.affectedCount === 0) return;
       bumpUndo();
       await refreshSnapshot();
@@ -2383,6 +2443,8 @@
 
   async function handleBatchCreateProjectAndMove(projectTitle: string): Promise<void> {
     if (!engineClient || !engineReady || !selectionStore.hasSelection) return;
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     const cleanTitle = projectTitle.trim();
     if (!cleanTitle) return;
     const projectId = crypto.randomUUID();
@@ -2409,8 +2471,10 @@
   async function handleBatchDone(): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || !selectionStore.hasSelection) return;
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     try {
-      const result = await executeBatchComplete(ctx, selectionStore.ids);
+      const result = await executeBatchComplete(ctx, editableIds);
       if (result.affectedCount === 0) return;
       bumpUndo();
       await refreshSnapshot();
@@ -2424,8 +2488,10 @@
   async function handleBatchDuplicate(): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || !selectionStore.hasSelection) return;
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     try {
-      const result = await executeBatchDuplicate(ctx, selectionStore.ids);
+      const result = await executeBatchDuplicate(ctx, editableIds);
       if (result.affectedCount === 0) return;
       bumpUndo();
       await refreshSnapshot();
@@ -2438,8 +2504,10 @@
   async function handleBatchTrash(): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || !selectionStore.hasSelection) return;
+    const editableIds = filterEditableTaskIds(selectionStore.ids);
+    if (editableIds.length === 0) return;
     try {
-      const result = await executeBatchTrash(ctx, selectionStore.ids);
+      const result = await executeBatchTrash(ctx, editableIds);
       if (result.affectedCount === 0) return;
       selectionStore.clear();
       bumpUndo();
@@ -2451,7 +2519,7 @@
   }
 
   async function handleCreateHeading(title: string): Promise<void> {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project') return;
+    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || blockReadOnlyRoute()) return;
     const trimmed = title.trim();
     if (!trimmed) return;
     const headingId = crypto.randomUUID();
@@ -2471,6 +2539,13 @@
 
   async function handleReorderRow(payload: RowReorderPayload): Promise<void> {
     if (!engineClient || !engineReady || payload.draggedIds.length === 0) return;
+    // Block reordering inside read-only shared Projects/Areas while still allowing personal Today reorder.
+    if (
+      (activeRoute.kind === 'project' || activeRoute.kind === 'area') &&
+      blockReadOnlyRoute()
+    ) {
+      return;
+    }
     const targetTask = allTasks.find((t) => t.id === payload.targetTaskId);
     if (!targetTask) return;
 
@@ -2597,10 +2672,13 @@
   async function handleDropHeading(payload: HeadingDropPayload): Promise<void> {
     const ctx = getBatchContext();
     if (!ctx || activeRoute.kind !== 'project' || payload.draggedIds.length === 0) return;
+    if (blockReadOnlyRoute()) return;
+    const editableIds = filterEditableTaskIds(payload.draggedIds);
+    if (editableIds.length === 0) return;
     try {
       const result = await executeBatchMove(
         ctx,
-        payload.draggedIds,
+        editableIds,
         { project: { project_id: activeRoute.id, heading_id: payload.headingId } },
         'processed',
       );
@@ -2628,10 +2706,14 @@
 
     try {
       if (target.kind === 'trash') {
-        await executeBatchTrash(ctx, resolvedIds);
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
+        await executeBatchTrash(ctx, editableIds);
       } else if (target.kind === 'logbook') {
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
         const logbookIds: string[] = [];
-        for (const taskId of resolvedIds) {
+        for (const taskId of editableIds) {
           const task = allTasks.find((t) => t.id === taskId);
           if (!task) continue;
           if (task.lifecycle.status === 'open') {
@@ -2651,7 +2733,9 @@
           });
         }
       } else if (target.kind === 'inbox') {
-        await executeBatchMove(ctx, resolvedIds, null, 'inbox');
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
+        await executeBatchMove(ctx, editableIds, null, 'inbox');
       } else if (target.kind === 'today') {
         await executeBatchWhen(ctx, resolvedIds, { scheduled: todayIso }, false);
       } else if (target.kind === 'upcoming') {
@@ -2661,14 +2745,23 @@
       } else if (target.kind === 'someday') {
         await executeBatchWhen(ctx, resolvedIds, 'someday', false);
       } else if (target.kind === 'area') {
-        await executeBatchMove(ctx, resolvedIds, { area: target.id }, 'processed');
+        const targetParent: TaskParent = { area: target.id };
+        if (isTargetContainerReadOnly(targetParent)) {
+          toast.show(VIEWER_LOCK_TOAST);
+          return;
+        }
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
+        await executeBatchMove(ctx, editableIds, targetParent, 'processed');
       } else if (target.kind === 'project') {
-        await executeBatchMove(
-          ctx,
-          resolvedIds,
-          { project: { project_id: target.id, heading_id: null } },
-          'processed',
-        );
+        const targetParent: TaskParent = { project: { project_id: target.id, heading_id: null } };
+        if (isTargetContainerReadOnly(targetParent)) {
+          toast.show(VIEWER_LOCK_TOAST);
+          return;
+        }
+        const editableIds = filterEditableTaskIds(resolvedIds);
+        if (editableIds.length === 0) return;
+        await executeBatchMove(ctx, editableIds, targetParent, 'processed');
       }
       await refreshSnapshot();
     } catch (err) {

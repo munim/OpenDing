@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import Icon from '../../lib/icons/Icon.svelte';
+  import { isValidServerUrl } from './api';
   import { authStore as defaultAuthStore, type AuthStore } from './authStore.svelte';
   import type { UserProfileResponse } from './types';
 
@@ -131,6 +132,10 @@
     }
     try {
       const authUrl = await store.beginOidcLogin();
+      if (!isValidServerUrl(authUrl)) {
+        localError = 'Server returned an invalid or unsafe OIDC authorization URL.';
+        return;
+      }
       if (onOidcRedirect) {
         onOidcRedirect(authUrl);
       } else if (typeof window !== 'undefined') {

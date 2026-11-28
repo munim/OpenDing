@@ -94,12 +94,26 @@ export class AuthStore {
   authSheetOpen = $state(false);
 
   private api: AuthApiClient;
+  private sessionClearedListeners: Array<() => void> = [];
 
   constructor(fetchImpl?: FetchLike) {
     this.api = new AuthApiClient({
       getBaseUrl: () => this.serverUrl,
       fetchImpl,
     });
+  }
+
+  onSessionCleared(listener: () => void): () => void {
+    this.sessionClearedListeners = [...this.sessionClearedListeners, listener];
+    return () => {
+      this.sessionClearedListeners = this.sessionClearedListeners.filter((l) => l !== listener);
+    };
+  }
+
+  private notifySessionCleared(): void {
+    for (const listener of this.sessionClearedListeners) {
+      listener();
+    }
   }
 
   get isAuthenticated(): boolean {
@@ -143,9 +157,11 @@ export class AuthStore {
     this.user = null;
     this.expiresAtMs = null;
     this.tokens = [];
+    this.oidcLinkedProvider = null;
     this.error = null;
     this.authSheetOpen = false;
     persistStorage(AUTH_MODE_KEY, 'local-only');
+    this.notifySessionCleared();
   }
 
   async discoverProviders(): Promise<AuthProvidersResponse | null> {
@@ -188,6 +204,7 @@ export class AuthStore {
         this.user = null;
         this.mode = 'local-only';
         persistStorage(AUTH_MODE_KEY, 'local-only');
+        this.notifySessionCleared();
       }
       return null;
     } finally {
@@ -241,6 +258,9 @@ export class AuthStore {
     this.error = null;
     try {
       const res = await this.api.getOidcLoginUrl();
+      if (!isValidServerUrl(res.authorization_url)) {
+        throw new Error('Server returned an invalid or unsafe OIDC authorization URL.');
+      }
       if (this.providers?.oidc.display_name) {
         this.oidcLinkedProvider = this.providers.oidc.display_name;
       }
@@ -269,6 +289,7 @@ export class AuthStore {
       this.oidcLinkedProvider = null;
       this.mode = 'local-only';
       persistStorage(AUTH_MODE_KEY, 'local-only');
+      this.notifySessionCleared();
       if (options.wipeLocalCache && options.onWipeLocalCache) {
         await options.onWipeLocalCache();
       }
