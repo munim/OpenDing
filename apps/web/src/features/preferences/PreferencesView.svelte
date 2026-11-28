@@ -18,6 +18,7 @@
     AccountSettingsSection,
     PatManagerSection,
   } from '../auth';
+  import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
   import { exportSnapshotToMarkdown } from './markdownExport';
 
   interface Props {
@@ -39,6 +40,7 @@
     onDownloadFile?: (filename: string, content: string, mimeType: string) => void;
     onOpenAuth?: () => void;
     onWipeLocalCache?: () => Promise<void> | void;
+    showDesktopHotkeys?: boolean;
   }
 
   let {
@@ -60,6 +62,7 @@
     onDownloadFile = triggerFileDownload,
     onOpenAuth,
     onWipeLocalCache,
+    showDesktopHotkeys,
   }: Props = $props();
 
   let fileInputEl = $state<HTMLInputElement | null>(null);
@@ -271,6 +274,8 @@
         </button>
       </div>
     </section>
+
+    <DesktopHotkeySettings forceVisible={showDesktopHotkeys} />
 
     <section class="pref-card pref-card-wide" aria-label="Local Backup & Export">
       <div class="pref-card-head">

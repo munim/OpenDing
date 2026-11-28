@@ -6,8 +6,10 @@
 
 pub mod commands;
 pub mod deep_link;
+pub mod hotkey;
 pub mod hud;
 pub mod ipc;
+pub mod ipc_server;
 pub mod storage;
 pub mod sync_worker;
 pub mod tray;
@@ -23,8 +25,12 @@ use tauri::Manager;
 use tauri_plugin_deep_link::DeepLinkExt;
 
 use crate::deep_link::{DeepLinkAction, DeepLinkPolicy};
+use crate::hotkey::HotkeyEngine;
 use crate::hud::HudController;
-use crate::ipc::{IpcRequest, IpcServerHandle, default_ipc_socket_path, spawn_ipc_server};
+use crate::ipc::{IpcServerHandle, default_ipc_socket_path};
+use crate::ipc_server::{
+    ExpandedIpcServerHandle, build_desktop_ipc_handler, spawn_expanded_ipc_server,
+};
 use crate::storage::{CredentialStore, KeyringCredentialStore, SYNC_TOKEN_ACCOUNT, SqliteStorage};
 use crate::sync_worker::{
     RealtimeTransportState, StateChangedEvent, SyncConfig, SyncLifecycleState, SyncStatusSnapshot,
@@ -41,12 +47,14 @@ pub struct DesktopState {
     sync_worker: Mutex<Option<Arc<SyncWorkerHandle>>>,
     hud: HudController,
     tray: TrayState,
+    hotkeys: Arc<HotkeyEngine>,
     allow_silent_deeplink_add: AtomicBool,
     focus_mode: AtomicBool,
     window_state_path: PathBuf,
     last_window_state: Mutex<WindowState>,
     pending_deep_links: Mutex<VecDeque<DeepLinkAction>>,
     ipc_server: Mutex<Option<IpcServerHandle>>,
+    expanded_ipc_server: Mutex<Option<ExpandedIpcServerHandle>>,
 }
 
 impl DesktopState {
@@ -65,12 +73,14 @@ impl DesktopState {
             sync_worker: Mutex::new(None),
             hud: HudController::new(),
             tray: TrayState::new(),
+            hotkeys: Arc::new(HotkeyEngine::new_default()),
             allow_silent_deeplink_add: AtomicBool::new(false),
             focus_mode: AtomicBool::new(false),
             window_state_path: window_state::default_window_state_path(),
             last_window_state: Mutex::new(WindowState::default()),
             pending_deep_links: Mutex::new(VecDeque::new()),
             ipc_server: Mutex::new(None),
+            expanded_ipc_server: Mutex::new(None),
         }
     }
 
@@ -96,6 +106,12 @@ impl DesktopState {
     #[must_use]
     pub fn tray(&self) -> &TrayState {
         &self.tray
+    }
+
+    /// Returns a reference to the cross-OS global hotkey engine.
+    #[must_use]
+    pub fn hotkeys(&self) -> &Arc<HotkeyEngine> {
+        &self.hotkeys
     }
 
     /// Returns whether closing the main window hides to the system tray instead of exiting.
@@ -175,6 +191,13 @@ impl DesktopState {
     /// Stores the active local IPC server handle for the lifetime of the desktop process.
     pub fn attach_ipc_server(&self, handle: IpcServerHandle) {
         if let Ok(mut guard) = self.ipc_server.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    /// Stores the active expanded local IPC server handle for the lifetime of the desktop process.
+    pub fn attach_expanded_ipc_server(&self, handle: ExpandedIpcServerHandle) {
+        if let Ok(mut guard) = self.expanded_ipc_server.lock() {
             *guard = Some(handle);
         }
     }
@@ -289,16 +312,23 @@ pub fn run() {
     });
     let state = DesktopState::new(storage);
 
+    let start_in_background = std::env::args().skip(1).any(|arg| arg == "--background");
+
     tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
-        .setup(|app| {
+        .setup(move |app| {
             hud::prewarm_quick_entry(app)?;
             tray::init_tray(app)?;
 
             let restored = window_state::restore_main_window_state(app);
             app.state::<DesktopState>()
                 .set_focus_mode(restored.focus_mode);
+
+            if start_in_background && let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.hide();
+            }
 
             // Buffer any cold-start deep links before webview JS mounts so they are never dropped.
             let policy = app.state::<DesktopState>().deep_link_policy();
@@ -355,16 +385,14 @@ pub fn run() {
             );
             desktop_state.attach_sync_worker(worker);
 
-            match spawn_ipc_server(
+            hotkey::init_hotkeys(&app_handle, Arc::clone(desktop_state.hotkeys()));
+
+            match spawn_expanded_ipc_server(
                 socket_path,
-                Arc::new(move |req| match req {
-                    IpcRequest::OpenQuickEntry { prefill } => {
-                        hud::show_quick_entry_on_main_thread(&app_handle, prefill)
-                    }
-                }),
+                build_desktop_ipc_handler(app_handle.clone()),
             ) {
                 Ok(handle) => {
-                    desktop_state.attach_ipc_server(handle);
+                    desktop_state.attach_expanded_ipc_server(handle);
                 }
                 Err(err) => {
                     eprintln!("warning: failed to start OpenDing local IPC server: {err}");
@@ -394,6 +422,8 @@ pub fn run() {
             commands::quick_entry_resize,
             commands::quick_entry_set_picker_open,
             deep_link::take_pending_deep_link,
+            hotkey::hotkey_get_status,
+            hotkey::hotkey_update_binding,
             window_state::get_window_focus_mode,
             window_state::set_window_focus_mode,
         ])
