@@ -164,6 +164,7 @@
   import Icon from './lib/icons/Icon.svelte';
   import type { IconName } from './lib/icons/icons';
   import { readBootstrapRemoteSyncConfig, syncRuntime } from './lib/sync';
+  import { createDesktopKeyAdapter, isDesktopRuntime } from './lib/keyboard/desktop-map';
   import { createKeyboardRouter } from './lib/keyboard/router';
   import FloatingSurface from './lib/ui/FloatingSurface.svelte';
   import { getSurfaceStackSize } from './lib/ui/surfaceStack';
@@ -3010,8 +3011,109 @@
     }
   });
 
+  type DeepLinkEventPayload =
+    | {
+        action: 'add';
+        title: string;
+        notes?: string;
+        when?: string;
+        deadline?: string;
+        tags?: readonly string[];
+        list?: string;
+        checklist?: readonly string[];
+        source_url?: string;
+        requires_confirmation?: boolean;
+      }
+    | {
+        action: 'show';
+        id: string;
+      }
+    | {
+        action: 'search';
+        query: string;
+      };
+
+  async function handleDeepLinkAction(payload: DeepLinkEventPayload): Promise<void> {
+    if (!payload || typeof payload !== 'object') return;
+    if (payload.action === 'search') {
+      const q = payload.query?.trim() ?? '';
+      if (q) {
+        openQuickFindWithSeed(q);
+      }
+      return;
+    }
+    if (payload.action === 'show') {
+      const targetTask = allTasks.find((t) => t.id === payload.id);
+      if (targetTask) {
+        handlePaletteSelectTask(targetTask.id);
+        return;
+      }
+      const targetProject = allProjects.find((p) => p.id === payload.id);
+      if (targetProject) {
+        navigateTo({ kind: 'project', id: targetProject.id });
+        return;
+      }
+      const targetArea = allAreas.find((a) => a.id === payload.id);
+      if (targetArea) {
+        navigateTo({ kind: 'area', id: targetArea.id });
+        return;
+      }
+      toast.show('Item not found');
+      return;
+    }
+    if (payload.action === 'add') {
+      const title = payload.title?.trim() ?? '';
+      if (!title) return;
+      if (payload.requires_confirmation === false) {
+        await submitQuickEntry(title);
+      } else {
+        captureTitle = title;
+        await focusQuickCapture();
+      }
+    }
+  }
+
+  function getActiveTaskIdForDesktopShortcut(): string | null {
+    return editingTaskId ?? primarySelectedTask?.id ?? null;
+  }
+
+  async function handleDesktopReorder(direction: 'up' | 'down'): Promise<void> {
+    const activeId = getActiveTaskIdForDesktopShortcut();
+    if (!activeId) return;
+    const orderedIds = getVisibleTaskIds();
+    const idx = orderedIds.indexOf(activeId);
+    if (idx === -1) return;
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    const targetTaskId = orderedIds[targetIdx];
+    if (!targetTaskId) return;
+    await handleReorderRow({
+      draggedIds: selectionStore.isSelected(activeId) && selectionStore.count > 1 ? [...selectionStore.ids] : [activeId],
+      targetTaskId,
+      edge: direction === 'up' ? 'above' : 'below',
+      orderedIds,
+      targetZone: null,
+    });
+  }
+
+  function handleDesktopShowParentList(): void {
+    const activeId = getActiveTaskIdForDesktopShortcut();
+    if (!activeId) return;
+    const task = allTasks.find((t) => t.id === activeId);
+    if (!task) return;
+    if (task.parent && 'project' in task.parent) {
+      navigateTo({ kind: 'project', id: task.parent.project.project_id });
+    } else if (task.parent && 'area' in task.parent) {
+      navigateTo({ kind: 'area', id: task.parent.area });
+    } else if (task.processing === 'inbox') {
+      navigateTo({ kind: 'inbox' });
+    } else {
+      navigateTo({ kind: 'anytime' });
+    }
+  }
+
   onMount(() => {
-    const keyboard = createKeyboardRouter();
+    const desktopRuntime = isDesktopRuntime();
+    const keyboard = createKeyboardRouter(createDesktopKeyAdapter({ isDesktop: desktopRuntime }));
     const noOverlayOpen = (): boolean => !quickFindOpen && getSurfaceStackSize() === 0;
 
     keyboard.register({
@@ -3151,7 +3253,286 @@
       });
     });
 
+    if (desktopRuntime) {
+      keyboard.register({
+        id: 'new-task',
+        keys: 'Mod+n',
+        when: noOverlayOpen,
+        handler: () => void focusQuickCapture(),
+      });
+
+      keyboard.register({
+        id: 'new-below-selection',
+        keys: 'Space',
+        when: () =>
+          noOverlayOpen() &&
+          !editingTaskId &&
+          Boolean(
+            document.activeElement instanceof HTMLElement &&
+              document.activeElement.closest('[data-testid="engine-task-row"]'),
+          ),
+        handler: () => void focusQuickCapture(),
+      });
+
+      keyboard.register({
+        id: 'new-project',
+        keys: 'Alt+Mod+n',
+        when: noOverlayOpen,
+        handler: () => void openSidebarCreator('project'),
+      });
+
+      keyboard.register({
+        id: 'new-heading',
+        keys: 'Shift+Mod+n',
+        when: () => noOverlayOpen() && activeRoute.kind === 'project',
+        handler: () => void handleCreateHeading('New Heading'),
+      });
+
+      keyboard.register({
+        id: 'add-checklist',
+        keys: 'Shift+Mod+c',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'schedule-today',
+        keys: 'Mod+t',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchWhen({ scheduled: todayIso }, false);
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorSelectWhen(activeId, { scheduled: todayIso }, false);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'schedule-evening',
+        keys: 'Mod+e',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchEvening();
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleMoveToEvening(activeId);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'schedule-anytime',
+        keys: 'Mod+r',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchWhen('active', false);
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorSelectWhen(activeId, 'active', false);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'schedule-someday',
+        keys: 'Mod+o',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchWhen('someday', false);
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorSelectWhen(activeId, 'someday', false);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'edit-deadline',
+        keys: 'Shift+Mod+d',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'edit-repeat',
+        keys: 'Shift+Mod+r',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'edit-tags',
+        keys: 'Shift+Mod+t',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          } else {
+            openTagManager();
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'complete-task',
+        keys: 'Mod+k',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchDone();
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleToggleComplete(activeId);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'cancel-task',
+        keys: 'Alt+Mod+k',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorToggleCancel(activeId);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'move-task',
+        keys: 'Shift+Mod+m',
+        when: noOverlayOpen,
+        handler: () => {
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            editingTaskId = activeId;
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'duplicate-task',
+        keys: 'Mod+d',
+        when: noOverlayOpen,
+        handler: () => {
+          if (selectionStore.count > 1) {
+            void handleBatchDuplicate();
+            return;
+          }
+          const activeId = getActiveTaskIdForDesktopShortcut();
+          if (activeId) {
+            void handleEditorDuplicate(activeId);
+          }
+        },
+      });
+
+      keyboard.register({
+        id: 'reorder-up',
+        keys: 'Mod+ArrowUp',
+        when: noOverlayOpen,
+        handler: () => void handleDesktopReorder('up'),
+      });
+
+      keyboard.register({
+        id: 'reorder-down',
+        keys: 'Mod+ArrowDown',
+        when: noOverlayOpen,
+        handler: () => void handleDesktopReorder('down'),
+      });
+
+      keyboard.register({
+        id: 'show-parent-list',
+        keys: 'Mod+l',
+        when: noOverlayOpen,
+        handler: () => handleDesktopShowParentList(),
+      });
+    }
+
     const detach = keyboard.attach(window);
+
+    const handleDeepLinkDomEvent = (event: Event): void => {
+      const detail = (event as CustomEvent<DeepLinkEventPayload>).detail;
+      if (detail) {
+        void handleDeepLinkAction(detail);
+      }
+    };
+    window.addEventListener('opending:deeplink', handleDeepLinkDomEvent);
+
+    let unlistenTauriDeepLink: (() => void) | null = null;
+    if (desktopRuntime) {
+      const tauriInternals = (
+        window as unknown as {
+          __TAURI_INTERNALS__?: {
+            invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+            transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number;
+          };
+        }
+      ).__TAURI_INTERNALS__;
+      if (tauriInternals?.invoke && tauriInternals?.transformCallback) {
+        const callbackId = tauriInternals.transformCallback((rawEvent) => {
+          const wrapped = rawEvent as { payload?: DeepLinkEventPayload } | DeepLinkEventPayload;
+          const payload =
+            wrapped && typeof wrapped === 'object' && 'payload' in wrapped
+              ? wrapped.payload
+              : (wrapped as DeepLinkEventPayload);
+          if (payload) {
+            void handleDeepLinkAction(payload);
+          }
+        });
+        void tauriInternals
+          .invoke<number>('plugin:event|listen', {
+            event: 'opending:deeplink',
+            target: { kind: 'Any' },
+            handler: callbackId,
+          })
+          .then((eventId) => {
+            if (disposed) {
+              void tauriInternals
+                .invoke?.('plugin:event|unlisten', { event: 'opending:deeplink', eventId })
+                ?.catch(() => undefined);
+            } else {
+              unlistenTauriDeepLink = () => {
+                void tauriInternals
+                  .invoke?.('plugin:event|unlisten', { event: 'opending:deeplink', eventId })
+                  ?.catch(() => undefined);
+              };
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
 
     const handleTypeToSearch = (event: KeyboardEvent): void => {
       if (
@@ -3248,6 +3629,8 @@
 
     return () => {
       disposed = true;
+      window.removeEventListener('opending:deeplink', handleDeepLinkDomEvent);
+      unlistenTauriDeepLink?.();
       window.removeEventListener('popstate', handlePopState);
       stopOnlineSync();
       swController?.dispose();
