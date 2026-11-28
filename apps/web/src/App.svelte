@@ -55,6 +55,7 @@
     type SwController,
   } from './features/pwa';
   import { Sidebar, type SidebarDropTarget } from './features/sidebar';
+  import { SyncStatusPill } from './features/sync-status';
   import {
     buildRepeatCadence,
     cleanTagName,
@@ -162,6 +163,7 @@
   } from './lib/engine';
   import Icon from './lib/icons/Icon.svelte';
   import type { IconName } from './lib/icons/icons';
+  import { readBootstrapRemoteSyncConfig, syncRuntime } from './lib/sync';
   import { createKeyboardRouter } from './lib/keyboard/router';
   import FloatingSurface from './lib/ui/FloatingSurface.svelte';
   import { getSurfaceStackSize } from './lib/ui/surfaceStack';
@@ -260,6 +262,8 @@
   let engineReady = $state(false);
   let engineError = $state<string | null>(null);
   let engineUserId = $state('');
+  let hasBootstrapSyncOverride = $state(false);
+  let wiredAuthSyncKey: string | null = null;
 
   let captureTitle = $state('');
   let captureBusy = $state(false);
@@ -587,7 +591,7 @@
         })
         .map((entry) => entry.task);
     }
-    const ctx = resolveOrderContextForRoute(route, engineUserId);
+    const ctx = resolveOrderContextForRoute(route, activeUserId);
     return sortTasksByOrderContext(allTasks, allOrderEntries, ctx);
   });
 
@@ -2624,7 +2628,7 @@
         }
       }
 
-      const orderContext = resolveOrderContextForRoute(activeRoute, engineUserId, targetTask);
+      const orderContext = resolveOrderContextForRoute(activeRoute, activeUserId, targetTask);
       if (orderContext) {
         const existingPositions = buildOrderMapForContext(allOrderEntries, orderContext);
         const updates = computeReorderPositions({
@@ -2983,6 +2987,25 @@
     }
   });
 
+  $effect(() => {
+    if (!engineReady || hasBootstrapSyncOverride) return;
+    const signedInUser = authStore.isAuthenticated ? authStore.user : null;
+    const serverUrl = authStore.serverUrl;
+    if (signedInUser && serverUrl) {
+      const nextKey = `${signedInUser.id}@${serverUrl}`;
+      if (wiredAuthSyncKey !== nextKey) {
+        wiredAuthSyncKey = nextKey;
+        void syncRuntime.configureRemote({
+          baseUrl: serverUrl,
+          userId: signedInUser.id,
+        });
+      }
+    } else if (wiredAuthSyncKey !== null) {
+      wiredAuthSyncKey = null;
+      void syncRuntime.configureRemote(null);
+    }
+  });
+
   onMount(() => {
     const keyboard = createKeyboardRouter();
     const noOverlayOpen = (): boolean => !quickFindOpen && getSurfaceStackSize() === 0;
@@ -3178,12 +3201,26 @@
 
     let disposed = false;
     let unsubscribeEngine: (() => void) | null = null;
-    const client = wrapEngineWithQuotaMonitor(createEngineClient());
+    const unsubscribeScopeRevoked = syncRuntime.onScopeRevoked(
+      ({ resourceType, resourceId, evictedProjectIds }) => {
+        const current = viewRouter.current;
+        const viewingRevoked =
+          (current.kind === 'project' && evictedProjectIds.includes(current.id)) ||
+          (resourceType === 'area' && current.kind === 'area' && current.id === resourceId);
+        if (viewingRevoked) {
+          navigateTo({ kind: 'today' });
+          toast.show('Access to this shared list was removed');
+        }
+      },
+    );
+    const client = syncRuntime.wrapEngine(wrapEngineWithQuotaMonitor(createEngineClient()));
     engineClient = client;
 
     void (async () => {
       try {
-        await client.init();
+        const bootstrapSync = readBootstrapRemoteSyncConfig();
+        hasBootstrapSyncOverride = bootstrapSync !== null;
+        await client.init(bootstrapSync?.userId ? { userId: bootstrapSync.userId } : undefined);
         if (disposed) {
           await client.close();
           return;
@@ -3195,6 +3232,9 @@
           void refreshSnapshot();
         });
         await refreshSnapshot();
+        if (bootstrapSync && !disposed) {
+          void syncRuntime.configureRemote(bootstrapSync);
+        }
       } catch (err) {
         if (!disposed) {
           engineError = err instanceof Error ? err.message : String(err);
@@ -3209,6 +3249,7 @@
       swController?.dispose();
       window.removeEventListener('keydown', handleTypeToSearch);
       detach();
+      unsubscribeScopeRevoked();
       unsubscribeEngine?.();
       void client.close();
       engineClient = null;
@@ -3464,7 +3505,20 @@
       onOpenShortcuts={() => openShortcutsHub()}
       onOpenPreferences={toggleOptions}
       onDropTask={(target, ids) => void handleSidebarDrop(target, ids)}
-    />
+    >
+      {#snippet syncStatus()}
+        <SyncStatusPill
+          syncState={syncRuntime.status}
+          pendingOps={syncRuntime.pendingOps}
+          lastSyncedAt={syncRuntime.lastSyncedAt}
+          transport={syncRuntime.transport}
+          rejectedOps={syncRuntime.rejectedOps}
+          remoteConfigured={syncRuntime.remoteConfigured}
+          onSyncNow={() => syncRuntime.triggerSync()}
+          onClearRejected={() => syncRuntime.clearRejectedOps()}
+        />
+      {/snippet}
+    </Sidebar>
   {/if}
 
   <main>
@@ -4180,7 +4234,21 @@
       nestedThemeAnchor = anchorEl;
       nestedThemeOpen = !nestedThemeOpen;
     }}
-  />
+  >
+    {#snippet syncStatus()}
+      <SyncStatusPill
+        variant="row"
+        syncState={syncRuntime.status}
+        pendingOps={syncRuntime.pendingOps}
+        lastSyncedAt={syncRuntime.lastSyncedAt}
+        transport={syncRuntime.transport}
+        rejectedOps={syncRuntime.rejectedOps}
+        remoteConfigured={syncRuntime.remoteConfigured}
+        onSyncNow={() => syncRuntime.triggerSync()}
+        onClearRejected={() => syncRuntime.clearRejectedOps()}
+      />
+    {/snippet}
+  </MobileViewOptionsSheet>
 
   <MobileQuickEntryHost
     bind:open={mobileShell.quickEntryOpen}

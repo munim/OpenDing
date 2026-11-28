@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import type { Area, Project, Task, ViewCounts } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
   import type { IconName } from '../../lib/icons/icons';
@@ -52,6 +53,7 @@
     onOpenShortcuts: (anchor: HTMLElement | null) => void;
     onOpenPreferences: (anchor: HTMLElement | null) => void;
     onDropTask?: (target: SidebarDropTarget, taskIds: string[]) => void;
+    syncStatus?: Snippet;
   }
 
   let {
@@ -71,6 +73,7 @@
     onOpenShortcuts,
     onOpenPreferences,
     onDropTask,
+    syncStatus,
   }: Props = $props();
 
   let creatorOpen = $state(false);
@@ -412,6 +415,12 @@
     onCancel={() => (creatorOpen = false)}
   />
 
+  {#if syncStatus}
+    <div class="rail-sync-foot" data-testid="sidebar-sync-footer">
+      {@render syncStatus()}
+    </div>
+  {/if}
+
   <div class="rail-foot">
     <button
       type="button"
@@ -634,6 +643,11 @@
   .trash-item {
     color: var(--muted);
     font-size: 13px;
+  }
+
+  .rail-sync-foot {
+    padding: 4px 0;
+    border-top: 1px solid var(--rail-border);
   }
 
   .new-list-btn {

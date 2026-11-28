@@ -1,0 +1,1118 @@
+import type {
+  DispatchOptions,
+  DispatchResult,
+  DomainAction,
+  EngineClient,
+  EngineEvent,
+  Snapshot,
+} from '../engine/client';
+import { computeBackoffMs, type BackoffOptions } from './backoff';
+import { SyncOutbox, type SyncOutboxOptions } from './outbox';
+import {
+  RealtimeClient,
+  type EventSourceConstructorLike,
+  type WebSocketConstructorLike,
+} from './realtime';
+import {
+  applyRemoteOpsToEngine,
+  buildMergeEnvelopesFromSnapshot,
+  evictRevokedScope,
+  isActivelyTyping,
+  reconcileSnapshotWithOutbox,
+} from './reconcile';
+import {
+  SyncAuthError,
+  SyncGoneError,
+  SyncHttpError,
+  SyncHttpTransport,
+  SyncNetworkError,
+  type FetchLike,
+} from './transport';
+import {
+  DEFAULT_CLIENT_PULL_LIMIT,
+  MAX_CLIENT_PUSH_BATCH,
+  PROTOCOL_VERSION,
+  type LiveDeltaEvent,
+  type OpEnvelope,
+  type PushResponse,
+  type RealtimeTransportState,
+  type RejectedOpRecord,
+  type RemoteSyncConfig,
+  type ScopeRevokedEvent,
+  type ServerOpRecord,
+  type SyncSnapshotResponse,
+  type SyncState,
+  type SyncStatusSnapshot,
+} from './types';
+
+export interface SyncRuntimeOptions {
+  outbox?: SyncOutbox;
+  outboxOptions?: SyncOutboxOptions;
+  transport?: SyncHttpTransport;
+  fetch?: FetchLike;
+  WebSocket?: WebSocketConstructorLike | null;
+  EventSource?: EventSourceConstructorLike | null;
+  pushDebounceMs?: number;
+  backoff?: BackoffOptions;
+  now?: () => number;
+  document?: Document | null;
+  window?: Window | null;
+  isOnline?: () => boolean;
+}
+
+const APPLIED_OP_CACHE_LIMIT = 5_000;
+
+export class SyncRuntime {
+  status = $state<SyncState>({ kind: 'local_only' });
+  pendingOps = $state<number>(0);
+  lastSyncedAt = $state<number | null>(null);
+  cursor = $state<number>(0);
+  deviceId = $state<string>('');
+  transport = $state<RealtimeTransportState>('disconnected');
+  rejectedOps = $state<RejectedOpRecord[]>([]);
+  remoteConfigured = $state<boolean>(false);
+  deferredRemoteCount = $state<number>(0);
+
+  private readonly outbox: SyncOutbox;
+  private readonly http: SyncHttpTransport;
+  private readonly realtime: RealtimeClient;
+  private readonly pushDebounceMs: number;
+  private readonly backoffOptions: BackoffOptions;
+  private readonly now: () => number;
+  private readonly docOverride?: Document | null;
+  private readonly winOverride?: Window | null;
+  private readonly isOnlineFn: () => boolean;
+
+  private rawEngine: EngineClient | null = null;
+  private remoteConfig: RemoteSyncConfig | null = null;
+  private wrappedListeners: Array<(event: EngineEvent) => void> = [];
+  private scopeRevokedListeners: Array<(event: ScopeRevokedEvent) => void> = [];
+  private appliedOpIds: Record<string, true> = Object.create(null) as Record<string, true>;
+  private appliedOpOrder: string[] = [];
+
+  private rawUnsubscribe: (() => void) | null = null;
+  private configGeneration = 0;
+  private bootstrapped = false;
+  private suppressEngineNotifications = false;
+  private syncInFlight: Promise<void> | null = null;
+  private syncAgainRequested = false;
+  private pushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryAttempt = 0;
+
+  private deferredRemoteOps: ServerOpRecord[] = [];
+  private deferredLatestSeq = 0;
+  private deferredSnapshot: SyncSnapshotResponse | null = null;
+  private deferredRefreshPending = false;
+  private flushFocusTimer: ReturnType<typeof setTimeout> | null = null;
+  private lifecycleAttached = false;
+  private disposed = false;
+
+  constructor(options: SyncRuntimeOptions = {}) {
+    this.outbox = options.outbox ?? new SyncOutbox(options.outboxOptions);
+    this.http = options.transport ?? new SyncHttpTransport({ fetch: options.fetch });
+    this.pushDebounceMs = options.pushDebounceMs ?? 200;
+    this.backoffOptions = options.backoff ?? {};
+    this.now = options.now ?? (() => Date.now());
+    this.docOverride = options.document;
+    this.winOverride = options.window;
+    this.isOnlineFn =
+      options.isOnline ??
+      (() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
+
+    this.realtime = new RealtimeClient({
+      WebSocket: options.WebSocket,
+      EventSource: options.EventSource,
+      backoff: this.backoffOptions,
+      onEvent: (event) => {
+        void this.handleRealtimeEvent(event);
+      },
+      onTransportChange: (next) => {
+        this.transport = next;
+      },
+      onOpen: () => {
+        // Catch up any deltas missed while disconnected.
+        if (this.remoteConfig && this.status.kind !== 'auth_expired') {
+          void this.triggerSync();
+        }
+      },
+    });
+  }
+
+  private getDoc(): Document | null {
+    if (this.docOverride !== undefined) return this.docOverride;
+    return typeof document !== 'undefined' ? document : null;
+  }
+
+  private getWin(): Window | null {
+    if (this.winOverride !== undefined) return this.winOverride;
+    return typeof window !== 'undefined' ? window : null;
+  }
+
+  private rememberAppliedOp(opId: string): void {
+    if (this.appliedOpIds[opId]) return;
+    this.appliedOpIds[opId] = true;
+    this.appliedOpOrder.push(opId);
+    if (this.appliedOpOrder.length > APPLIED_OP_CACHE_LIMIT) {
+      const oldest = this.appliedOpOrder.shift();
+      if (oldest) delete this.appliedOpIds[oldest];
+    }
+  }
+
+  private getAppliedOpSetAdapter(): Set<string> {
+    return {
+      has: (opId: string) => Boolean(this.appliedOpIds[opId]),
+      add: (opId: string) => {
+        this.rememberAppliedOp(opId);
+        return this.getAppliedOpSetAdapter();
+      },
+    } as unknown as Set<string>;
+  }
+
+  private isStale(gen: number, config: RemoteSyncConfig): boolean {
+    return this.disposed || this.configGeneration !== gen || this.remoteConfig !== config;
+  }
+
+  private async advanceCursor(
+    seq: number,
+    config: RemoteSyncConfig,
+    gen: number,
+  ): Promise<void> {
+    if (this.isStale(gen, config)) return;
+    const next = Math.max(0, Math.floor(seq));
+    if (next <= this.cursor) return;
+    this.cursor = next;
+    await this.outbox.setCursor(next);
+  }
+
+  private emitToWrappedListeners(event: EngineEvent): void {
+    for (const listener of this.wrappedListeners) {
+      listener(event);
+    }
+  }
+
+  /**
+   * Wraps an `EngineClient` without modifying engine internals:
+   * - Local `dispatch()` commits locally first (`<15ms`), never waits on network.
+   * - When remote sync is configured, durably enqueues an `OpEnvelope` into `op_outbox`
+   *   and triggers a debounced `200ms` background push.
+   * - In `LocalOnly` mode (`configureRemote(null)`), behaves 100% locally with zero network I/O.
+   */
+  wrapEngine(engine: EngineClient): EngineClient {
+    this.rawUnsubscribe?.();
+    this.rawEngine = engine;
+    this.rawUnsubscribe = engine.subscribe((event) => {
+      if (this.suppressEngineNotifications) return;
+      this.emitToWrappedListeners(event);
+    });
+
+    return {
+      init: async (config) => {
+        await engine.init(config);
+        await this.outbox.init();
+        this.syncStateFromOutbox(await this.outbox.count());
+      },
+      dispatch: async (action: DomainAction, options?: DispatchOptions): Promise<DispatchResult> => {
+        const effectiveOptions: DispatchOptions | undefined =
+          this.remoteConfig?.userId && !options?.actorId
+            ? { ...options, actorId: this.remoteConfig.userId }
+            : options;
+        const result = await engine.dispatch(action, effectiveOptions);
+        this.rememberAppliedOp(result.op.meta.op_id);
+
+        if (this.remoteConfig) {
+          try {
+            await this.outbox.enqueue({
+              op_id: result.op.meta.op_id,
+              actor_id: result.op.meta.actor_id,
+              actor_type: result.op.meta.actor_type,
+              timestamp_ms: result.op.meta.timestamp_ms,
+              action: result.op.action,
+            });
+            this.pendingOps = await this.outbox.count();
+            if (!this.isOnlineFn()) {
+              this.status = {
+                kind: 'offline',
+                pendingOps: this.pendingOps,
+                lastSyncedAt: this.lastSyncedAt,
+              };
+            } else if (this.status.kind !== 'auth_expired') {
+              this.scheduleDebouncedPush();
+            }
+          } catch {
+            // Never fail a committed local mutation if outbox persistence hits an error.
+          }
+        }
+
+        return result;
+      },
+      queryView: (view) =>
+        engine.queryView(
+          this.remoteConfig?.userId && !view.user_id
+            ? { ...view, user_id: this.remoteConfig.userId }
+            : view,
+        ),
+      subscribe: (listener) => {
+        if (!this.wrappedListeners.includes(listener)) {
+          this.wrappedListeners.push(listener);
+        }
+        return () => {
+          this.wrappedListeners = this.wrappedListeners.filter((l) => l !== listener);
+        };
+      },
+      exportJson: () => engine.exportJson(),
+      importJson: (payload) => engine.importJson(payload),
+      parseQuickEntry: (input, todayIso) => engine.parseQuickEntry(input, todayIso),
+      getUserId: () => this.remoteConfig?.userId || engine.getUserId(),
+      close: async () => {
+        this.dispose();
+        await engine.close();
+      },
+    };
+  }
+
+  getSyncStatus(): SyncStatusSnapshot {
+    return {
+      state: this.status,
+      pendingOps: this.pendingOps,
+      lastSyncedAt: this.lastSyncedAt,
+      cursor: this.cursor,
+      deviceId: this.deviceId,
+      transport: this.transport,
+      rejectedOps: [...this.rejectedOps],
+      remoteConfigured: this.remoteConfigured,
+      deferredRemoteCount: this.deferredRemoteCount,
+    };
+  }
+
+  onScopeRevoked(listener: (event: ScopeRevokedEvent) => void): () => void {
+    if (!this.scopeRevokedListeners.includes(listener)) {
+      this.scopeRevokedListeners.push(listener);
+    }
+    return () => {
+      this.scopeRevokedListeners = this.scopeRevokedListeners.filter((l) => l !== listener);
+    };
+  }
+
+  async clearRejectedOps(): Promise<void> {
+    await this.outbox.clearRejectedOps();
+    this.rejectedOps = [];
+  }
+
+  /**
+   * Configures or disables remote synchronization.
+   * Passing `null` returns cleanly to `LocalOnly` mode with zero network activity.
+   */
+  async configureRemote(config: RemoteSyncConfig | null): Promise<void> {
+    this.configGeneration += 1;
+    const gen = this.configGeneration;
+    this.clearTimers();
+
+    if (!config) {
+      this.remoteConfig = null;
+      this.remoteConfigured = false;
+      this.bootstrapped = false;
+      this.retryAttempt = 0;
+      this.deferredRemoteOps = [];
+      this.deferredLatestSeq = 0;
+      this.deferredSnapshot = null;
+      this.deferredRefreshPending = false;
+      this.deferredRemoteCount = 0;
+      this.realtime.disconnect();
+      this.detachLifecycleListeners();
+      this.status = { kind: 'local_only' };
+      return;
+    }
+
+    this.disposed = false;
+    this.remoteConfig = config;
+    this.remoteConfigured = true;
+    this.retryAttempt = 0;
+    this.deferredRemoteOps = [];
+    this.deferredLatestSeq = 0;
+    this.deferredSnapshot = null;
+    this.deferredRefreshPending = false;
+    this.deferredRemoteCount = 0;
+
+    await this.outbox.init();
+    if (this.isStale(gen, config)) return;
+    this.syncStateFromOutbox(await this.outbox.count());
+    if (this.isStale(gen, config)) return;
+    this.bootstrapped = this.cursor > 0;
+    this.attachLifecycleListeners();
+
+    // Optional local-only task merge on fresh sign-in (`cursor === 0`).
+    if (config.mergeLocalOnSignIn && this.cursor === 0 && this.rawEngine) {
+      try {
+        const localJson = await this.rawEngine.exportJson();
+        if (this.isStale(gen, config)) return;
+        const localSnap = JSON.parse(localJson) as Snapshot;
+        const actorId = config.userId || this.rawEngine.getUserId();
+        const mergeInputs = buildMergeEnvelopesFromSnapshot(localSnap, actorId, 'human', this.now());
+        if (mergeInputs.length > 0) {
+          const enqueued = await this.outbox.enqueueBatch(mergeInputs);
+          if (this.isStale(gen, config)) return;
+          for (const env of enqueued) {
+            this.rememberAppliedOp(env.op_id);
+          }
+          this.pendingOps = await this.outbox.count();
+        }
+      } catch {
+        // Proceed with bootstrap even if local export fails.
+      }
+    }
+
+    if (this.isStale(gen, config)) return;
+
+    if (!this.isOnlineFn()) {
+      this.status = {
+        kind: 'offline',
+        pendingOps: this.pendingOps,
+        lastSyncedAt: this.lastSyncedAt,
+      };
+      return;
+    }
+
+    await this.triggerSync();
+    if (this.isStale(gen, config)) return;
+
+    if (
+      this.status.kind !== 'auth_expired' &&
+      this.realtime.getState() === 'disconnected'
+    ) {
+      this.realtime.connect(config);
+    }
+  }
+
+  /**
+   * Triggers an immediate push + pull synchronization pass (coalesced if already running).
+   */
+  async triggerSync(): Promise<void> {
+    if (!this.remoteConfig || this.disposed) {
+      return;
+    }
+
+    if (this.syncInFlight) {
+      this.syncAgainRequested = true;
+      return this.syncInFlight;
+    }
+
+    const run = (async () => {
+      do {
+        this.syncAgainRequested = false;
+        await this.performSyncPass();
+      } while (this.syncAgainRequested && this.remoteConfig && !this.disposed);
+    })();
+
+    this.syncInFlight = run;
+    try {
+      await run;
+    } finally {
+      this.syncInFlight = null;
+    }
+  }
+
+  private async performSyncPass(): Promise<void> {
+    const config = this.remoteConfig;
+    const gen = this.configGeneration;
+    if (!config || this.disposed) return;
+
+    this.clearRetryTimer();
+    this.clearPushDebounceTimer();
+
+    await this.outbox.init();
+    if (this.isStale(gen, config)) return;
+    this.pendingOps = await this.outbox.count();
+    if (this.isStale(gen, config)) return;
+
+    if (!this.isOnlineFn()) {
+      this.status = {
+        kind: 'offline',
+        pendingOps: this.pendingOps,
+        lastSyncedAt: this.lastSyncedAt,
+      };
+      return;
+    }
+
+    this.status = {
+      kind: 'syncing',
+      pendingOps: this.pendingOps,
+      lastSyncedAt: this.lastSyncedAt,
+    };
+
+    try {
+      // Fresh bootstrap if we have never fetched a snapshot or cursor yet.
+      if (!this.bootstrapped && this.cursor === 0) {
+        await this.bootstrapFromSnapshot(config, gen);
+        if (this.isStale(gen, config)) return;
+      }
+
+      // 1. Flush durable outbox in <=200-op batches.
+      await this.flushOutbox(config, gen);
+      if (this.isStale(gen, config)) return;
+
+      // 2. Paginated pull since cursor (handling 410 Gone transparently while preserving outbox).
+      await this.pullDeltasWithRecovery(config, gen);
+      if (this.isStale(gen, config)) return;
+
+      // 3. If a 410 recovery or merge re-queued pending ops, ensure they are flushed.
+      if ((await this.outbox.count()) > 0) {
+        if (this.isStale(gen, config)) return;
+        await this.flushOutbox(config, gen);
+        if (this.isStale(gen, config)) return;
+      }
+
+      const remainingOps = await this.outbox.count();
+      if (this.isStale(gen, config)) return;
+
+      this.pendingOps = remainingOps;
+      const syncedAt = this.now();
+      this.lastSyncedAt = syncedAt;
+      await this.outbox.setLastSyncedAt(syncedAt);
+      if (this.isStale(gen, config)) return;
+
+      this.retryAttempt = 0;
+      this.status = { kind: 'synced', lastSyncedAt: syncedAt };
+
+      if (this.realtime.getState() === 'disconnected') {
+        this.realtime.connect(config);
+      }
+    } catch (err) {
+      await this.handleSyncFailure(err, config, gen);
+    }
+  }
+
+  private async bootstrapFromSnapshot(config: RemoteSyncConfig, gen: number): Promise<void> {
+    const serverSnapshot = await this.http.fetchSnapshot(config);
+    if (this.isStale(gen, config)) return;
+    const pending = await this.outbox.getAll();
+    if (this.isStale(gen, config)) return;
+
+    if (this.rawEngine) {
+      if (isActivelyTyping(this.getDoc())) {
+        // Defer replacing snapshot AND persisting cursor until active text input loses focus
+        // so reloading before focusout never loses deferred remote updates.
+        this.deferredSnapshot = serverSnapshot;
+        this.deferredRefreshPending = true;
+        this.deferredLatestSeq = Math.max(this.deferredLatestSeq, serverSnapshot.latest_seq);
+        this.deferredRemoteCount = Math.max(1, this.deferredRemoteOps.length + 1);
+        return;
+      }
+
+      await this.withSuppressedEngineNotifications(async () => {
+        await reconcileSnapshotWithOutbox(
+          this.rawEngine!,
+          serverSnapshot,
+          pending,
+          this.getAppliedOpSetAdapter(),
+        );
+      });
+      if (this.isStale(gen, config)) return;
+      this.emitSnapshotRefreshed();
+    }
+
+    this.deferredSnapshot = null;
+    this.deferredRefreshPending = false;
+    this.deferredRemoteOps = [];
+    this.deferredLatestSeq = 0;
+    this.deferredRemoteCount = 0;
+    await this.outbox.setCursor(serverSnapshot.latest_seq);
+    if (this.isStale(gen, config)) return;
+    this.cursor = serverSnapshot.latest_seq;
+    this.bootstrapped = true;
+  }
+
+  private async flushOutbox(config: RemoteSyncConfig, gen: number): Promise<void> {
+    while (true) {
+      if (this.isStale(gen, config)) return;
+      const batch = await this.outbox.peekBatch(MAX_CLIENT_PUSH_BATCH);
+      if (this.isStale(gen, config) || batch.length === 0) break;
+
+      const resp = await this.http.pushOps(config, {
+        protocol_version: PROTOCOL_VERSION,
+        device_id: this.outbox.getDeviceId(),
+        ops: batch,
+      });
+      if (this.isStale(gen, config)) return;
+
+      await this.processPushResponse(batch, resp);
+      if (this.isStale(gen, config)) return;
+      this.pendingOps = await this.outbox.count();
+      if (this.isStale(gen, config)) return;
+
+      // Safety guard against misbehaving server that acknowledges zero ops from batch.
+      const remaining = await this.outbox.peekBatch(1);
+      if (this.isStale(gen, config)) return;
+      if (remaining.length > 0 && remaining[0].op_id === batch[0].op_id) {
+        throw new SyncHttpError(500, 'Server did not acknowledge pushed operation batch');
+      }
+    }
+  }
+
+  private async processPushResponse(batch: readonly OpEnvelope[], resp: PushResponse): Promise<void> {
+    const byOpId: Record<string, OpEnvelope> = Object.create(null) as Record<string, OpEnvelope>;
+    for (const env of batch) {
+      byOpId[env.op_id] = env;
+    }
+    const removableMap: Record<string, true> = Object.create(null) as Record<string, true>;
+
+    for (const id of resp.accepted_op_ids ?? []) {
+      removableMap[id] = true;
+      this.rememberAppliedOp(id);
+    }
+    for (const id of resp.duplicate_op_ids ?? []) {
+      removableMap[id] = true;
+      this.rememberAppliedOp(id);
+    }
+
+    const rejectedMap: Record<string, RejectedOpRecord> = Object.create(null) as Record<
+      string,
+      RejectedOpRecord
+    >;
+    const nowTs = this.now();
+
+    for (const rej of resp.rejected ?? []) {
+      removableMap[rej.op_id] = true;
+      const env = byOpId[rej.op_id];
+      rejectedMap[rej.op_id] = {
+        opId: rej.op_id,
+        code: rej.code,
+        reason: rej.reason,
+        actionType: env?.action.type ?? 'unknown',
+        rejectedAt: nowTs,
+      };
+    }
+
+    for (const ack of resp.acks ?? []) {
+      if (ack.status === 'applied' || ack.status === 'duplicate') {
+        removableMap[ack.op_id] = true;
+        this.rememberAppliedOp(ack.op_id);
+      } else if (ack.status === 'rejected') {
+        removableMap[ack.op_id] = true;
+        if (!rejectedMap[ack.op_id]) {
+          const env = byOpId[ack.op_id];
+          rejectedMap[ack.op_id] = {
+            opId: ack.op_id,
+            code: ack.error?.code ?? 'rejected',
+            reason: ack.error?.message ?? 'Operation rejected by server',
+            actionType: env?.action.type ?? 'unknown',
+            rejectedAt: nowTs,
+          };
+        }
+      }
+    }
+
+    const rejectedList = Object.values(rejectedMap);
+    if (rejectedList.length > 0) {
+      this.rejectedOps = await this.outbox.addRejectedOps(rejectedList);
+    }
+
+    const removableIds = Object.keys(removableMap);
+    if (removableIds.length > 0) {
+      await this.outbox.removeByOpIds(removableIds);
+    }
+  }
+
+  private async pullDeltasWithRecovery(config: RemoteSyncConfig, gen: number): Promise<void> {
+    // Keep pagination cursor in memory during pull; only persist durable cursor when ops are applied.
+    let since = Math.max(this.cursor, this.deferredLatestSeq);
+    let hasMore = true;
+    let pages = 0;
+
+    while (hasMore && pages < 1_000) {
+      if (this.isStale(gen, config)) return;
+      pages += 1;
+      try {
+        const page = await this.http.pullOps(config, since, DEFAULT_CLIENT_PULL_LIMIT);
+        if (this.isStale(gen, config)) return;
+
+        // Apply any persisted scope revocations first.
+        for (const notice of page.revoked_scopes ?? []) {
+          await this.applyScopeRevocation(notice.resource_type, notice.resource_id);
+          if (this.isStale(gen, config)) return;
+        }
+
+        let deferred = this.deferredRefreshPending || this.deferredRemoteOps.length > 0;
+        if (page.ops.length > 0) {
+          const ingest = await this.ingestRemoteOps(page.ops, page.next_seq, config, gen);
+          if (this.isStale(gen, config) || ingest.resynced) {
+            return;
+          }
+          if (ingest.deferred) {
+            deferred = true;
+          }
+        }
+
+        const nextSeq = Math.max(since, page.next_seq ?? page.next_cursor ?? since);
+        since = nextSeq;
+
+        if (deferred || this.deferredRefreshPending || this.deferredRemoteOps.length > 0) {
+          this.deferredLatestSeq = Math.max(this.deferredLatestSeq, nextSeq);
+        } else {
+          await this.advanceCursor(nextSeq, config, gen);
+          if (this.isStale(gen, config)) return;
+        }
+
+        hasMore = Boolean(page.has_more) && nextSeq < (page.latest_seq ?? nextSeq + 1);
+      } catch (err) {
+        if (this.isStale(gen, config)) return;
+        if (err instanceof SyncGoneError) {
+          // 410 Gone: re-bootstrap cleanly via /snapshot while preserving ALL unpushed outbox ops!
+          await this.bootstrapFromSnapshot(config, gen);
+          return;
+        }
+        throw err;
+      }
+    }
+  }
+
+  private async handleRealtimeEvent(event: LiveDeltaEvent): Promise<void> {
+    const config = this.remoteConfig;
+    const gen = this.configGeneration;
+    if (!config || this.disposed) return;
+
+    if (event.type === 'heartbeat') {
+      return;
+    }
+
+    if (event.type === 'resync_required') {
+      void this.triggerSync();
+      return;
+    }
+
+    if (event.type === 'scope_revoked') {
+      await this.applyScopeRevocation(event.resource_type, event.resource_id);
+      return;
+    }
+
+    if (event.type === 'ops_available') {
+      const ingest = await this.ingestRemoteOps(event.ops, event.latest_seq, config, gen);
+      if (this.isStale(gen, config)) return;
+      if (ingest.resynced) return;
+
+      if (ingest.deferred || this.deferredRefreshPending || this.deferredRemoteOps.length > 0) {
+        // Keep cursor in memory only until deferred updates are actually applied on focusout.
+        this.deferredLatestSeq = Math.max(this.deferredLatestSeq, event.latest_seq);
+        return;
+      }
+
+      await this.advanceCursor(event.latest_seq, config, gen);
+      if (this.isStale(gen, config)) return;
+      const syncedAt = this.now();
+      this.lastSyncedAt = syncedAt;
+      await this.outbox.setLastSyncedAt(syncedAt);
+      if (this.isStale(gen, config)) return;
+      if (this.pendingOps === 0 && this.status.kind !== 'auth_expired') {
+        this.status = { kind: 'synced', lastSyncedAt: syncedAt };
+      }
+    }
+  }
+
+  private async ingestRemoteOps(
+    ops: readonly ServerOpRecord[],
+    latestSeq: number,
+    config: RemoteSyncConfig,
+    gen: number,
+  ): Promise<{ appliedCount: number; deferred: boolean; resynced: boolean }> {
+    if (!this.rawEngine) {
+      return { appliedCount: 0, deferred: false, resynced: false };
+    }
+
+    const unseen = ops.filter((rec) => !this.appliedOpIds[rec.envelope.op_id]);
+    if (unseen.length === 0) {
+      return { appliedCount: 0, deferred: false, resynced: false };
+    }
+
+    // Focus/keystroke preservation invariant: defer remote apply while actively typing
+    // (or while an earlier snapshot/ops batch is still deferred to preserve causal order).
+    if (isActivelyTyping(this.getDoc()) || this.deferredRefreshPending || this.deferredRemoteOps.length > 0) {
+      this.deferredRemoteOps.push(...unseen);
+      this.deferredLatestSeq = Math.max(this.deferredLatestSeq, latestSeq);
+      this.deferredRemoteCount = this.deferredRemoteOps.length + (this.deferredRefreshPending ? 1 : 0);
+      return { appliedCount: 0, deferred: true, resynced: false };
+    }
+
+    let outcome = { appliedCount: 0, needsResync: false };
+    await this.withSuppressedEngineNotifications(async () => {
+      outcome = await applyRemoteOpsToEngine(
+        this.rawEngine!,
+        unseen,
+        this.getAppliedOpSetAdapter(),
+      );
+    });
+    if (this.isStale(gen, config)) {
+      return { appliedCount: outcome.appliedCount, deferred: false, resynced: false };
+    }
+
+    if (outcome.needsResync) {
+      await this.bootstrapFromSnapshot(config, gen);
+      return {
+        appliedCount: outcome.appliedCount,
+        deferred: this.deferredRefreshPending,
+        resynced: true,
+      };
+    }
+
+    if (outcome.appliedCount > 0) {
+      this.emitSnapshotRefreshed();
+    }
+
+    return { appliedCount: outcome.appliedCount, deferred: false, resynced: false };
+  }
+
+  /**
+   * Flushes any remote updates that were deferred to protect active typing focus/keystrokes.
+   */
+  async flushDeferredRemoteUpdates(): Promise<void> {
+    const config = this.remoteConfig;
+    const gen = this.configGeneration;
+    if (this.disposed || !this.rawEngine || !config) return;
+    if (isActivelyTyping(this.getDoc())) return;
+
+    const deferredSnapshot = this.deferredSnapshot;
+    const needsSnapshot = this.deferredRefreshPending;
+    const queued = this.deferredRemoteOps;
+    const latestSeq = this.deferredLatestSeq;
+
+    if (!deferredSnapshot && !needsSnapshot && queued.length === 0) return;
+
+    this.deferredSnapshot = null;
+    this.deferredRefreshPending = false;
+    this.deferredRemoteOps = [];
+    this.deferredLatestSeq = 0;
+    this.deferredRemoteCount = 0;
+
+    if (deferredSnapshot) {
+      const pending = await this.outbox.getAll();
+      if (this.isStale(gen, config)) return;
+      await this.withSuppressedEngineNotifications(async () => {
+        await reconcileSnapshotWithOutbox(
+          this.rawEngine!,
+          deferredSnapshot,
+          pending,
+          this.getAppliedOpSetAdapter(),
+        );
+      });
+      if (this.isStale(gen, config)) return;
+
+      let appliedCursor = deferredSnapshot.latest_seq;
+      const postSnapshotOps = queued.filter((rec) => rec.server_seq > deferredSnapshot.latest_seq);
+      if (postSnapshotOps.length > 0) {
+        let postOutcome = { appliedCount: 0, needsResync: false };
+        await this.withSuppressedEngineNotifications(async () => {
+          postOutcome = await applyRemoteOpsToEngine(
+            this.rawEngine!,
+            postSnapshotOps,
+            this.getAppliedOpSetAdapter(),
+          );
+        });
+        if (this.isStale(gen, config)) return;
+        if (postOutcome.needsResync) {
+          await this.bootstrapFromSnapshot(config, gen);
+          return;
+        }
+        appliedCursor = Math.max(appliedCursor, latestSeq);
+      }
+
+      this.emitSnapshotRefreshed();
+      await this.advanceCursor(appliedCursor, config, gen);
+      if (this.isStale(gen, config)) return;
+      this.bootstrapped = true;
+      return;
+    }
+
+    if (needsSnapshot) {
+      await this.bootstrapFromSnapshot(config, gen);
+      return;
+    }
+
+    let outcome = { appliedCount: 0, needsResync: false };
+    await this.withSuppressedEngineNotifications(async () => {
+      outcome = await applyRemoteOpsToEngine(
+        this.rawEngine!,
+        queued,
+        this.getAppliedOpSetAdapter(),
+      );
+    });
+    if (this.isStale(gen, config)) return;
+
+    if (outcome.needsResync) {
+      await this.bootstrapFromSnapshot(config, gen);
+      return;
+    }
+
+    await this.advanceCursor(latestSeq, config, gen);
+    if (this.isStale(gen, config)) return;
+
+    if (outcome.appliedCount > 0) {
+      this.emitSnapshotRefreshed();
+    }
+  }
+
+  private async applyScopeRevocation(
+    resourceType: 'area' | 'project',
+    resourceId: string,
+  ): Promise<void> {
+    let evictedProjectIds: string[] = resourceType === 'project' ? [resourceId] : [];
+    if (this.rawEngine) {
+      try {
+        const currentJson = await this.rawEngine.exportJson();
+        const currentSnapshot = JSON.parse(currentJson) as Snapshot;
+        const result = evictRevokedScope(currentSnapshot, resourceType, resourceId);
+        evictedProjectIds = result.evictedProjectIds;
+
+        await this.withSuppressedEngineNotifications(async () => {
+          await this.rawEngine!.importJson(JSON.stringify(result.snapshot));
+        });
+        this.emitSnapshotRefreshed();
+      } catch {
+        // Still fire callback even if local eviction hits an error
+      }
+    }
+
+    const payload: ScopeRevokedEvent = { resourceType, resourceId, evictedProjectIds };
+    for (const listener of this.scopeRevokedListeners) {
+      listener(payload);
+    }
+  }
+
+  private async handleSyncFailure(
+    err: unknown,
+    config: RemoteSyncConfig,
+    gen: number,
+  ): Promise<void> {
+    if (this.isStale(gen, config)) return;
+    const pendingCount = await this.outbox.count();
+    if (this.isStale(gen, config)) return;
+    this.pendingOps = pendingCount;
+
+    if (err instanceof SyncAuthError) {
+      this.realtime.disconnect();
+      this.clearRetryTimer();
+      this.status = {
+        kind: 'auth_expired',
+        pendingOps: this.pendingOps,
+        lastSyncedAt: this.lastSyncedAt,
+        message: err.message,
+      };
+      return;
+    }
+
+    if (err instanceof SyncNetworkError || !this.isOnlineFn()) {
+      this.status = {
+        kind: 'offline',
+        pendingOps: this.pendingOps,
+        lastSyncedAt: this.lastSyncedAt,
+      };
+      if (this.isOnlineFn()) {
+        this.scheduleRetry();
+      }
+      return;
+    }
+
+    const message = err instanceof Error ? err.message : String(err);
+    const retryable = err instanceof SyncHttpError ? err.retryable : true;
+    const retryAt = retryable ? this.scheduleRetry() : null;
+    this.status = {
+      kind: 'error',
+      message,
+      retryAt,
+      pendingOps: this.pendingOps,
+      lastSyncedAt: this.lastSyncedAt,
+    };
+  }
+
+  private scheduleDebouncedPush(): void {
+    this.clearPushDebounceTimer();
+    this.pushDebounceTimer = setTimeout(() => {
+      this.pushDebounceTimer = null;
+      void this.triggerSync();
+    }, this.pushDebounceMs);
+  }
+
+  private scheduleRetry(): number {
+    this.clearRetryTimer();
+    const delayMs = computeBackoffMs(this.retryAttempt, this.backoffOptions);
+    this.retryAttempt += 1;
+    const retryAt = this.now() + delayMs;
+
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (!this.disposed && this.remoteConfig && this.status.kind !== 'auth_expired') {
+        void this.triggerSync();
+      }
+    }, delayMs);
+
+    return retryAt;
+  }
+
+  private clearPushDebounceTimer(): void {
+    if (this.pushDebounceTimer !== null) {
+      clearTimeout(this.pushDebounceTimer);
+      this.pushDebounceTimer = null;
+    }
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearPushDebounceTimer();
+    this.clearRetryTimer();
+    if (this.flushFocusTimer !== null) {
+      clearTimeout(this.flushFocusTimer);
+      this.flushFocusTimer = null;
+    }
+  }
+
+  private syncStateFromOutbox(pendingCount: number): void {
+    this.deviceId = this.outbox.getDeviceId();
+    this.cursor = this.outbox.getCursor();
+    this.lastSyncedAt = this.outbox.getLastSyncedAt();
+    this.rejectedOps = this.outbox.getRejectedOps();
+    this.pendingOps = pendingCount;
+  }
+
+  private async withSuppressedEngineNotifications(fn: () => Promise<void>): Promise<void> {
+    this.suppressEngineNotifications = true;
+    try {
+      await fn();
+    } finally {
+      this.suppressEngineNotifications = false;
+    }
+  }
+
+  private emitSnapshotRefreshed(): void {
+    this.emitToWrappedListeners({
+      type: 'snapshot_imported',
+      summary: {
+        tasks: 0,
+        user_task_plans: 0,
+        projects: 0,
+        areas: 0,
+        headings: 0,
+        checklist_items: 0,
+        tags: 0,
+        reminders: 0,
+        repeat_templates: 0,
+        order_entries: 0,
+        external_refs: 0,
+        share_grants: 0,
+      },
+    });
+  }
+
+  private readonly handleOnline = (): void => {
+    if (!this.remoteConfig || this.disposed || this.status.kind === 'auth_expired') return;
+    this.retryAttempt = 0;
+    this.realtime.reconnectNow();
+    void this.triggerSync();
+  };
+
+  private readonly handleOffline = (): void => {
+    if (!this.remoteConfig || this.disposed) return;
+    this.clearRetryTimer();
+    this.status = {
+      kind: 'offline',
+      pendingOps: this.pendingOps,
+      lastSyncedAt: this.lastSyncedAt,
+    };
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    const doc = this.getDoc();
+    if (!doc || doc.visibilityState !== 'visible') return;
+    if (!this.remoteConfig || this.disposed || this.status.kind === 'auth_expired') return;
+    this.realtime.reconnectNow();
+    void this.triggerSync();
+  };
+
+  private readonly handleFocusOut = (): void => {
+    if (this.deferredRemoteCount === 0) return;
+    if (this.flushFocusTimer !== null) {
+      clearTimeout(this.flushFocusTimer);
+    }
+    // Wait one macrotask so focus moving directly to another input stays deferred.
+    this.flushFocusTimer = setTimeout(() => {
+      this.flushFocusTimer = null;
+      void this.flushDeferredRemoteUpdates();
+    }, 0);
+  };
+
+  private attachLifecycleListeners(): void {
+    if (this.lifecycleAttached) return;
+    this.lifecycleAttached = true;
+
+    const win = this.getWin();
+    const doc = this.getDoc();
+    win?.addEventListener('online', this.handleOnline);
+    win?.addEventListener('offline', this.handleOffline);
+    doc?.addEventListener('visibilitychange', this.handleVisibilityChange);
+    doc?.addEventListener('focusout', this.handleFocusOut);
+  }
+
+  private detachLifecycleListeners(): void {
+    if (!this.lifecycleAttached) return;
+    this.lifecycleAttached = false;
+
+    const win = this.getWin();
+    const doc = this.getDoc();
+    win?.removeEventListener('online', this.handleOnline);
+    win?.removeEventListener('offline', this.handleOffline);
+    doc?.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    doc?.removeEventListener('focusout', this.handleFocusOut);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.configGeneration += 1;
+    this.remoteConfig = null;
+    this.remoteConfigured = false;
+    this.clearTimers();
+    this.realtime.disconnect();
+    this.detachLifecycleListeners();
+    this.rawUnsubscribe?.();
+    this.rawUnsubscribe = null;
+    this.outbox.close();
+  }
+}
+
+export const syncRuntime = new SyncRuntime();
+
+/**
+ * Reads an optional remote sync bootstrap configuration injected before mount
+ * (used by E2E tests or future sign-in session hydration without blocking LocalOnly mode).
+ */
+export function readBootstrapRemoteSyncConfig(): RemoteSyncConfig | null {
+  if (typeof window === 'undefined') return null;
+
+  const win = window as unknown as {
+    __OPENDING_SYNC_CONFIG__?: RemoteSyncConfig | null;
+  };
+  if (win.__OPENDING_SYNC_CONFIG__ && typeof win.__OPENDING_SYNC_CONFIG__.baseUrl === 'string') {
+    return win.__OPENDING_SYNC_CONFIG__;
+  }
+
+  try {
+    const raw = window.localStorage.getItem('opending-remote-sync-config');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<RemoteSyncConfig> | null;
+    if (parsed && typeof parsed.baseUrl === 'string') {
+      return {
+        baseUrl: parsed.baseUrl,
+        accessToken: parsed.accessToken ?? null,
+        userId: parsed.userId,
+        mergeLocalOnSignIn: parsed.mergeLocalOnSignIn,
+        credentials: parsed.credentials,
+      };
+    }
+  } catch {
+    // Ignore malformed stored sync config
+  }
+
+  return null;
+}

@@ -52,6 +52,14 @@ async function setupMockBackend(page: Page) {
   let activeUser: typeof ALICE | typeof BOB | null = null;
   const membersByResource = new Map<string, MockMember[]>();
   const tokens: MockTokenSummary[] = [];
+  let syncSeq = 0;
+  const syncProjects = new Map<string, Record<string, unknown>>();
+  const syncTasks = new Map<string, Record<string, unknown>>();
+  const syncPlans = new Map<string, Record<string, unknown>>();
+
+  await page.routeWebSocket('**/api/v1/realtime/ws**', () => {
+    // Keep WebSocket open cleanly during mock E2E runs.
+  });
 
   await page.route('**/api/v1/**', async (route) => {
     const req = route.request();
@@ -248,6 +256,152 @@ async function setupMockBackend(page: Page) {
             revoked_at: null,
             created_at: Date.now(),
           },
+        }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/sync/snapshot' && method === 'GET') {
+      const uid = activeUser?.id ?? '';
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          protocol_version: 1,
+          entities: {
+            tasks: Array.from(syncTasks.values()),
+            projects: Array.from(syncProjects.values()),
+            areas: [],
+            headings: [],
+            checklist_items: [],
+            tags: [],
+            reminders: [],
+            repeat_templates: [],
+            external_refs: [],
+          },
+          user_task_plans: Array.from(syncPlans.values()).filter((p) => p.user_id === uid),
+          order_entries: [],
+          shares: [],
+          latest_seq: syncSeq,
+          compaction_watermark: 0,
+          server_time_ms: Date.now(),
+        }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/sync/push' && method === 'POST') {
+      const body = JSON.parse(req.postData() ?? '{}') as {
+        ops?: Array<{
+          op_id: string;
+          actor_id: string;
+          timestamp_ms: number;
+          action: Record<string, unknown>;
+        }>;
+      };
+      const accepted: string[] = [];
+      for (const env of body.ops ?? []) {
+        syncSeq += 1;
+        accepted.push(env.op_id);
+        const action = env.action;
+        if (action.type === 'create_project' && typeof action.project_id === 'string') {
+          syncProjects.set(action.project_id, {
+            id: action.project_id,
+            title: action.title ?? '',
+            notes: action.notes ?? '',
+            area_id: action.area_id ?? null,
+            planning: action.planning ?? 'active',
+            deadline: action.deadline ?? null,
+            evening_intent: false,
+            lifecycle: { status: 'open' },
+            logged_at: null,
+            trashed_at: null,
+            tag_ids: Array.isArray(action.tag_ids) ? action.tag_ids : [],
+            created_by: env.actor_id,
+            updated_by: env.actor_id,
+            created_at: env.timestamp_ms,
+            updated_at: env.timestamp_ms,
+          });
+        } else if (action.type === 'create_task' && typeof action.task_id === 'string') {
+          syncTasks.set(action.task_id, {
+            id: action.task_id,
+            title: action.title ?? '',
+            notes: action.notes ?? '',
+            processing: action.processing ?? 'inbox',
+            parent: action.parent ?? null,
+            deadline: action.deadline ?? null,
+            effort_minutes: action.effort_minutes ?? null,
+            lifecycle: { status: 'open' },
+            logged_at: null,
+            trashed_at: null,
+            assignee_id: action.assignee_id ?? null,
+            created_by: env.actor_id,
+            updated_by: env.actor_id,
+            completed_by: null,
+            repeat_occurrence: null,
+            source_url: action.source_url ?? null,
+            tag_ids: Array.isArray(action.tag_ids) ? action.tag_ids : [],
+            created_at: env.timestamp_ms,
+            updated_at: env.timestamp_ms,
+          });
+        } else if (action.type === 'update_task_content' && typeof action.task_id === 'string') {
+          const existing = syncTasks.get(action.task_id);
+          if (existing) {
+            if (typeof action.title === 'string') existing.title = action.title;
+            if (typeof action.notes === 'string') existing.notes = action.notes;
+            const assigneePatch = action.assignee_id as { set?: string } | 'clear' | 'unchanged';
+            if (assigneePatch === 'clear') existing.assignee_id = null;
+            else if (typeof assigneePatch === 'object' && assigneePatch && 'set' in assigneePatch) {
+              existing.assignee_id = assigneePatch.set ?? null;
+            }
+            existing.updated_at = env.timestamp_ms;
+          }
+        } else if (action.type === 'assign_personal_plan' && typeof action.task_id === 'string') {
+          const uid = String(action.user_id ?? env.actor_id);
+          syncPlans.set(`${uid}:${action.task_id}`, {
+            user_id: uid,
+            task_id: action.task_id,
+            planning: action.planning ?? 'active',
+            evening_intent: Boolean(action.evening_intent),
+            today_order: null,
+            updated_at: env.timestamp_ms,
+          });
+        }
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          protocol_version: 1,
+          accepted_op_ids: accepted,
+          duplicate_op_ids: [],
+          rejected: [],
+          latest_seq: syncSeq,
+          acks: accepted.map((opId) => ({
+            op_id: opId,
+            server_seq: syncSeq,
+            status: 'applied',
+          })),
+          server_cursor: syncSeq,
+          server_time_ms: Date.now(),
+        }),
+      });
+      return;
+    }
+
+    if (path === '/api/v1/sync/pull' && method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          protocol_version: 1,
+          ops: [],
+          revoked_scopes: [],
+          next_seq: syncSeq,
+          next_cursor: syncSeq,
+          has_more: false,
+          latest_seq: syncSeq,
+          server_time_ms: Date.now(),
         }),
       });
       return;
