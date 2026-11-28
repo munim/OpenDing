@@ -1229,19 +1229,49 @@ export function previewImportLocal(
   }
 }
 
-function mergeSnapshots(base: Snapshot, incoming: Snapshot): Snapshot {
-  // Remap IDs of incoming OpenDing snapshot if any collide with base.
+function remapTaskParent(
+  parent: TaskParent | null,
+  areaRemap: Map<string, string>,
+  projRemap: Map<string, string>,
+  headRemap: Map<string, string>,
+): TaskParent | null {
+  if (!parent) return null;
+  if ('area' in parent) {
+    return { area: areaRemap.get(parent.area) ?? parent.area };
+  }
+  if ('project' in parent) {
+    return {
+      project: {
+        project_id: projRemap.get(parent.project.project_id) ?? parent.project.project_id,
+        heading_id: parent.project.heading_id
+          ? (headRemap.get(parent.project.heading_id) ?? parent.project.heading_id)
+          : null,
+      },
+    };
+  }
+  return parent;
+}
+
+export function mergeSnapshots(base: Snapshot, incoming: Snapshot): Snapshot {
+  // Remap IDs of incoming OpenDing snapshot whenever any collide with base,
+  // updating all internal foreign keys across every entity collection.
   const existingAreaIds = new Set(base.areas.map((a) => a.id));
   const existingProjectIds = new Set(base.projects.map((p) => p.id));
   const existingTaskIds = new Set(base.tasks.map((t) => t.id));
   const existingTagIds = new Set(base.tags.map((t) => String(t.id)));
   const existingHeadingIds = new Set(base.headings.map((h) => String(h.id)));
+  const existingChecklistIds = new Set(base.checklist_items.map((c) => String(c.id)));
+  const existingReminderIds = new Set(base.reminders.map((r) => String(r.id)));
+  const existingTemplateIds = new Set(base.repeat_templates.map((t) => String(t.id)));
+  const existingExtRefIds = new Set(base.external_refs.map((e) => String(e.id)));
 
   const areaRemap = new Map<string, string>();
   const projRemap = new Map<string, string>();
   const headRemap = new Map<string, string>();
   const taskRemap = new Map<string, string>();
+  const checklistRemap = new Map<string, string>();
   const tagRemap = new Map<string, string>();
+  const templateRemap = new Map<string, string>();
 
   const remappedTags: Array<Record<string, unknown>> = incoming.tags.map((t) => {
     const oldId = String(t.id);
@@ -1282,35 +1312,98 @@ function mergeSnapshots(base: Snapshot, incoming: Snapshot): Snapshot {
     return { ...h, id, project_id: projRemap.get(oldPid) ?? oldPid };
   });
 
+  const remappedRepeatTemplates: Array<Record<string, unknown>> = incoming.repeat_templates.map(
+    (tpl) => {
+      const oldId = String(tpl.id);
+      const id = existingTemplateIds.has(oldId) ? newId() : oldId;
+      templateRemap.set(oldId, id);
+      const rawParent = (tpl.parent ?? null) as TaskParent | null;
+      return {
+        ...tpl,
+        id,
+        parent: remapTaskParent(rawParent, areaRemap, projRemap, headRemap),
+      };
+    },
+  );
+
   const remappedTasks = incoming.tasks.map((t) => {
     const id = existingTaskIds.has(t.id) ? newId() : t.id;
     taskRemap.set(t.id, id);
-    let parent = t.parent;
-    if (parent && 'area' in parent) {
-      parent = { area: areaRemap.get(parent.area) ?? parent.area };
-    } else if (parent && 'project' in parent) {
-      parent = {
-        project: {
-          project_id: projRemap.get(parent.project.project_id) ?? parent.project.project_id,
-          heading_id: parent.project.heading_id
-            ? (headRemap.get(parent.project.heading_id) ?? parent.project.heading_id)
-            : null,
-        },
-      };
-    }
-    return { ...t, id, parent, tag_ids: mapTagIds(t.tag_ids) };
+    const parent = remapTaskParent(t.parent, areaRemap, projRemap, headRemap);
+    const repeat_occurrence = t.repeat_occurrence
+      ? {
+          ...t.repeat_occurrence,
+          template_id:
+            templateRemap.get(t.repeat_occurrence.template_id) ?? t.repeat_occurrence.template_id,
+        }
+      : null;
+    return { ...t, id, parent, repeat_occurrence, tag_ids: mapTagIds(t.tag_ids) };
   });
 
-  const remappedChecklist = incoming.checklist_items.map((c) => ({
-    ...c,
-    id: newId(),
-    task_id: taskRemap.get(String(c.task_id)) ?? String(c.task_id),
-  }));
+  const remappedChecklist = incoming.checklist_items.map((c) => {
+    const oldId = String(c.id);
+    const id = existingChecklistIds.has(oldId) ? newId() : oldId;
+    checklistRemap.set(oldId, id);
+    return {
+      ...c,
+      id,
+      task_id: taskRemap.get(String(c.task_id)) ?? String(c.task_id),
+    };
+  });
 
   const remappedPlans: UserTaskPlan[] = incoming.user_task_plans.map((p) => ({
     ...p,
     task_id: taskRemap.get(p.task_id) ?? p.task_id,
   }));
+
+  const remappedReminders: Array<Record<string, unknown>> = incoming.reminders.map((r) => {
+    const oldId = String(r.id);
+    const id = existingReminderIds.has(oldId) ? newId() : oldId;
+    const oldTid = String(r.task_id);
+    return {
+      ...r,
+      id,
+      task_id: taskRemap.get(oldTid) ?? oldTid,
+    };
+  });
+
+  const remappedExternalRefs: Array<Record<string, unknown>> = incoming.external_refs.map((e) => {
+    const oldId = String(e.id);
+    const id = existingExtRefIds.has(oldId) ? newId() : oldId;
+    const oldTid = String(e.task_id);
+    return {
+      ...e,
+      id,
+      task_id: taskRemap.get(oldTid) ?? oldTid,
+    };
+  });
+
+  const anyIdRemap = new Map<string, string>();
+  for (const map of [areaRemap, projRemap, headRemap, taskRemap, checklistRemap, tagRemap]) {
+    for (const [oldId, nextId] of map.entries()) {
+      anyIdRemap.set(oldId, nextId);
+    }
+  }
+
+  const remappedOrderEntries = incoming.order_entries.map((entry) => {
+    let context = entry.context;
+    if (typeof context === 'object' && context !== null) {
+      if ('area' in context) {
+        context = { area: areaRemap.get(context.area) ?? context.area };
+      } else if ('project' in context) {
+        context = { project: projRemap.get(context.project) ?? context.project };
+      } else if ('heading' in context) {
+        context = { heading: headRemap.get(context.heading) ?? context.heading };
+      } else if ('checklist' in context) {
+        context = { checklist: taskRemap.get(context.checklist) ?? context.checklist };
+      }
+    }
+    return {
+      ...entry,
+      context,
+      item_id: anyIdRemap.get(entry.item_id) ?? entry.item_id,
+    };
+  });
 
   return {
     tasks: [...base.tasks, ...remappedTasks],
@@ -1320,10 +1413,10 @@ function mergeSnapshots(base: Snapshot, incoming: Snapshot): Snapshot {
     headings: [...base.headings, ...remappedHeadings],
     checklist_items: [...base.checklist_items, ...remappedChecklist],
     tags: [...base.tags, ...remappedTags],
-    reminders: [...base.reminders, ...incoming.reminders],
-    repeat_templates: [...base.repeat_templates, ...incoming.repeat_templates],
-    order_entries: [...base.order_entries, ...incoming.order_entries],
-    external_refs: [...base.external_refs, ...incoming.external_refs],
+    reminders: [...base.reminders, ...remappedReminders],
+    repeat_templates: [...base.repeat_templates, ...remappedRepeatTemplates],
+    order_entries: [...base.order_entries, ...remappedOrderEntries],
+    external_refs: [...base.external_refs, ...remappedExternalRefs],
     share_grants: [...base.share_grants, ...incoming.share_grants],
   };
 }

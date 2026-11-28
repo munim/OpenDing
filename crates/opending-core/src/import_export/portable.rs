@@ -13,8 +13,8 @@ use crate::model::{
     Area, AreaId, ChecklistItem, ChecklistItemId, ExternalRef, ExternalRefId, Heading, HeadingId,
     LifecycleState, MonthlyDayRule, OccurrenceMeta, OrderContext, OrderEntry, PlanningBucket,
     Project, ProjectId, Reminder, ReminderId, ReminderState, RepeatCadence, RepeatTemplate,
-    RepeatTemplateId, Snapshot, Tag, TagId, Task, TaskId, TaskParent, Timestamp, UserId,
-    UserTaskPlan,
+    RepeatTemplateId, ShareRole, ShareScope, Snapshot, Tag, TagId, Task, TaskId, TaskParent,
+    Timestamp, UserId, UserTaskPlan,
 };
 
 /// Canonical format tag for OpenDing portable JSON backups.
@@ -811,14 +811,14 @@ impl PortableBackupV1 {
             ImportMode::Replace => self.clone(),
         };
 
-        let existing_areas: HashSet<AreaId> = existing
-            .map(|s| s.areas.iter().map(|a| a.id).collect())
+        let existing_areas: HashMap<AreaId, &Area> = existing
+            .map(|s| s.areas.iter().map(|a| (a.id, a)).collect())
             .unwrap_or_default();
-        let existing_projects: HashSet<ProjectId> = existing
-            .map(|s| s.projects.iter().map(|p| p.id).collect())
+        let existing_projects: HashMap<ProjectId, &Project> = existing
+            .map(|s| s.projects.iter().map(|p| (p.id, p)).collect())
             .unwrap_or_default();
-        let existing_headings: HashSet<HeadingId> = existing
-            .map(|s| s.headings.iter().map(|h| h.id).collect())
+        let existing_headings: HashMap<HeadingId, &Heading> = existing
+            .map(|s| s.headings.iter().map(|h| (h.id, h)).collect())
             .unwrap_or_default();
         let existing_tasks: HashMap<TaskId, &Task> = existing
             .map(|s| s.tasks.iter().map(|t| (t.id, t)).collect())
@@ -839,7 +839,15 @@ impl PortableBackupV1 {
 
         // 2. Areas.
         for area in &resolved.areas {
-            if existing_areas.contains(&area.id) {
+            if let Some(prev_area) = existing_areas.get(&area.id) {
+                if let Some(prev) = existing
+                    && !is_personal_area_owned_by(prev_area, ctx.user_id, prev)
+                {
+                    return Err(ImportError::Validation(format!(
+                        "cannot overwrite shared area {} owned by another user",
+                        area.id
+                    )));
+                }
                 actions.push(DomainAction::UpdateArea {
                     area_id: area.id,
                     name: area.name.clone(),
@@ -859,7 +867,15 @@ impl PortableBackupV1 {
 
         // 3. Projects (created open first so headings & tasks can attach cleanly).
         for project in &resolved.projects {
-            if existing_projects.contains(&project.id) {
+            if let Some(prev_project) = existing_projects.get(&project.id) {
+                if let Some(prev) = existing
+                    && !is_personal_project_owned_by(prev_project, ctx.user_id, prev)
+                {
+                    return Err(ImportError::Validation(format!(
+                        "cannot overwrite shared project {} owned by another user",
+                        project.id
+                    )));
+                }
                 actions.push(DomainAction::UpdateProject {
                     project_id: project.id,
                     title: Some(project.title.clone()),
@@ -910,7 +926,15 @@ impl PortableBackupV1 {
 
         // 4. Headings.
         for heading in &resolved.headings {
-            if existing_headings.contains(&heading.id) {
+            if let Some(prev_heading) = existing_headings.get(&heading.id) {
+                if let Some(prev) = existing
+                    && !is_personal_heading_owned_by(prev_heading, ctx.user_id, prev)
+                {
+                    return Err(ImportError::Validation(format!(
+                        "cannot overwrite heading {} in a project owned by another user",
+                        heading.id
+                    )));
+                }
                 actions.push(DomainAction::RenameHeading {
                     heading_id: heading.id,
                     title: heading.title.clone(),
@@ -930,11 +954,19 @@ impl PortableBackupV1 {
             imported_task_ids.insert(task.id);
             let assignee_id = task.assignee_id.map(|_| ctx.user_id);
 
-            if let Some(prev) = existing_tasks.get(&task.id) {
-                if prev.is_trashed() {
+            if let Some(prev_task) = existing_tasks.get(&task.id) {
+                if let Some(prev) = existing
+                    && !is_personal_task_owned_by(prev_task, ctx.user_id, prev)
+                {
+                    return Err(ImportError::Validation(format!(
+                        "cannot overwrite task {} owned by another user",
+                        task.id
+                    )));
+                }
+                if prev_task.is_trashed() {
                     actions.push(DomainAction::RestoreTask { task_id: task.id });
                 }
-                if !prev.lifecycle.is_open() {
+                if !prev_task.lifecycle.is_open() {
                     actions.push(DomainAction::ReopenTask { task_id: task.id });
                 }
                 actions.push(DomainAction::UpdateTaskContent {
@@ -1157,12 +1189,16 @@ impl PortableBackupV1 {
             }
         }
 
-        // 17. In Replace mode with existing workspace state, soft-trash omitted open tasks.
+        // 17. In Replace mode with existing workspace state, soft-trash ONLY personal
+        // open tasks owned by `ctx.user_id` outside shared containers owned by others.
         if ctx.mode == ImportMode::Replace
             && let Some(prev) = existing
         {
             for old_task in &prev.tasks {
-                if !old_task.is_trashed() && !imported_task_ids.contains(&old_task.id) {
+                if !old_task.is_trashed()
+                    && !imported_task_ids.contains(&old_task.id)
+                    && is_personal_task_owned_by(old_task, ctx.user_id, prev)
+                {
                     actions.push(DomainAction::TrashTask {
                         task_id: old_task.id,
                     });
@@ -1287,4 +1323,82 @@ pub(crate) fn topological_sort_tags(tags: &[Tag]) -> Result<Vec<&Tag>, ImportErr
         visit(tag.id, &by_id, &mut visited, &mut visiting, &mut out)?;
     }
     Ok(out)
+}
+
+/// Returns `true` when `scope` has an explicit `Owner` share grant belonging to another user
+/// (or any share grant for a non-owner user when `created_by != user_id`).
+fn has_foreign_owner_grant(scope: ShareScope, user_id: UserId, existing: &Snapshot) -> bool {
+    let mut has_explicit_owner = false;
+    let mut user_is_explicit_owner = false;
+    for grant in &existing.share_grants {
+        if grant.scope == scope && grant.role == ShareRole::Owner {
+            has_explicit_owner = true;
+            if grant.user_id == user_id {
+                user_is_explicit_owner = true;
+            }
+        }
+    }
+    has_explicit_owner && !user_is_explicit_owner
+}
+
+/// Returns `true` strictly when `area` is personally owned by `user_id`.
+pub(crate) fn is_personal_area_owned_by(area: &Area, user_id: UserId, existing: &Snapshot) -> bool {
+    area.created_by == user_id
+        && !has_foreign_owner_grant(ShareScope::Area(area.id), user_id, existing)
+}
+
+/// Returns `true` strictly when `project` (and its parent Area, if any) is personally owned
+/// by `user_id`.
+pub(crate) fn is_personal_project_owned_by(
+    project: &Project,
+    user_id: UserId,
+    existing: &Snapshot,
+) -> bool {
+    if project.created_by != user_id
+        || has_foreign_owner_grant(ShareScope::Project(project.id), user_id, existing)
+    {
+        return false;
+    }
+    if let Some(area_id) = project.area_id {
+        match existing.areas.iter().find(|a| a.id == area_id) {
+            Some(area) => is_personal_area_owned_by(area, user_id, existing),
+            None => false,
+        }
+    } else {
+        true
+    }
+}
+
+/// Returns `true` strictly when `heading` resides inside a project personally owned by `user_id`.
+pub(crate) fn is_personal_heading_owned_by(
+    heading: &Heading,
+    user_id: UserId,
+    existing: &Snapshot,
+) -> bool {
+    existing
+        .projects
+        .iter()
+        .find(|p| p.id == heading.project_id)
+        .is_some_and(|p| is_personal_project_owned_by(p, user_id, existing))
+}
+
+/// Returns `true` strictly when `task` is owned by `user_id` AND does NOT live inside a
+/// shared Area or Project owned by another user.
+pub(crate) fn is_personal_task_owned_by(task: &Task, user_id: UserId, existing: &Snapshot) -> bool {
+    if task.created_by != user_id {
+        return false;
+    }
+    match task.parent {
+        None => true,
+        Some(TaskParent::Area(area_id)) => existing
+            .areas
+            .iter()
+            .find(|a| a.id == area_id)
+            .is_some_and(|area| is_personal_area_owned_by(area, user_id, existing)),
+        Some(TaskParent::Project { project_id, .. }) => existing
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .is_some_and(|project| is_personal_project_owned_by(project, user_id, existing)),
+    }
 }

@@ -35,6 +35,8 @@
     fetchImpl,
   }: Props = $props();
 
+  const MAX_IMPORT_FILE_BYTES = 16 * 1024 * 1024;
+
   const FORMAT_OPTIONS: ReadonlyArray<{ id: ImportFormat; label: string }> = [
     { id: 'opending_json', label: IMPORT_FORMAT_LABELS.opending_json },
     { id: 'things3_json', label: IMPORT_FORMAT_LABELS.things3_json },
@@ -121,6 +123,13 @@
   async function ingestFile(file: File): Promise<void> {
     errorMessage = null;
     lastSuccessMessage = null;
+    if (file.size > MAX_IMPORT_FILE_BYTES) {
+      errorMessage = `File "${file.name}" exceeds the 16 MiB import size limit. Existing workspace data was not modified.`;
+      filename = null;
+      rawContent = null;
+      preview = null;
+      return;
+    }
     try {
       const text = await file.text();
       const detected = detectImportFormat(file.name, text);

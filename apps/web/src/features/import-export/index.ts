@@ -3,6 +3,7 @@ export { ImportApiError, ImportExportApiClient } from './api';
 export {
   commitImportLocal,
   detectImportFormat,
+  mergeSnapshots,
   previewImportLocal,
   type LocalParsedImport,
 } from './localParser';

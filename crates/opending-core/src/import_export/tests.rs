@@ -668,3 +668,203 @@ fn format_auto_detection_distinguishes_all_formats() {
         ImportFormat::Markdown
     );
 }
+
+#[test]
+fn replace_mode_never_trashes_shared_tasks_and_reconciles_markdown_and_todoist() {
+    let ctx = test_ctx(ImportMode::Replace);
+    let other_user = UserId::new();
+    let now = ctx.now;
+
+    let shared_project_id = ProjectId::new();
+    let shared_task_by_other = TaskId::new();
+    let user_task_in_shared_project = TaskId::new();
+    let personal_task_id = TaskId::new();
+
+    let existing = Snapshot {
+        areas: vec![],
+        projects: vec![Project {
+            id: shared_project_id,
+            title: "Other User Shared Project".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            evening_intent: false,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            tag_ids: vec![],
+            created_by: other_user,
+            updated_by: other_user,
+            created_at: now,
+            updated_at: now,
+        }],
+        headings: vec![],
+        tasks: vec![
+            Task {
+                id: shared_task_by_other,
+                title: "Shared task owned by other".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id: shared_project_id,
+                    heading_id: None,
+                }),
+                deadline: None,
+                effort_minutes: None,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                assignee_id: None,
+                created_by: other_user,
+                updated_by: other_user,
+                completed_by: None,
+                repeat_occurrence: None,
+                source_url: None,
+                tag_ids: vec![],
+                created_at: now,
+                updated_at: now,
+            },
+            Task {
+                id: user_task_in_shared_project,
+                title: "My task inside other's shared project".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id: shared_project_id,
+                    heading_id: None,
+                }),
+                deadline: None,
+                effort_minutes: None,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                assignee_id: None,
+                created_by: ctx.user_id,
+                updated_by: ctx.user_id,
+                completed_by: None,
+                repeat_occurrence: None,
+                source_url: None,
+                tag_ids: vec![],
+                created_at: now,
+                updated_at: now,
+            },
+            Task {
+                id: personal_task_id,
+                title: "My old personal task".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Inbox,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                assignee_id: None,
+                created_by: ctx.user_id,
+                updated_by: ctx.user_id,
+                completed_by: None,
+                repeat_occurrence: None,
+                source_url: None,
+                tag_ids: vec![],
+                created_at: now,
+                updated_at: now,
+            },
+        ],
+        ..Snapshot::default()
+    };
+
+    // 1. Replace with Markdown reconciles personal task & never touches shared tasks.
+    let md = "# Personal\n\n- [ ] Replacement task\n";
+    let md_plan = plan_import_with_existing(ImportFormat::Markdown, md, &ctx, Some(&existing))
+        .expect("replace markdown plan");
+    let trashed_ids: HashSet<TaskId> = md_plan
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            DomainAction::TrashTask { task_id } => Some(*task_id),
+            _ => None,
+        })
+        .collect();
+    assert!(trashed_ids.contains(&personal_task_id));
+    assert!(!trashed_ids.contains(&shared_task_by_other));
+    assert!(!trashed_ids.contains(&user_task_in_shared_project));
+
+    // Replaying the Markdown replace plan against existing state succeeds cleanly,
+    // and re-importing the exact same Markdown a second time updates instead of colliding!
+    let mut state = crate::workspace_state_from_snapshot(existing.clone());
+    let actor_id = ActorId::from_uuid(ctx.user_id.as_uuid());
+    let action_ctx = ActionContext::default();
+    for (idx, action) in md_plan.actions.iter().enumerate() {
+        let meta = ActionMetadata {
+            op_id: OpId::new(),
+            actor_id,
+            actor_type: ActorType::Human,
+            timestamp_ms: Timestamp::from_millis(now.as_millis() + idx as i64),
+        };
+        apply_action_with_context(&mut state, action.clone(), meta, action_ctx).unwrap();
+    }
+    assert!(state.tasks[&personal_task_id].is_trashed());
+    assert!(!state.tasks[&shared_task_by_other].is_trashed());
+    assert!(!state.tasks[&user_task_in_shared_project].is_trashed());
+
+    let second_snap = state.to_snapshot();
+    let second_plan =
+        plan_import_with_existing(ImportFormat::Markdown, md, &ctx, Some(&second_snap))
+            .expect("second replace markdown plan");
+    assert!(
+        second_plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, DomainAction::UpdateTaskContent { .. })),
+        "re-importing same Markdown in Replace mode should emit UpdateTaskContent"
+    );
+    for (idx, action) in second_plan.actions.iter().enumerate() {
+        let meta = ActionMetadata {
+            op_id: OpId::new(),
+            actor_id,
+            actor_type: ActorType::Human,
+            timestamp_ms: Timestamp::from_millis(now.as_millis() + 100 + idx as i64),
+        };
+        apply_action_with_context(&mut state, action.clone(), meta, action_ctx).unwrap();
+    }
+
+    // 2. Replace with Todoist CSV also reconciles personal tasks and protects shared tasks.
+    let csv = "TYPE,CONTENT,DESCRIPTION,PRIORITY,INDENT\ntask,New Todoist Task,,4,1\n";
+    let csv_plan = plan_import_with_existing(ImportFormat::TodoistCsv, csv, &ctx, Some(&existing))
+        .expect("replace todoist csv plan");
+    let csv_trashed: HashSet<TaskId> = csv_plan
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            DomainAction::TrashTask { task_id } => Some(*task_id),
+            _ => None,
+        })
+        .collect();
+    assert!(csv_trashed.contains(&personal_task_id));
+    assert!(!csv_trashed.contains(&shared_task_by_other));
+    assert!(!csv_trashed.contains(&user_task_in_shared_project));
+
+    // 3. Replace with OpendingJson also protects shared tasks owned by another user.
+    let empty_backup = PortableBackupV1::from_snapshot(&Snapshot::default(), now)
+        .to_json_pretty()
+        .unwrap();
+    let backup_plan = plan_import_with_existing(
+        ImportFormat::OpendingJson,
+        &empty_backup,
+        &ctx,
+        Some(&existing),
+    )
+    .expect("replace backup plan");
+    let backup_trashed: HashSet<TaskId> = backup_plan
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            DomainAction::TrashTask { task_id } => Some(*task_id),
+            _ => None,
+        })
+        .collect();
+    assert!(backup_trashed.contains(&personal_task_id));
+    assert!(!backup_trashed.contains(&shared_task_by_other));
+    assert!(!backup_trashed.contains(&user_task_in_shared_project));
+}

@@ -12,13 +12,17 @@ pub mod todoist;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::action::DomainAction;
+use crate::action::{DomainAction, FieldPatch, TagTarget};
 use crate::calendar::CalendarDate;
-use crate::model::{Snapshot, Timestamp, UserId};
+use crate::model::{
+    Area, AreaId, Heading, HeadingId, Project, ProjectId, Snapshot, Task, TaskId, Timestamp, UserId,
+};
 
 pub use markdown::{export_markdown_tree, parse_markdown};
 pub use portable::{
@@ -205,11 +209,234 @@ pub fn plan_import_with_existing(
             let backup = PortableBackupV1::from_json_str(content)?;
             backup.to_import_plan(ctx, existing)
         }
-        ImportFormat::Things3Json => import_things3_json(content, ctx),
-        ImportFormat::TodoistJson => import_todoist_json(content, ctx),
-        ImportFormat::TodoistCsv => import_todoist_csv(content, ctx),
-        ImportFormat::Markdown => parse_markdown(content, ctx),
+        ImportFormat::Things3Json => {
+            let plan = import_things3_json(content, ctx)?;
+            reconcile_replace_plan(plan, ctx, existing)
+        }
+        ImportFormat::TodoistJson => {
+            let plan = import_todoist_json(content, ctx)?;
+            reconcile_replace_plan(plan, ctx, existing)
+        }
+        ImportFormat::TodoistCsv => {
+            let plan = import_todoist_csv(content, ctx)?;
+            reconcile_replace_plan(plan, ctx, existing)
+        }
+        ImportFormat::Markdown => {
+            let plan = parse_markdown(content, ctx)?;
+            reconcile_replace_plan(plan, ctx, existing)
+        }
     }
+}
+
+/// Reconciles a generated [`ImportPlan`] against `existing` workspace state when
+/// `ctx.mode == ImportMode::Replace`:
+/// - Rewrites `Create*` actions whose deterministic IDs already exist (and are owned
+///   by `ctx.user_id`) into idempotent `Update*` actions.
+/// - Rejects any collision with an entity owned by another user.
+/// - Soft-trashes omitted personal tasks owned by `ctx.user_id` outside shared
+///   containers owned by others.
+fn reconcile_replace_plan(
+    plan: ImportPlan,
+    ctx: &ImportContext,
+    existing: Option<&Snapshot>,
+) -> Result<ImportPlan, ImportError> {
+    if ctx.mode != ImportMode::Replace {
+        return Ok(plan);
+    }
+    let Some(prev) = existing else {
+        return Ok(plan);
+    };
+
+    let existing_areas: HashMap<AreaId, &Area> = prev.areas.iter().map(|a| (a.id, a)).collect();
+    let existing_projects: HashMap<ProjectId, &Project> =
+        prev.projects.iter().map(|p| (p.id, p)).collect();
+    let existing_headings: HashMap<HeadingId, &Heading> =
+        prev.headings.iter().map(|h| (h.id, h)).collect();
+    let existing_tasks: HashMap<TaskId, &Task> = prev.tasks.iter().map(|t| (t.id, t)).collect();
+
+    let mut reconciled = Vec::with_capacity(plan.actions.len());
+    let mut imported_task_ids: HashSet<TaskId> = HashSet::new();
+
+    for action in plan.actions {
+        match action {
+            DomainAction::CreateArea {
+                area_id,
+                name,
+                tag_ids,
+            } => {
+                if let Some(prev_area) = existing_areas.get(&area_id) {
+                    if !portable::is_personal_area_owned_by(prev_area, ctx.user_id, prev) {
+                        return Err(ImportError::Validation(format!(
+                            "cannot overwrite shared area {area_id} owned by another user"
+                        )));
+                    }
+                    reconciled.push(DomainAction::UpdateArea { area_id, name });
+                    reconciled.push(DomainAction::SetItemTags {
+                        target: TagTarget::Area(area_id),
+                        tag_ids,
+                    });
+                } else {
+                    reconciled.push(DomainAction::CreateArea {
+                        area_id,
+                        name,
+                        tag_ids,
+                    });
+                }
+            }
+            DomainAction::CreateProject {
+                project_id,
+                title,
+                notes,
+                area_id,
+                planning,
+                deadline,
+                tag_ids,
+            } => {
+                if let Some(prev_project) = existing_projects.get(&project_id) {
+                    if !portable::is_personal_project_owned_by(prev_project, ctx.user_id, prev) {
+                        return Err(ImportError::Validation(format!(
+                            "cannot overwrite shared project {project_id} owned by another user"
+                        )));
+                    }
+                    reconciled.push(DomainAction::UpdateProject {
+                        project_id,
+                        title: Some(title),
+                        notes: Some(notes),
+                        area_id: match area_id {
+                            Some(aid) => FieldPatch::Set(aid),
+                            None => FieldPatch::Clear,
+                        },
+                        planning: Some(planning),
+                        deadline: match deadline {
+                            Some(d) => FieldPatch::Set(d),
+                            None => FieldPatch::Clear,
+                        },
+                        evening_intent: None,
+                    });
+                    reconciled.push(DomainAction::SetItemTags {
+                        target: TagTarget::Project(project_id),
+                        tag_ids,
+                    });
+                } else {
+                    reconciled.push(DomainAction::CreateProject {
+                        project_id,
+                        title,
+                        notes,
+                        area_id,
+                        planning,
+                        deadline,
+                        tag_ids,
+                    });
+                }
+            }
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                title,
+            } => {
+                if let Some(prev_heading) = existing_headings.get(&heading_id) {
+                    if !portable::is_personal_heading_owned_by(prev_heading, ctx.user_id, prev) {
+                        return Err(ImportError::Validation(format!(
+                            "cannot overwrite heading {heading_id} in a project owned by another user"
+                        )));
+                    }
+                    reconciled.push(DomainAction::RenameHeading { heading_id, title });
+                } else {
+                    reconciled.push(DomainAction::CreateHeading {
+                        heading_id,
+                        project_id,
+                        title,
+                    });
+                }
+            }
+            DomainAction::CreateTask {
+                task_id,
+                title,
+                notes,
+                processing,
+                parent,
+                deadline,
+                effort_minutes,
+                assignee_id,
+                source_url,
+                tag_ids,
+            } => {
+                imported_task_ids.insert(task_id);
+                if let Some(prev_task) = existing_tasks.get(&task_id) {
+                    if !portable::is_personal_task_owned_by(prev_task, ctx.user_id, prev) {
+                        return Err(ImportError::Validation(format!(
+                            "cannot overwrite task {task_id} owned by another user"
+                        )));
+                    }
+                    if prev_task.is_trashed() {
+                        reconciled.push(DomainAction::RestoreTask { task_id });
+                    }
+                    if !prev_task.lifecycle.is_open() {
+                        reconciled.push(DomainAction::ReopenTask { task_id });
+                    }
+                    reconciled.push(DomainAction::UpdateTaskContent {
+                        task_id,
+                        title: Some(title),
+                        notes: Some(notes),
+                        assignee_id: match assignee_id {
+                            Some(uid) => FieldPatch::Set(uid),
+                            None => FieldPatch::Clear,
+                        },
+                        source_url: match source_url {
+                            Some(url) => FieldPatch::Set(url),
+                            None => FieldPatch::Clear,
+                        },
+                    });
+                    reconciled.push(DomainAction::MoveTask {
+                        task_id,
+                        parent,
+                        processing,
+                    });
+                    reconciled.push(DomainAction::AssignDeadline { task_id, deadline });
+                    reconciled.push(DomainAction::SetEffort {
+                        task_id,
+                        effort_minutes,
+                    });
+                    reconciled.push(DomainAction::SetItemTags {
+                        target: TagTarget::Task(task_id),
+                        tag_ids,
+                    });
+                } else {
+                    reconciled.push(DomainAction::CreateTask {
+                        task_id,
+                        title,
+                        notes,
+                        processing,
+                        parent,
+                        deadline,
+                        effort_minutes,
+                        assignee_id,
+                        source_url,
+                        tag_ids,
+                    });
+                }
+            }
+            other => reconciled.push(other),
+        }
+    }
+
+    // Soft-trash ONLY omitted personal tasks owned by `ctx.user_id` outside shared containers
+    // owned by other users.
+    for old_task in &prev.tasks {
+        if !old_task.is_trashed()
+            && !imported_task_ids.contains(&old_task.id)
+            && portable::is_personal_task_owned_by(old_task, ctx.user_id, prev)
+        {
+            reconciled.push(DomainAction::TrashTask {
+                task_id: old_task.id,
+            });
+        }
+    }
+
+    Ok(ImportPlan {
+        preview: plan.preview,
+        actions: reconciled,
+    })
 }
 
 /// Computes a dry-run [`ImportPreview`] without mutating any state.

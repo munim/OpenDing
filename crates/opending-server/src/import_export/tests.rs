@@ -424,3 +424,300 @@ async fn endpoints_enforce_read_and_write_tasks_scopes() {
         .await;
     assert_eq!(commit_ok, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn replace_mode_protects_shared_tasks_and_preflights_rbac_atomically() {
+    use opending_core::{
+        LifecycleState, PlanningBucket, ProcessingState, Project, ProjectId, ShareGrant, ShareRole,
+        ShareScope, Snapshot, Task, TaskId, TaskParent,
+    };
+
+    let h = TestHarness::new().await;
+    let (alice_id, _alice_token) = h
+        .create_user_with_pat("alice_owner", &["read", "write_tasks", "sync"])
+        .await;
+    // Bob has write_tasks ONLY (no read scope) AND is Editor on Alice's shared project.
+    let (bob_id, bob_write_only_token) =
+        h.create_user_with_pat("bob_editor", &["write_tasks"]).await;
+    // Carol is Viewer on Alice's shared project.
+    let (carol_id, carol_token) = h
+        .create_user_with_pat("carol_viewer", &["read", "write_tasks", "sync"])
+        .await;
+
+    let now = now_timestamp();
+    let shared_project_id = ProjectId::new();
+    let alice_shared_task_id = TaskId::new();
+    let bob_personal_task_id = TaskId::new();
+
+    // Seed Alice's shared project + shared task + Editor/Viewer grants.
+    let shared_project = Project {
+        id: shared_project_id,
+        title: "Alice Shared Project".to_string(),
+        notes: String::new(),
+        area_id: None,
+        planning: PlanningBucket::Active,
+        deadline: None,
+        evening_intent: false,
+        lifecycle: LifecycleState::Open,
+        logged_at: None,
+        trashed_at: None,
+        tag_ids: vec![],
+        created_by: alice_id,
+        updated_by: alice_id,
+        created_at: now,
+        updated_at: now,
+    };
+    h.repo
+        .upsert_project(alice_id, &shared_project)
+        .await
+        .unwrap();
+    h.repo
+        .upsert_share(&ShareGrant {
+            scope: ShareScope::Project(shared_project_id),
+            user_id: alice_id,
+            role: ShareRole::Owner,
+            granted_by: alice_id,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    h.repo
+        .upsert_share(&ShareGrant {
+            scope: ShareScope::Project(shared_project_id),
+            user_id: bob_id,
+            role: ShareRole::Editor,
+            granted_by: alice_id,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    h.repo
+        .upsert_share(&ShareGrant {
+            scope: ShareScope::Project(shared_project_id),
+            user_id: carol_id,
+            role: ShareRole::Viewer,
+            granted_by: alice_id,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let alice_shared_task = Task {
+        id: alice_shared_task_id,
+        title: "Alice Shared Task".to_string(),
+        notes: String::new(),
+        processing: ProcessingState::Processed,
+        parent: Some(TaskParent::Project {
+            project_id: shared_project_id,
+            heading_id: None,
+        }),
+        deadline: None,
+        effort_minutes: None,
+        lifecycle: LifecycleState::Open,
+        logged_at: None,
+        trashed_at: None,
+        assignee_id: None,
+        created_by: alice_id,
+        updated_by: alice_id,
+        completed_by: None,
+        repeat_occurrence: None,
+        source_url: None,
+        tag_ids: vec![],
+        created_at: now,
+        updated_at: now,
+    };
+    h.repo
+        .upsert_task(alice_id, &alice_shared_task)
+        .await
+        .unwrap();
+
+    // Seed Bob's personal task.
+    let bob_personal_task = Task {
+        id: bob_personal_task_id,
+        title: "Bob Old Personal Task".to_string(),
+        notes: String::new(),
+        processing: ProcessingState::Inbox,
+        parent: None,
+        deadline: None,
+        effort_minutes: None,
+        lifecycle: LifecycleState::Open,
+        logged_at: None,
+        trashed_at: None,
+        assignee_id: None,
+        created_by: bob_id,
+        updated_by: bob_id,
+        completed_by: None,
+        repeat_occurrence: None,
+        source_url: None,
+        tag_ids: vec![],
+        created_at: now,
+        updated_at: now,
+    };
+    h.repo
+        .upsert_task(bob_id, &bob_personal_task)
+        .await
+        .unwrap();
+
+    // 1. Bob (Editor on Alice's project, write_tasks-only PAT) commits Replace with Markdown.
+    let (bob_status, bob_body, _) = h
+        .send_raw(
+            Method::POST,
+            "/api/v1/import/commit",
+            Some(&bob_write_only_token),
+            Some(json!({
+                "format": "markdown",
+                "mode": "replace",
+                "content": "- [ ] Bob Fresh Personal Task\n"
+            })),
+        )
+        .await;
+    assert_eq!(bob_status, StatusCode::OK, "body: {bob_body}");
+
+    // Bob's old personal task was soft-trashed, while Alice's shared task is completely untouched!
+    let bob_old = h
+        .repo
+        .get_task(bob_personal_task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        bob_old.is_trashed(),
+        "Bob's omitted personal task should be trashed"
+    );
+    let alice_task_after_bob = h
+        .repo
+        .get_task(alice_shared_task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !alice_task_after_bob.is_trashed(),
+        "Editor Replace must NEVER trash another user's shared task"
+    );
+
+    // 2. Carol (Viewer on Alice's project) commits Replace with Markdown — succeeds cleanly!
+    let (carol_status, carol_body, _) = h
+        .send_raw(
+            Method::POST,
+            "/api/v1/import/commit",
+            Some(&carol_token),
+            Some(json!({
+                "format": "markdown",
+                "mode": "replace",
+                "content": "- [ ] Carol Personal Task\n"
+            })),
+        )
+        .await;
+    assert_eq!(carol_status, StatusCode::OK, "body: {carol_body}");
+    let alice_task_after_carol = h
+        .repo
+        .get_task(alice_shared_task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !alice_task_after_carol.is_trashed(),
+        "Viewer Replace must NEVER touch or fail on another user's shared task"
+    );
+
+    // 3. Carol attempts a crafted Replace backup targeting a new personal task PLUS
+    // Alice's shared task ID — must be rejected ATOMICALLY with 403 Forbidden and ZERO writes!
+    let carol_tasks_before = h
+        .repo
+        .list_tasks_by_owner(carol_id, true)
+        .await
+        .unwrap()
+        .len();
+    let crafted = PortableBackupV1::from_snapshot(
+        &Snapshot {
+            tasks: vec![
+                Task {
+                    id: TaskId::new(),
+                    title: "Should NOT be partially committed".to_string(),
+                    notes: String::new(),
+                    processing: ProcessingState::Inbox,
+                    parent: None,
+                    deadline: None,
+                    effort_minutes: None,
+                    lifecycle: LifecycleState::Open,
+                    logged_at: None,
+                    trashed_at: None,
+                    assignee_id: None,
+                    created_by: carol_id,
+                    updated_by: carol_id,
+                    completed_by: None,
+                    repeat_occurrence: None,
+                    source_url: None,
+                    tag_ids: vec![],
+                    created_at: now,
+                    updated_at: now,
+                },
+                Task {
+                    id: alice_shared_task_id,
+                    title: "Attempted hijack".to_string(),
+                    notes: String::new(),
+                    processing: ProcessingState::Inbox,
+                    parent: None,
+                    deadline: None,
+                    effort_minutes: None,
+                    lifecycle: LifecycleState::Open,
+                    logged_at: None,
+                    trashed_at: None,
+                    assignee_id: None,
+                    created_by: carol_id,
+                    updated_by: carol_id,
+                    completed_by: None,
+                    repeat_occurrence: None,
+                    source_url: None,
+                    tag_ids: vec![],
+                    created_at: now,
+                    updated_at: now,
+                },
+            ],
+            ..Snapshot::default()
+        },
+        now,
+    )
+    .to_json_pretty()
+    .unwrap();
+
+    let (hijack_status, hijack_body, _) = h
+        .send_raw(
+            Method::POST,
+            "/api/v1/import/commit",
+            Some(&carol_token),
+            Some(json!({
+                "format": "opending_json",
+                "mode": "replace",
+                "content": crafted
+            })),
+        )
+        .await;
+    assert_eq!(
+        hijack_status,
+        StatusCode::FORBIDDEN,
+        "expected atomic 403 Forbidden, got {hijack_status}: {hijack_body}"
+    );
+    let carol_tasks_after = h
+        .repo
+        .list_tasks_by_owner(carol_id, true)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(
+        carol_tasks_after, carol_tasks_before,
+        "atomic pre-flight must prevent partial writes before rejected op"
+    );
+    assert_eq!(
+        h.repo
+            .get_task(alice_shared_task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .title,
+        "Alice Shared Task"
+    );
+}

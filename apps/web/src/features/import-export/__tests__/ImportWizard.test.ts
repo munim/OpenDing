@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import { createEmptySnapshot, type EngineClient, type Snapshot } from '../../../lib/engine/client';
-import { detectImportFormat, ImportWizard } from '../index';
+import { detectImportFormat, ImportWizard, mergeSnapshots } from '../index';
 
 function makeMockEngine(initial: Snapshot = createEmptySnapshot()): {
   engine: EngineClient;
@@ -287,5 +287,174 @@ describe('ImportWizard', () => {
       expect(screen.getByTestId('import-wizard-error').textContent).toContain('write_tasks');
     });
     expect(onImported).not.toHaveBeenCalled();
+  });
+
+  it('rejects files larger than 16 MiB upfront without reading file contents', async () => {
+    const { engine, importJson } = makeMockEngine();
+    const onImported = vi.fn();
+
+    render(ImportWizard, {
+      props: {
+        engineClient: engine,
+        todayIso: '2026-11-27',
+        isAuthenticated: false,
+        onImported,
+      },
+    });
+
+    const oversized = new File(['x'], 'huge-backup.json', { type: 'application/json' });
+    const textSpy = vi.fn(async () => 'should not be read');
+    Object.defineProperty(oversized, 'size', { value: 16 * 1024 * 1024 + 1 });
+    Object.defineProperty(oversized, 'text', { value: textSpy });
+
+    await fireEvent.drop(screen.getByTestId('import-dropzone'), {
+      dataTransfer: { files: [oversized] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('import-wizard-error').textContent).toContain('16 MiB');
+    });
+    expect(textSpy).not.toHaveBeenCalled();
+    expect(importJson).not.toHaveBeenCalled();
+    expect(onImported).not.toHaveBeenCalled();
+  });
+});
+
+describe('mergeSnapshots', () => {
+  it('remaps colliding reminder, repeat_template, order_entry, external_ref, and checklist IDs & FKs', () => {
+    const now = 1_764_201_600_000;
+    const uid = '01936c8a-0000-7000-8000-000000000001';
+    const base: Snapshot = {
+      areas: [
+        {
+          id: 'area-1',
+          name: 'Work',
+          tag_ids: ['tag-1'],
+          created_by: uid,
+          updated_by: uid,
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+      projects: [
+        {
+          id: 'proj-1',
+          title: 'Launch',
+          notes: '',
+          area_id: 'area-1',
+          planning: 'active',
+          deadline: null,
+          evening_intent: false,
+          lifecycle: { status: 'open' },
+          logged_at: null,
+          trashed_at: null,
+          tag_ids: ['tag-1'],
+          created_by: uid,
+          updated_by: uid,
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+      headings: [
+        { id: 'head-1', project_id: 'proj-1', title: 'Phase 1', archived_at: null, created_at: now, updated_at: now },
+      ],
+      tasks: [
+        {
+          id: 'task-1',
+          title: 'Existing task',
+          notes: '',
+          processing: 'processed',
+          parent: { project: { project_id: 'proj-1', heading_id: 'head-1' } },
+          deadline: null,
+          effort_minutes: null,
+          lifecycle: { status: 'open' },
+          logged_at: null,
+          trashed_at: null,
+          assignee_id: null,
+          created_by: uid,
+          updated_by: uid,
+          completed_by: null,
+          repeat_occurrence: { template_id: 'tpl-1', occurrence_date: '2026-11-27' },
+          source_url: null,
+          tag_ids: ['tag-1'],
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+      checklist_items: [
+        { id: 'chk-1', task_id: 'task-1', text: 'Step 1', completed: false, created_at: now, updated_at: now },
+      ],
+      tags: [
+        { id: 'tag-1', name: 'Core', parent_id: null, shortcut_slot: null, created_at: now, updated_at: now },
+      ],
+      reminders: [
+        { id: 'rem-1', task_id: 'task-1', time: '09:00', timezone: 'UTC', state: { status: 'pending' }, updated_at: now },
+      ],
+      repeat_templates: [
+        {
+          id: 'tpl-1',
+          target_kind: 'task',
+          title: 'Weekly',
+          notes: '',
+          parent: { project: { project_id: 'proj-1', heading_id: 'head-1' } },
+          mode: 'fixed_schedule',
+          cadence: { unit: 'daily', interval: 1 },
+          deadline_offset_days: null,
+          reminder_time: null,
+          end_date: null,
+          paused: false,
+          stopped_at: null,
+          created_by: uid,
+          updated_at: now,
+        },
+      ],
+      user_task_plans: [
+        { user_id: uid, task_id: 'task-1', planning: { scheduled: '2026-11-27' }, evening_intent: false, today_order: 'a0', updated_at: now },
+      ],
+      order_entries: [
+        { context: { checklist: 'task-1' }, item_id: 'chk-1', position: 'a0', updated_at: now },
+        { context: { project: 'proj-1' }, item_id: 'task-1', position: 'a0', updated_at: now },
+      ],
+      external_refs: [
+        { id: 'ext-1', task_id: 'task-1', provider: 'github', external_id: '1', external_url: 'https://example.com/1', remote_status: null, sync_mode: 'link_only', last_synced_at: null },
+      ],
+      share_grants: [],
+    };
+
+    const merged = mergeSnapshots(base, structuredClone(base));
+    expect(merged.tasks).toHaveLength(2);
+    expect(merged.reminders).toHaveLength(2);
+    expect(merged.repeat_templates).toHaveLength(2);
+    expect(merged.external_refs).toHaveLength(2);
+    expect(merged.order_entries).toHaveLength(4);
+
+    const newTask = merged.tasks[1]!;
+    const newProject = merged.projects[1]!;
+    const newHeading = merged.headings[1]!;
+    const newChecklist = merged.checklist_items[1]!;
+    const newReminder = merged.reminders[1]!;
+    const newTemplate = merged.repeat_templates[1]!;
+    const newExtRef = merged.external_refs[1]!;
+    const newChecklistOrder = merged.order_entries[2]!;
+    const newProjectOrder = merged.order_entries[3]!;
+
+    expect(newTask.id).not.toBe('task-1');
+    expect(newReminder.id).not.toBe('rem-1');
+    expect(newReminder.task_id).toBe(newTask.id);
+
+    expect(newTemplate.id).not.toBe('tpl-1');
+    expect(newTask.repeat_occurrence?.template_id).toBe(String(newTemplate.id));
+    expect(newTemplate.parent).toEqual({
+      project: { project_id: newProject.id, heading_id: String(newHeading.id) },
+    });
+
+    expect(newExtRef.id).not.toBe('ext-1');
+    expect(newExtRef.task_id).toBe(newTask.id);
+
+    expect(newChecklist.id).not.toBe('chk-1');
+    expect(newChecklistOrder.context).toEqual({ checklist: newTask.id });
+    expect(newChecklistOrder.item_id).toBe(String(newChecklist.id));
+    expect(newProjectOrder.context).toEqual({ project: newProject.id });
+    expect(newProjectOrder.item_id).toBe(newTask.id);
   });
 });
