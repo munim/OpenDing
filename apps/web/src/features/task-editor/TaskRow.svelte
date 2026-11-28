@@ -64,6 +64,11 @@
     onNavigateRow?: (direction: 'up' | 'down', taskId: string) => void;
     onQuickFind?: () => void;
     onDragTaskStart?: (taskId: string, event: DragEvent) => void;
+    /** Optional sharing state: assignee pill shown ONLY when isShared is true */
+    isShared?: boolean;
+    readOnly?: boolean;
+    assigneeLabel?: string | null;
+    completedByLabel?: string | null;
     /** M1-7 extension point for InlineChecklistPeek underneath the row */
     checklistPeek?: Snippet<[ChecklistPeekSlotProps]>;
   }
@@ -92,6 +97,10 @@
     onNavigateRow,
     onQuickFind,
     onDragTaskStart,
+    isShared = false,
+    readOnly = false,
+    assigneeLabel = null,
+    completedByLabel = null,
     checklistPeek,
   }: Props = $props();
 
@@ -186,14 +195,14 @@
       onExpand?.(task.id);
       return;
     }
-    if (event.key === ' ' && !isTrashed) {
+    if (event.key === ' ' && !isTrashed && !readOnly) {
       event.preventDefault();
       onToggleComplete?.(task.id);
     }
   }
 
   function handleDragStart(event: DragEvent): void {
-    if (isTrashed) return;
+    if (isTrashed || readOnly) return;
     event.dataTransfer?.setData('text/opending-task-id', task.id);
     event.dataTransfer?.setData('text/plain', task.id);
     if (event.dataTransfer) {
@@ -238,7 +247,7 @@
   data-testid="engine-task-row"
   data-task-id={task.id}
   data-selected={isSelected ? 'true' : 'false'}
-  draggable={!isTrashed}
+  draggable={!isTrashed && !readOnly}
   tabindex="0"
   onclick={handleRowClick}
   onfocus={() => onSelect?.(task.id)}
@@ -246,7 +255,7 @@
   ondragstart={handleDragStart}
 >
   <div class="spine-row te-spine-row">
-    {#if !isTrashed}
+    {#if !isTrashed && !readOnly}
       <span
         class="te-drag-grip"
         data-testid={`drag-grip-${task.id}`}
@@ -264,11 +273,13 @@
         class:checked={isCompleted}
         class:is-canceled={isCanceled}
         class:is-later={isLater && !isClosed}
-        disabled={isTrashed}
+        disabled={isTrashed || readOnly}
         aria-pressed={isCompleted}
         aria-label={isCompleted ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
+        title={readOnly ? 'Read-only (Viewer)' : undefined}
         onclick={(e) => {
           e.stopPropagation();
+          if (readOnly) return;
           onToggleComplete?.(task.id);
         }}
       >
@@ -356,6 +367,16 @@
           </span>
         {/if}
 
+        {#if isShared && assigneeLabel}
+          <span
+            class="te-assignee-pill"
+            data-testid={`row-assignee-${task.id}`}
+            title={`Assigned to ${assigneeLabel}`}
+          >
+            {assigneeLabel}
+          </span>
+        {/if}
+
         {#each splitTags.direct as tag (tag.id)}
           <button
             type="button"
@@ -401,6 +422,14 @@
           {#if context.showStopDate && stopDate}
             <span class="te-stop-date">
               {isCanceled ? 'Canceled' : 'Logged'} · {formatShortDate(stopDate)}
+            </span>
+          {/if}
+          {#if context.showStopDate && isCompleted && completedByLabel}
+            <span
+              class="te-completed-by"
+              data-testid={`row-completed-by-${task.id}`}
+            >
+              · Completed by {completedByLabel}
             </span>
           {/if}
         </div>
@@ -572,6 +601,24 @@
 </li>
 
 <style>
+  .te-assignee-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 6px;
+    height: 19px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 540;
+    color: var(--muted);
+    background: var(--input);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+
+  .te-completed-by {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
   .te-row-item {
     list-style: none;
     position: relative;
