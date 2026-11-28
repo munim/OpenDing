@@ -29,6 +29,7 @@ use crate::auth::{
 };
 use crate::config::ServerConfig;
 use crate::db::Repository;
+use crate::email_ingest::{EmailIngestState, email_ingest_router};
 use crate::mcp::mcp_router;
 use crate::realtime::{RealtimeHub, realtime_router};
 use crate::sharing::{RemoveMemberResponse, SharingActor, SharingService, sharing_router};
@@ -58,6 +59,8 @@ pub struct AppState {
     pub sync: Arc<SyncService>,
     /// Scoped WebSocket/SSE pub/sub fan-out hub.
     pub realtime: RealtimeHub,
+    /// Email-to-Inbox ingestion subsystem state (crypto, dedup, settings).
+    pub email_ingest: EmailIngestState,
     /// Optional static frontend asset directory (`OPENDING_STATIC_DIR`).
     pub static_dir: Option<PathBuf>,
 }
@@ -77,6 +80,7 @@ impl AppState {
             Arc::clone(&sharing),
             realtime.clone(),
         ));
+        let email_ingest = EmailIngestState::from_server_config(&config);
         Ok(Self {
             config,
             repo,
@@ -84,6 +88,7 @@ impl AppState {
             sharing,
             sync,
             realtime,
+            email_ingest,
             static_dir: None,
         })
     }
@@ -102,6 +107,13 @@ impl AppState {
     #[must_use]
     pub fn with_static_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.static_dir = dir;
+        self
+    }
+
+    /// Overrides the [`EmailIngestState`] (useful for deterministic encryption/dedup tests).
+    #[must_use]
+    pub fn with_email_ingest(mut self, email_ingest: EmailIngestState) -> Self {
+        self.email_ingest = email_ingest;
         self
     }
 }
@@ -165,6 +177,7 @@ pub fn build_app(state: AppState) -> Router {
     let sync_routes = sync_router::<AppState>().with_state(state.clone());
     let realtime_routes = realtime_router::<AppState>().with_state(state.clone());
     let mcp_routes = mcp_router().with_state(state.clone());
+    let email_routes = email_ingest_router().with_state(state.clone());
 
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
@@ -172,7 +185,8 @@ pub fn build_app(state: AppState) -> Router {
         .merge(sharing_routes)
         .merge(sync_routes)
         .merge(realtime_routes)
-        .merge(mcp_routes);
+        .merge(mcp_routes)
+        .merge(email_routes);
 
     if let Some(static_dir) = state.static_dir.as_ref().filter(|dir| dir.is_dir()) {
         let dir = static_dir.clone();

@@ -4,6 +4,7 @@ pub mod app;
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod email_ingest;
 pub mod mcp;
 pub mod realtime;
 pub mod sharing;
