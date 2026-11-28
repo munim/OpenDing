@@ -7,8 +7,8 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use opending_core::sync::{
-    EntityKind, FieldKey, FieldStamp, HlcTimestamp, SyncApplyContext, SyncState, TombstoneRecord,
-    apply_remote_op, order_entity_uuid, plan_entity_uuid,
+    EntityKind, FieldKey, FieldStamp, HlcTimestamp, NoteMergeState, SyncApplyContext, SyncState,
+    TombstoneRecord, apply_remote_op, order_entity_uuid, plan_entity_uuid,
 };
 use opending_core::wire::{
     ApiError, OpEnvelope, PROTOCOL_VERSION, PushOpStatus, ServerOpRecord, SyncPushAck,
@@ -267,6 +267,7 @@ pub struct SyncService {
     realtime: RealtimeHub,
     push_lock: Arc<AsyncMutex<()>>,
     op_cache: Arc<StdMutex<OpDedupCache>>,
+    note_states: Arc<StdMutex<HashMap<(EntityKind, Uuid), NoteMergeState>>>,
 }
 
 impl fmt::Debug for SyncService {
@@ -293,6 +294,7 @@ impl SyncService {
             realtime,
             push_lock: Arc::new(AsyncMutex::new(())),
             op_cache: Arc::new(StdMutex::new(OpDedupCache::default())),
+            note_states: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -708,6 +710,7 @@ impl SyncService {
             let mut sync_state = self
                 .hydrate_sync_state_for_action(auth.user_id, &envelope.action)
                 .await?;
+            self.restore_cached_note_states(&mut sync_state);
             let before_workspace = sync_state.workspace.clone();
             let before_clocks = sync_state.field_clocks.clone();
             let before_tombstones = sync_state.tombstones.clone();
@@ -809,6 +812,7 @@ impl SyncService {
                         envelope.op_id,
                     )
                     .await?;
+                    self.save_cached_note_states(&sync_state);
 
                     // 10. If UpdateProject moved a project out of a shared Area, emit ScopeRevoked.
                     if let Some((project_id, old_area_id)) = old_project_area {
@@ -835,8 +839,11 @@ impl SyncService {
                         error: None,
                     });
 
+                    let expanded_scopes = self
+                        .expand_member_fanout_scopes(routing.fanout_scopes)
+                        .await?;
                     fanout_items.push((
-                        routing.fanout_scopes,
+                        expanded_scopes,
                         ServerOpRecord {
                             server_seq: assigned_seq,
                             received_at_ms: received_at,
@@ -951,6 +958,102 @@ impl SyncService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(op_id, server_seq);
+    }
+
+    fn restore_cached_note_states(&self, sync_state: &mut SyncState) {
+        let cache = self
+            .note_states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (&key, state) in &mut sync_state.note_states {
+            if let Some(cached) = cache.get(&key) {
+                *state = cached.clone();
+            }
+        }
+    }
+
+    fn save_cached_note_states(&self, sync_state: &SyncState) {
+        let mut cache = self
+            .note_states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (&key, state) in &sync_state.note_states {
+            cache.insert(key, state.clone());
+        }
+        for (&key, tombstone) in &sync_state.tombstones {
+            if tombstone.purged_at.is_some() {
+                cache.remove(&key);
+            }
+        }
+    }
+
+    async fn expand_member_fanout_scopes(
+        &self,
+        mut scopes: Vec<String>,
+    ) -> Result<Vec<String>, SyncError> {
+        let mut extra_users = Vec::new();
+        for scope in &scopes {
+            if let Some(raw_pid) = scope.strip_prefix("project:")
+                && let Ok(pid) = ProjectId::from_str(raw_pid)
+            {
+                if let Some(project) = self.repo.get_project(pid).await? {
+                    if self
+                        .acl
+                        .can_read(project.created_by, EntityRef::Project(pid))
+                        .await?
+                    {
+                        extra_users.push(project.created_by);
+                    }
+                    if let Some(aid) = project.area_id {
+                        if let Some(area) = self.repo.get_area(aid).await?
+                            && self
+                                .acl
+                                .can_read(area.created_by, EntityRef::Project(pid))
+                                .await?
+                        {
+                            extra_users.push(area.created_by);
+                        }
+                        for grant in self
+                            .repo
+                            .list_resource_shares(ShareScope::Area(aid))
+                            .await?
+                        {
+                            extra_users.push(grant.user_id);
+                        }
+                    }
+                }
+                for grant in self
+                    .repo
+                    .list_resource_shares(ShareScope::Project(pid))
+                    .await?
+                {
+                    extra_users.push(grant.user_id);
+                }
+            } else if let Some(raw_aid) = scope.strip_prefix("area:")
+                && let Ok(aid) = AreaId::from_str(raw_aid)
+            {
+                if let Some(area) = self.repo.get_area(aid).await?
+                    && self
+                        .acl
+                        .can_read(area.created_by, EntityRef::Area(aid))
+                        .await?
+                {
+                    extra_users.push(area.created_by);
+                }
+                for grant in self
+                    .repo
+                    .list_resource_shares(ShareScope::Area(aid))
+                    .await?
+                {
+                    extra_users.push(grant.user_id);
+                }
+            }
+        }
+
+        for uid in extra_users {
+            push_unique(&mut scopes, user_scope_key(uid));
+        }
+        Ok(scopes)
     }
 
     async fn find_persisted_op_seq(

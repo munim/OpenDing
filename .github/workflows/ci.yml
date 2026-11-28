@@ -45,6 +45,9 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+      - name: Run sync concurrency & ACL security gate
+        run: cargo test -p opending-server --test sync_concurrency --test acl_security
+
       - name: Check WASM targets
         run: |
           cargo check -p opending-core --target wasm32-unknown-unknown --features wasm
@@ -95,8 +98,47 @@ jobs:
       - name: Install Playwright Chromium browser
         run: pnpm --filter web exec playwright install --with-deps chromium
 
+      - name: Build opending-server binary for live E2E
+        run: cargo build -p opending-server
+
       - name: Run Playwright E2E release gate
+        env:
+          OPENDING_SERVER_BIN: ${{ github.workspace }}/target/debug/opending-server
         run: pnpm --filter web test:e2e
 
       - name: Lint OpenAPI contract
         run: npx --yes @redocly/cli lint contracts/openapi.yaml
+
+  postgres-tests:
+    name: PostgreSQL storage & sync security tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: opending
+          POSTGRES_PASSWORD: opending_test_password
+          POSTGRES_DB: opending_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U opending -d opending_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run PostgreSQL repository contract & sync/ACL integration tests
+        env:
+          TEST_POSTGRES_URL: postgres://opending:opending_test_password@127.0.0.1:5432/opending_test
+        run: |
+          cargo test -p opending-server db::
+          cargo test -p opending-server --test sync_concurrency --test acl_security
