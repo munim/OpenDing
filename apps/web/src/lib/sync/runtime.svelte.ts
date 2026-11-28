@@ -460,9 +460,9 @@ export class SyncRuntime {
     try {
       // Fresh bootstrap if we have never fetched a snapshot or an explicit resync was requested.
       if (this.forceSnapshot || (!this.bootstrapped && this.cursor === 0)) {
-        this.forceSnapshot = false;
         await this.bootstrapFromSnapshot(config, gen);
         if (this.isStale(gen, config)) return;
+        this.forceSnapshot = false;
       }
 
       // 1. Flush durable outbox in <=200-op batches.

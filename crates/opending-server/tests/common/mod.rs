@@ -112,6 +112,33 @@ impl WsClient {
     }
 }
 
+#[cfg(feature = "postgres")]
+struct PgSchemaGuard {
+    admin_pool: Option<sqlx::PgPool>,
+    schema: String,
+}
+
+#[cfg(feature = "postgres")]
+impl Drop for PgSchemaGuard {
+    fn drop(&mut self) {
+        use sqlx::Executor;
+        if let Some(pool) = self.admin_pool.take() {
+            let schema = self.schema.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = pool
+                        .execute(format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE").as_str())
+                        .await;
+                    pool.close().await;
+                });
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "postgres"))]
+struct PgSchemaGuard;
+
 pub struct TestServer {
     pub addr: SocketAddr,
     pub origin: String,
@@ -120,6 +147,7 @@ pub struct TestServer {
     pub client: reqwest::Client,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     _temp_dir: Option<TempDirGuard>,
+    _pg_schema: Option<PgSchemaGuard>,
 }
 
 impl Drop for TestServer {
@@ -138,7 +166,7 @@ impl TestServer {
         let addr = listener.local_addr().expect("local_addr");
         let origin = format!("http://{addr}");
 
-        let (repo, db_url, temp_dir) = Self::connect_test_repo().await;
+        let (repo, db_url, temp_dir, pg_schema) = Self::connect_test_repo().await;
 
         let mut config = ServerConfig::with_database_url(db_url).expect("valid server config");
         config.bind_addr = addr;
@@ -192,10 +220,16 @@ impl TestServer {
             client,
             shutdown_tx: Some(shutdown_tx),
             _temp_dir: temp_dir,
+            _pg_schema: pg_schema,
         }
     }
 
-    async fn connect_test_repo() -> (Arc<dyn Repository>, String, Option<TempDirGuard>) {
+    async fn connect_test_repo() -> (
+        Arc<dyn Repository>,
+        String,
+        Option<TempDirGuard>,
+        Option<PgSchemaGuard>,
+    ) {
         if let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") {
             let trimmed = pg_url.trim().to_string();
             if !trimmed.is_empty() {
@@ -209,20 +243,25 @@ impl TestServer {
         let sqlite = SqliteRepository::connect(&db_url, 4)
             .await
             .expect("connect fresh temp SQLite WAL repository");
-        (Arc::new(sqlite), db_url, Some(guard))
+        (Arc::new(sqlite), db_url, Some(guard), None)
     }
 
     #[cfg(feature = "postgres")]
     async fn connect_isolated_postgres(
         base_url: &str,
-    ) -> (Arc<dyn Repository>, String, Option<TempDirGuard>) {
+    ) -> (
+        Arc<dyn Repository>,
+        String,
+        Option<TempDirGuard>,
+        Option<PgSchemaGuard>,
+    ) {
         use opending_server::db::PostgresRepository;
         use sqlx::Executor;
         use sqlx::postgres::PgPoolOptions;
 
         let schema = format!("it_{}", Uuid::now_v7().simple());
         let admin_pool = PgPoolOptions::new()
-            .max_connections(2)
+            .max_connections(1)
             .connect(base_url)
             .await
             .expect("connect postgres admin pool");
@@ -230,7 +269,6 @@ impl TestServer {
             .execute(format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\"").as_str())
             .await
             .expect("create isolated test schema");
-        admin_pool.close().await;
 
         let schema_for_hook = schema.clone();
         let pool = PgPoolOptions::new()
@@ -250,13 +288,22 @@ impl TestServer {
         let pg = PostgresRepository::from_pool(pool)
             .await
             .expect("migrate isolated postgres test schema");
-        (Arc::new(pg), base_url.to_string(), None)
+        let pg_guard = PgSchemaGuard {
+            admin_pool: Some(admin_pool),
+            schema,
+        };
+        (Arc::new(pg), base_url.to_string(), None, Some(pg_guard))
     }
 
     #[cfg(not(feature = "postgres"))]
     async fn connect_isolated_postgres(
         _base_url: &str,
-    ) -> (Arc<dyn Repository>, String, Option<TempDirGuard>) {
+    ) -> (
+        Arc<dyn Repository>,
+        String,
+        Option<TempDirGuard>,
+        Option<PgSchemaGuard>,
+    ) {
         panic!(
             "TEST_POSTGRES_URL is set, but opending-server was compiled without 'postgres' feature"
         );

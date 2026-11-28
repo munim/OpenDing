@@ -56,6 +56,12 @@ const PURGED_AT_FIELD_NAME: &str = "__purged_at";
 /// Maximum number of `op_id -> server_seq` entries kept in the in-memory fast-path dedup cache.
 const OP_CACHE_MAX_ENTRIES: usize = 50_000;
 
+/// Maximum number of per-entity Markdown note merge states retained in memory.
+const MAX_NOTE_STATES: usize = 4_096;
+
+/// Maximum number of concurrent revisions retained per entity before checkpointing.
+const MAX_NOTE_REVISIONS_PER_ENTITY: usize = 64;
+
 // ============================================================================
 // Wire / HTTP DTOs
 // ============================================================================
@@ -254,6 +260,41 @@ impl OpDedupCache {
     }
 }
 
+#[derive(Debug, Default)]
+struct NoteStateCache {
+    map: HashMap<(EntityKind, Uuid), NoteMergeState>,
+    order: VecDeque<(EntityKind, Uuid)>,
+}
+
+impl NoteStateCache {
+    fn get(&self, key: &(EntityKind, Uuid)) -> Option<&NoteMergeState> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: (EntityKind, Uuid), mut state: NoteMergeState) {
+        if state.revisions.len() > MAX_NOTE_REVISIONS_PER_ENTITY {
+            let merged = state.resolve().merged;
+            state.checkpoint(merged);
+        }
+        let is_new = self.map.insert(key, state).is_none();
+        if is_new {
+            self.order.push_back(key);
+            while self.map.len() > MAX_NOTE_STATES {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.map.remove(&oldest);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &(EntityKind, Uuid)) {
+        if self.map.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+}
+
 // ============================================================================
 // SyncService
 // ============================================================================
@@ -267,7 +308,7 @@ pub struct SyncService {
     realtime: RealtimeHub,
     push_lock: Arc<AsyncMutex<()>>,
     op_cache: Arc<StdMutex<OpDedupCache>>,
-    note_states: Arc<StdMutex<HashMap<(EntityKind, Uuid), NoteMergeState>>>,
+    note_states: Arc<StdMutex<NoteStateCache>>,
 }
 
 impl fmt::Debug for SyncService {
@@ -294,7 +335,7 @@ impl SyncService {
             realtime,
             push_lock: Arc::new(AsyncMutex::new(())),
             op_cache: Arc::new(StdMutex::new(OpDedupCache::default())),
-            note_states: Arc::new(StdMutex::new(HashMap::new())),
+            note_states: Arc::new(StdMutex::new(NoteStateCache::default())),
         }
     }
 
