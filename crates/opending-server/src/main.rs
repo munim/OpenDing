@@ -4,17 +4,42 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use clap::Parser;
+use opending_server::admin_cli::{ServerCli, TopLevelCommand, run_admin_command};
 use opending_server::app::{AppState, STATIC_DIR_ENV, build_app};
 use opending_server::auth::AuthConfig;
 use opending_server::config::ServerConfig;
 use opending_server::db::connect_repository;
+use opending_server::observability::{
+    MetricsConfig, build_dedicated_metrics_router, init_tracing_from_env,
+};
 use opending_server::realtime::RealtimeHub;
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
-    init_tracing();
+    let cli = ServerCli::parse();
+
+    if let Some(TopLevelCommand::Admin(admin_args)) = cli.command {
+        let server_config = match ServerConfig::from_env() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("error: failed to load configuration: {err}");
+                std::process::exit(1);
+            }
+        };
+        let mut stdin = std::io::stdin().lock();
+        let mut stdout = std::io::stdout().lock();
+        if let Err(err) =
+            run_admin_command(admin_args, &server_config, &mut stdin, &mut stdout).await
+        {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    init_tracing_from_env();
 
     if let Err(err) = run().await {
         tracing::error!(error = %err, "opending-server exited with error");
@@ -22,18 +47,10 @@ async fn main() {
     }
 }
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("opending_server=info,tower_http=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .init();
-}
-
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let server_config = ServerConfig::from_env()?;
     let auth_config = AuthConfig::from_env(&server_config)?;
+    let metrics_config = MetricsConfig::from_env()?;
     let static_dir = std::env::var(STATIC_DIR_ENV)
         .ok()
         .map(|s| s.trim().to_string())
@@ -46,6 +63,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         bind_addr = %server_config.bind_addr,
         public_url = %server_config.public_url,
         static_dir = ?static_dir,
+        metrics_public_enabled = metrics_config.is_public_metrics_enabled(),
+        metrics_bind_addr = ?metrics_config.bind_addr,
         "starting opending-server"
     );
 
@@ -56,6 +75,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         auth_config,
         RealtimeHub::default(),
     )?
+    .with_metrics_config(metrics_config.clone())
     .with_static_dir(static_dir);
 
     let (scheduler_shutdown_tx, scheduler_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -68,7 +88,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&state.sync),
         scheduler_shutdown_rx.clone(),
     );
-    let calendar_poller_handle = state.calendar_sync.spawn_poller(scheduler_shutdown_rx);
+    let calendar_poller_handle = state
+        .calendar_sync
+        .spawn_poller(scheduler_shutdown_rx.clone());
+
+    let metrics_server_handle = if let Some(metrics_bind) = metrics_config.bind_addr {
+        let metrics_listener = TcpListener::bind(metrics_bind).await?;
+        let metrics_local_addr = metrics_listener.local_addr()?;
+        tracing::info!(
+            addr = %metrics_local_addr,
+            "opending-server dedicated metrics listener started"
+        );
+        let metrics_router = build_dedicated_metrics_router(state.observability.clone());
+        let mut metrics_shutdown_rx = scheduler_shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            let shutdown = async move {
+                while !*metrics_shutdown_rx.borrow() {
+                    if metrics_shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            if let Err(err) = axum::serve(metrics_listener, metrics_router)
+                .with_graceful_shutdown(shutdown)
+                .await
+            {
+                tracing::error!(error = %err, "dedicated metrics listener exited with error");
+            }
+        }))
+    } else {
+        None
+    };
 
     let app = build_app(state);
     let listener = TcpListener::bind(server_config.bind_addr).await?;
@@ -83,6 +133,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     let _ = scheduler_shutdown_tx.send(true);
+    if let Some(handle) = metrics_server_handle
+        && let Err(err) = handle.await
+    {
+        tracing::warn!(error = %err, "dedicated metrics listener task join error during shutdown");
+    }
     if let Err(err) = scheduler_handle.await {
         tracing::warn!(error = %err, "reminder scheduler task join error during shutdown");
     }
