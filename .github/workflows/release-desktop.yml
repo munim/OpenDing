@@ -1,0 +1,242 @@
+name: Release Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build runnable desktop artifacts without publishing a GitHub Release or requiring signing secrets"
+        type: boolean
+        default: true
+      tag_name:
+        description: "Version tag label for workflow_dispatch release or dry-run artifacts (e.g. v0.1.0-dryrun)"
+        type: string
+        default: "v0.1.0-dryrun"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Universal (.dmg)
+            runner: macos-latest
+            target: universal-apple-darwin
+            cli_target: aarch64-apple-darwin
+            platform_key: darwin-universal
+            tauri_args: "--target universal-apple-darwin --bundles dmg,app"
+          - label: Windows x64 (.msi / NSIS)
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            cli_target: x86_64-pc-windows-msvc
+            platform_key: windows-x86_64
+            tauri_args: "--target x86_64-pc-windows-msvc --bundles msi,nsis"
+          - label: Linux x86_64 (.AppImage / .deb)
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            cli_target: x86_64-unknown-linux-gnu
+            platform_key: linux-x86_64
+            tauri_args: "--target x86_64-unknown-linux-gnu --bundles appimage,deb"
+          # Note: Linux aarch64 builds can be enabled by adding an `ubuntu-24.04-arm`
+          # runner entry with `target: aarch64-unknown-linux-gnu` and
+          # `platform_key: linux-aarch64` once ARM runners are enabled for the repository.
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release mode & tag label
+        id: release_meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            echo "publish_release=true" >> "$GITHUB_OUTPUT"
+            printf 'tag_label=%s\n' "$REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            TAG_VAL="$INPUT_TAG_NAME"
+            if [ -z "$TAG_VAL" ]; then
+              TAG_VAL="v0.1.0-dryrun"
+            fi
+            printf 'tag_label=%s\n' "$TAG_VAL" >> "$GITHUB_OUTPUT"
+            if [ "$INPUT_DRY_RUN" = "false" ]; then
+              echo "publish_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "publish_release=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.runner == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf \
+            desktop-file-utils
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: >-
+            wasm32-unknown-unknown${{
+              matrix.runner == 'macos-latest' && ',aarch64-apple-darwin,x86_64-apple-darwin' || ''
+            }}
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build opending-wasm and apps/web/dist
+        run: |
+          pnpm --filter web build:wasm
+          pnpm --filter web build
+
+      - name: Build opending CLI sidecar (macOS Universal)
+        if: matrix.runner == 'macos-latest'
+        shell: bash
+        run: |
+          cargo build --release -p opending-cli --target aarch64-apple-darwin
+          cargo build --release -p opending-cli --target x86_64-apple-darwin
+          mkdir -p dist-sidecar
+          cp target/aarch64-apple-darwin/release/opending dist-sidecar/opending-aarch64-apple-darwin
+          cp target/x86_64-apple-darwin/release/opending dist-sidecar/opending-x86_64-apple-darwin
+          lipo -create \
+            target/aarch64-apple-darwin/release/opending \
+            target/x86_64-apple-darwin/release/opending \
+            -output dist-sidecar/opending-universal-apple-darwin
+          cp dist-sidecar/opending-universal-apple-darwin dist-sidecar/opending
+          chmod +x dist-sidecar/opending*
+
+      - name: Build opending CLI sidecar (Linux)
+        if: matrix.runner == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          cargo build --release -p opending-cli --target ${{ matrix.cli_target }}
+          mkdir -p dist-sidecar
+          cp "target/${{ matrix.cli_target }}/release/opending" "dist-sidecar/opending-${{ matrix.cli_target }}"
+          cp "target/${{ matrix.cli_target }}/release/opending" dist-sidecar/opending
+          chmod +x dist-sidecar/opending*
+          desktop-file-validate deploy/flatpak/io.github.munim.OpenDing.desktop
+
+      - name: Build opending CLI sidecar (Windows)
+        if: matrix.runner == 'windows-latest'
+        shell: pwsh
+        run: |
+          cargo build --release -p opending-cli --target ${{ matrix.cli_target }}
+          New-Item -ItemType Directory -Force -Path dist-sidecar | Out-Null
+          Copy-Item "target\${{ matrix.cli_target }}\release\opending.exe" "dist-sidecar\opending-${{ matrix.cli_target }}.exe"
+          Copy-Item "target\${{ matrix.cli_target }}\release\opending.exe" "dist-sidecar\opending.exe"
+
+      - name: Generate CI Tauri bundle overlay (externalBin sidecar & conditional Windows Authenticode)
+        shell: bash
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          PUBLISH_RELEASE: ${{ steps.release_meta.outputs.publish_release }}
+          RUNNER_OS: ${{ runner.os }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const overlay = {
+              bundle: {
+                externalBin: ["../../dist-sidecar/opending"],
+              },
+            };
+            if (
+              process.env.PUBLISH_RELEASE === "true" &&
+              process.env.RUNNER_OS === "Windows" &&
+              process.env.WINDOWS_CERTIFICATE
+            ) {
+              const certPath = path.join(process.env.RUNNER_TEMP, "opending-codesign.pfx");
+              fs.writeFileSync(certPath, Buffer.from(process.env.WINDOWS_CERTIFICATE, "base64"));
+              overlay.bundle.windows = {
+                signCommand: `signtool sign /f "${certPath}" /p "%WINDOWS_CERTIFICATE_PASSWORD%" /fd sha256 /tr http://timestamp.digicert.com /td sha256 %1`,
+              };
+            }
+            const overlayPath = path.join(process.env.RUNNER_TEMP, "tauri-ci-overlay.json");
+            fs.writeFileSync(overlayPath, JSON.stringify(overlay, null, 2));
+            fs.appendFileSync(process.env.GITHUB_ENV, `TAURI_CI_OVERLAY=${overlayPath}\n`);
+          '
+
+      - name: Build Tauri v2 desktop bundles (Signed Release)
+        if: steps.release_meta.outputs.publish_release == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          OPENDING_UPDATER_PUBKEY: ${{ secrets.OPENDING_UPDATER_PUBKEY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        with:
+          projectPath: crates/opending-desktop
+          tagName: ${{ steps.release_meta.outputs.tag_label }}
+          releaseName: "OpenDing ${{ steps.release_meta.outputs.tag_label }}"
+          releaseBody: "Signed OpenDing desktop release assets and Ed25519-verified updater manifest (`latest.json`)."
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          args: ${{ matrix.tauri_args }} --config ${{ env.TAURI_CI_OVERLAY }}
+
+      - name: Build Tauri v2 desktop bundles (Dry Run — no secrets required)
+        if: steps.release_meta.outputs.publish_release != 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          OPENDING_UPDATER_PUBKEY: ${{ secrets.OPENDING_UPDATER_PUBKEY }}
+        with:
+          projectPath: crates/opending-desktop
+          args: ${{ matrix.tauri_args }} --config ${{ env.TAURI_CI_OVERLAY }}
+
+      - name: Upload built desktop & CLI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: opending-desktop-${{ steps.release_meta.outputs.tag_label }}-${{ matrix.platform_key }}
+          if-no-files-found: warn
+          path: |
+            target/${{ matrix.target }}/release/bundle/**
+            dist-sidecar/**
+            deploy/flatpak/io.github.munim.OpenDing.desktop

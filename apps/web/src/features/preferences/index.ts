@@ -22,4 +22,13 @@ export {
   type HotkeyStatus,
   type HotkeyStatusSnapshot,
 } from './DesktopHotkeySettings.svelte';
+export {
+  default as DesktopUpdaterSettings,
+  type CliInstallResult,
+  type InstallUpdateResult,
+  type UpdateChannel,
+  type UpdateCheckOutcome,
+  type UpdateInfo,
+  type UpdaterPreferences,
+} from './DesktopUpdaterSettings.svelte';
 export { default as PreferencesView } from './PreferencesView.svelte';

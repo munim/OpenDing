@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.munim.OpenDing</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>OpenDing</name>
+  <summary>Calm, local-first personal task manager with native Quick Entry</summary>
+  <description>
+    <p>
+      OpenDing is a fast, calm, local-first task manager built with Rust and Tauri.
+      Organize Inbox, Today, Upcoming, Anytime, Someday, Projects, and Areas with
+      offline-first SQLite persistence, optional self-hosted sync, global Quick Entry,
+      and the bundled opending CLI.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.munim.OpenDing.desktop</launchable>
+  <url type="homepage">https://github.com/munim/OpenDing</url>
+  <url type="bugtracker">https://github.com/munim/OpenDing/issues</url>
+  <developer id="io.github.munim">
+    <name>OpenDing Contributors</name>
+  </developer>
+  <provides>
+    <binary>opending-desktop</binary>
+    <binary>opending</binary>
+  </provides>
+  <categories>
+    <category>Office</category>
+    <category>ProjectManagement</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-11-28">
+      <description>
+        <p>Initial signed OpenDing desktop release with Quick Entry HUD, CLI sidecar, and Ed25519-verified auto-updater.</p>
+      </description>
+    </release>
+  </releases>
+</component>

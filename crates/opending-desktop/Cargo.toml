@@ -20,7 +20,9 @@ custom-protocol = ["tauri/custom-protocol"]
 [dependencies]
 async-trait.workspace = true
 base64 = "0.22"
+blake2 = "0.10"
 directories = "6"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 futures-util = "0.3"
 hmac = "0.12"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
@@ -29,6 +31,7 @@ opending-core.workspace = true
 rand = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

@@ -1,0 +1,42 @@
+app-id: io.github.munim.OpenDing
+runtime: org.gnome.Platform
+runtime-version: "47"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node22
+command: opending-desktop
+
+# Minimal sandbox permissions only: Wayland/X11 display, GPU acceleration,
+# HTTPS sync/updates, desktop portals, notifications, and OS secret service.
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=network
+  - --share=ipc
+  - --device=dri
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.secrets
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node22/bin
+  env:
+    CARGO_HOME: /run/build/opending/cargo
+
+modules:
+  - name: opending
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline -p opending-desktop -p opending-cli
+      - install -Dm755 target/release/opending-desktop /app/bin/opending-desktop
+      - install -Dm755 target/release/opending /app/bin/opending
+      - install -Dm644 deploy/flatpak/io.github.munim.OpenDing.desktop /app/share/applications/io.github.munim.OpenDing.desktop
+      - install -Dm644 deploy/flatpak/io.github.munim.OpenDing.metainfo.xml /app/share/metainfo/io.github.munim.OpenDing.metainfo.xml
+      - install -Dm644 crates/opending-desktop/icons/32x32.png /app/share/icons/hicolor/32x32/apps/io.github.munim.OpenDing.png
+      - install -Dm644 crates/opending-desktop/icons/128x128.png /app/share/icons/hicolor/128x128/apps/io.github.munim.OpenDing.png
+      - install -Dm644 crates/opending-desktop/icons/128x128@2x.png /app/share/icons/hicolor/256x256/apps/io.github.munim.OpenDing.png
+      - install -Dm644 crates/opending-desktop/icons/icon.png /app/share/icons/hicolor/512x512/apps/io.github.munim.OpenDing.png
+    sources:
+      - type: dir
+        path: ../..
