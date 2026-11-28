@@ -8,7 +8,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, ValueEnum};
 use opending_core::query::{TaskViewItem, ViewResult};
@@ -210,11 +211,16 @@ pub fn resolve_cli_config_path() -> Result<PathBuf, CliError> {
     ))
 }
 
-/// Writes CLI credentials to `path`, enforcing `0700` directory and `0600` file permissions on Unix.
+/// Writes CLI credentials atomically to `path` via a `0600` sibling temporary file and `rename`,
+/// enforcing `0700` directory and `0600` file permissions on Unix before any credential bytes are written.
 pub fn save_credentials(path: &Path, creds: &CliCredentials) -> Result<(), CliError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
@@ -226,31 +232,47 @@ pub fn save_credentials(path: &Path, creds: &CliCredentials) -> Result<(), CliEr
     let bytes = serde_json::to_vec_pretty(creds)
         .map_err(|err| CliError::Protocol(format!("failed to serialize credentials: {err}")))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(&bytes)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cli.json");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
 
-    #[cfg(not(unix))]
-    {
+    let write_res: io::Result<()> = (|| {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
         let mut file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
-            .open(path)?;
+            .open(&tmp_path)?;
+
         file.write_all(&bytes)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
 
     Ok(())

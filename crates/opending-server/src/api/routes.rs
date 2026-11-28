@@ -39,7 +39,7 @@ use crate::app::AppState;
 use crate::auth::crypto::now_timestamp;
 use crate::auth::{AuthContext, Scope};
 use crate::sharing::EntityRef;
-use crate::sync::{PushRequest, PushResponse};
+use crate::sync::{MAX_PUSH_BATCH_SIZE, PushRequest, PushResponse};
 
 const API_DEVICE_ID: &str = "rest-api";
 const MAX_URL_LEN: usize = 2_048;
@@ -129,16 +129,41 @@ async fn push_actions(
     auth: &AuthContext,
     actions: Vec<DomainAction>,
 ) -> Result<(Vec<OpId>, PushResponse), ApiError> {
-    let envelopes = build_envelopes(auth, actions);
-    let op_ids: Vec<OpId> = envelopes.iter().map(|e| e.op_id).collect();
-    let push_req = PushRequest {
-        protocol_version: PROTOCOL_VERSION,
-        device_id: API_DEVICE_ID.to_string(),
-        ops: envelopes,
+    let mut all_op_ids = Vec::with_capacity(actions.len());
+    let mut last_resp: Option<PushResponse> = None;
+
+    let mut remaining = actions.into_iter();
+    loop {
+        let chunk: Vec<DomainAction> = remaining.by_ref().take(MAX_PUSH_BATCH_SIZE).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let envelopes = build_envelopes(auth, chunk);
+        all_op_ids.extend(envelopes.iter().map(|e| e.op_id));
+        let push_req = PushRequest {
+            protocol_version: PROTOCOL_VERSION,
+            device_id: API_DEVICE_ID.to_string(),
+            ops: envelopes,
+        };
+        let resp = state.sync.push(auth, push_req).await?;
+        ApiError::ensure_push_accepted(&resp)?;
+        last_resp = Some(resp);
+    }
+
+    let resp = match last_resp {
+        Some(r) => r,
+        None => {
+            let push_req = PushRequest {
+                protocol_version: PROTOCOL_VERSION,
+                device_id: API_DEVICE_ID.to_string(),
+                ops: Vec::new(),
+            };
+            let r = state.sync.push(auth, push_req).await?;
+            ApiError::ensure_push_accepted(&r)?;
+            r
+        }
     };
-    let resp = state.sync.push(auth, push_req).await?;
-    ApiError::ensure_push_accepted(&resp)?;
-    Ok((op_ids, resp))
+    Ok((all_op_ids, resp))
 }
 
 fn parse_view_kind(raw: &str) -> Result<ViewKind, ApiError> {
@@ -1944,7 +1969,14 @@ async fn delete_tag_handler(
 
     let mut actions = Vec::new();
     for task in snap.entities.tasks {
-        if !task.is_trashed() && task.tag_ids.contains(&tag_id) {
+        if !task.is_trashed()
+            && task.tag_ids.contains(&tag_id)
+            && state
+                .sync
+                .acl()
+                .can_write_shared(auth.user_id, EntityRef::Task(task.id))
+                .await?
+        {
             let mut next_tags = task.tag_ids;
             next_tags.retain(|id| *id != tag_id);
             actions.push(DomainAction::SetItemTags {
@@ -1954,7 +1986,14 @@ async fn delete_tag_handler(
         }
     }
     for project in snap.entities.projects {
-        if project.trashed_at.is_none() && project.tag_ids.contains(&tag_id) {
+        if project.trashed_at.is_none()
+            && project.tag_ids.contains(&tag_id)
+            && state
+                .sync
+                .acl()
+                .can_write_shared(auth.user_id, EntityRef::Project(project.id))
+                .await?
+        {
             let mut next_tags = project.tag_ids;
             next_tags.retain(|id| *id != tag_id);
             actions.push(DomainAction::SetItemTags {
@@ -1964,7 +2003,13 @@ async fn delete_tag_handler(
         }
     }
     for area in snap.entities.areas {
-        if area.tag_ids.contains(&tag_id) {
+        if area.tag_ids.contains(&tag_id)
+            && state
+                .sync
+                .acl()
+                .can_write_shared(auth.user_id, EntityRef::Area(area.id))
+                .await?
+        {
             let mut next_tags = area.tag_ids;
             next_tags.retain(|id| *id != tag_id);
             actions.push(DomainAction::SetItemTags {
