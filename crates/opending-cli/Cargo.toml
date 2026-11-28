@@ -17,6 +17,7 @@ path = "src/main.rs"
 clap.workspace = true
 opending-core.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -28,7 +29,9 @@ libc = "0.2"
 [dev-dependencies]
 axum.workspace = true
 opending-desktop = { path = "../opending-desktop" }
+opending-server = { path = "../opending-server" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+uuid.workspace = true
 
 [lints]
 workspace = true

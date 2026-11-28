@@ -19,10 +19,14 @@ use uuid::Uuid;
 
 use crate::auth::crypto::{generate_random_bytes, now_timestamp};
 use crate::calendar_sync::ics_parse::ParsedCalendarEvent;
-use crate::config::{ServerConfig, sqlite_file_path};
+use crate::config::{DatabaseBackend, ServerConfig, is_sqlite_in_memory, sqlite_file_path};
 
 /// Environment variable overriding the file path for the calendar sync SQLite WAL store.
 pub const CALENDAR_DB_PATH_ENV: &str = "OPENDING_CALENDAR_DB_PATH";
+
+/// Default durable SQLite WAL store path when running with a PostgreSQL primary database
+/// and `OPENDING_CALENDAR_DB_PATH` is not explicitly set.
+pub const DEFAULT_CALENDAR_DB_PATH: &str = "./data/opending-calendar.db";
 
 /// Default display color for newly added inbound calendar feeds.
 pub const DEFAULT_FEED_COLOR: &str = "#3b82f6";
@@ -227,16 +231,37 @@ impl CalendarStore {
     }
 
     /// Derives a [`CalendarStore`] from [`ServerConfig`] without mutating `db/**`.
+    ///
+    /// - Uses `OPENDING_CALENDAR_DB_PATH` when set.
+    /// - Uses a durable file (`./data/opending-calendar.db`) when backed by PostgreSQL so cached
+    ///   events, feed metadata, and local fallback keys survive restarts.
+    /// - Uses `StoreLocation::InMemory` ONLY when `is_sqlite_in_memory(&config.database_url)` is true.
+    /// - Otherwise derives a sibling `<stem>-calendar.db` next to file-backed SQLite DBs.
     #[must_use]
     pub fn from_server_config(config: &ServerConfig) -> Self {
-        let location = if let Ok(explicit) = std::env::var(CALENDAR_DB_PATH_ENV)
-            && !explicit.trim().is_empty()
+        let env_override = std::env::var(CALENDAR_DB_PATH_ENV).ok();
+        Self::from_server_config_with_override(config, env_override.as_deref())
+    }
+
+    /// Deterministic variant of [`Self::from_server_config`] with an explicit path override.
+    #[must_use]
+    pub fn from_server_config_with_override(
+        config: &ServerConfig,
+        explicit_path_override: Option<&str>,
+    ) -> Self {
+        let location = if let Some(explicit) = explicit_path_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            StoreLocation::File(PathBuf::from(explicit.trim()))
+            StoreLocation::File(PathBuf::from(explicit))
+        } else if config.database_backend == DatabaseBackend::Postgres {
+            StoreLocation::File(PathBuf::from(DEFAULT_CALENDAR_DB_PATH))
+        } else if is_sqlite_in_memory(&config.database_url) {
+            StoreLocation::InMemory
         } else if let Some(main_db_path) = sqlite_file_path(&config.database_url) {
             StoreLocation::File(derive_sibling_db_path(&main_db_path))
         } else {
-            StoreLocation::InMemory
+            StoreLocation::File(PathBuf::from(DEFAULT_CALENDAR_DB_PATH))
         };
 
         Self {
@@ -299,6 +324,9 @@ impl CalendarStore {
                     }
                 };
                 init_schema(&pool).await?;
+                if let StoreLocation::File(path) = &self.inner.location {
+                    set_restrictive_sqlite_file_permissions(path);
+                }
                 Ok(pool)
             })
             .await

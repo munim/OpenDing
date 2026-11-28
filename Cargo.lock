@@ -3553,12 +3553,15 @@ dependencies = [
  "libc",
  "opending-core",
  "opending-desktop",
+ "opending-server",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]

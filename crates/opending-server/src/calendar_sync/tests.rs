@@ -1561,3 +1561,96 @@ async fn delete_feed_removes_cached_events_and_redirect_is_blocked() {
 
     mock_server.abort();
 }
+
+#[tokio::test]
+async fn calendar_store_selects_durable_file_for_postgres_and_enforces_0600_wal_permissions() {
+    use std::path::Path;
+
+    use crate::calendar_sync::store::DEFAULT_CALENDAR_DB_PATH;
+    use crate::config::DatabaseBackend;
+
+    // 1. PostgreSQL URL without OPENDING_CALENDAR_DB_PATH must use a durable file, NOT in-memory
+    let pg_cfg = ServerConfig {
+        database_url: "postgres://opending:secret@db.internal:5432/opending".to_string(),
+        database_backend: DatabaseBackend::Postgres,
+        ..ServerConfig::default()
+    };
+    let pg_store = CalendarStore::from_server_config_with_override(&pg_cfg, None);
+    assert_eq!(
+        pg_store.file_path(),
+        Some(Path::new(DEFAULT_CALENDAR_DB_PATH))
+    );
+
+    // Explicit override takes precedence
+    let override_store =
+        CalendarStore::from_server_config_with_override(&pg_cfg, Some("/var/lib/opending/cal.db"));
+    assert_eq!(
+        override_store.file_path(),
+        Some(Path::new("/var/lib/opending/cal.db"))
+    );
+
+    // In-memory SQLite stays in-memory
+    let mem_cfg = ServerConfig {
+        database_url: "sqlite::memory:".to_string(),
+        database_backend: DatabaseBackend::Sqlite,
+        ..ServerConfig::default()
+    };
+    let mem_store = CalendarStore::from_server_config_with_override(&mem_cfg, None);
+    assert_eq!(mem_store.file_path(), None);
+
+    // File-backed SQLite uses sibling <stem>-calendar.db
+    let sqlite_cfg = ServerConfig {
+        database_url: "sqlite://./data/custom.db?mode=rwc".to_string(),
+        database_backend: DatabaseBackend::Sqlite,
+        ..ServerConfig::default()
+    };
+    let sqlite_store = CalendarStore::from_server_config_with_override(&sqlite_cfg, None);
+    assert_eq!(
+        sqlite_store.file_path(),
+        Some(Path::new("./data/custom-calendar.db"))
+    );
+
+    // 2. File-backed WAL initialization enforces 0o600 on .db, -wal, and -shm after init_schema
+    let temp_dir = std::env::temp_dir().join(format!("opending-cal-perm-{}", Uuid::now_v7()));
+    let db_path = temp_dir.join("calendar.db");
+    let store = CalendarStore::from_file(&db_path);
+    let key1 = store
+        .get_or_init_encryption_key(None)
+        .await
+        .expect("init key");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_mode = std::fs::metadata(&temp_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "parent dir must be 0o700");
+
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600, ".db file must be 0o600");
+
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+        assert!(
+            wal_path.exists(),
+            "-wal file should exist after init_schema write"
+        );
+        let wal_mode = std::fs::metadata(&wal_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(wal_mode, 0o600, "-wal file must be 0o600");
+
+        let shm_path = std::path::PathBuf::from(format!("{}-shm", db_path.display()));
+        if shm_path.exists() {
+            let shm_mode = std::fs::metadata(&shm_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(shm_mode, 0o600, "-shm file must be 0o600");
+        }
+    }
+
+    // Reopening from disk preserves the local fallback AES key across restarts
+    let reopened = CalendarStore::from_file(&db_path);
+    let key2 = reopened
+        .get_or_init_encryption_key(None)
+        .await
+        .expect("reload persisted key");
+    assert_eq!(key1, key2);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

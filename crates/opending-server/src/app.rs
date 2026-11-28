@@ -22,6 +22,10 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::api::{
+    ApiRateLimitConfig, ApiRateLimiter, ApiState, IDEMPOTENCY_KEY_HEADER, X_RATELIMIT_LIMIT,
+    X_RATELIMIT_REMAINING, X_RATELIMIT_RESET, api_rate_limit_middleware, api_router,
+};
 use crate::auth::extractor::resolve_auth_context;
 use crate::auth::passkey::normalize_origin;
 use crate::auth::{
@@ -30,6 +34,7 @@ use crate::auth::{
 use crate::calendar_sync::{CalendarSyncService, calendar_sync_router};
 use crate::config::ServerConfig;
 use crate::db::Repository;
+use crate::import_export::import_export_router;
 use crate::mcp::mcp_router;
 use crate::realtime::{RealtimeHub, realtime_router};
 use crate::reminders::{ReminderService, reminders_router};
@@ -64,6 +69,8 @@ pub struct AppState {
     pub reminders: Arc<ReminderService>,
     /// Read-only external ICS/CalDAV sync and secret outbound `.ics` feed service.
     pub calendar_sync: Arc<CalendarSyncService>,
+    /// Public REST API rate limiter, idempotency cache, and docs settings.
+    pub api: ApiState,
     /// Optional static frontend asset directory (`OPENDING_STATIC_DIR`).
     pub static_dir: Option<PathBuf>,
 }
@@ -102,6 +109,7 @@ impl AppState {
             realtime,
             reminders,
             calendar_sync,
+            api: ApiState::default(),
             static_dir: None,
         })
     }
@@ -120,6 +128,20 @@ impl AppState {
     #[must_use]
     pub fn with_static_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.static_dir = dir;
+        self
+    }
+
+    /// Overrides the REST API rate limiter configuration.
+    #[must_use]
+    pub fn with_api_rate_limit(mut self, rate_limit: ApiRateLimitConfig) -> Self {
+        self.api.rate_limiter = ApiRateLimiter::new(rate_limit);
+        self
+    }
+
+    /// Toggles `GET /api/v1/docs` HTML documentation serving.
+    #[must_use]
+    pub fn with_api_docs_enabled(mut self, enabled: bool) -> Self {
+        self.api.enable_docs = enabled;
         self
     }
 }
@@ -197,6 +219,14 @@ pub fn build_app(state: AppState) -> Router {
     let mcp_routes = mcp_router().with_state(state.clone());
     let reminders_routes = reminders_router::<AppState>().with_state(state.clone());
     let calendar_routes = calendar_sync_router::<AppState>().with_state(state.clone());
+    let rest_api_routes =
+        api_router()
+            .with_state(state.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                api_rate_limit_middleware,
+            ));
+    let import_export_routes = import_export_router::<AppState>().with_state(state.clone());
 
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
@@ -206,7 +236,9 @@ pub fn build_app(state: AppState) -> Router {
         .merge(realtime_routes)
         .merge(mcp_routes)
         .merge(reminders_routes)
-        .merge(calendar_routes);
+        .merge(calendar_routes)
+        .merge(rest_api_routes)
+        .merge(import_export_routes);
 
     if let Some(static_dir) = state.static_dir.as_ref().filter(|dir| dir.is_dir()) {
         let dir = static_dir.clone();
@@ -341,7 +373,18 @@ fn build_cors_layer(config: &ServerConfig) -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT, X_REQUEST_ID_HEADER])
-        .expose_headers([X_REQUEST_ID_HEADER])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            ACCEPT,
+            X_REQUEST_ID_HEADER,
+            IDEMPOTENCY_KEY_HEADER,
+        ])
+        .expose_headers([
+            X_REQUEST_ID_HEADER,
+            X_RATELIMIT_LIMIT,
+            X_RATELIMIT_REMAINING,
+            X_RATELIMIT_RESET,
+        ])
         .allow_credentials(true)
 }
