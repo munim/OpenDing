@@ -1,14 +1,15 @@
 # syntax=docker/dockerfile:1
+ARG BUILDPLATFORM
 
 # ==============================================================================
-# Stage 0: Node.js 22 runtime binaries (for Stage 1)
+# Stage 0: Node.js 22 runtime binaries (host architecture, for Stage 1)
 # ==============================================================================
-FROM node:22-bookworm-slim AS node-base
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS node-base
 
 # ==============================================================================
-# Stage 1: Web UI & WASM builder (Rust + wasm-pack + Node 22 + pnpm 12)
+# Stage 1: Web UI & WASM builder (runs on host architecture — output is arch-independent)
 # ==============================================================================
-FROM rust:1-bookworm AS web-builder
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS web-builder
 
 ARG WASM_PACK_VERSION=0.13.1
 ARG PNPM_VERSION=12
@@ -20,17 +21,20 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
 
-# Install wasm-opt (binaryen), pnpm 12, wasm32 target, and prebuilt wasm-pack
+# Install wasm-opt (binaryen), pnpm 12, wasm32 target, and wasm-pack (prebuilt or cargo fallback)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends binaryen ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && npm install -g "pnpm@${PNPM_VERSION}" \
     && rustup target add wasm32-unknown-unknown \
     && ARCH="$(uname -m)" \
-    && curl -fsSL "https://github.com/wasm-bindgen/wasm-pack/releases/download/v${WASM_PACK_VERSION}/wasm-pack-v${WASM_PACK_VERSION}-${ARCH}-unknown-linux-musl.tar.gz" \
-       | tar -xz -C /tmp \
-    && install -m 0755 "/tmp/wasm-pack-v${WASM_PACK_VERSION}-${ARCH}-unknown-linux-musl/wasm-pack" /usr/local/bin/wasm-pack \
-    && rm -rf "/tmp/wasm-pack-v${WASM_PACK_VERSION}-${ARCH}-unknown-linux-musl"
+    && ( \
+        curl -fsSL "https://github.com/wasm-bindgen/wasm-pack/releases/download/v${WASM_PACK_VERSION}/wasm-pack-v${WASM_PACK_VERSION}-${ARCH}-unknown-linux-musl.tar.gz" \
+            | tar -xz -C /tmp \
+        && install -m 0755 "/tmp/wasm-pack-v${WASM_PACK_VERSION}-${ARCH}-unknown-linux-musl/wasm-pack" /usr/local/bin/wasm-pack \
+        && rm -rf "/tmp/wasm-pack-v${WASM_PACK_VERSION}-${ARCH}-unknown-linux-musl" \
+        || cargo install --locked wasm-pack --version "${WASM_PACK_VERSION}" \
+    )
 
 WORKDIR /src
 

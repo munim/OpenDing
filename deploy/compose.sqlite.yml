@@ -19,16 +19,13 @@ services:
       - no-new-privileges:true
     ports:
       - "${OPENDING_PUBLISH_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
     environment:
       OPENDING_BIND_ADDR: "0.0.0.0:8080"
       OPENDING_DATABASE_URL: "sqlite:///data/opending.db?mode=rwc"
       OPENDING_STATIC_DIR: "/app/web"
-      OPENDING_PUBLIC_URL: "${OPENDING_PUBLIC_URL:-http://localhost:8080}"
-      OPENDING_SIGNUP_POLICY: "${OPENDING_SIGNUP_POLICY:-open}"
-      OPENDING_TRUST_PROXY_HEADERS: "${OPENDING_TRUST_PROXY_HEADERS:-false}"
-      OPENDING_SECRET_KEY: "${OPENDING_SECRET_KEY:-}"
-      OPENDING_ALLOW_PRIVATE_WEBHOOKS: "${OPENDING_ALLOW_PRIVATE_WEBHOOKS:-false}"
-      RUST_LOG: "${RUST_LOG:-opending_server=info,tower_http=info}"
     volumes:
       - opending_data:/data
     healthcheck:

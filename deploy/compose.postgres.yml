@@ -12,7 +12,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: "${POSTGRES_USER:-opending}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-changeme_override_in_env}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}"
       POSTGRES_DB: "${POSTGRES_DB:-opending}"
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -40,20 +40,16 @@ services:
       - no-new-privileges:true
     ports:
       - "${OPENDING_PUBLISH_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
     environment:
       OPENDING_BIND_ADDR: "0.0.0.0:8080"
-      OPENDING_DATABASE_URL: "postgres://${POSTGRES_USER:-opending}:${POSTGRES_PASSWORD:-changeme_override_in_env}@postgres:5432/${POSTGRES_DB:-opending}"
-      OPENDING_PG_MAX_CONNECTIONS: "${OPENDING_PG_MAX_CONNECTIONS:-16}"
+      OPENDING_DATABASE_URL: "postgres://${POSTGRES_USER:-opending}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-opending}"
       OPENDING_STATIC_DIR: "/app/web"
-      OPENDING_PUBLIC_URL: "${OPENDING_PUBLIC_URL:-http://localhost:8080}"
-      OPENDING_SIGNUP_POLICY: "${OPENDING_SIGNUP_POLICY:-open}"
-      OPENDING_TRUST_PROXY_HEADERS: "${OPENDING_TRUST_PROXY_HEADERS:-false}"
-      OPENDING_SECRET_KEY: "${OPENDING_SECRET_KEY:-}"
-      OPENDING_ALLOW_PRIVATE_WEBHOOKS: "${OPENDING_ALLOW_PRIVATE_WEBHOOKS:-false}"
       OPENDING_REMINDERS_DB_PATH: "/data/opending-reminders.db"
       OPENDING_CALENDAR_DB_PATH: "/data/opending-calendar.db"
       OPENDING_EMAIL_INGEST_DB_PATH: "/data/opending-email-ingest.db"
-      RUST_LOG: "${RUST_LOG:-opending_server=info,tower_http=info}"
     volumes:
       - opending_data:/data
     healthcheck:

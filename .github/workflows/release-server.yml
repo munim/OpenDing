@@ -160,12 +160,12 @@ jobs:
         include:
           - label: linux-x86_64
             os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             archive: tar.gz
             exe: ""
           - label: linux-aarch64
             os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             archive: tar.gz
             exe: ""
           - label: macos-arm64
@@ -187,6 +187,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Linux musl static toolchain prerequisites
+        if: endsWith(matrix.target, '-unknown-linux-musl')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools cmake linux-libc-dev
+          ARCH="$(uname -m)"
+          sudo ln -sfn /usr/include/linux "/usr/include/${ARCH}-linux-musl/linux"
+          sudo ln -sfn "/usr/include/${ARCH}-linux-gnu/asm" "/usr/include/${ARCH}-linux-musl/asm"
+          sudo ln -sfn /usr/include/asm-generic "/usr/include/${ARCH}-linux-musl/asm-generic"
+          TARGET_UNDERSCORE="${{ matrix.target }}"
+          TARGET_UNDERSCORE="${TARGET_UNDERSCORE//-/_}"
+          TARGET_UPPER="${TARGET_UNDERSCORE^^}"
+          echo "CC_${TARGET_UNDERSCORE}=musl-gcc" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=musl-gcc" >> "${GITHUB_ENV}"
+          echo "RUSTFLAGS=-C target-feature=+crt-static" >> "${GITHUB_ENV}"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -201,6 +219,17 @@ jobs:
         run: |
           cargo build --release --locked --target ${{ matrix.target }} -p opending-server --bin opending-server
           cargo build --release --locked --target ${{ matrix.target }} -p opending-cli --bin opending
+
+      - name: Verify static linkage on Linux musl binaries
+        if: endsWith(matrix.target, '-unknown-linux-musl')
+        shell: bash
+        run: |
+          set -euo pipefail
+          for BIN in opending-server opending; do
+            PATH_BIN="target/${{ matrix.target }}/release/${BIN}"
+            file "${PATH_BIN}"
+            file "${PATH_BIN}" | grep -qiE 'statically linked|static-pie linked'
+          done
 
       - name: Package archives (Unix .tar.gz)
         if: matrix.archive == 'tar.gz'
