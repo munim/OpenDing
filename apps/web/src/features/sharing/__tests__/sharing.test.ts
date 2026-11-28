@@ -313,6 +313,106 @@ describe('ShareSheet', () => {
       expect(screen.queryByTestId('share-generated-link-box')).not.toBeInTheDocument();
       expect((screen.getByTestId('share-invite-input') as HTMLInputElement).value).toBe('');
     });
+
+    // Generate link again and close sheet -> closing must also reset link & input
+    await fireEvent.input(screen.getByTestId('share-invite-input'), {
+      target: { value: 'dave' },
+    });
+    await fireEvent.click(screen.getByTestId('share-generate-link-btn'));
+    expect(await screen.findByTestId('share-generated-link')).toHaveTextContent('secret_link_proj_a');
+
+    await rerender({
+      open: false,
+      resourceType: 'project',
+      resourceId: OTHER_PROJ_ID,
+      resourceName: 'Project B',
+      auth,
+      store,
+    });
+    await rerender({
+      open: true,
+      resourceType: 'project',
+      resourceId: OTHER_PROJ_ID,
+      resourceName: 'Project B',
+      auth,
+      store,
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('share-generated-link-box')).not.toBeInTheDocument();
+      expect((screen.getByTestId('share-invite-input') as HTMLInputElement).value).toBe('');
+    });
+  });
+
+  it('allows a non-owner collaborator to leave a shared resource with inline confirm', async () => {
+    let members: MemberInfo[] = [
+      makeMember(ALICE_ID, 'alice', 'Alice', 'owner'),
+      makeMember(BOB_ID, 'bob', 'Bob', 'viewer'),
+    ];
+    let leftApiCalled = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith(`/api/v1/shares/project/${PROJ_ID}/members`) && method === 'GET') {
+        return jsonResponse({ members });
+      }
+      if (url.endsWith(`/api/v1/shares/project/${PROJ_ID}/members/${BOB_ID}`) && method === 'DELETE') {
+        leftApiCalled = true;
+        members = members.filter((m) => m.user_id !== BOB_ID);
+        return jsonResponse({
+          revoked: [{ user_id: BOB_ID, resource_type: 'project', resource_id: PROJ_ID }],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const auth = new AuthStore(fetchMock as typeof fetch);
+    auth.reset('https://tasks.example.com');
+    auth.mode = 'authenticated';
+    auth.user = makeUser(BOB_ID, 'bob', 'Bob');
+
+    const store = new SharingStore({
+      auth,
+      getBaseUrl: () => auth.serverUrl,
+      fetchImpl: fetchMock as typeof fetch,
+    });
+    store.seedMembers('project', PROJ_ID, members);
+
+    const onClose = vi.fn();
+    const onLeftResource = vi.fn();
+
+    render(ShareSheet, {
+      props: {
+        open: true,
+        resourceType: 'project',
+        resourceId: PROJ_ID,
+        resourceName: 'Shared Launch',
+        auth,
+        store,
+        onClose,
+        onLeftResource,
+      },
+    });
+
+    // Non-owner cannot invite or remove others, but can Leave their own membership
+    expect(screen.queryByTestId('share-invite-input')).not.toBeInTheDocument();
+    expect(screen.queryByTestId(`share-remove-${ALICE_ID}`)).not.toBeInTheDocument();
+
+    const leaveBtn = screen.getByTestId(`share-remove-${BOB_ID}`);
+    expect(leaveBtn).toHaveTextContent('Leave');
+    await fireEvent.click(leaveBtn);
+
+    const confirmLeaveBtn = screen.getByTestId(`share-confirm-yes-${BOB_ID}`);
+    expect(confirmLeaveBtn).toHaveTextContent('Leave');
+    await fireEvent.click(confirmLeaveBtn);
+
+    await waitFor(() => {
+      expect(leftApiCalled).toBe(true);
+      expect(onLeftResource).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(store.getUserRole('project', PROJ_ID, BOB_ID)).toBeNull();
+    });
   });
 
   it('clears sharingStore members and userDirectory on sign-out even without wipeLocalCache', async () => {
@@ -571,7 +671,7 @@ describe('Viewer read-only locking', () => {
     expect(screen.getByTestId('pill-assignee')).toBeDisabled();
     expect(screen.queryByTestId('editor-more-btn')).not.toBeInTheDocument();
 
-    // Personal When pill MUST remain enabled so Viewer can plan into their own Today
+    // Personal When pill MUST remain enabled so Viewer can plan into their own Today & This Evening
     const whenBtn = screen.getByTestId('pill-when');
     expect(whenBtn).not.toBeDisabled();
     await fireEvent.click(whenBtn);
@@ -579,7 +679,50 @@ describe('Viewer read-only locking', () => {
     await fireEvent.click(todayOpt);
 
     expect(onSelectWhen).toHaveBeenCalledWith('t-view', { scheduled: '2026-11-28' }, false);
+
+    await fireEvent.click(whenBtn);
+    const eveningOpt = await screen.findByTestId('when-preset-evening');
+    await fireEvent.click(eveningOpt);
+
+    expect(onSelectWhen).toHaveBeenCalledWith('t-view', { scheduled: '2026-11-28' }, true);
     expect(onSaveContent).not.toHaveBeenCalled();
     expect(onToggleComplete).not.toHaveBeenCalled();
+  });
+
+  it('disables TaskRow completion checkbox, drag grip, and Space completion when readOnly', async () => {
+    const task = makeTask('t-ro', { title: 'Locked shared task' });
+    const onToggleComplete = vi.fn();
+    const onExpand = vi.fn();
+
+    render(TaskRow, {
+      props: {
+        context: {
+          task,
+          tags: [],
+          isEvening: false,
+          isOverdue: false,
+          isToday: false,
+        },
+        todayIso: '2026-11-28',
+        isShared: true,
+        readOnly: true,
+        onToggleComplete,
+        onExpand,
+      },
+    });
+
+    const row = screen.getByTestId('engine-task-row');
+    expect(row).toHaveAttribute('draggable', 'false');
+    expect(screen.queryByTestId('drag-grip-t-ro')).not.toBeInTheDocument();
+
+    const checkbox = screen.getByRole('button', { name: 'Complete "Locked shared task"' });
+    expect(checkbox).toBeDisabled();
+    await fireEvent.click(checkbox);
+    await fireEvent.keyDown(row, { key: ' ' });
+    expect(onToggleComplete).not.toHaveBeenCalled();
+
+    // Viewer can still expand the task to view details and schedule into personal Today/Evening
+    await fireEvent.keyDown(row, { key: 'Enter' });
+    expect(onExpand).toHaveBeenCalledWith('t-ro');
   });
 });
