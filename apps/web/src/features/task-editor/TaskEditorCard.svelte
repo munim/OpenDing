@@ -36,11 +36,13 @@
   import MovePicker from './pickers/MovePicker.svelte';
   import RepeatReminderPicker from './pickers/RepeatReminderPicker.svelte';
   import TagPicker from './pickers/TagPicker.svelte';
+  import { AssigneePicker, type MemberInfo } from '../sharing';
   import WhenPicker from './pickers/WhenPicker.svelte';
 
   export interface NotesSlotProps {
     task: Task;
     notes: string;
+    readOnly?: boolean;
     onChangeNotes: (value: string) => void;
     onBlurNotes: () => void;
   }
@@ -88,6 +90,11 @@
     onTrash: (taskId: string) => void | Promise<void>;
     onUndo?: () => void | Promise<void>;
     onClose: () => void;
+    /** Optional sharing state: AssigneePicker shown ONLY when isShared is true */
+    isShared?: boolean;
+    readOnly?: boolean;
+    shareMembers?: readonly MemberInfo[];
+    onSelectAssignee?: (taskId: string, assigneeId: string | null) => void | Promise<void>;
     /** Optional M1-7 extension slot for MarkdownNotes */
     notesSlot?: Snippet<[NotesSlotProps]>;
     /** Optional M1-7 extension slot for ChecklistEditor */
@@ -127,6 +134,10 @@
     onTrash,
     onUndo,
     onClose,
+    isShared = false,
+    readOnly = false,
+    shareMembers = [],
+    onSelectAssignee,
     notesSlot,
     checklistSlot,
   }: Props = $props();
@@ -246,6 +257,7 @@
 
   async function flushContentNow(): Promise<void> {
     clearSaveTimer();
+    if (readOnly) return;
     const nextTitle = draftTitle.trim() || lastCommittedTitle || task.title;
     const nextNotes = draftNotes;
     if (nextTitle === lastCommittedTitle && nextNotes === lastCommittedNotes) {
@@ -257,6 +269,7 @@
   }
 
   function scheduleDebouncedSave(): void {
+    if (readOnly) return;
     clearSaveTimer();
     saveTimer = setTimeout(() => {
       saveTimer = null;
@@ -274,17 +287,20 @@
   }
 
   function togglePicker(kind: Exclude<PickerKind, null>): void {
+    // Viewers may still open the personal 'when' planner, while shared-field pickers stay locked.
+    if (readOnly && kind !== 'when') return;
     overflowOpen = false;
     activePicker = activePicker === kind ? null : kind;
   }
 
   function toggleOverflow(): void {
+    if (readOnly) return;
     activePicker = null;
     overflowOpen = !overflowOpen;
   }
 
   async function attachAbsorbedTags(tagNames: readonly string[]): Promise<void> {
-    if (tagNames.length === 0) return;
+    if (readOnly || tagNames.length === 0) return;
     if (onCreateAndAttachTags) {
       await onCreateAndAttachTags(task.id, tagNames);
       return;
@@ -295,6 +311,7 @@
   }
 
   function handleTitleInput(event: Event): void {
+    if (readOnly) return;
     const input = event.currentTarget as HTMLInputElement;
     const raw = input.value;
     const absorbed = absorbLiveTitleTokens(raw);
@@ -323,6 +340,7 @@
   }
 
   function handleNotesInput(value: string): void {
+    if (readOnly) return;
     draftNotes = value;
     resizeNotes();
     scheduleDebouncedSave();
@@ -412,9 +430,13 @@
         class="chk te-card-chk"
         class:checked={isCompleted}
         class:is-canceled={isCanceled}
+        disabled={readOnly}
         aria-pressed={isCompleted}
         aria-label={isCompleted ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
-        onclick={() => void onToggleComplete(task.id)}
+        title={readOnly ? 'Read-only (Viewer)' : undefined}
+        onclick={() => {
+          if (!readOnly) void onToggleComplete(task.id);
+        }}
       >
         {#if isCompleted}
           <svg
@@ -452,6 +474,8 @@
         class="te-card-title"
         data-testid="task-editor-title"
         value={draftTitle}
+        readonly={readOnly}
+        disabled={readOnly}
         placeholder="New To-Do (type #tag or ~15m)"
         autocomplete="off"
         aria-label="Task title"
@@ -460,11 +484,18 @@
       />
     </div>
 
+    {#if readOnly}
+      <div class="te-viewer-lock" data-testid="editor-viewer-lock" role="status">
+        Read-only (Viewer) — You can still adjust your personal When / Today schedule below.
+      </div>
+    {/if}
+
     <div class="te-card-notes-wrap">
       {#if notesSlot}
         {@render notesSlot({
           task,
           notes: draftNotes,
+          readOnly,
           onChangeNotes: handleNotesInput,
           onBlurNotes: () => void flushContentNow(),
         })}
@@ -476,6 +507,8 @@
           placeholder="Notes"
           rows="2"
           value={draftNotes}
+          readonly={readOnly}
+          disabled={readOnly}
           aria-label="Task notes"
           oninput={(e) => handleNotesInput((e.currentTarget as HTMLTextAreaElement).value)}
           onblur={() => void flushContentNow()}
@@ -484,7 +517,11 @@
     </div>
 
     {#if checklistSlot}
-      <div class="te-card-checklist-slot" data-testid="task-editor-checklist-slot">
+      <div
+        class="te-card-checklist-slot"
+        class:is-readonly={readOnly}
+        data-testid="task-editor-checklist-slot"
+      >
         {@render checklistSlot({ task, items: checklistItems })}
       </div>
     {/if}
@@ -523,13 +560,14 @@
             class:is-quiet={deadlineBadge.tone !== 'overdue'}
             class:is-open={activePicker === 'deadline'}
             data-testid="pill-deadline"
+            disabled={readOnly}
             aria-expanded={activePicker === 'deadline'}
             onclick={() => togglePicker('deadline')}
           >
             <Icon name="flag" size={13} />
             <span>{deadlineBadge.label}</span>
           </button>
-        {:else}
+        {:else if !readOnly}
           <button
             bind:this={deadlineBtnEl}
             type="button"
@@ -553,6 +591,7 @@
             class="te-pill is-quiet pill-move-cap"
             class:is-open={activePicker === 'move'}
             data-testid="pill-move"
+            disabled={readOnly}
             title={moveBreadcrumb}
             aria-expanded={activePicker === 'move'}
             onclick={() => togglePicker('move')}
@@ -560,7 +599,7 @@
             <Icon name="folder" size={13} />
             <span class="pill-move-text">{moveBreadcrumb}</span>
           </button>
-        {:else}
+        {:else if !readOnly}
           <button
             bind:this={moveBtnEl}
             type="button"
@@ -576,6 +615,17 @@
           </button>
         {/if}
 
+        <!-- Optional @assignee whisper pill ONLY inside shared Areas/Projects -->
+        <AssigneePicker
+          {isShared}
+          assigneeId={task.assignee_id}
+          members={shareMembers}
+          {readOnly}
+          onSelectAssignee={onSelectAssignee
+            ? (uid) => onSelectAssignee(task.id, uid)
+            : undefined}
+        />
+
         <!-- Direct #tag whisper tokens (with tokenPop animation) -->
         {#each splitTags.direct as tag (tag.id)}
           {@const clean = cleanTagName(tag.name)}
@@ -584,11 +634,16 @@
             class="whisper-token te-token-pop"
             class:is-fresh={poppedTagNames.includes(clean.toLowerCase())}
             data-testid={`ed-active-tag-${clean}`}
-            title={`Remove #${clean}`}
-            onclick={() => void onToggleTag(task.id, tag.id)}
+            disabled={readOnly}
+            title={readOnly ? `#${clean}` : `Remove #${clean}`}
+            onclick={() => {
+              if (!readOnly) void onToggleTag(task.id, tag.id);
+            }}
           >
             <span class="tok-lbl"><span class="tok-hash">#</span>{clean}</span>
-            <span class="tok-x" aria-hidden="true">×</span>
+            {#if !readOnly}
+              <span class="tok-x" aria-hidden="true">×</span>
+            {/if}
           </button>
         {/each}
 
@@ -600,6 +655,7 @@
             class="whisper-token te-token-pop"
             class:is-fresh={effortPopped}
             data-testid="ed-active-effort"
+            disabled={readOnly}
             title="Change estimated effort"
             aria-expanded={activePicker === 'effort'}
             onclick={() => togglePicker('effort')}
@@ -616,6 +672,7 @@
             type="button"
             class="whisper-token"
             data-testid="ed-active-repeat"
+            disabled={readOnly}
             title="Reminder & repeat"
             aria-expanded={activePicker === 'repeat'}
             onclick={() => togglePicker('repeat')}
@@ -627,67 +684,69 @@
       </div>
 
       <!-- Right-aligned ghost icon triggers + overflow menu (never orphaned wrap) -->
-      <div class="te-token-right">
-        <button
-          bind:this={tagsBtnEl}
-          type="button"
-          class="te-ghost-btn"
-          class:is-open={activePicker === 'tags'}
-          data-testid="ghost-btn-tags"
-          title="Add or edit tags"
-          aria-label="Add or edit tags"
-          aria-expanded={activePicker === 'tags'}
-          onclick={() => togglePicker('tags')}
-        >
-          <Icon name="tag" size={13.5} />
-        </button>
-
-        {#if !task.effort_minutes}
+      {#if !readOnly}
+        <div class="te-token-right">
           <button
-            bind:this={effortBtnEl}
+            bind:this={tagsBtnEl}
             type="button"
             class="te-ghost-btn"
-            class:is-open={activePicker === 'effort'}
-            data-testid="ghost-btn-effort"
-            title="Estimate effort"
-            aria-label="Estimate effort"
-            aria-expanded={activePicker === 'effort'}
-            onclick={() => togglePicker('effort')}
+            class:is-open={activePicker === 'tags'}
+            data-testid="ghost-btn-tags"
+            title="Add or edit tags"
+            aria-label="Add or edit tags"
+            aria-expanded={activePicker === 'tags'}
+            onclick={() => togglePicker('tags')}
           >
-            <Icon name="clock" size={13.5} />
+            <Icon name="tag" size={13.5} />
           </button>
-        {/if}
 
-        {#if !repeatReminderLabel}
+          {#if !task.effort_minutes}
+            <button
+              bind:this={effortBtnEl}
+              type="button"
+              class="te-ghost-btn"
+              class:is-open={activePicker === 'effort'}
+              data-testid="ghost-btn-effort"
+              title="Estimate effort"
+              aria-label="Estimate effort"
+              aria-expanded={activePicker === 'effort'}
+              onclick={() => togglePicker('effort')}
+            >
+              <Icon name="clock" size={13.5} />
+            </button>
+          {/if}
+
+          {#if !repeatReminderLabel}
+            <button
+              bind:this={repeatBtnEl}
+              type="button"
+              class="te-ghost-btn"
+              class:is-open={activePicker === 'repeat'}
+              data-testid="ghost-btn-repeat"
+              title="Reminder & repeat"
+              aria-label="Reminder & repeat"
+              aria-expanded={activePicker === 'repeat'}
+              onclick={() => togglePicker('repeat')}
+            >
+              <Icon name="repeat" size={13.5} />
+            </button>
+          {/if}
+
           <button
-            bind:this={repeatBtnEl}
+            bind:this={overflowBtnEl}
             type="button"
             class="te-ghost-btn"
-            class:is-open={activePicker === 'repeat'}
-            data-testid="ghost-btn-repeat"
-            title="Reminder & repeat"
-            aria-label="Reminder & repeat"
-            aria-expanded={activePicker === 'repeat'}
-            onclick={() => togglePicker('repeat')}
+            class:is-open={overflowOpen}
+            data-testid="editor-more-btn"
+            title="More task actions"
+            aria-label="More task actions"
+            aria-expanded={overflowOpen}
+            onclick={toggleOverflow}
           >
-            <Icon name="repeat" size={13.5} />
+            <Icon name="more-dots" size={14} />
           </button>
-        {/if}
-
-        <button
-          bind:this={overflowBtnEl}
-          type="button"
-          class="te-ghost-btn"
-          class:is-open={overflowOpen}
-          data-testid="editor-more-btn"
-          title="More task actions"
-          aria-label="More task actions"
-          aria-expanded={overflowOpen}
-          onclick={toggleOverflow}
-        >
-          <Icon name="more-dots" size={14} />
-        </button>
-      </div>
+        </div>
+      {/if}
     </div>
   </div>
 
@@ -836,6 +895,21 @@
 </li>
 
 <style>
+  .te-viewer-lock {
+    margin: 4px 0 6px 32px;
+    padding: 5px 9px;
+    border-radius: 7px;
+    background: var(--input);
+    border: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 11.8px;
+    line-height: 1.35;
+  }
+
+  .te-card-checklist-slot.is-readonly {
+    pointer-events: none;
+    opacity: 0.72;
+  }
   .te-card-li {
     list-style: none;
     margin: 6px -10px;

@@ -1,0 +1,48 @@
+export {
+  AuthApiClient,
+  getDefaultServerUrl,
+  isValidServerUrl,
+  normalizeServerUrl,
+  type AuthApiClientOptions,
+  type FetchLike,
+} from './api';
+export { authStore, AuthStore, type LoginOutcome } from './authStore.svelte';
+export { default as AccountSettingsSection } from './AccountSettingsSection.svelte';
+export { default as AuthScreen } from './AuthScreen.svelte';
+export { default as PatManagerSection } from './PatManagerSection.svelte';
+export {
+  AuthApiError,
+  PAT_SCOPE_META,
+  PAT_SCOPES,
+  type ApiErrorBody,
+  type AuthActorType,
+  type AuthMode,
+  type AuthProvidersResponse,
+  type AuthSessionResponse,
+  type CreatedTokenResponse,
+  type CreateTokenRequest,
+  type ListTokensResponse,
+  type LocalProviderInfo,
+  type LoginRequest,
+  type OidcLoginJsonResponse,
+  type OidcProviderInfo,
+  type PasskeyCredParam,
+  type PasskeyLoginFinishRequest,
+  type PasskeyLoginStartRequest,
+  type PasskeyLoginStartResponse,
+  type PasskeyRegisterFinishRequest,
+  type PasskeyRegisterFinishResponse,
+  type PasskeyRegisterStartResponse,
+  type PasskeyRpInfo,
+  type PasskeyUserInfo,
+  type PatScope,
+  type PatScopeMeta,
+  type PersonalTokenSummary,
+  type RegisterRequest,
+  type SignupPolicy,
+  type TotpSetupResponse,
+  type TotpVerifyRequest,
+  type TotpVerifyResponse,
+  type UserProfileResponse,
+  type UserRole,
+} from './types';
