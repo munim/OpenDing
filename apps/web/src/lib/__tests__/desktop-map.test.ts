@@ -4,6 +4,7 @@ import ShortcutsHub from '../../features/command-palette/ShortcutsHub.svelte';
 import {
   DESKTOP_SHORTCUT_MAP,
   WEB_SHORTCUT_MAP,
+  canTriggerNewBelowSelection,
   canonicalizeCombo,
   createDesktopKeyAdapter,
   formatShortcutForDisplay,
@@ -190,5 +191,52 @@ describe('keyboard/desktop-map', () => {
     expect(screen.getByText('Complete selected task')).toBeInTheDocument();
     expect(screen.getByText('⌘F / ⌘P')).toBeInTheDocument();
     expect(screen.getByText('⌘1 – ⌘6')).toBeInTheDocument();
+  });
+
+  it('guards Desktop Space (new-below-selection) from hijacking child buttons, trashed, or read-only rows', () => {
+    const row = document.createElement('li');
+    row.setAttribute('data-testid', 'engine-task-row');
+    row.tabIndex = 0;
+
+    const checkboxBtn = document.createElement('button');
+    checkboxBtn.type = 'button';
+    row.appendChild(checkboxBtn);
+    document.body.appendChild(row);
+
+    // Direct row focus on a normal writable row -> allowed
+    row.focus();
+    expect(canTriggerNewBelowSelection(document.activeElement)).toBe(true);
+
+    // Child button (e.g. checkbox) focused inside the row -> blocked
+    checkboxBtn.focus();
+    expect(canTriggerNewBelowSelection(document.activeElement)).toBe(false);
+
+    // Read-only or trashed rows -> blocked even when row itself has focus
+    row.focus();
+    expect(canTriggerNewBelowSelection(document.activeElement, { isReadOnly: true })).toBe(false);
+    expect(canTriggerNewBelowSelection(document.activeElement, { isTrashed: true })).toBe(false);
+
+    // Router integration: Space on child button does NOT fire new-below-selection
+    (window as TauriGlobalWindow).__TAURI_INTERNALS__ = {};
+    const router = createKeyboardRouter(createDesktopKeyAdapter({ isMac: true }));
+    const onNewBelow = vi.fn();
+    router.register({
+      id: 'new-below-selection',
+      keys: 'Space',
+      when: () => canTriggerNewBelowSelection(document.activeElement),
+      handler: onNewBelow,
+    });
+    const detach = router.attach(window);
+
+    checkboxBtn.focus();
+    checkboxBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    expect(onNewBelow).not.toHaveBeenCalled();
+
+    row.focus();
+    row.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    expect(onNewBelow).toHaveBeenCalledTimes(1);
+
+    detach();
+    row.remove();
   });
 });

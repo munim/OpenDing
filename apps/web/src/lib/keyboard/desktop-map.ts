@@ -594,6 +594,31 @@ function formatSingleCombo(spec: string, isMac: boolean): string {
 }
 
 /**
+ * Guard for Desktop `Space` ("New below selection"): returns true ONLY when the task row
+ * element itself has focus (never a nested child button/checkbox/input) and the row is
+ * neither trashed nor read-only.
+ */
+export function canTriggerNewBelowSelection(
+  activeElement: Element | null,
+  options?: { isReadOnly?: boolean; isTrashed?: boolean },
+): boolean {
+  if (!activeElement || !activeElement.matches('[data-testid="engine-task-row"]')) {
+    return false;
+  }
+  if (options?.isReadOnly || options?.isTrashed) {
+    return false;
+  }
+  if (
+    activeElement.getAttribute('aria-disabled') === 'true' ||
+    activeElement.getAttribute('data-readonly') === 'true' ||
+    activeElement.getAttribute('data-trashed') === 'true'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Formats one or more shortcut specs into crisp platform-appropriate keycap labels.
  */
 export function formatShortcutForDisplay(

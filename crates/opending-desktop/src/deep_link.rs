@@ -4,11 +4,12 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, State};
 use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
+use crate::DesktopState;
 use crate::ipc::QuickEntryPrefill;
 use crate::tray;
 
@@ -580,6 +581,22 @@ where
     })
 }
 
+/// Returns whether an `opending://add` deep link should be emitted to the `main` webview.
+///
+/// Only emits to `main` when confirmation is explicitly bypassed (`requires_confirmation == false`)
+/// or when the dedicated `quick-entry` overlay could not be shown, preventing duplicate surfaces.
+#[must_use]
+pub const fn should_emit_add_to_main(requires_confirmation: bool, quick_entry_shown: bool) -> bool {
+    !requires_confirmation || !quick_entry_shown
+}
+
+/// Tauri command draining the next buffered cold-start deep-link action once the `main`
+/// webview has mounted and attached its event listeners.
+#[tauri::command]
+pub fn take_pending_deep_link(state: State<'_, DesktopState>) -> Option<DeepLinkAction> {
+    state.take_pending_deep_link()
+}
+
 /// Parses, validates, and dispatches an `opending://` URL to the running Tauri desktop app.
 pub fn dispatch_deep_link(
     app: &AppHandle,
@@ -590,20 +607,22 @@ pub fn dispatch_deep_link(
 
     match &action {
         DeepLinkAction::Add(payload) => {
-            if payload.requires_confirmation {
+            let quick_entry_shown = if payload.requires_confirmation {
                 let prefill = QuickEntryPrefill {
                     title: Some(payload.title.clone()),
                     notes: payload.notes.clone(),
                     url: payload.source_url.clone(),
                 };
-                if tray::show_quick_entry(app, Some(prefill)).is_err() {
-                    tray::show_main_window(app);
-                }
+                tray::show_quick_entry(app, Some(prefill)).is_ok()
             } else {
+                false
+            };
+
+            if should_emit_add_to_main(payload.requires_confirmation, quick_entry_shown) {
                 tray::show_main_window(app);
-            }
-            if let Some(main_window) = app.get_webview_window("main") {
-                let _ = main_window.emit(DEEPLINK_EVENT_NAME, &action);
+                if let Some(main_window) = app.get_webview_window("main") {
+                    let _ = main_window.emit(DEEPLINK_EVENT_NAME, &action);
+                }
             }
         }
         DeepLinkAction::Show { .. } | DeepLinkAction::Search { .. } => {
@@ -879,5 +898,29 @@ mod tests {
             extract_deep_link_from_args(["--minimized", "https://example.com"]),
             None
         );
+    }
+
+    #[test]
+    fn add_deep_link_only_emits_to_main_when_quick_entry_unavailable_or_bypassed() {
+        assert!(!should_emit_add_to_main(true, true));
+        assert!(should_emit_add_to_main(true, false));
+        assert!(should_emit_add_to_main(false, false));
+        assert!(should_emit_add_to_main(false, true));
+    }
+
+    #[test]
+    fn desktop_state_buffers_and_drains_pending_startup_deep_links_fifo() {
+        let storage = crate::storage::SqliteStorage::open_in_memory().unwrap();
+        let state = DesktopState::new(storage);
+        assert_eq!(state.take_pending_deep_link(), None);
+
+        let first = parse_deep_link("opending://search?query=roadmap").unwrap();
+        let second = parse_deep_link("opending://add?title=Cold+start+task").unwrap();
+        state.queue_pending_deep_link(first.clone());
+        state.queue_pending_deep_link(second.clone());
+
+        assert_eq!(state.take_pending_deep_link(), Some(first));
+        assert_eq!(state.take_pending_deep_link(), Some(second));
+        assert_eq!(state.take_pending_deep_link(), None);
     }
 }

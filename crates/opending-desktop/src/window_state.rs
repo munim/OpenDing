@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use tauri::{App, Manager, PhysicalPosition, PhysicalSize, Position, Size, Window, WindowEvent};
+use tauri::{
+    App, Manager, PhysicalPosition, PhysicalSize, Position, Size, State, Window, WindowEvent,
+};
 use thiserror::Error;
 
 use crate::DesktopState;
@@ -266,6 +268,51 @@ fn enforce_private_permissions(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Computes the next [`WindowState`] from a window geometry event without clobbering
+/// unmaximized restore bounds when the window is currently maximized.
+#[must_use]
+pub fn apply_window_event_geometry(
+    prev: &WindowState,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    maximized: bool,
+    focus_mode: bool,
+) -> WindowState {
+    if maximized {
+        let mut preserved = enforce_min_bounds(prev.clone());
+        preserved.maximized = true;
+        preserved.focus_mode = focus_mode;
+        preserved
+    } else {
+        enforce_min_bounds(WindowState {
+            width,
+            height,
+            x,
+            y,
+            maximized: false,
+            focus_mode,
+        })
+    }
+}
+
+/// Tauri command returning the persisted Focus Mode state.
+#[tauri::command]
+pub fn get_window_focus_mode(state: State<'_, DesktopState>) -> bool {
+    state.focus_mode_enabled()
+}
+
+/// Tauri command updating and atomically persisting Focus Mode state without clobbering window bounds.
+#[tauri::command]
+pub fn set_window_focus_mode(enabled: bool, state: State<'_, DesktopState>) -> Result<(), String> {
+    state.set_focus_mode(enabled);
+    let mut updated = state.cached_window_state();
+    updated.focus_mode = enabled;
+    state.set_cached_window_state(updated.clone());
+    save_window_state(state.window_state_path(), &updated).map_err(|err| err.to_string())
+}
+
 /// Restores the `main` Tauri window bounds from disk, clamped to currently connected OS monitors.
 pub fn restore_main_window_state(app: &App) -> WindowState {
     let state_path = app
@@ -276,6 +323,9 @@ pub fn restore_main_window_state(app: &App) -> WindowState {
     let saved = load_window_state(&state_path);
 
     let Some(window) = app.get_webview_window("main") else {
+        if let Some(state) = app.try_state::<DesktopState>() {
+            state.set_cached_window_state(saved.clone());
+        }
         return saved;
     };
 
@@ -304,6 +354,9 @@ pub fn restore_main_window_state(app: &App) -> WindowState {
         .collect();
 
     let clamped = clamp_window_to_monitors(saved, &monitors);
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.set_cached_window_state(clamped.clone());
+    }
     let _ = window.set_size(Size::Physical(PhysicalSize::new(
         clamped.width,
         clamped.height,
@@ -319,6 +372,9 @@ pub fn restore_main_window_state(app: &App) -> WindowState {
 }
 
 /// Persists `main` window bounds when the window is moved, resized, closed, or destroyed.
+///
+/// While maximized, preserves the last unmaximized `(width, height, x, y)` restore bounds
+/// and updates only `maximized` and `focus_mode`.
 pub fn handle_window_event(window: &Window, event: &WindowEvent) {
     if window.label() != "main" {
         return;
@@ -349,27 +405,35 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
         return;
     }
 
-    let (state_path, focus_mode) = window
-        .app_handle()
-        .try_state::<DesktopState>()
-        .map(|state| {
-            (
-                state.window_state_path().to_path_buf(),
-                state.focus_mode_enabled(),
-            )
-        })
-        .unwrap_or_else(|| (default_window_state_path(), false));
+    let maximized = window.is_maximized().unwrap_or(false);
 
-    let next_state = enforce_min_bounds(WindowState {
-        width: size.width,
-        height: size.height,
-        x: pos.x,
-        y: pos.y,
-        maximized: window.is_maximized().unwrap_or(false),
-        focus_mode,
-    });
-
-    let _ = save_window_state(&state_path, &next_state);
+    if let Some(state) = window.app_handle().try_state::<DesktopState>() {
+        let prev = state.cached_window_state();
+        let next_state = apply_window_event_geometry(
+            &prev,
+            size.width,
+            size.height,
+            pos.x,
+            pos.y,
+            maximized,
+            state.focus_mode_enabled(),
+        );
+        state.set_cached_window_state(next_state.clone());
+        let _ = save_window_state(state.window_state_path(), &next_state);
+    } else {
+        let state_path = default_window_state_path();
+        let prev = load_window_state(&state_path);
+        let next_state = apply_window_event_geometry(
+            &prev,
+            size.width,
+            size.height,
+            pos.x,
+            pos.y,
+            maximized,
+            prev.focus_mode,
+        );
+        let _ = save_window_state(&state_path, &next_state);
+    }
 }
 
 #[cfg(test)]
@@ -519,5 +583,37 @@ mod tests {
         assert_eq!(load_window_state(&path), WindowState::default());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn maximizing_preserves_unmaximized_restore_bounds_while_updating_flags() {
+        let unmaximized = WindowState {
+            width: 1180,
+            height: 760,
+            x: 150,
+            y: 95,
+            maximized: false,
+            focus_mode: false,
+        };
+
+        // OS reports full-screen maximized geometry (2560x1400 at 0,0); restore bounds must stay 1180x760 @ 150,95.
+        let while_maximized =
+            apply_window_event_geometry(&unmaximized, 2560, 1400, 0, 0, true, true);
+        assert_eq!(while_maximized.width, 1180);
+        assert_eq!(while_maximized.height, 760);
+        assert_eq!(while_maximized.x, 150);
+        assert_eq!(while_maximized.y, 95);
+        assert!(while_maximized.maximized);
+        assert!(while_maximized.focus_mode);
+
+        // Unmaximizing to a new normal geometry updates bounds and clears maximized flag.
+        let restored =
+            apply_window_event_geometry(&while_maximized, 1300, 820, 200, 110, false, false);
+        assert_eq!(restored.width, 1300);
+        assert_eq!(restored.height, 820);
+        assert_eq!(restored.x, 200);
+        assert_eq!(restored.y, 110);
+        assert!(!restored.maximized);
+        assert!(!restored.focus_mode);
     }
 }

@@ -10,15 +10,18 @@ pub mod storage;
 pub mod tray;
 pub mod window_state;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::Manager;
+use tauri_plugin_deep_link::DeepLinkExt;
 
-use crate::deep_link::DeepLinkPolicy;
+use crate::deep_link::{DeepLinkAction, DeepLinkPolicy};
 use crate::ipc::{IpcRequest, IpcServerHandle, default_ipc_socket_path, spawn_ipc_server};
 use crate::storage::SqliteStorage;
+use crate::window_state::WindowState;
 
 /// Shared desktop runtime state managed by Tauri.
 #[derive(Debug)]
@@ -28,6 +31,8 @@ pub struct DesktopState {
     allow_silent_deeplink_add: AtomicBool,
     focus_mode: AtomicBool,
     window_state_path: PathBuf,
+    last_window_state: Mutex<WindowState>,
+    pending_deep_links: Mutex<VecDeque<DeepLinkAction>>,
     ipc_server: Mutex<Option<IpcServerHandle>>,
 }
 
@@ -41,6 +46,8 @@ impl DesktopState {
             allow_silent_deeplink_add: AtomicBool::new(false),
             focus_mode: AtomicBool::new(false),
             window_state_path: window_state::default_window_state_path(),
+            last_window_state: Mutex::new(WindowState::default()),
+            pending_deep_links: Mutex::new(VecDeque::new()),
             ipc_server: Mutex::new(None),
         }
     }
@@ -93,6 +100,38 @@ impl DesktopState {
         &self.window_state_path
     }
 
+    /// Returns the cached [`WindowState`] (preserving unmaximized restore bounds).
+    #[must_use]
+    pub fn cached_window_state(&self) -> WindowState {
+        self.last_window_state
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Updates the cached [`WindowState`].
+    pub fn set_cached_window_state(&self, state: WindowState) {
+        if let Ok(mut guard) = self.last_window_state.lock() {
+            *guard = state;
+        }
+    }
+
+    /// Buffers a validated cold-start [`DeepLinkAction`] until the `main` webview mounts.
+    pub fn queue_pending_deep_link(&self, action: DeepLinkAction) {
+        if let Ok(mut guard) = self.pending_deep_links.lock() {
+            guard.push_back(action);
+        }
+    }
+
+    /// Drains the next buffered cold-start [`DeepLinkAction`] in FIFO order.
+    #[must_use]
+    pub fn take_pending_deep_link(&self) -> Option<DeepLinkAction> {
+        self.pending_deep_links
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.pop_front())
+    }
+
     /// Stores the active local IPC server handle for the lifetime of the desktop process.
     pub fn attach_ipc_server(&self, handle: IpcServerHandle) {
         if let Ok(mut guard) = self.ipc_server.lock() {
@@ -108,7 +147,8 @@ pub fn run() {
     });
     let state = DesktopState::new(storage);
 
-    let app = tauri::Builder::default()
+    tauri::Builder::default()
+        .plugin(tauri_plugin_deep_link::init())
         .manage(state)
         .setup(|app| {
             tray::init_tray(app)?;
@@ -117,15 +157,46 @@ pub fn run() {
             app.state::<DesktopState>()
                 .set_focus_mode(restored.focus_mode);
 
-            if let Some(startup_url) =
-                deep_link::extract_deep_link_from_args(std::env::args().skip(1))
+            // Buffer any cold-start deep links before webview JS mounts so they are never dropped.
+            let policy = app.state::<DesktopState>().deep_link_policy();
+            let mut startup_urls: Vec<String> = app
+                .deep_link()
+                .get_current()
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|url| url.to_string())
+                .collect();
+            if startup_urls.is_empty()
+                && let Some(arg_url) =
+                    deep_link::extract_deep_link_from_args(std::env::args().skip(1))
             {
-                let policy = app.state::<DesktopState>().deep_link_policy();
-                if let Err(err) = deep_link::dispatch_deep_link(app.handle(), &startup_url, policy)
-                {
-                    eprintln!("warning: ignored invalid startup deep link: {err}");
+                startup_urls.push(arg_url);
+            }
+            for raw_url in startup_urls {
+                match deep_link::parse_deep_link_with_policy(&raw_url, policy) {
+                    Ok(action) => app.state::<DesktopState>().queue_pending_deep_link(action),
+                    Err(err) => {
+                        eprintln!("warning: ignored invalid startup deep link: {err}");
+                    }
                 }
             }
+
+            let dl_app_handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                let policy = dl_app_handle
+                    .try_state::<DesktopState>()
+                    .map(|state| state.deep_link_policy())
+                    .unwrap_or_default();
+                for url in event.urls() {
+                    if let Err(err) =
+                        deep_link::dispatch_deep_link(&dl_app_handle, url.as_str(), policy)
+                    {
+                        eprintln!("warning: ignored invalid deep link: {err}");
+                    }
+                }
+            });
 
             let app_handle = app.handle().clone();
             let socket_path = default_ipc_socket_path();
@@ -158,24 +229,10 @@ pub fn run() {
             commands::engine_query,
             commands::qe_hide,
             commands::qe_resize,
+            deep_link::take_pending_deep_link,
+            window_state::get_window_focus_mode,
+            window_state::set_window_focus_mode,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building OpenDing desktop application");
-
-    app.run(|app_handle, event| {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if let tauri::RunEvent::Opened { urls } = event {
-            let policy = app_handle
-                .try_state::<DesktopState>()
-                .map(|state| state.deep_link_policy())
-                .unwrap_or_default();
-            for url in urls {
-                if let Err(err) = deep_link::dispatch_deep_link(app_handle, url.as_str(), policy) {
-                    eprintln!("warning: ignored invalid deep link: {err}");
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = (app_handle, event);
-    });
+        .run(tauri::generate_context!())
+        .expect("error while running OpenDing desktop application");
 }
