@@ -27,6 +27,7 @@ use crate::auth::passkey::normalize_origin;
 use crate::auth::{
     ApiErrorBody, AuthConfig, AuthState, Error as AuthError, Scope, auth_router, tokens_router,
 };
+use crate::calendar_sync::{CalendarSyncService, calendar_sync_router};
 use crate::config::ServerConfig;
 use crate::db::Repository;
 use crate::mcp::mcp_router;
@@ -61,6 +62,8 @@ pub struct AppState {
     pub realtime: RealtimeHub,
     /// Authoritative reminder scheduler and multi-channel push dispatcher.
     pub reminders: Arc<ReminderService>,
+    /// Read-only external ICS/CalDAV sync and secret outbound `.ics` feed service.
+    pub calendar_sync: Arc<CalendarSyncService>,
     /// Optional static frontend asset directory (`OPENDING_STATIC_DIR`).
     pub static_dir: Option<PathBuf>,
 }
@@ -86,6 +89,10 @@ impl AppState {
             Arc::clone(&sync),
             realtime.clone(),
         ));
+        let calendar_sync = Arc::new(CalendarSyncService::from_server_config(
+            &config,
+            Arc::clone(&repo),
+        ));
         Ok(Self {
             config,
             repo,
@@ -94,6 +101,7 @@ impl AppState {
             sync,
             realtime,
             reminders,
+            calendar_sync,
             static_dir: None,
         })
     }
@@ -146,6 +154,12 @@ impl FromRef<AppState> for Arc<ReminderService> {
     }
 }
 
+impl FromRef<AppState> for Arc<CalendarSyncService> {
+    fn from_ref(input: &AppState) -> Self {
+        Arc::clone(&input.calendar_sync)
+    }
+}
+
 /// Health check response body returned by `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthResponse {
@@ -182,6 +196,7 @@ pub fn build_app(state: AppState) -> Router {
     let realtime_routes = realtime_router::<AppState>().with_state(state.clone());
     let mcp_routes = mcp_router().with_state(state.clone());
     let reminders_routes = reminders_router::<AppState>().with_state(state.clone());
+    let calendar_routes = calendar_sync_router::<AppState>().with_state(state.clone());
 
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
@@ -190,7 +205,8 @@ pub fn build_app(state: AppState) -> Router {
         .merge(sync_routes)
         .merge(realtime_routes)
         .merge(mcp_routes)
-        .merge(reminders_routes);
+        .merge(reminders_routes)
+        .merge(calendar_routes);
 
     if let Some(static_dir) = state.static_dir.as_ref().filter(|dir| dir.is_dir()) {
         let dir = static_dir.clone();

@@ -18,6 +18,7 @@
     AccountSettingsSection,
     PatManagerSection,
   } from '../auth';
+  import CalendarSettings from '../integrations/CalendarSettings.svelte';
   import McpSettings from '../integrations/McpSettings.svelte';
   import { PushNotificationsSettings } from '../push';
   import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
@@ -408,6 +409,8 @@
     <AccountSettingsSection {onOpenAuth} {onWipeLocalCache} />
 
     <PushNotificationsSettings />
+
+    <CalendarSettings />
 
     <McpSettings />
 

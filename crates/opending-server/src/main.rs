@@ -58,7 +58,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     .with_static_dir(static_dir);
 
     let (scheduler_shutdown_tx, scheduler_shutdown_rx) = tokio::sync::watch::channel(false);
-    let scheduler_handle = state.reminders.spawn_scheduler(scheduler_shutdown_rx);
+    let scheduler_handle = state
+        .reminders
+        .spawn_scheduler(scheduler_shutdown_rx.clone());
+    let calendar_poller_handle = state.calendar_sync.spawn_poller(scheduler_shutdown_rx);
 
     let app = build_app(state);
     let listener = TcpListener::bind(server_config.bind_addr).await?;
@@ -75,6 +78,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = scheduler_shutdown_tx.send(true);
     if let Err(err) = scheduler_handle.await {
         tracing::warn!(error = %err, "reminder scheduler task join error during shutdown");
+    }
+    if let Err(err) = calendar_poller_handle.await {
+        tracing::warn!(error = %err, "calendar sync poller task join error during shutdown");
     }
 
     tracing::info!("opending-server shut down cleanly");
