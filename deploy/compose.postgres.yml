@@ -1,0 +1,68 @@
+# OpenDing — Multi-user PostgreSQL 16 + hardened OpenDing server stack
+#
+# Quick start:
+#   cp deploy/.env.example deploy/.env
+#   # Set strong POSTGRES_PASSWORD and OPENDING_SECRET_KEY in deploy/.env
+#   docker compose -f deploy/compose.postgres.yml --env-file deploy/.env up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: opending-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-opending}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-changeme_override_in_env}"
+      POSTGRES_DB: "${POSTGRES_DB:-opending}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      start_period: 10s
+      retries: 10
+
+  opending:
+    image: ghcr.io/munim/opending:${OPENDING_IMAGE_TAG:-latest}
+    container_name: opending
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${OPENDING_PUBLISH_PORT:-8080}:8080"
+    environment:
+      OPENDING_BIND_ADDR: "0.0.0.0:8080"
+      OPENDING_DATABASE_URL: "postgres://${POSTGRES_USER:-opending}:${POSTGRES_PASSWORD:-changeme_override_in_env}@postgres:5432/${POSTGRES_DB:-opending}"
+      OPENDING_PG_MAX_CONNECTIONS: "${OPENDING_PG_MAX_CONNECTIONS:-16}"
+      OPENDING_STATIC_DIR: "/app/web"
+      OPENDING_PUBLIC_URL: "${OPENDING_PUBLIC_URL:-http://localhost:8080}"
+      OPENDING_SIGNUP_POLICY: "${OPENDING_SIGNUP_POLICY:-open}"
+      OPENDING_TRUST_PROXY_HEADERS: "${OPENDING_TRUST_PROXY_HEADERS:-false}"
+      OPENDING_SECRET_KEY: "${OPENDING_SECRET_KEY:-}"
+      OPENDING_ALLOW_PRIVATE_WEBHOOKS: "${OPENDING_ALLOW_PRIVATE_WEBHOOKS:-false}"
+      OPENDING_REMINDERS_DB_PATH: "/data/opending-reminders.db"
+      OPENDING_CALENDAR_DB_PATH: "/data/opending-calendar.db"
+      OPENDING_EMAIL_INGEST_DB_PATH: "/data/opending-email-ingest.db"
+      RUST_LOG: "${RUST_LOG:-opending_server=info,tower_http=info}"
+    volumes:
+      - opending_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+
+volumes:
+  postgres_data:
+  opending_data:

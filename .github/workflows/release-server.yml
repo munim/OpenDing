@@ -1,0 +1,279 @@
+name: Release Server & Container Image
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      push_image:
+        description: "Push multi-arch container image to GHCR"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: ghcr.io/munim/opending
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: s
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  CARGO_PROFILE_RELEASE_PANIC: abort
+
+jobs:
+  docker:
+    name: Multi-arch Docker image & smoke test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.push_image == true
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=sha,prefix=sha-
+
+      - name: Build local linux/amd64 image for size budget & smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: opending-smoke:local
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Check compressed image size (<50 MB)
+        run: |
+          SIZE_BYTES=$(docker save opending-smoke:local | gzip -c | wc -c)
+          SIZE_MB=$(awk "BEGIN { printf \"%.2f\", ${SIZE_BYTES} / 1048576 }")
+          echo "Compressed image size: ${SIZE_MB} MiB (${SIZE_BYTES} bytes, budget: 52428800 bytes)"
+          test "${SIZE_BYTES}" -lt 52428800
+
+      - name: Run hardened --read-only container smoke & restart persistence test
+        run: |
+          set -euo pipefail
+          VOL_NAME="opending-smoke-data-${GITHUB_RUN_ID}"
+          CONTAINER_NAME="opending-smoke-${GITHUB_RUN_ID}"
+
+          cleanup() {
+            docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+            docker volume rm -f "${VOL_NAME}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker volume create "${VOL_NAME}" >/dev/null
+
+          start_container() {
+            docker run -d \
+              --name "${CONTAINER_NAME}" \
+              --user 10001:10001 \
+              --read-only \
+              --tmpfs /tmp \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              -p 127.0.0.1:18080:8080 \
+              -v "${VOL_NAME}:/data" \
+              -e OPENDING_PUBLIC_URL=http://127.0.0.1:18080 \
+              opending-smoke:local >/dev/null
+
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:18080/healthz 2>/dev/null | grep -q '"status":"ok"'; then
+                return 0
+              fi
+              sleep 0.2
+            done
+            docker logs "${CONTAINER_NAME}" || true
+            echo "Container failed health check" >&2
+            return 1
+          }
+
+          # Boot 1: healthz, SPA HTML, and SQLite user write
+          start_container
+          curl -fsS http://127.0.0.1:18080/ | grep -qiE '<!doctype html|<html'
+          curl -fsS -X POST http://127.0.0.1:18080/api/v1/auth/register \
+            -H 'Content-Type: application/json' \
+            -d '{"email":"smoke@example.com","password":"SmokeTestPassword!123","display_name":"Smoke"}' \
+            | grep -q '"email":"smoke@example.com"'
+
+          # Restart with fresh container attached to the same /data volume
+          docker rm -f "${CONTAINER_NAME}" >/dev/null
+          start_container
+
+          # Boot 2: verify SQLite data survived container replacement
+          curl -fsS http://127.0.0.1:18080/api/v1/auth/providers | grep -q '"bootstrap_required":false'
+          curl -fsS -X POST http://127.0.0.1:18080/api/v1/auth/login \
+            -H 'Content-Type: application/json' \
+            -d '{"email":"smoke@example.com","password":"SmokeTestPassword!123"}' \
+            | grep -q '"email":"smoke@example.com"'
+
+          echo "Hardened --read-only smoke & SQLite persistence test passed."
+
+      - name: Build and push multi-arch image (amd64 + arm64) with SBOM & provenance
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.push_image == true }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  binaries:
+    name: Build binaries (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            exe: ""
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            exe: ""
+          - label: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            exe: ""
+          - label: macos-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            exe: ""
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            exe: ".exe"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build stripped release binaries (opending-server + opending CLI)
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p opending-server --bin opending-server
+          cargo build --release --locked --target ${{ matrix.target }} -p opending-cli --bin opending
+
+      - name: Package archives (Unix .tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          mkdir -p dist
+
+          for BIN in opending-server opending; do
+            STAGE="stage-${BIN}"
+            mkdir -p "${STAGE}"
+            cp "target/${{ matrix.target }}/release/${BIN}" "${STAGE}/"
+            cp LICENSE-MIT LICENSE-APACHE README.md "${STAGE}/"
+            tar -czf "dist/${BIN}-${TAG}-${{ matrix.label }}.tar.gz" -C "${STAGE}" .
+            rm -rf "${STAGE}"
+          done
+
+      - name: Package archives (Windows .zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          foreach ($bin in @("opending-server", "opending")) {
+            $stage = "stage-$bin"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Copy-Item "target/${{ matrix.target }}/release/$bin.exe" "$stage/"
+            Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md "$stage/"
+            Compress-Archive -Path "$stage/*" -DestinationPath "dist/$bin-$tag-${{ matrix.label }}.zip" -Force
+            Remove-Item -Recurse -Force $stage
+          }
+
+      - name: Upload release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release & SHA256SUMS.txt
+    needs: [docker, binaries]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all binary archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-binaries-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload archives & checksums to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --title "OpenDing ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

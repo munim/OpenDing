@@ -1,0 +1,42 @@
+# OpenDing — Reference Caddy v2 Reverse Proxy Configuration
+#
+# Prerequisites in OpenDing environment:
+#   OPENDING_PUBLIC_URL=https://tasks.example.com
+#   OPENDING_TRUST_PROXY_HEADERS=true
+#
+# Notes:
+# - Caddy automatically terminates TLS (Let's Encrypt) and handles HTTP/1.1
+#   WebSocket upgrades on `/api/v1/realtime/ws`.
+# - `flush_interval -1` disables response buffering for Server-Sent Events on
+#   `/api/v1/realtime/sse`.
+
+tasks.example.com {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# Unbuffered streaming for Server-Sent Events (SSE)
+	@sse path /api/v1/realtime/sse
+	reverse_proxy @sse opending:8080 {
+		flush_interval -1
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+	}
+
+	# WebSocket upgrades (/api/v1/realtime/ws), REST/Sync API, and SPA assets
+	reverse_proxy opending:8080 {
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+		header_up Connection {>Connection}
+		header_up Upgrade {>Upgrade}
+	}
+}
