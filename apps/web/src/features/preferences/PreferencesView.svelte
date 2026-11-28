@@ -20,6 +20,7 @@
   } from '../auth';
   import { ImportWizard } from '../import-export';
   import McpSettings from '../integrations/McpSettings.svelte';
+  import WebhooksSettings from '../integrations/WebhooksSettings.svelte';
   import { PushNotificationsSettings } from '../push';
   import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
   import { exportSnapshotToMarkdown } from './markdownExport';
@@ -413,6 +414,8 @@
     <PushNotificationsSettings />
 
     <McpSettings />
+
+    <WebhooksSettings />
 
     <PatManagerSection />
   </div>

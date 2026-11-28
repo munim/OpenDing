@@ -295,6 +295,12 @@ impl NoteStateCache {
     }
 }
 
+/// Optional non-blocking observer notified after each committed sync operation.
+pub trait PostCommitHook: Send + Sync + fmt::Debug {
+    /// Invoked after an operation has been persisted and broadcast to [`RealtimeHub`].
+    fn on_committed(self: Arc<Self>, scopes: Vec<String>, record: ServerOpRecord);
+}
+
 // ============================================================================
 // SyncService
 // ============================================================================
@@ -306,6 +312,7 @@ pub struct SyncService {
     acl: AclService<dyn Repository>,
     sharing: Arc<SharingService<dyn Repository>>,
     realtime: RealtimeHub,
+    post_commit_hook: Option<Arc<dyn PostCommitHook>>,
     push_lock: Arc<AsyncMutex<()>>,
     op_cache: Arc<StdMutex<OpDedupCache>>,
     note_states: Arc<StdMutex<NoteStateCache>>,
@@ -333,10 +340,18 @@ impl SyncService {
             acl,
             sharing,
             realtime,
+            post_commit_hook: None,
             push_lock: Arc::new(AsyncMutex::new(())),
             op_cache: Arc::new(StdMutex::new(OpDedupCache::default())),
             note_states: Arc::new(StdMutex::new(NoteStateCache::default())),
         }
+    }
+
+    /// Attaches an optional non-blocking [`PostCommitHook`] invoked after each committed op.
+    #[must_use]
+    pub fn with_post_commit_hook(mut self, hook: Arc<dyn PostCommitHook>) -> Self {
+        self.post_commit_hook = Some(hook);
+        self
     }
 
     /// Returns a reference to the underlying [`RealtimeHub`].
@@ -898,16 +913,19 @@ impl SyncService {
         let latest_seq = self.repo.latest_server_seq().await?.max(0) as u64;
         drop(_push_guard);
 
-        // Fan out accepted ops to RealtimeHub.
+        // Fan out accepted ops to RealtimeHub and any non-blocking post-commit observer.
         for (scopes, record) in fanout_items {
             let seq = record.server_seq;
             self.realtime.publish_to_scopes(
                 &scopes,
                 LiveDeltaEvent::OpsAvailable {
                     latest_seq: seq,
-                    ops: vec![record],
+                    ops: vec![record.clone()],
                 },
             );
+            if let Some(hook) = &self.post_commit_hook {
+                Arc::clone(hook).on_committed(scopes, record);
+            }
         }
 
         Ok(PushResponse {
