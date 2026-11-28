@@ -1,5 +1,6 @@
 //! OpenDing self-hosted sync and collaboration server library.
 
+pub mod api;
 pub mod app;
 pub mod auth;
 pub mod config;

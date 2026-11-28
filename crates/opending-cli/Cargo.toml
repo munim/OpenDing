@@ -28,7 +28,9 @@ libc = "0.2"
 [dev-dependencies]
 axum.workspace = true
 opending-desktop = { path = "../opending-desktop" }
+opending-server = { path = "../opending-server" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+uuid.workspace = true
 
 [lints]
 workspace = true
