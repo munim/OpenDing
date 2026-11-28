@@ -7,17 +7,18 @@ use opending_core::{
     StoragePort, StorageTransaction, Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, LogicalSize, Manager, Size, State};
+use tauri::{AppHandle, State};
 
 use crate::DesktopState;
+use crate::hud;
 use crate::storage::SqliteStorage;
 
 /// Fixed logical width of the Quick Entry floating overlay window.
-pub const QUICK_ENTRY_WIDTH: f64 = 540.0;
+pub const QUICK_ENTRY_WIDTH: f64 = hud::HUD_WIDTH;
 /// Minimum allowed Quick Entry logical height.
-pub const QUICK_ENTRY_MIN_HEIGHT: f64 = 120.0;
+pub const QUICK_ENTRY_MIN_HEIGHT: f64 = hud::HUD_MIN_HEIGHT;
 /// Maximum allowed Quick Entry logical height.
-pub const QUICK_ENTRY_MAX_HEIGHT: f64 = 800.0;
+pub const QUICK_ENTRY_MAX_HEIGHT: f64 = hud::HUD_MAX_HEIGHT;
 
 /// Envelope accepted by [`engine_dispatch`].
 #[derive(Debug, Clone, Deserialize)]
@@ -186,24 +187,36 @@ pub async fn engine_query(
 /// Tauri command hiding the pre-warmed `quick-entry` overlay window.
 #[tauri::command]
 pub fn qe_hide(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("quick-entry") {
-        window
-            .hide()
-            .map_err(|err| format!("failed to hide quick-entry window: {err}"))?;
-    }
-    Ok(())
+    hud::hide_quick_entry(&app)
+}
+
+/// Tauri command alias hiding the pre-warmed `quick-entry` overlay window
+/// (used by `QuickEntryStandalone.svelte`).
+#[tauri::command]
+pub fn quick_entry_hide(app: AppHandle) -> Result<(), String> {
+    hud::hide_quick_entry(&app)
 }
 
 /// Tauri command resizing the pre-warmed `quick-entry` overlay window height.
 #[tauri::command]
 pub fn qe_resize(app: AppHandle, height: f64) -> Result<(), String> {
     let clamped = validate_quick_entry_height(height)?;
-    let window = app
-        .get_webview_window("quick-entry")
-        .ok_or_else(|| "quick-entry window not found".to_string())?;
-    window
-        .set_size(Size::Logical(LogicalSize::new(QUICK_ENTRY_WIDTH, clamped)))
-        .map_err(|err| format!("failed to resize quick-entry window: {err}"))
+    hud::resize_quick_entry(&app, clamped).map(|_| ())
+}
+
+/// Tauri command alias resizing the pre-warmed `quick-entry` overlay window height
+/// (used by `QuickEntryStandalone.svelte`, safely ignoring horizontal width changes).
+#[tauri::command]
+pub fn quick_entry_resize(app: AppHandle, height: f64, width: Option<f64>) -> Result<(), String> {
+    let _ = width;
+    let clamped = validate_quick_entry_height(height)?;
+    hud::resize_quick_entry(&app, clamped).map(|_| ())
+}
+
+/// Tauri command toggling the HUD blur-to-dismiss guard while a floating sub-picker is open.
+#[tauri::command]
+pub fn quick_entry_set_picker_open(app: AppHandle, open: bool) {
+    hud::set_sub_picker_open(&app, open);
 }
 
 fn now_timestamp() -> Timestamp {

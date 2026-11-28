@@ -5,9 +5,11 @@
 
 pub mod commands;
 pub mod deep_link;
+pub mod hud;
 pub mod ipc;
 pub mod storage;
 pub mod tray;
+pub mod window_platform;
 pub mod window_state;
 
 use std::collections::VecDeque;
@@ -19,15 +21,18 @@ use tauri::Manager;
 use tauri_plugin_deep_link::DeepLinkExt;
 
 use crate::deep_link::{DeepLinkAction, DeepLinkPolicy};
+use crate::hud::HudController;
 use crate::ipc::{IpcRequest, IpcServerHandle, default_ipc_socket_path, spawn_ipc_server};
 use crate::storage::SqliteStorage;
+use crate::tray::TrayState;
 use crate::window_state::WindowState;
 
 /// Shared desktop runtime state managed by Tauri.
 #[derive(Debug)]
 pub struct DesktopState {
     storage: SqliteStorage,
-    tray_residency: AtomicBool,
+    hud: HudController,
+    tray: TrayState,
     allow_silent_deeplink_add: AtomicBool,
     focus_mode: AtomicBool,
     window_state_path: PathBuf,
@@ -42,7 +47,8 @@ impl DesktopState {
     pub fn new(storage: SqliteStorage) -> Self {
         Self {
             storage,
-            tray_residency: AtomicBool::new(true),
+            hud: HudController::new(),
+            tray: TrayState::new(),
             allow_silent_deeplink_add: AtomicBool::new(false),
             focus_mode: AtomicBool::new(false),
             window_state_path: window_state::default_window_state_path(),
@@ -58,15 +64,27 @@ impl DesktopState {
         &self.storage
     }
 
+    /// Returns a reference to the Quick Entry HUD controller.
+    #[must_use]
+    pub fn hud(&self) -> &HudController {
+        &self.hud
+    }
+
+    /// Returns a reference to the resident system tray state.
+    #[must_use]
+    pub fn tray(&self) -> &TrayState {
+        &self.tray
+    }
+
     /// Returns whether closing the main window hides to the system tray instead of exiting.
     #[must_use]
     pub fn tray_residency_enabled(&self) -> bool {
-        self.tray_residency.load(Ordering::Relaxed)
+        self.hud.resident_mode()
     }
 
     /// Enables or disables close-to-tray residency.
     pub fn set_tray_residency(&self, enabled: bool) {
-        self.tray_residency.store(enabled, Ordering::Relaxed);
+        self.hud.set_resident_mode(enabled);
     }
 
     /// Returns the active [`DeepLinkPolicy`] controlling confirmation on `opending://add`.
@@ -151,6 +169,7 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .manage(state)
         .setup(|app| {
+            hud::prewarm_quick_entry(app)?;
             tray::init_tray(app)?;
 
             let restored = window_state::restore_main_window_state(app);
@@ -206,7 +225,7 @@ pub fn run() {
                 socket_path,
                 Arc::new(move |req| match req {
                     IpcRequest::OpenQuickEntry { prefill } => {
-                        tray::show_quick_entry(&app_handle, prefill)
+                        hud::show_quick_entry_on_main_thread(&app_handle, prefill)
                     }
                 }),
             ) {
@@ -229,6 +248,9 @@ pub fn run() {
             commands::engine_query,
             commands::qe_hide,
             commands::qe_resize,
+            commands::quick_entry_hide,
+            commands::quick_entry_resize,
+            commands::quick_entry_set_picker_open,
             deep_link::take_pending_deep_link,
             window_state::get_window_focus_mode,
             window_state::set_window_focus_mode,
