@@ -1670,6 +1670,73 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn system_local_timezone_fallback_for_offline_reminders_and_tomorrow_9am_snooze() {
+        let sys_tz = JiffTimeZone::system();
+        let resolved_fallback = resolve_timezone("Invalid/Zone", None);
+        assert_eq!(resolved_fallback, sys_tz);
+
+        let local_iana = system_local_iana_tz();
+        let resolved_local = resolve_timezone(local_iana.as_str(), None);
+
+        let storage = SqliteStorage::open_in_memory().unwrap();
+        let date = CalendarDate::new(2026, 11, 28).unwrap();
+        let wall_time = LocalWallTime::new(9, 0).unwrap();
+        let expected_fire = timestamp_from_local_date_time_in_tz(date, wall_time, &sys_tz);
+        let created_at = Timestamp::from_millis(expected_fire.as_millis() - 3_600_000);
+
+        // Reminder with unrecognized timezone falls back to host OS local timezone when offset is None.
+        let (task_id, rem_id, _) =
+            seed_task_with_reminder(&storage, date, wall_time, "Invalid/Zone", created_at).await;
+
+        let dedup = ReminderDeduplicator::new();
+        let backend = MockNotificationBackend::default();
+
+        let one_min_before = Timestamp::from_millis(expected_fire.as_millis() - 60_000);
+        assert!(
+            check_due_offline_reminders(&storage, &dedup, &backend, one_min_before, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let fired = check_due_offline_reminders(&storage, &dedup, &backend, expected_fire, None)
+            .await
+            .unwrap();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].reminder_id, rem_id);
+        assert_eq!(
+            fired[0].fire_epoch_secs,
+            expected_fire.as_millis().div_euclid(1_000)
+        );
+
+        // Snooze Tomorrow9am for a new reminder without an existing timezone uses system local TZ.
+        let new_rem_id = ReminderId::new();
+        let snooze_res = handle_notification_action_with_hooks(
+            &storage,
+            NotificationAction::Snooze {
+                task_id,
+                reminder_id: new_rem_id,
+                preset: SnoozePreset::Tomorrow9am,
+            },
+            expected_fire,
+            None,
+            |_| Ok(()),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let expected_snooze =
+            SnoozePreset::Tomorrow9am.compute_target_in_timezone(expected_fire, &resolved_local);
+        assert_eq!(snooze_res.snoozed_until, Some(expected_snooze));
+
+        let tx = storage.begin().await.unwrap();
+        let saved = tx.get_reminder(new_rem_id).await.unwrap().unwrap();
+        assert_eq!(saved.timezone, local_iana);
+        assert_eq!(saved.time, LocalWallTime::new(9, 0).unwrap());
+    }
+
     #[test]
     fn dedup_rolls_back_on_transient_delivery_failure_allowing_retry() {
         #[derive(Debug)]
