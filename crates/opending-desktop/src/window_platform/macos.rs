@@ -1,0 +1,103 @@
+//! macOS AppKit HUD overlay polish and frontmost application focus handoff.
+//!
+//! Uses `objc2-app-kit` directly against Tauri's `NSWindow` handle so the Quick Entry HUD floats
+//! over fullscreen macOS Spaces without switching Spaces and restores focus cleanly on dismiss.
+
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSFloatingWindowLevel, NSRunningApplication, NSWindow,
+    NSWindowCollectionBehavior, NSWorkspace,
+};
+use tauri::WebviewWindow;
+
+use crate::window_platform::PreviousAppHandle;
+
+/// Returns the AppKit [`NSWindowCollectionBehavior`] used for the borderless Quick Entry HUD.
+///
+/// Combines `CanJoinAllSpaces` and `FullScreenAuxiliary` (AppKit forbids combining
+/// `CanJoinAllSpaces` with `MoveToActiveSpace` simultaneously because they are mutually exclusive
+/// in `-[NSWindow setCollectionBehavior:]`; `CanJoinAllSpaces | FullScreenAuxiliary` achieves the
+/// full overlay behavior across desktop and fullscreen Spaces without switching Spaces).
+#[must_use]
+pub const fn hud_collection_behavior() -> NSWindowCollectionBehavior {
+    NSWindowCollectionBehavior::CanJoinAllSpaces
+        .union(NSWindowCollectionBehavior::FullScreenAuxiliary)
+        .union(NSWindowCollectionBehavior::Stationary)
+        .union(NSWindowCollectionBehavior::IgnoresCycle)
+}
+
+/// Configures the `quick-entry` `NSWindow` to float above regular and fullscreen Spaces.
+pub fn configure_hud_window(window: &WebviewWindow) -> Result<(), String> {
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_visible_on_all_workspaces(true);
+
+    let raw_ns_window = window
+        .ns_window()
+        .map_err(|err| format!("failed to obtain NSWindow handle: {err}"))?;
+    if raw_ns_window.is_null() {
+        return Err("NSWindow handle was null".to_string());
+    }
+
+    // SAFETY: Tauri guarantees `ns_window()` points to a valid AppKit `NSWindow` instance on the
+    // main thread during window setup/runtime. We borrow it only for the duration of this call.
+    unsafe {
+        let ns_window = &*(raw_ns_window.cast::<NSWindow>());
+        ns_window.setCollectionBehavior(hud_collection_behavior());
+        ns_window.setLevel(NSFloatingWindowLevel);
+        ns_window.setHidesOnDeactivate(false);
+    }
+
+    Ok(())
+}
+
+/// Captures the currently frontmost external macOS application via `NSWorkspace`.
+///
+/// Returns `None` if OpenDing itself is already frontmost so re-summoning never clobbers the
+/// external return target.
+#[must_use]
+pub fn capture_previous_app() -> Option<PreviousAppHandle> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let frontmost = workspace.frontmostApplication()?;
+    let pid = frontmost.processIdentifier();
+    let self_pid = i32::try_from(std::process::id()).ok();
+    if pid <= 0 || self_pid == Some(pid) {
+        return None;
+    }
+    Some(PreviousAppHandle::macos(pid))
+}
+
+/// Restores focus to the previously active macOS application identified by `handle`.
+pub fn restore_app_handle(handle: &PreviousAppHandle) -> bool {
+    let PreviousAppHandle::MacOs { pid } = *handle else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+
+    let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return false;
+    };
+
+    #[allow(deprecated)]
+    app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_collection_behavior_joins_all_spaces_and_fullscreen_auxiliary() {
+        let behavior = hud_collection_behavior();
+        assert!(behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
+        assert!(behavior.contains(NSWindowCollectionBehavior::FullScreenAuxiliary));
+        assert!(!behavior.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+    }
+
+    #[test]
+    fn macos_restore_rejects_non_macos_and_invalid_pids() {
+        assert!(!restore_app_handle(&PreviousAppHandle::synthetic(1)));
+        assert!(!restore_app_handle(&PreviousAppHandle::macos(0)));
+        assert!(!restore_app_handle(&PreviousAppHandle::macos(-1)));
+    }
+}

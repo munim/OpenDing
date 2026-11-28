@@ -4,23 +4,27 @@
 //! exposes Tauri IPC commands and system tray residency, and serves the local CLI IPC socket.
 
 pub mod commands;
+pub mod hud;
 pub mod ipc;
 pub mod storage;
 pub mod tray;
+pub mod window_platform;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::Manager;
 
+use crate::hud::HudController;
 use crate::ipc::{IpcRequest, IpcServerHandle, default_ipc_socket_path, spawn_ipc_server};
 use crate::storage::SqliteStorage;
+use crate::tray::TrayState;
 
 /// Shared desktop runtime state managed by Tauri.
 #[derive(Debug)]
 pub struct DesktopState {
     storage: SqliteStorage,
-    tray_residency: AtomicBool,
+    hud: HudController,
+    tray: TrayState,
     ipc_server: Mutex<Option<IpcServerHandle>>,
 }
 
@@ -30,7 +34,8 @@ impl DesktopState {
     pub fn new(storage: SqliteStorage) -> Self {
         Self {
             storage,
-            tray_residency: AtomicBool::new(true),
+            hud: HudController::new(),
+            tray: TrayState::new(),
             ipc_server: Mutex::new(None),
         }
     }
@@ -41,15 +46,27 @@ impl DesktopState {
         &self.storage
     }
 
+    /// Returns a reference to the Quick Entry HUD controller.
+    #[must_use]
+    pub fn hud(&self) -> &HudController {
+        &self.hud
+    }
+
+    /// Returns a reference to the resident system tray state.
+    #[must_use]
+    pub fn tray(&self) -> &TrayState {
+        &self.tray
+    }
+
     /// Returns whether closing the main window hides to the system tray instead of exiting.
     #[must_use]
     pub fn tray_residency_enabled(&self) -> bool {
-        self.tray_residency.load(Ordering::Relaxed)
+        self.hud.resident_mode()
     }
 
     /// Enables or disables close-to-tray residency.
     pub fn set_tray_residency(&self, enabled: bool) {
-        self.tray_residency.store(enabled, Ordering::Relaxed);
+        self.hud.set_resident_mode(enabled);
     }
 
     /// Stores the active local IPC server handle for the lifetime of the desktop process.
@@ -70,6 +87,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(state)
         .setup(|app| {
+            hud::prewarm_quick_entry(app)?;
             tray::init_tray(app)?;
 
             let app_handle = app.handle().clone();
@@ -80,7 +98,7 @@ pub fn run() {
                 socket_path,
                 Arc::new(move |req| match req {
                     IpcRequest::OpenQuickEntry { prefill } => {
-                        tray::show_quick_entry(&app_handle, prefill)
+                        hud::show_quick_entry(&app_handle, prefill)
                     }
                 }),
             ) {
@@ -100,6 +118,9 @@ pub fn run() {
             commands::engine_query,
             commands::qe_hide,
             commands::qe_resize,
+            commands::quick_entry_hide,
+            commands::quick_entry_resize,
+            commands::quick_entry_set_picker_open,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenDing desktop application");
