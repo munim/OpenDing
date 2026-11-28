@@ -18,6 +18,7 @@
     AccountSettingsSection,
     PatManagerSection,
   } from '../auth';
+  import EmailSettings from '../integrations/EmailSettings.svelte';
   import { ImportWizard } from '../import-export';
   import McpSettings from '../integrations/McpSettings.svelte';
   import WebhooksSettings from '../integrations/WebhooksSettings.svelte';
@@ -416,6 +417,8 @@
     <McpSettings />
 
     <WebhooksSettings />
+
+    <EmailSettings />
 
     <PatManagerSection />
   </div>

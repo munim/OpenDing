@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::auth::crypto::now_timestamp;
+use crate::config::{DatabaseBackend, ServerConfig, is_sqlite_in_memory, sqlite_file_path};
 use crate::db::{DbError, Repository, Webhook, WebhookDelivery, WebhookDeliveryStatus};
 use crate::reminders::channels::build_http_client;
 use crate::reminders::channels::ssrf::{SsrfError, SsrfPolicy};
@@ -53,6 +55,12 @@ const MAX_RESPONSE_BODY_BYTES: usize = 1024;
 
 /// Maximum number of recent delivery latencies retained in memory.
 const MAX_LATENCY_CACHE_ENTRIES: usize = 10_000;
+
+/// Initial per-webhook delivery scan window when polling for due retries.
+const INITIAL_DELIVERY_SCAN_LIMIT: u32 = 100;
+
+/// Hard upper bound for dynamically expanding per-webhook delivery scans.
+const MAX_DELIVERY_SCAN_LIMIT: u32 = 100_000;
 
 /// Errors returned by [`WebhookService`].
 #[derive(Debug, Error)]
@@ -126,6 +134,40 @@ impl WebhookConfig {
             cipher: SecretCipher::from_env(),
             ..Self::default()
         }
+    }
+
+    /// Loads [`WebhookConfig`] from [`ServerConfig`] and environment variables.
+    ///
+    /// When `OPENDING_SECRET_KEY` is unset and the server uses a persistent (non-in-memory)
+    /// database, persists/loads a `0o600` fallback key file alongside the data directory so
+    /// encrypted webhook secrets survive restarts.
+    #[must_use]
+    pub fn from_server_config(server: &ServerConfig) -> Self {
+        let fallback_dir = fallback_key_dir_for_server(server);
+        Self {
+            ssrf_policy: SsrfPolicy::from_env(),
+            cipher: SecretCipher::from_env_with_fallback_dir(fallback_dir.as_deref()),
+            ..Self::default()
+        }
+    }
+}
+
+/// Computes the persistent fallback key directory for `server`, returning `None` strictly for
+/// in-memory SQLite databases (tests).
+#[must_use]
+pub fn fallback_key_dir_for_server(server: &ServerConfig) -> Option<PathBuf> {
+    match server.database_backend {
+        DatabaseBackend::Sqlite => {
+            if is_sqlite_in_memory(&server.database_url) {
+                return None;
+            }
+            let file_path = sqlite_file_path(&server.database_url)?;
+            match file_path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => Some(parent.to_path_buf()),
+                _ => Some(PathBuf::from(".")),
+            }
+        }
+        DatabaseBackend::Postgres => Some(PathBuf::from("./data")),
     }
 }
 
@@ -537,7 +579,7 @@ impl WebhookService {
             ));
         }
 
-        let recent = self.repo.list_webhook_deliveries(webhook_id, 200).await?;
+        let recent = self.scan_all_webhook_deliveries(webhook_id).await?;
         let original = recent
             .into_iter()
             .find(|d| d.id == delivery_id)
@@ -687,7 +729,7 @@ impl WebhookService {
         for user in users {
             let webhooks = self.repo.list_webhooks(user.id).await?;
             for webhook in webhooks {
-                let deliveries = self.repo.list_webhook_deliveries(webhook.id, 100).await?;
+                let deliveries = self.scan_all_webhook_deliveries(webhook.id).await?;
                 for delivery in deliveries {
                     if delivery.status != WebhookDeliveryStatus::Pending {
                         continue;
@@ -801,6 +843,15 @@ impl WebhookService {
         _snapshot_webhook: Webhook,
         mut delivery: WebhookDelivery,
     ) -> Option<Timestamp> {
+        // Fast in-memory circuit-breaker guard before DB/network I/O.
+        if self.is_circuit_tripped(delivery.webhook_id) {
+            delivery.status = WebhookDeliveryStatus::Failed;
+            delivery.response_body = Some("skipped: webhook is paused or disabled".to_string());
+            delivery.next_attempt_at = None;
+            let _ = self.repo.upsert_webhook_delivery(&delivery).await;
+            return None;
+        }
+
         // Reload authoritative webhook row so concurrent disable/pause/rotation takes effect immediately.
         let Some(mut webhook) = (match self.repo.get_webhook(delivery.webhook_id).await {
             Ok(w) => w,
@@ -816,7 +867,7 @@ impl WebhookService {
             return None;
         };
 
-        if !webhook.enabled {
+        if !webhook.enabled || self.is_circuit_tripped(webhook.id) {
             delivery.status = WebhookDeliveryStatus::Failed;
             delivery.response_body = Some("skipped: webhook is paused or disabled".to_string());
             delivery.next_attempt_at = None;
@@ -1068,6 +1119,33 @@ impl WebhookService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(delivery_id, latency_ms);
+    }
+
+    fn is_circuit_tripped(&self, webhook_id: Uuid) -> bool {
+        self.health
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&webhook_id)
+            .is_some_and(|entry| {
+                entry.paused_reason.is_some()
+                    || entry.consecutive_failures >= self.config.circuit_breaker_threshold
+            })
+    }
+
+    /// Scans deliveries for `webhook_id`, expanding the query window dynamically whenever the
+    /// current window is full so older `Pending` retries beyond the newest 100 rows are never stranded.
+    async fn scan_all_webhook_deliveries(
+        &self,
+        webhook_id: Uuid,
+    ) -> Result<Vec<WebhookDelivery>, WebhookError> {
+        let mut limit = INITIAL_DELIVERY_SCAN_LIMIT;
+        loop {
+            let rows = self.repo.list_webhook_deliveries(webhook_id, limit).await?;
+            if rows.len() < limit as usize || limit >= MAX_DELIVERY_SCAN_LIMIT {
+                return Ok(rows);
+            }
+            limit = limit.saturating_mul(4).min(MAX_DELIVERY_SCAN_LIMIT);
+        }
     }
 }
 

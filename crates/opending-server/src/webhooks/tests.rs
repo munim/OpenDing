@@ -1288,3 +1288,225 @@ fn webhook_service_debug_redacts_secrets() {
 
     let _ = WebhookService::from_env;
 }
+
+// ============================================================================
+// 6. Reviewer Regression Tests (Persisted 0o600 Key, >100 Rows, Concurrent CB)
+// ============================================================================
+
+#[test]
+fn persisted_fallback_key_file_0600_survives_restart_and_decrypts() {
+    let base_dir = std::env::temp_dir().join(format!("opending-wh-key-test-{}", Uuid::now_v7()));
+    let nested_dir = base_dir.join("data");
+    assert!(!nested_dir.exists());
+
+    // Process 1: OPENDING_SECRET_KEY unset -> creates 0o700 dir + 0o600 key file
+    let cipher1 = SecretCipher::from_lookup_with_fallback_dir(|_| None, Some(&nested_dir));
+    let key_file = nested_dir.join(crate::webhooks::FALLBACK_WEBHOOK_SECRET_KEY_FILENAME);
+    assert!(key_file.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "newly created key dir must have mode 0o700"
+        );
+        assert_eq!(file_mode, 0o600, "fallback key file must have mode 0o600");
+    }
+
+    let webhook_id = Uuid::now_v7().to_string();
+    let secret = generate_webhook_secret();
+    let encrypted = cipher1.encrypt_secret(&secret, webhook_id.as_bytes());
+
+    // Process 2 (simulated server restart): loads exact same persisted key and decrypts cleanly
+    let cipher2 = SecretCipher::from_lookup_with_fallback_dir(|_| None, Some(&nested_dir));
+    assert_eq!(cipher1, cipher2);
+    let decrypted = cipher2
+        .decrypt_secret(&encrypted, webhook_id.as_bytes())
+        .unwrap();
+    assert_eq!(decrypted, secret);
+
+    // ServerConfig helper returns None for in-memory SQLite and Some(parent) for file-backed SQLite
+    let mem_cfg = ServerConfig::with_database_url("sqlite::memory:").unwrap();
+    assert!(crate::webhooks::worker::fallback_key_dir_for_server(&mem_cfg).is_none());
+    let file_cfg =
+        ServerConfig::with_database_url(format!("sqlite://{}/opending.db", nested_dir.display()))
+            .unwrap();
+    assert_eq!(
+        crate::webhooks::worker::fallback_key_dir_for_server(&file_cfg),
+        Some(nested_dir.clone())
+    );
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[tokio::test]
+async fn pending_delivery_beyond_100_history_rows_is_not_stranded() {
+    let (mock_url, mock, server_handle) = spawn_mock_receiver().await;
+    let (state, app) = setup_app(fast_test_webhook_config(true)).await;
+    let (user_id, pat) = seed_user_and_pat(&state, "histuser", &[Scope::Webhooks]).await;
+
+    let (_, created) = send_json(
+        &app,
+        "POST",
+        "/api/v1/webhooks",
+        Some(&pat),
+        None,
+        Some(json!({
+            "url": mock_url,
+            "events": ["task.created"]
+        })),
+    )
+    .await;
+    let webhook_id = Uuid::parse_str(created["webhook"]["id"].as_str().unwrap()).unwrap();
+
+    // Insert 1 older pending delivery at t0
+    let base_ms = now_timestamp().as_millis() - 500_000;
+    let old_pending_id = Uuid::now_v7();
+    state
+        .repo
+        .upsert_webhook_delivery(&crate::db::WebhookDelivery {
+            id: old_pending_id,
+            webhook_id,
+            event_type: "task.created".to_string(),
+            payload_json: json!({
+                "id": Uuid::now_v7(),
+                "event": "task.created",
+                "timestamp": base_ms,
+                "actor_id": ActorId::from_uuid(user_id.as_uuid()),
+                "actor_type": ActorType::Human,
+                "data": { "marker": "old-beyond-100" }
+            })
+            .to_string(),
+            status: WebhookDeliveryStatus::Pending,
+            attempt_count: 1,
+            response_status: Some(500),
+            response_body: Some("transient".to_string()),
+            next_attempt_at: Some(Timestamp::from_millis(base_ms + 1_000)),
+            delivered_at: None,
+            created_at: Timestamp::from_millis(base_ms),
+        })
+        .await
+        .unwrap();
+
+    // Insert 125 newer already-delivered rows so `old_pending_id` sits outside the newest 100
+    for i in 1..=125_i64 {
+        let ts = Timestamp::from_millis(base_ms + i * 1_000);
+        state
+            .repo
+            .upsert_webhook_delivery(&crate::db::WebhookDelivery {
+                id: Uuid::now_v7(),
+                webhook_id,
+                event_type: "task.created".to_string(),
+                payload_json: r#"{"event":"task.created"}"#.to_string(),
+                status: WebhookDeliveryStatus::Delivered,
+                attempt_count: 1,
+                response_status: Some(200),
+                response_body: Some("ok".to_string()),
+                next_attempt_at: None,
+                delivered_at: Some(ts),
+                created_at: ts,
+            })
+            .await
+            .unwrap();
+    }
+
+    let (processed, _) = state.webhooks.process_due_deliveries().await.unwrap();
+    assert_eq!(
+        processed, 1,
+        "older pending delivery beyond 100 rows must be discovered and delivered"
+    );
+
+    let captured = mock.captured.lock().await.clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].delivery_id.as_deref(),
+        Some(old_pending_id.to_string().as_str())
+    );
+    assert!(captured[0].raw_body.contains("old-beyond-100"));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn concurrent_in_flight_deliveries_stop_immediately_when_circuit_breaker_trips() {
+    let (mock_url, mock, server_handle) = spawn_mock_receiver().await;
+    mock.fail_mode.store(true, Ordering::SeqCst);
+
+    let cfg = WebhookConfig {
+        max_concurrency: 2,
+        max_attempts: 3,
+        circuit_breaker_threshold: 2,
+        retry_backoff: vec![Duration::from_secs(60); 3],
+        ..fast_test_webhook_config(true)
+    };
+    let (state, app) = setup_app(cfg).await;
+    let (user_id, pat) = seed_user_and_pat(&state, "conccb", &[Scope::Webhooks]).await;
+
+    let (_, created) = send_json(
+        &app,
+        "POST",
+        "/api/v1/webhooks",
+        Some(&pat),
+        None,
+        Some(json!({
+            "url": mock_url,
+            "events": ["task.created"]
+        })),
+    )
+    .await;
+    let webhook_id = Uuid::parse_str(created["webhook"]["id"].as_str().unwrap()).unwrap();
+
+    // Enqueue 8 independent due deliveries for the same webhook
+    for i in 0..8 {
+        let payload = crate::webhooks::WebhookEventPayload {
+            id: Uuid::now_v7(),
+            event: "task.created".to_string(),
+            timestamp: now_timestamp(),
+            actor_id: ActorId::from_uuid(user_id.as_uuid()),
+            actor_type: ActorType::Human,
+            data: json!({ "idx": i }),
+        };
+        state
+            .webhooks
+            .enqueue_event_for_users(&[user_id], WebhookEventType::TaskCreated, &payload)
+            .await
+            .unwrap();
+    }
+
+    let (processed, _) = state.webhooks.process_due_deliveries().await.unwrap();
+    assert_eq!(processed, 8);
+
+    // With max_concurrency=2 and circuit_breaker_threshold=2, only the first 2 concurrent
+    // attempts should ever hit the downstream server; remaining 6 must be short-circuited!
+    let hits = mock.hits.load(Ordering::SeqCst);
+    assert_eq!(
+        hits, 2,
+        "remaining queued deliveries must stop immediately once circuit trips (got {hits} hits)"
+    );
+
+    let summary = state.webhooks.list_webhooks(user_id).await.unwrap();
+    assert_eq!(summary[0].status, WebhookEndpointStatus::Paused);
+    assert!(!summary[0].enabled);
+
+    let deliveries = state
+        .webhooks
+        .list_deliveries(user_id, webhook_id, 50)
+        .await
+        .unwrap();
+    let skipped = deliveries
+        .iter()
+        .filter(|d| {
+            d.status == WebhookDeliveryStatus::Failed
+                && d.response_body
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("skipped: webhook is paused or disabled")
+        })
+        .count();
+    assert_eq!(skipped, 6);
+
+    server_handle.abort();
+}

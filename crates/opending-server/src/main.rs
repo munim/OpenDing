@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use opending_server::app::{AppState, STATIC_DIR_ENV, build_app};
 use opending_server::auth::AuthConfig;
@@ -61,7 +62,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let scheduler_handle = state
         .reminders
         .spawn_scheduler(scheduler_shutdown_rx.clone());
-    let webhook_worker_handle = state.webhooks.spawn_worker(scheduler_shutdown_rx);
+    let webhook_worker_handle = state.webhooks.spawn_worker(scheduler_shutdown_rx.clone());
+    let imap_supervisor_handle = state.email_ingest.spawn_imap_supervisor(
+        Arc::clone(&state.repo),
+        Arc::clone(&state.sync),
+        scheduler_shutdown_rx,
+    );
 
     let app = build_app(state);
     let listener = TcpListener::bind(server_config.bind_addr).await?;
@@ -81,6 +87,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Err(err) = webhook_worker_handle.await {
         tracing::warn!(error = %err, "webhook worker task join error during shutdown");
+    }
+    if let Err(err) = imap_supervisor_handle.await {
+        tracing::warn!(error = %err, "IMAP supervisor task join error during shutdown");
     }
 
     tracing::info!("opending-server shut down cleanly");

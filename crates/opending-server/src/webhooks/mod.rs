@@ -10,9 +10,9 @@ pub mod worker;
 mod tests;
 
 pub use crypto::{
-    HEADER_DELIVERY_ID, HEADER_EVENT, HEADER_SIGNATURE_256, HEADER_TIMESTAMP,
-    MASKED_SECRET_DISPLAY, SECRET_KEY_ENV, SecretCipher, WEBHOOK_SECRET_PREFIX, WebhookCryptoError,
-    generate_webhook_secret, sign_payload, verify_signature,
+    FALLBACK_WEBHOOK_SECRET_KEY_FILENAME, HEADER_DELIVERY_ID, HEADER_EVENT, HEADER_SIGNATURE_256,
+    HEADER_TIMESTAMP, MASKED_SECRET_DISPLAY, SECRET_KEY_ENV, SecretCipher, WEBHOOK_SECRET_PREFIX,
+    WebhookCryptoError, generate_webhook_secret, sign_payload, verify_signature,
 };
 pub use events::{
     ALL_WEBHOOK_EVENTS, TEST_PING_EVENT, WebhookEventPayload, WebhookEventType,

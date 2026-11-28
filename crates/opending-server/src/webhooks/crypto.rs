@@ -2,6 +2,7 @@
 //! and HMAC-SHA256 payload signing / constant-time verification.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use aes::Aes256;
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -14,11 +15,15 @@ use rand::rngs::OsRng;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use zeroize::Zeroize;
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Environment variable providing the master encryption key for webhook secrets at rest.
 pub const SECRET_KEY_ENV: &str = "OPENDING_SECRET_KEY";
+
+/// Default filename for the persisted `0o600` fallback secret key when `OPENDING_SECRET_KEY` is unset.
+pub const FALLBACK_WEBHOOK_SECRET_KEY_FILENAME: &str = ".opending_webhook_secret.key";
 
 /// Required prefix for newly generated webhook signing secrets (`whsec_...`).
 pub const WEBHOOK_SECRET_PREFIX: &str = "whsec_";
@@ -68,6 +73,12 @@ pub enum WebhookCryptoError {
 #[derive(Clone)]
 pub struct SecretCipher {
     key: [u8; 32],
+}
+
+impl Drop for SecretCipher {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 impl fmt::Debug for SecretCipher {
@@ -130,30 +141,73 @@ impl SecretCipher {
         Self { key }
     }
 
-    /// Loads [`SecretCipher`] from the `OPENDING_SECRET_KEY` environment variable,
-    /// falling back to a process-ephemeral CSPRNG key with a warning when unset.
+    /// Loads [`SecretCipher`] from `OPENDING_SECRET_KEY`, using an ephemeral in-memory key when unset.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup_with_fallback_dir(|k| std::env::var(k).ok(), None)
     }
 
-    /// Loads [`SecretCipher`] using a custom lookup closure (useful for deterministic tests).
+    /// Loads [`SecretCipher`] from `OPENDING_SECRET_KEY`; when unset and `fallback_key_dir` is
+    /// `Some(dir)`, loads or creates a persistent `0o600` 32-byte key file inside `dir` so
+    /// encrypted webhook secrets survive server restarts.
+    #[must_use]
+    pub fn from_env_with_fallback_dir(fallback_key_dir: Option<&Path>) -> Self {
+        Self::from_lookup_with_fallback_dir(|k| std::env::var(k).ok(), fallback_key_dir)
+    }
+
+    /// Loads [`SecretCipher`] using a custom lookup closure without disk persistence (for tests).
     #[must_use]
     pub fn from_lookup<F>(lookup: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
     {
-        if let Some(raw) = lookup(SECRET_KEY_ENV).filter(|v| !v.trim().is_empty()) {
-            Self::from_passphrase_or_key(&raw)
-        } else {
-            tracing::warn!(
-                env_var = SECRET_KEY_ENV,
-                "OPENDING_SECRET_KEY is not set; using ephemeral in-memory AES-256-GCM key for webhook secrets"
-            );
-            let mut key = [0u8; 32];
-            OsRng.fill_bytes(&mut key);
-            Self { key }
+        Self::from_lookup_with_fallback_dir(lookup, None)
+    }
+
+    /// Loads [`SecretCipher`] using a custom lookup closure and optional persistent `0o600` key directory.
+    #[must_use]
+    pub fn from_lookup_with_fallback_dir<F>(lookup: F, fallback_key_dir: Option<&Path>) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(mut raw) = lookup(SECRET_KEY_ENV) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let cipher = Self::from_passphrase_or_key(trimmed);
+                raw.zeroize();
+                return cipher;
+            }
+            raw.zeroize();
         }
+
+        if let Some(dir) = fallback_key_dir {
+            let key_path = dir.join(FALLBACK_WEBHOOK_SECRET_KEY_FILENAME);
+            match load_or_create_persisted_key(&key_path) {
+                Ok(key) => {
+                    tracing::warn!(
+                        env_var = SECRET_KEY_ENV,
+                        key_file = %key_path.display(),
+                        "OPENDING_SECRET_KEY is not set; using persisted 0600 fallback key file for webhook secrets"
+                    );
+                    return Self { key };
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        key_file = %key_path.display(),
+                        "failed to load/create persisted fallback webhook secret key; falling back to ephemeral key"
+                    );
+                }
+            }
+        }
+
+        tracing::warn!(
+            env_var = SECRET_KEY_ENV,
+            "OPENDING_SECRET_KEY is not set; using ephemeral in-memory AES-256-GCM key for webhook secrets"
+        );
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        Self { key }
     }
 
     /// Encrypts a plaintext webhook signing secret with AES-256-GCM and a fresh random 96-bit nonce.
@@ -200,6 +254,83 @@ impl SecretCipher {
         String::from_utf8(plaintext).map_err(|_| WebhookCryptoError::InvalidUtf8)
     }
 }
+
+fn load_or_create_persisted_key(key_path: &Path) -> Result<[u8; 32], std::io::Error> {
+    if key_path.exists() {
+        set_unix_permissions(key_path, 0o600);
+        let mut raw = std::fs::read_to_string(key_path)?;
+        let decoded = URL_SAFE_NO_PAD.decode(raw.trim()).ok();
+        raw.zeroize();
+        if let Some(mut bytes) = decoded
+            && bytes.len() == 32
+        {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            bytes.zeroize();
+            return Ok(key);
+        }
+    }
+
+    if let Some(parent) = key_path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)?;
+        set_unix_permissions(parent, 0o700);
+    }
+
+    let mut key = [0u8; 32];
+    OsRng.fill_bytes(&mut key);
+    let mut encoded = URL_SAFE_NO_PAD.encode(key);
+    let write_res = write_secret_file_0600(key_path, encoded.as_bytes());
+    encoded.zeroize();
+
+    if let Err(err) = write_res {
+        key.zeroize();
+        return Err(err);
+    }
+
+    Ok(key)
+}
+
+fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    let tmp_path: PathBuf = path.with_extension("key.tmp");
+
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    set_unix_permissions(&tmp_path, 0o600);
+    std::fs::rename(&tmp_path, path)?;
+    set_unix_permissions(path, 0o600);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_unix_permissions(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn set_unix_permissions(_path: &Path, _mode: u32) {}
 
 /// Generates a new cryptographically random webhook signing secret (`whsec_<base64url(32 bytes)>`).
 #[must_use]
