@@ -19,15 +19,24 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 directories = "6"
+futures-util = "0.3"
+hmac = "0.12"
+keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "linux-native-async-persistent", "crypto-rust", "async-io"] }
 opending-core.workspace = true
+rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+subtle = "2.6"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-deep-link = "2"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 uuid.workspace = true
 
@@ -49,6 +58,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+axum = { workspace = true, features = ["ws"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
