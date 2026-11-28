@@ -508,10 +508,13 @@ struct WirePushResponse {
     rejected: Vec<WireRejectedOp>,
     #[serde(default)]
     acks: Vec<SyncPushAck>,
+    #[allow(dead_code)]
     #[serde(default)]
     latest_seq: u64,
+    #[allow(dead_code)]
     #[serde(default)]
     server_cursor: u64,
+    #[allow(dead_code)]
     #[serde(default)]
     server_time_ms: Option<Timestamp>,
 }
@@ -672,14 +675,15 @@ impl SyncWorkerRunner {
         let mut ws_task: Option<JoinHandle<()>> = None;
         let mut ws_shutdown_tx: Option<watch::Sender<bool>> = None;
 
-        // If already configured on startup, run an initial sync and connect WebSocket.
+        let mut retry_deadline: Option<tokio::time::Instant> = None;
+
+        // If already configured on startup, run an initial sync and connect WebSocket if authenticated.
         if self.current_remote_config().await.is_some() {
-            let _ = self.run_sync_cycle().await;
+            retry_deadline = self.execute_cycle_and_schedule_backoff().await;
             self.restart_ws_task(&mut ws_task, &mut ws_shutdown_tx, &ws_evt_tx)
                 .await;
         }
 
-        let mut retry_deadline: Option<tokio::time::Instant> = None;
         let mut periodic = tokio::time::interval(self.options.periodic_interval);
         periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         periodic.tick().await; // skip immediate t=0 tick
@@ -703,6 +707,9 @@ impl SyncWorkerRunner {
                 () = local_notify.notified() => {
                     if !self.auth_paused && self.current_remote_config().await.is_some() {
                         retry_deadline = self.execute_cycle_and_schedule_backoff().await;
+                        if self.auth_paused {
+                            self.stop_ws_task(&mut ws_task, &mut ws_shutdown_tx);
+                        }
                     } else {
                         self.refresh_idle_status().await;
                     }
@@ -722,7 +729,11 @@ impl SyncWorkerRunner {
                         WorkerCommand::TriggerSync { reply } => {
                             self.auth_paused = false;
                             retry_deadline = self.execute_cycle_and_schedule_backoff().await;
-                            if self.current_remote_config().await.is_some() && ws_task.is_none() {
+                            if self.auth_paused {
+                                self.stop_ws_task(&mut ws_task, &mut ws_shutdown_tx);
+                            } else if ws_task.is_none()
+                                && self.current_remote_config().await.is_some_and(|(_, t)| t.is_some())
+                            {
                                 self.restart_ws_task(&mut ws_task, &mut ws_shutdown_tx, &ws_evt_tx).await;
                             }
                             if let Some(tx) = reply {
@@ -741,6 +752,9 @@ impl SyncWorkerRunner {
                                 if let Some(next_backoff) = self.handle_ws_delta(delta).await {
                                     retry_deadline = Some(next_backoff);
                                 }
+                                if self.auth_paused {
+                                    self.stop_ws_task(&mut ws_task, &mut ws_shutdown_tx);
+                                }
                             }
                             WsEvent::Disconnected(_reason) => {
                                 self.update_transport(RealtimeTransportState::Disconnected);
@@ -753,29 +767,29 @@ impl SyncWorkerRunner {
                     retry_deadline = None;
                     if !self.auth_paused && self.current_remote_config().await.is_some() {
                         retry_deadline = self.execute_cycle_and_schedule_backoff().await;
+                        if self.auth_paused {
+                            self.stop_ws_task(&mut ws_task, &mut ws_shutdown_tx);
+                        }
                     }
                 }
                 _ = periodic.tick() => {
                     if !self.auth_paused && retry_deadline.is_none() && self.current_remote_config().await.is_some() {
                         retry_deadline = self.execute_cycle_and_schedule_backoff().await;
+                        if self.auth_paused {
+                            self.stop_ws_task(&mut ws_task, &mut ws_shutdown_tx);
+                        }
                     }
                 }
             }
         }
 
-        if let Some(tx) = ws_shutdown_tx.take() {
-            let _ = tx.send(true);
-        }
-        if let Some(handle) = ws_task.take() {
-            handle.abort();
-        }
+        self.stop_ws_task(&mut ws_task, &mut ws_shutdown_tx);
     }
 
-    async fn restart_ws_task(
+    fn stop_ws_task(
         &mut self,
         ws_task: &mut Option<JoinHandle<()>>,
         ws_shutdown_tx: &mut Option<watch::Sender<bool>>,
-        ws_evt_tx: &mpsc::UnboundedSender<WsEvent>,
     ) {
         if let Some(tx) = ws_shutdown_tx.take() {
             let _ = tx.send(true);
@@ -784,8 +798,20 @@ impl SyncWorkerRunner {
             handle.abort();
         }
         self.update_transport(RealtimeTransportState::Disconnected);
+    }
 
-        let Some((base_url, token)) = self.current_remote_config().await else {
+    async fn restart_ws_task(
+        &mut self,
+        ws_task: &mut Option<JoinHandle<()>>,
+        ws_shutdown_tx: &mut Option<watch::Sender<bool>>,
+        ws_evt_tx: &mpsc::UnboundedSender<WsEvent>,
+    ) {
+        self.stop_ws_task(ws_task, ws_shutdown_tx);
+
+        if self.auth_paused {
+            return;
+        }
+        let Some((base_url, Some(token))) = self.current_remote_config().await else {
             return;
         };
         let (tx, rx) = watch::channel(false);
@@ -796,7 +822,7 @@ impl SyncWorkerRunner {
 
         *ws_task = Some(tokio::spawn(run_websocket_loop(
             base_url,
-            token,
+            Some(token),
             evt_tx,
             rx,
             base_backoff,
@@ -807,38 +833,10 @@ impl SyncWorkerRunner {
     async fn handle_ws_delta(&mut self, delta: WireLiveDeltaEvent) -> Option<tokio::time::Instant> {
         match delta {
             WireLiveDeltaEvent::OpsAvailable { latest_seq, ops } => {
-                if let Ok(summary) = self
-                    .storage
-                    .apply_remote_records(&ops, Some(latest_seq))
-                    .await
-                {
-                    if summary.applied_count > 0 {
-                        self.sink.emit_state_changed(&StateChangedEvent {
-                            source: StateChangeSource::Remote,
-                            op_id: None,
-                            affected_ids: summary.affected_ids,
-                            cursor: summary.cursor,
-                            timestamp_ms: now_timestamp(),
-                        });
-                    }
-                    self.refresh_synced_status().await;
-                }
-                None
+                self.apply_ws_op_batch(latest_seq, ops).await
             }
             WireLiveDeltaEvent::OpBatch { cursor, ops } => {
-                if let Ok(summary) = self.storage.apply_remote_records(&ops, Some(cursor)).await {
-                    if summary.applied_count > 0 {
-                        self.sink.emit_state_changed(&StateChangedEvent {
-                            source: StateChangeSource::Remote,
-                            op_id: None,
-                            affected_ids: summary.affected_ids,
-                            cursor: summary.cursor,
-                            timestamp_ms: now_timestamp(),
-                        });
-                    }
-                    self.refresh_synced_status().await;
-                }
-                None
+                self.apply_ws_op_batch(cursor, ops).await
             }
             WireLiveDeltaEvent::ScopeRevoked { .. } | WireLiveDeltaEvent::ResyncRequired { .. } => {
                 // Trigger full snapshot recovery / pull resync.
@@ -866,6 +864,64 @@ impl SyncWorkerRunner {
             }
             WireLiveDeltaEvent::Heartbeat { .. } | WireLiveDeltaEvent::Error { .. } => None,
         }
+    }
+
+    async fn apply_ws_op_batch(
+        &mut self,
+        advertised_seq: u64,
+        mut ops: Vec<ServerOpRecord>,
+    ) -> Option<tokio::time::Instant> {
+        let local_cursor = self
+            .storage
+            .get_sync_meta()
+            .await
+            .map(|m| m.cursor)
+            .unwrap_or(0);
+
+        ops.sort_by_key(|op| op.server_seq);
+
+        let mut contiguous_cursor = local_cursor;
+        let mut contiguous_ops: Vec<ServerOpRecord> = Vec::new();
+        let mut has_gap = false;
+
+        for op in ops {
+            if op.server_seq <= contiguous_cursor {
+                // Already covered by our durable cursor; safe to ignore.
+                continue;
+            }
+            if op.server_seq == contiguous_cursor + 1 {
+                contiguous_cursor = op.server_seq;
+                contiguous_ops.push(op);
+            } else {
+                // Non-contiguous jump: stop before the gap and catch up via HTTP /sync/pull
+                // so intermediate ops are never skipped.
+                has_gap = true;
+                break;
+            }
+        }
+
+        if !contiguous_ops.is_empty()
+            && let Ok(summary) = self
+                .storage
+                .apply_remote_records(&contiguous_ops, Some(contiguous_cursor))
+                .await
+        {
+            if summary.applied_count > 0 {
+                self.sink.emit_state_changed(&StateChangedEvent {
+                    source: StateChangeSource::Remote,
+                    op_id: None,
+                    affected_ids: summary.affected_ids,
+                    cursor: summary.cursor,
+                    timestamp_ms: now_timestamp(),
+                });
+            }
+            self.refresh_synced_status().await;
+        }
+
+        if has_gap || advertised_seq > contiguous_cursor {
+            return self.execute_cycle_and_schedule_backoff().await;
+        }
+        None
     }
 
     async fn execute_cycle_and_schedule_backoff(&mut self) -> Option<tokio::time::Instant> {
@@ -1069,13 +1125,9 @@ impl SyncWorkerRunner {
                 .await
                 .map_err(|e| SyncCycleError::Storage(e.to_string()))?;
 
-            let new_cursor = push_resp.latest_seq.max(push_resp.server_cursor);
-            if new_cursor > meta.cursor {
-                let _ = self
-                    .storage
-                    .set_sync_cursor(new_cursor, push_resp.server_time_ms.or(Some(now)))
-                    .await;
-            }
+            // Do NOT advance `sync_meta.cursor` from `PushResponse.latest_seq`: another device
+            // may have committed ops at sequences prior to `latest_seq`. `pull_remote_deltas`
+            // runs immediately afterward from the pre-push cursor and advances `cursor` safely.
 
             if batch.len() < MAX_PUSH_BATCH_SIZE {
                 break;
@@ -1501,11 +1553,15 @@ mod tests {
         expected_token: String,
         seq: Arc<AtomicU64>,
         pushed_ops: Arc<StdMutex<Vec<OpEnvelope>>>,
+        server_log: Arc<StdMutex<Vec<ServerOpRecord>>>,
         seen_op_ids: Arc<StdMutex<HashSet<OpId>>>,
         reject_op_ids: Arc<StdMutex<HashSet<OpId>>>,
         force_gone_once: Arc<AtomicBool>,
         force_503: Arc<AtomicBool>,
+        force_401: Arc<AtomicBool>,
         push_calls: Arc<AtomicUsize>,
+        pull_calls: Arc<AtomicUsize>,
+        ws_connect_attempts: Arc<AtomicUsize>,
         snapshot_tasks: Arc<StdMutex<Vec<Task>>>,
         ws_tx: broadcast::Sender<String>,
     }
@@ -1517,17 +1573,35 @@ mod tests {
                 expected_token: token.to_string(),
                 seq: Arc::new(AtomicU64::new(0)),
                 pushed_ops: Arc::new(StdMutex::new(Vec::new())),
+                server_log: Arc::new(StdMutex::new(Vec::new())),
                 seen_op_ids: Arc::new(StdMutex::new(HashSet::new())),
                 reject_op_ids: Arc::new(StdMutex::new(HashSet::new())),
                 force_gone_once: Arc::new(AtomicBool::new(false)),
                 force_503: Arc::new(AtomicBool::new(false)),
+                force_401: Arc::new(AtomicBool::new(false)),
                 push_calls: Arc::new(AtomicUsize::new(0)),
+                pull_calls: Arc::new(AtomicUsize::new(0)),
+                ws_connect_attempts: Arc::new(AtomicUsize::new(0)),
                 snapshot_tasks: Arc::new(StdMutex::new(Vec::new())),
                 ws_tx,
             }
         }
 
+        fn append_remote_op(&self, envelope: OpEnvelope) -> ServerOpRecord {
+            let s = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let rec = ServerOpRecord {
+                server_seq: s,
+                received_at_ms: now_timestamp(),
+                envelope,
+            };
+            self.server_log.lock().unwrap().push(rec.clone());
+            rec
+        }
+
         fn check_auth(&self, headers: &AxumHeaders) -> bool {
+            if self.force_401.load(Ordering::Relaxed) {
+                return false;
+            }
             headers
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
@@ -1587,6 +1661,11 @@ mod tests {
             if inserted {
                 let s = state.seq.fetch_add(1, Ordering::SeqCst) + 1;
                 state.pushed_ops.lock().unwrap().push(env.clone());
+                state.server_log.lock().unwrap().push(ServerOpRecord {
+                    server_seq: s,
+                    received_at_ms: now_timestamp(),
+                    envelope: env.clone(),
+                });
                 acks.push(SyncPushAck {
                     op_id: env.op_id,
                     server_seq: s,
@@ -1649,13 +1728,26 @@ mod tests {
             )
                 .into_response();
         }
+        state.pull_calls.fetch_add(1, Ordering::Relaxed);
         let latest = state.seq.load(Ordering::SeqCst);
-        let next = latest.max(q.since);
+        let ops: Vec<ServerOpRecord> = state
+            .server_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|rec| rec.server_seq > q.since)
+            .cloned()
+            .collect();
+        let next = ops
+            .last()
+            .map(|r| r.server_seq)
+            .unwrap_or(latest)
+            .max(q.since);
         (
             AxumStatus::OK,
             Json(json!({
                 "protocol_version": PROTOCOL_VERSION,
-                "ops": [],
+                "ops": ops,
                 "revoked_scopes": [],
                 "next_seq": next,
                 "next_cursor": next,
@@ -1711,6 +1803,7 @@ mod tests {
         State(state): State<MockSyncServerState>,
         headers: AxumHeaders,
     ) -> impl IntoResponse {
+        state.ws_connect_attempts.fetch_add(1, Ordering::Relaxed);
         if !state.check_auth(&headers) {
             return (AxumStatus::UNAUTHORIZED, "unauthorized").into_response();
         }
@@ -1892,7 +1985,7 @@ mod tests {
         }
         assert!(ws_connected, "expected WebSocket transport to connect");
 
-        // 4. Broadcast a remote delta over /api/v1/realtime/ws from another device.
+        // 4. Broadcast a contiguous remote delta (seq 2 after local cursor 1) over /api/v1/realtime/ws.
         let remote_task_id = TaskId::new();
         let remote_env = OpEnvelope {
             protocol_version: PROTOCOL_VERSION,
@@ -1914,14 +2007,12 @@ mod tests {
                 tag_ids: Vec::new(),
             },
         };
+        let rec = server_state.append_remote_op(remote_env);
+        assert_eq!(rec.server_seq, 2);
         let ws_frame = json!({
             "type": "ops_available",
-            "latest_seq": 10,
-            "ops": [{
-                "server_seq": 10,
-                "received_at_ms": 1_764_288_200_500i64,
-                "envelope": remote_env,
-            }]
+            "latest_seq": rec.server_seq,
+            "ops": [rec]
         });
         server_state.ws_tx.send(ws_frame.to_string()).unwrap();
 
@@ -1945,7 +2036,7 @@ mod tests {
                     && e.affected_ids.contains(&remote_task_id.to_string())),
             "expected opending://state-changed callback for remote WS delta"
         );
-        assert_eq!(storage.get_sync_meta().await.unwrap().cursor, 10);
+        assert_eq!(storage.get_sync_meta().await.unwrap().cursor, 2);
 
         worker.shutdown().await;
     }
@@ -2248,6 +2339,324 @@ mod tests {
         assert_eq!(storage.count_pending_outbox().await.unwrap(), 0);
         assert_eq!(server_state.pushed_ops.lock().unwrap().len(), 205);
         assert_eq!(server_state.push_calls.load(Ordering::Relaxed), 2);
+
+        worker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn push_does_not_skip_concurrent_remote_ops_before_latest_seq() {
+        let server_state = MockSyncServerState::new("pat_concurrent_push");
+
+        // Another device committed ops at server_seq 1, 2, 3 while this client was offline at cursor=0.
+        let remote_actor = ActorId::new();
+        let mut remote_task_ids = Vec::new();
+        for i in 1..=3u64 {
+            let tid = TaskId::new();
+            remote_task_ids.push(tid);
+            server_state.append_remote_op(OpEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                op_id: OpId::new(),
+                actor_id: remote_actor,
+                actor_type: ActorType::Human,
+                timestamp_ms: Timestamp::from_millis(1_764_288_600_000 + i as i64),
+                client_seq: i,
+                action: DomainAction::CreateTask {
+                    task_id: tid,
+                    title: format!("Remote concurrent task #{i}"),
+                    notes: String::new(),
+                    processing: ProcessingState::Inbox,
+                    parent: None,
+                    deadline: None,
+                    effort_minutes: None,
+                    assignee_id: None,
+                    source_url: None,
+                    tag_ids: Vec::new(),
+                },
+            });
+        }
+        assert_eq!(server_state.seq.load(Ordering::SeqCst), 3);
+
+        let base_url = spawn_mock_server(server_state.clone()).await;
+
+        let storage = SqliteStorage::open_in_memory().unwrap();
+        let creds = Arc::new(MemoryCredentialStore::new());
+        let user_id = storage.ensure_user_id(None).await.unwrap();
+        let actor_id = ActorId::from_uuid(user_id.as_uuid());
+
+        // Local client commits its own task offline (server will assign seq=4 on push).
+        let local_task_id = TaskId::new();
+        storage
+            .dispatch_local_action(
+                DomainAction::CreateTask {
+                    task_id: local_task_id,
+                    title: "Local offline task assigned seq 4".to_string(),
+                    notes: String::new(),
+                    processing: ProcessingState::Inbox,
+                    parent: None,
+                    deadline: None,
+                    effort_minutes: None,
+                    assignee_id: None,
+                    source_url: None,
+                    tag_ids: Vec::new(),
+                },
+                ActionMetadata {
+                    op_id: OpId::new(),
+                    actor_id,
+                    actor_type: ActorType::Human,
+                    timestamp_ms: Timestamp::from_millis(1_764_288_600_050),
+                },
+                ActionContext::default(),
+            )
+            .await
+            .unwrap();
+
+        let worker = SyncWorkerHandle::spawn(
+            storage.clone(),
+            creds,
+            Arc::new(NoopSyncEventSink),
+            SyncWorkerOptions {
+                base_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(80),
+                periodic_interval: Duration::from_secs(60),
+                request_timeout: Duration::from_secs(5),
+            },
+        );
+
+        worker
+            .configure(SyncConfig {
+                server_url: Some(base_url),
+                access_token: Some("pat_concurrent_push".to_string()),
+                user_id: Some(user_id),
+                disconnect: false,
+            })
+            .await
+            .unwrap();
+
+        // Push returned latest_seq=4, yet pull MUST have queried since=0 and fetched ALL 3 remote ops!
+        let snap = storage.load_snapshot().await.unwrap();
+        assert!(snap.tasks.iter().any(|t| t.id == local_task_id));
+        for tid in &remote_task_ids {
+            assert!(
+                snap.tasks.iter().any(|t| t.id == *tid),
+                "concurrent remote task {tid} must not be skipped after push"
+            );
+        }
+        assert_eq!(storage.get_sync_meta().await.unwrap().cursor, 4);
+
+        worker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn non_contiguous_ws_frame_triggers_pull_catchup_without_skipping_gaps() {
+        let server_state = MockSyncServerState::new("pat_ws_gap");
+        let base_url = spawn_mock_server(server_state.clone()).await;
+
+        let storage = SqliteStorage::open_in_memory().unwrap();
+        let creds = Arc::new(MemoryCredentialStore::new());
+        let user_id = storage.ensure_user_id(None).await.unwrap();
+        let actor_id = ActorId::from_uuid(user_id.as_uuid());
+
+        let worker = SyncWorkerHandle::spawn(
+            storage.clone(),
+            creds,
+            Arc::new(NoopSyncEventSink),
+            SyncWorkerOptions {
+                base_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(80),
+                periodic_interval: Duration::from_secs(60),
+                request_timeout: Duration::from_secs(5),
+            },
+        );
+
+        // Initial local op pushed -> server_seq = 1, client cursor = 1.
+        storage
+            .dispatch_local_action(
+                DomainAction::CreateTask {
+                    task_id: TaskId::new(),
+                    title: "Baseline synced task".to_string(),
+                    notes: String::new(),
+                    processing: ProcessingState::Inbox,
+                    parent: None,
+                    deadline: None,
+                    effort_minutes: None,
+                    assignee_id: None,
+                    source_url: None,
+                    tag_ids: Vec::new(),
+                },
+                ActionMetadata {
+                    op_id: OpId::new(),
+                    actor_id,
+                    actor_type: ActorType::Human,
+                    timestamp_ms: Timestamp::from_millis(1_764_288_700_000),
+                },
+                ActionContext::default(),
+            )
+            .await
+            .unwrap();
+
+        worker
+            .configure(SyncConfig {
+                server_url: Some(base_url),
+                access_token: Some("pat_ws_gap".to_string()),
+                user_id: Some(user_id),
+                disconnect: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(storage.get_sync_meta().await.unwrap().cursor, 1);
+
+        // Wait for WS connection.
+        for _ in 0..40 {
+            if worker.status().transport == RealtimeTransportState::Websocket {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(worker.status().transport, RealtimeTransportState::Websocket);
+
+        // Server commits ops 2, 3, and 4, but WS only delivers seq=4 (a gap over 2..=3).
+        let remote_actor = ActorId::new();
+        let mut gap_task_ids = Vec::new();
+        let mut last_rec = None;
+        for i in 2..=4u64 {
+            let tid = TaskId::new();
+            gap_task_ids.push(tid);
+            last_rec = Some(server_state.append_remote_op(OpEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                op_id: OpId::new(),
+                actor_id: remote_actor,
+                actor_type: ActorType::Human,
+                timestamp_ms: Timestamp::from_millis(1_764_288_700_000 + i as i64),
+                client_seq: i,
+                action: DomainAction::CreateTask {
+                    task_id: tid,
+                    title: format!("Gap task seq={i}"),
+                    notes: String::new(),
+                    processing: ProcessingState::Inbox,
+                    parent: None,
+                    deadline: None,
+                    effort_minutes: None,
+                    assignee_id: None,
+                    source_url: None,
+                    tag_ids: Vec::new(),
+                },
+            }));
+        }
+        let pulls_before = server_state.pull_calls.load(Ordering::Relaxed);
+        let rec4 = last_rec.unwrap();
+        assert_eq!(rec4.server_seq, 4);
+
+        let ws_frame = json!({
+            "type": "ops_available",
+            "latest_seq": 4,
+            "ops": [rec4]
+        });
+        server_state.ws_tx.send(ws_frame.to_string()).unwrap();
+
+        // Worker must detect gap (4 > 1+1), run HTTP /sync/pull?since=1, and persist ALL of 2, 3, 4.
+        let mut caught_up = false;
+        for _ in 0..40 {
+            let snap = storage.load_snapshot().await.unwrap();
+            if gap_task_ids
+                .iter()
+                .all(|tid| snap.tasks.iter().any(|t| t.id == *tid))
+            {
+                caught_up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            caught_up,
+            "non-contiguous WS frame must trigger pull catch-up for missed seqs"
+        );
+        assert!(server_state.pull_calls.load(Ordering::Relaxed) > pulls_before);
+        assert_eq!(storage.get_sync_meta().await.unwrap().cursor, 4);
+
+        worker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ws_loop_skips_when_token_missing_and_stops_on_401_auth_expired() {
+        let server_state = MockSyncServerState::new("pat_valid_token");
+        let base_url = spawn_mock_server(server_state.clone()).await;
+
+        let storage = SqliteStorage::open_in_memory().unwrap();
+        let creds = Arc::new(MemoryCredentialStore::new());
+
+        let worker = SyncWorkerHandle::spawn(
+            storage.clone(),
+            creds,
+            Arc::new(NoopSyncEventSink),
+            SyncWorkerOptions {
+                base_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(80),
+                periodic_interval: Duration::from_secs(60),
+                request_timeout: Duration::from_secs(5),
+            },
+        );
+
+        // 1. Configure server_url WITHOUT a token -> WS loop must NOT be spawned.
+        let status = worker
+            .configure(SyncConfig {
+                server_url: Some(base_url.clone()),
+                access_token: None,
+                user_id: None,
+                disconnect: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            status.state,
+            SyncLifecycleState::AuthExpired { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            server_state.ws_connect_attempts.load(Ordering::Relaxed),
+            0,
+            "WS must not connect when access_token is missing"
+        );
+        assert_eq!(
+            worker.status().transport,
+            RealtimeTransportState::Disconnected
+        );
+
+        // 2. Configure with a valid token -> WS connects.
+        worker
+            .configure(SyncConfig {
+                server_url: Some(base_url),
+                access_token: Some("pat_valid_token".to_string()),
+                user_id: None,
+                disconnect: false,
+            })
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if worker.status().transport == RealtimeTransportState::Websocket {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(worker.status().transport, RealtimeTransportState::Websocket);
+
+        // 3. Server revokes token (401) -> triggering sync sets auth_paused and stops WS loop!
+        server_state.force_401.store(true, Ordering::SeqCst);
+        let expired_status = worker.sync_now().await;
+        assert!(matches!(
+            expired_status.state,
+            SyncLifecycleState::AuthExpired { .. }
+        ));
+        assert_eq!(
+            worker.status().transport,
+            RealtimeTransportState::Disconnected
+        );
+        let attempts_after_pause = server_state.ws_connect_attempts.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            server_state.ws_connect_attempts.load(Ordering::Relaxed),
+            attempts_after_pause,
+            "WS loop must stay stopped while auth_paused is active"
+        );
 
         worker.shutdown().await;
     }

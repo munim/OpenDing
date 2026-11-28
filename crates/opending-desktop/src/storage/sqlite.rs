@@ -15,12 +15,10 @@ use opending_core::query::{
     ViewKind as CoreViewKind, ViewQuery as CoreViewQuery, ViewResult as CoreViewResult,
     evaluate_view, inspect_workspace,
 };
-use opending_core::reducer::{
-    ActionContext, StateMutation, WorkspaceState, apply_action_with_context,
-};
+use opending_core::reducer::{ActionContext, StateMutation, apply_action_with_context, apply_undo};
 use opending_core::sync::{
-    EntityKind, FieldKey, FieldStamp, HlcTimestamp, NoteMergeState, SyncApplyContext, SyncState,
-    TombstoneRecord, apply_remote_op, order_entity_uuid, plan_entity_uuid,
+    EntityKind, FieldKey, FieldStamp, HlcTimestamp, SyncApplyContext, SyncState, TombstoneRecord,
+    apply_remote_op,
 };
 use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION, PushOpStatus, ServerOpRecord};
 use opending_core::{
@@ -731,8 +729,10 @@ impl SqliteStorage {
         let sync_meta = read_sync_meta(&guard.conn)?;
         let client_seq = sync_meta.next_client_seq.max(1);
 
+        // 1. Validate & compute exact touched entity patch via the pure reducer.
         let effect =
             apply_action_with_context(&mut guard.sync_state.workspace, action.clone(), meta, ctx)?;
+        apply_undo(&mut guard.sync_state.workspace, &effect.undo_patch)?;
 
         let envelope = OpEnvelope {
             protocol_version: PROTOCOL_VERSION,
@@ -743,18 +743,45 @@ impl SqliteStorage {
             client_seq,
             action: action.clone(),
         };
-        let stamp = FieldStamp::from_envelope(&envelope);
+
+        // 2. Apply via `opending_core::sync::apply_remote_op` so per-field LWW clocks
+        //    (including `CreatedMeta` and field-scoped updates), tombstones, and 3-way
+        //    `NoteMergeState` revisions stay 100% identical to `opending_core::sync::merge`.
+        let prev_server_cursor = guard.sync_state.server_cursor;
+        let sync_ctx = SyncApplyContext {
+            capabilities: ctx.capabilities,
+            today: ctx.today,
+            forbid_hard_delete: false,
+            now_ms: None,
+        };
+        let apply_res = apply_remote_op(&mut guard.sync_state, &envelope, sync_ctx);
+        guard.sync_state.server_cursor = prev_server_cursor;
+
+        match apply_res.status {
+            PushOpStatus::Applied => {}
+            PushOpStatus::Duplicate => {
+                return Err(DomainError::InvalidTransition(format!(
+                    "duplicate op_id: {}",
+                    meta.op_id
+                )));
+            }
+            PushOpStatus::Rejected => {
+                let reason = apply_res.error.map_or_else(
+                    || "action rejected by sync engine".to_string(),
+                    |e| e.message,
+                );
+                return Err(DomainError::InvalidTransition(reason));
+            }
+        }
+
         let entry = OpLogEntry {
             meta,
             action,
             synced: false,
         };
 
-        let (deltas, affected_ids, touched_clocks, touched_tombstones) = collect_deltas_and_clocks(
-            &guard.sync_state.workspace,
-            &effect.op_patch.mutations,
-            stamp,
-        )?;
+        let (deltas, affected_ids, sql_mutations, touched_clocks, touched_tombstones) =
+            collect_deltas_and_clocks(&guard.sync_state, &effect.op_patch.mutations, meta.op_id)?;
 
         let envelope_json = serde_json::to_string(&envelope)?;
         let oplog_json = serde_json::to_string(&entry)?;
@@ -763,7 +790,7 @@ impl SqliteStorage {
         let next_seq = client_seq.saturating_add(1);
 
         let tx_result = run_sqlite_tx(&guard.conn, |conn| {
-            for mutation in &effect.op_patch.mutations {
+            for mutation in &sql_mutations {
                 apply_state_mutation_sql(conn, mutation)?;
             }
             for ((kind, entity_id, field_key), field_stamp) in &touched_clocks {
@@ -800,24 +827,6 @@ impl SqliteStorage {
             guard.cache_dirty = true;
             return Err(err);
         }
-
-        // Mirror clocks, tombstones, note merge bases, and applied op_id into cached SyncState.
-        for (key, field_stamp) in touched_clocks {
-            guard.sync_state.field_clocks.insert(key, field_stamp);
-        }
-        for (key, tombstone) in touched_tombstones {
-            match tombstone {
-                Some(rec) => {
-                    guard.sync_state.tombstones.insert(key, rec);
-                }
-                None => {
-                    guard.sync_state.tombstones.remove(&key);
-                }
-            }
-        }
-        update_note_states_from_mutations(&mut guard.sync_state, &effect.op_patch.mutations);
-        guard.sync_state.hlc.observe_deterministic(stamp.hlc());
-        guard.sync_state.applied_ops.insert(meta.op_id, 0);
 
         let snapshot_json = serde_json::to_string(&guard.sync_state.workspace.to_snapshot())?;
 
@@ -2378,17 +2387,26 @@ fn mark_oplog_entries_synced(conn: &Connection, op_ids: &[OpId]) -> Result<(), D
 
 type TouchedClocks = Vec<((EntityKind, Uuid, FieldKey), FieldStamp)>;
 type TouchedTombstones = Vec<((EntityKind, Uuid), Option<TombstoneRecord>)>;
+type LocalMutationArtifacts = (
+    EntityDeltas,
+    Vec<String>,
+    Vec<StateMutation>,
+    TouchedClocks,
+    TouchedTombstones,
+);
 
 fn collect_deltas_and_clocks(
-    workspace: &WorkspaceState,
-    mutations: &[StateMutation],
-    stamp: FieldStamp,
-) -> Result<(EntityDeltas, Vec<String>, TouchedClocks, TouchedTombstones), DomainError> {
+    sync_state: &SyncState,
+    reducer_mutations: &[StateMutation],
+    op_id: OpId,
+) -> Result<LocalMutationArtifacts, DomainError> {
+    let workspace = &sync_state.workspace;
     let mut deltas = EntityDeltas::default();
     let mut affected_ids: Vec<String> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut clocks: TouchedClocks = Vec::new();
-    let mut tombstones: TouchedTombstones = Vec::new();
+    let mut sql_mutations: Vec<StateMutation> = Vec::with_capacity(reducer_mutations.len());
+    let mut touched_tombstone_keys: Vec<(EntityKind, Uuid)> = Vec::new();
+    let mut seen_tombstone_keys: HashSet<(EntityKind, Uuid)> = HashSet::new();
     let mut touched_order_contexts: Vec<OrderContext> = Vec::new();
 
     let mut push_affected = |id: String| {
@@ -2396,75 +2414,45 @@ fn collect_deltas_and_clocks(
             affected_ids.push(id);
         }
     };
+    let mut track_tombstone = |kind: EntityKind, id: Uuid| {
+        if seen_tombstone_keys.insert((kind, id)) {
+            touched_tombstone_keys.push((kind, id));
+        }
+    };
 
-    for mutation in mutations {
+    for mutation in reducer_mutations {
         match mutation {
-            StateMutation::UpsertTask(task) => {
+            StateMutation::UpsertTask(reducer_task) => {
+                let task = workspace
+                    .tasks
+                    .get(&reducer_task.id)
+                    .unwrap_or(reducer_task);
                 let id_str = task.id.to_string();
-                let uuid = Uuid::from(task.id);
                 deltas
                     .upserted_entities
                     .push(entity_record(KIND_TASK, &id_str, task)?);
                 push_affected(id_str);
-                for field in [
-                    FieldKey::Title,
-                    FieldKey::Notes,
-                    FieldKey::Processing,
-                    FieldKey::Parent,
-                    FieldKey::Deadline,
-                    FieldKey::EffortMinutes,
-                    FieldKey::Lifecycle,
-                    FieldKey::LoggedAt,
-                    FieldKey::TrashedAt,
-                    FieldKey::AssigneeId,
-                    FieldKey::SourceUrl,
-                    FieldKey::TagIds,
-                    FieldKey::UpdatedMeta,
-                ] {
-                    clocks.push(((EntityKind::Task, uuid, field), stamp));
-                }
-                if let Some(trashed_at) = task.trashed_at {
-                    tombstones.push((
-                        (EntityKind::Task, uuid),
-                        Some(TombstoneRecord {
-                            trashed_at: Some(trashed_at),
-                            purged_at: None,
-                            tombstone_hlc: stamp.hlc(),
-                        }),
-                    ));
-                } else {
-                    tombstones.push(((EntityKind::Task, uuid), None));
-                }
+                track_tombstone(EntityKind::Task, Uuid::from(task.id));
+                sql_mutations.push(StateMutation::UpsertTask(task.clone()));
             }
             StateMutation::DeleteTask(id) => {
                 let id_str = id.to_string();
-                let uuid = Uuid::from(*id);
                 deltas.deleted_entities.push(EntityKey {
                     kind: KIND_TASK.to_string(),
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
-                tombstones.push((
-                    (EntityKind::Task, uuid),
-                    Some(TombstoneRecord {
-                        trashed_at: Some(stamp.timestamp_ms),
-                        purged_at: Some(stamp.timestamp_ms),
-                        tombstone_hlc: stamp.hlc(),
-                    }),
-                ));
+                track_tombstone(EntityKind::Task, Uuid::from(*id));
+                sql_mutations.push(StateMutation::DeleteTask(*id));
             }
-            StateMutation::UpsertUserTaskPlan(plan) => {
-                let uuid = plan_entity_uuid(plan.user_id, plan.task_id);
+            StateMutation::UpsertUserTaskPlan(reducer_plan) => {
+                let plan = workspace
+                    .user_task_plans
+                    .get(&reducer_plan.key())
+                    .unwrap_or(reducer_plan);
                 deltas.upserted_user_plans.push(plan.clone());
                 push_affected(plan.task_id.to_string());
-                for field in [
-                    FieldKey::Planning,
-                    FieldKey::EveningIntent,
-                    FieldKey::TodayOrder,
-                    FieldKey::UpdatedMeta,
-                ] {
-                    clocks.push(((EntityKind::UserTaskPlan, uuid, field), stamp));
-                }
+                sql_mutations.push(StateMutation::UpsertUserTaskPlan(plan.clone()));
             }
             StateMutation::DeleteUserTaskPlan { user_id, task_id } => {
                 deltas.deleted_user_plans.push(UserPlanKey {
@@ -2472,69 +2460,45 @@ fn collect_deltas_and_clocks(
                     task_id: *task_id,
                 });
                 push_affected(task_id.to_string());
+                sql_mutations.push(StateMutation::DeleteUserTaskPlan {
+                    user_id: *user_id,
+                    task_id: *task_id,
+                });
             }
-            StateMutation::UpsertProject(project) => {
+            StateMutation::UpsertProject(reducer_project) => {
+                let project = workspace
+                    .projects
+                    .get(&reducer_project.id)
+                    .unwrap_or(reducer_project);
                 let id_str = project.id.to_string();
-                let uuid = Uuid::from(project.id);
                 deltas
                     .upserted_entities
                     .push(entity_record(KIND_PROJECT, &id_str, project)?);
                 push_affected(id_str);
-                for field in [
-                    FieldKey::Title,
-                    FieldKey::Notes,
-                    FieldKey::AreaId,
-                    FieldKey::Planning,
-                    FieldKey::Deadline,
-                    FieldKey::EveningIntent,
-                    FieldKey::Lifecycle,
-                    FieldKey::LoggedAt,
-                    FieldKey::TrashedAt,
-                    FieldKey::TagIds,
-                    FieldKey::UpdatedMeta,
-                ] {
-                    clocks.push(((EntityKind::Project, uuid, field), stamp));
-                }
-                if let Some(trashed_at) = project.trashed_at {
-                    tombstones.push((
-                        (EntityKind::Project, uuid),
-                        Some(TombstoneRecord {
-                            trashed_at: Some(trashed_at),
-                            purged_at: None,
-                            tombstone_hlc: stamp.hlc(),
-                        }),
-                    ));
-                } else {
-                    tombstones.push(((EntityKind::Project, uuid), None));
-                }
+                track_tombstone(EntityKind::Project, Uuid::from(project.id));
+                sql_mutations.push(StateMutation::UpsertProject(project.clone()));
             }
             StateMutation::DeleteProject(id) => {
                 let id_str = id.to_string();
-                let uuid = Uuid::from(*id);
                 deltas.deleted_entities.push(EntityKey {
                     kind: KIND_PROJECT.to_string(),
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
-                tombstones.push((
-                    (EntityKind::Project, uuid),
-                    Some(TombstoneRecord {
-                        trashed_at: Some(stamp.timestamp_ms),
-                        purged_at: Some(stamp.timestamp_ms),
-                        tombstone_hlc: stamp.hlc(),
-                    }),
-                ));
+                track_tombstone(EntityKind::Project, Uuid::from(*id));
+                sql_mutations.push(StateMutation::DeleteProject(*id));
             }
-            StateMutation::UpsertArea(area) => {
+            StateMutation::UpsertArea(reducer_area) => {
+                let area = workspace
+                    .areas
+                    .get(&reducer_area.id)
+                    .unwrap_or(reducer_area);
                 let id_str = area.id.to_string();
-                let uuid = Uuid::from(area.id);
                 deltas
                     .upserted_entities
                     .push(entity_record(KIND_AREA, &id_str, area)?);
                 push_affected(id_str);
-                for field in [FieldKey::Name, FieldKey::TagIds, FieldKey::UpdatedMeta] {
-                    clocks.push(((EntityKind::Area, uuid, field), stamp));
-                }
+                sql_mutations.push(StateMutation::UpsertArea(area.clone()));
             }
             StateMutation::DeleteArea(id) => {
                 let id_str = id.to_string();
@@ -2543,22 +2507,19 @@ fn collect_deltas_and_clocks(
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
+                sql_mutations.push(StateMutation::DeleteArea(*id));
             }
-            StateMutation::UpsertHeading(heading) => {
+            StateMutation::UpsertHeading(reducer_heading) => {
+                let heading = workspace
+                    .headings
+                    .get(&reducer_heading.id)
+                    .unwrap_or(reducer_heading);
                 let id_str = heading.id.to_string();
-                let uuid = Uuid::from(heading.id);
                 deltas
                     .upserted_entities
                     .push(entity_record(KIND_HEADING, &id_str, heading)?);
                 push_affected(id_str);
-                for field in [
-                    FieldKey::Title,
-                    FieldKey::ProjectId,
-                    FieldKey::ArchivedAt,
-                    FieldKey::UpdatedMeta,
-                ] {
-                    clocks.push(((EntityKind::Heading, uuid, field), stamp));
-                }
+                sql_mutations.push(StateMutation::UpsertHeading(heading.clone()));
             }
             StateMutation::DeleteHeading(id) => {
                 let id_str = id.to_string();
@@ -2567,43 +2528,37 @@ fn collect_deltas_and_clocks(
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
+                sql_mutations.push(StateMutation::DeleteHeading(*id));
             }
-            StateMutation::UpsertChecklistItem(item) => {
+            StateMutation::UpsertChecklistItem(reducer_item) => {
+                let item = workspace
+                    .checklist_items
+                    .get(&reducer_item.id)
+                    .unwrap_or(reducer_item);
                 let id_str = item.id.to_string();
-                let uuid = Uuid::from(item.id);
                 deltas
                     .upserted_entities
                     .push(entity_record(KIND_CHECKLIST_ITEM, &id_str, item)?);
                 push_affected(id_str);
-                for field in [FieldKey::Text, FieldKey::Completed, FieldKey::UpdatedMeta] {
-                    clocks.push(((EntityKind::ChecklistItem, uuid, field), stamp));
-                }
+                sql_mutations.push(StateMutation::UpsertChecklistItem(item.clone()));
             }
             StateMutation::DeleteChecklistItem(id) => {
                 let id_str = id.to_string();
-                let uuid = Uuid::from(*id);
                 deltas.deleted_entities.push(EntityKey {
                     kind: KIND_CHECKLIST_ITEM.to_string(),
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
-                clocks.push(((EntityKind::ChecklistItem, uuid, FieldKey::Deleted), stamp));
+                sql_mutations.push(StateMutation::DeleteChecklistItem(*id));
             }
-            StateMutation::UpsertTag(tag) => {
+            StateMutation::UpsertTag(reducer_tag) => {
+                let tag = workspace.tags.get(&reducer_tag.id).unwrap_or(reducer_tag);
                 let id_str = tag.id.to_string();
-                let uuid = Uuid::from(tag.id);
                 deltas
                     .upserted_entities
                     .push(entity_record(KIND_TAG, &id_str, tag)?);
                 push_affected(id_str);
-                for field in [
-                    FieldKey::Name,
-                    FieldKey::ParentId,
-                    FieldKey::ShortcutSlot,
-                    FieldKey::UpdatedMeta,
-                ] {
-                    clocks.push(((EntityKind::Tag, uuid, field), stamp));
-                }
+                sql_mutations.push(StateMutation::UpsertTag(tag.clone()));
             }
             StateMutation::DeleteTag(id) => {
                 let id_str = id.to_string();
@@ -2612,22 +2567,19 @@ fn collect_deltas_and_clocks(
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
+                sql_mutations.push(StateMutation::DeleteTag(*id));
             }
-            StateMutation::UpsertReminder(reminder) => {
+            StateMutation::UpsertReminder(reducer_rem) => {
+                let reminder = workspace
+                    .reminders
+                    .get(&reducer_rem.id)
+                    .unwrap_or(reducer_rem);
                 let id_str = reminder.id.to_string();
-                let uuid = Uuid::from(reminder.id);
                 deltas
                     .upserted_entities
                     .push(entity_record(KIND_REMINDER, &id_str, reminder)?);
                 push_affected(id_str);
-                for field in [
-                    FieldKey::Time,
-                    FieldKey::Timezone,
-                    FieldKey::ReminderState,
-                    FieldKey::UpdatedMeta,
-                ] {
-                    clocks.push(((EntityKind::Reminder, uuid, field), stamp));
-                }
+                sql_mutations.push(StateMutation::UpsertReminder(reminder.clone()));
             }
             StateMutation::DeleteReminder(id) => {
                 let id_str = id.to_string();
@@ -2636,32 +2588,21 @@ fn collect_deltas_and_clocks(
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
+                sql_mutations.push(StateMutation::DeleteReminder(*id));
             }
-            StateMutation::UpsertRepeatTemplate(template) => {
+            StateMutation::UpsertRepeatTemplate(reducer_tpl) => {
+                let template = workspace
+                    .repeat_templates
+                    .get(&reducer_tpl.id)
+                    .unwrap_or(reducer_tpl);
                 let id_str = template.id.to_string();
-                let uuid = Uuid::from(template.id);
                 deltas.upserted_entities.push(entity_record(
                     KIND_REPEAT_TEMPLATE,
                     &id_str,
                     template,
                 )?);
                 push_affected(id_str);
-                for field in [
-                    FieldKey::Title,
-                    FieldKey::Notes,
-                    FieldKey::Parent,
-                    FieldKey::TargetKind,
-                    FieldKey::Mode,
-                    FieldKey::Cadence,
-                    FieldKey::DeadlineOffsetDays,
-                    FieldKey::ReminderTime,
-                    FieldKey::EndDate,
-                    FieldKey::Paused,
-                    FieldKey::StoppedAt,
-                    FieldKey::UpdatedMeta,
-                ] {
-                    clocks.push(((EntityKind::RepeatTemplate, uuid, field), stamp));
-                }
+                sql_mutations.push(StateMutation::UpsertRepeatTemplate(template.clone()));
             }
             StateMutation::DeleteRepeatTemplate(id) => {
                 let id_str = id.to_string();
@@ -2670,39 +2611,40 @@ fn collect_deltas_and_clocks(
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
+                sql_mutations.push(StateMutation::DeleteRepeatTemplate(*id));
             }
-            StateMutation::UpsertOrderEntry(entry) => {
-                let uuid = order_entity_uuid(entry.context, entry.item_id);
+            StateMutation::UpsertOrderEntry(reducer_entry) => {
+                let entry = workspace
+                    .order_entries
+                    .get(&(reducer_entry.context, reducer_entry.item_id))
+                    .unwrap_or(reducer_entry);
                 push_affected(entry.item_id.to_string());
                 if !touched_order_contexts.contains(&entry.context) {
                     touched_order_contexts.push(entry.context);
                 }
-                clocks.push(((EntityKind::OrderEntry, uuid, FieldKey::Position), stamp));
-                clocks.push(((EntityKind::OrderEntry, uuid, FieldKey::UpdatedMeta), stamp));
+                sql_mutations.push(StateMutation::UpsertOrderEntry(entry.clone()));
             }
             StateMutation::DeleteOrderEntry { context, item_id } => {
                 push_affected(item_id.to_string());
                 if !touched_order_contexts.contains(context) {
                     touched_order_contexts.push(*context);
                 }
+                sql_mutations.push(StateMutation::DeleteOrderEntry {
+                    context: *context,
+                    item_id: *item_id,
+                });
             }
-            StateMutation::UpsertExternalRef(ext) => {
+            StateMutation::UpsertExternalRef(reducer_ext) => {
+                let ext = workspace
+                    .external_refs
+                    .get(&reducer_ext.id)
+                    .unwrap_or(reducer_ext);
                 let id_str = ext.id.to_string();
-                let uuid = Uuid::from(ext.id);
                 deltas
                     .upserted_entities
                     .push(entity_record(KIND_EXTERNAL_REF, &id_str, ext)?);
                 push_affected(id_str);
-                for field in [
-                    FieldKey::Provider,
-                    FieldKey::ExternalId,
-                    FieldKey::ExternalUrl,
-                    FieldKey::RemoteStatus,
-                    FieldKey::SyncMode,
-                    FieldKey::LastSyncedAt,
-                ] {
-                    clocks.push(((EntityKind::ExternalRef, uuid, field), stamp));
-                }
+                sql_mutations.push(StateMutation::UpsertExternalRef(ext.clone()));
             }
             StateMutation::DeleteExternalRef(id) => {
                 let id_str = id.to_string();
@@ -2711,6 +2653,7 @@ fn collect_deltas_and_clocks(
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
+                sql_mutations.push(StateMutation::DeleteExternalRef(*id));
             }
             StateMutation::SetProjectTrashLinks { .. }
             | StateMutation::ClearProjectTrashLinks { .. } => {}
@@ -2736,27 +2679,21 @@ fn collect_deltas_and_clocks(
         }
     }
 
-    Ok((deltas, affected_ids, clocks, tombstones))
-}
+    // Persist ONLY the exact per-field LWW clocks stamped by `opending_core::sync::apply_remote_op`
+    // for this `op_id` so untouched fields preserve their prior clocks for concurrent remote merges.
+    let clocks: TouchedClocks = sync_state
+        .field_clocks
+        .iter()
+        .filter(|(_, stamp)| stamp.op_id == op_id)
+        .map(|(&key, &stamp)| (key, stamp))
+        .collect();
 
-fn update_note_states_from_mutations(sync_state: &mut SyncState, mutations: &[StateMutation]) {
-    for mutation in mutations {
-        match mutation {
-            StateMutation::UpsertTask(task) => {
-                sync_state.note_states.insert(
-                    (EntityKind::Task, Uuid::from(task.id)),
-                    NoteMergeState::new(task.notes.clone()),
-                );
-            }
-            StateMutation::UpsertProject(project) => {
-                sync_state.note_states.insert(
-                    (EntityKind::Project, Uuid::from(project.id)),
-                    NoteMergeState::new(project.notes.clone()),
-                );
-            }
-            _ => {}
-        }
-    }
+    let tombstones: TouchedTombstones = touched_tombstone_keys
+        .into_iter()
+        .map(|key| (key, sync_state.tombstones.get(&key).cloned()))
+        .collect();
+
+    Ok((deltas, affected_ids, sql_mutations, clocks, tombstones))
 }
 
 fn action_target_ids(action: &DomainAction) -> Vec<String> {
@@ -3371,6 +3308,158 @@ mod tests {
         assert_eq!(parsed.effort_minutes, Some(45));
         assert!(parsed.evening_intent);
 
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn offline_title_only_edit_preserves_concurrent_remote_deadline_and_notes() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("opending-field-clock-merge-{}", Uuid::now_v7()));
+        let db_path = temp_dir.join("local.db");
+        let storage = SqliteStorage::open(&db_path).unwrap();
+
+        let user_id = storage.ensure_user_id(None).await.unwrap();
+        let actor_id = ActorId::from_uuid(user_id.as_uuid());
+        let task_id = TaskId::new();
+        let task_uuid = Uuid::from(task_id);
+
+        let t_create = Timestamp::from_millis(1_764_288_000_000);
+        let t_remote = Timestamp::from_millis(1_764_288_010_000);
+        let t_local_title = Timestamp::from_millis(1_764_288_020_000);
+
+        // 1. Create initial task at t=0.
+        storage
+            .dispatch_local_action(
+                DomainAction::CreateTask {
+                    task_id,
+                    title: "Initial title".to_string(),
+                    notes: "Line 1\nLine 2".to_string(),
+                    processing: ProcessingState::Inbox,
+                    parent: None,
+                    deadline: None,
+                    effort_minutes: None,
+                    assignee_id: None,
+                    source_url: None,
+                    tag_ids: Vec::new(),
+                },
+                ActionMetadata {
+                    op_id: OpId::new(),
+                    actor_id,
+                    actor_type: ActorType::Human,
+                    timestamp_ms: t_create,
+                },
+                ActionContext::default(),
+            )
+            .await
+            .unwrap();
+
+        // 2. Perform an offline title-only edit at t=20s (strictly AFTER concurrent remote ops at t=10s).
+        storage
+            .dispatch_local_action(
+                DomainAction::UpdateTaskContent {
+                    task_id,
+                    title: Some("Edited locally offline".to_string()),
+                    notes: None,
+                    assignee_id: FieldPatch::Unchanged,
+                    source_url: FieldPatch::Unchanged,
+                },
+                ActionMetadata {
+                    op_id: OpId::new(),
+                    actor_id,
+                    actor_type: ActorType::Human,
+                    timestamp_ms: t_local_title,
+                },
+                ActionContext::default(),
+            )
+            .await
+            .unwrap();
+
+        // Verify field_clocks stamped Title at t=20s while preserving CreatedMeta, Deadline, Notes at t=0!
+        let clocks = storage.load_field_clocks().await.unwrap();
+        assert_eq!(
+            clocks
+                .get(&(EntityKind::Task, task_uuid, FieldKey::CreatedMeta))
+                .map(|s| s.timestamp_ms),
+            Some(t_create)
+        );
+        assert_eq!(
+            clocks
+                .get(&(EntityKind::Task, task_uuid, FieldKey::Title))
+                .map(|s| s.timestamp_ms),
+            Some(t_local_title)
+        );
+        assert_eq!(
+            clocks
+                .get(&(EntityKind::Task, task_uuid, FieldKey::Deadline))
+                .map(|s| s.timestamp_ms),
+            Some(t_create)
+        );
+        assert_eq!(
+            clocks
+                .get(&(EntityKind::Task, task_uuid, FieldKey::Notes))
+                .map(|s| s.timestamp_ms),
+            Some(t_create)
+        );
+
+        // Reopen from disk to prove field-level clock precision survives restarts too.
+        drop(storage);
+        let reopened = SqliteStorage::open(&db_path).unwrap();
+
+        // 3. Apply concurrent remote deadline + notes edits stamped at t=10s (< t_local_title).
+        let remote_deadline = CalendarDate::new(2026, 12, 15).unwrap();
+        let remote_actor = ActorId::new();
+        let remote_records = vec![
+            ServerOpRecord {
+                server_seq: 2,
+                received_at_ms: t_remote,
+                envelope: OpEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    op_id: OpId::new(),
+                    actor_id: remote_actor,
+                    actor_type: ActorType::Human,
+                    timestamp_ms: t_remote,
+                    client_seq: 1,
+                    action: DomainAction::AssignDeadline {
+                        task_id,
+                        deadline: Some(remote_deadline),
+                    },
+                },
+            },
+            ServerOpRecord {
+                server_seq: 3,
+                received_at_ms: t_remote,
+                envelope: OpEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    op_id: OpId::new(),
+                    actor_id: remote_actor,
+                    actor_type: ActorType::Human,
+                    timestamp_ms: t_remote,
+                    client_seq: 2,
+                    action: DomainAction::UpdateTaskContent {
+                        task_id,
+                        title: None,
+                        notes: Some("Line 1\nLine 2\nAdded remotely".to_string()),
+                        assignee_id: FieldPatch::Unchanged,
+                        source_url: FieldPatch::Unchanged,
+                    },
+                },
+            },
+        ];
+
+        let summary = reopened
+            .apply_remote_records(&remote_records, Some(3))
+            .await
+            .unwrap();
+        assert_eq!(summary.applied_count, 2);
+
+        let tx = reopened.begin().await.unwrap();
+        let merged = tx.get_task(task_id).await.unwrap().unwrap();
+        assert_eq!(merged.title, "Edited locally offline");
+        assert_eq!(merged.deadline, Some(remote_deadline));
+        assert_eq!(merged.notes, "Line 1\nLine 2\nAdded remotely");
+
+        drop(tx);
         drop(reopened);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
