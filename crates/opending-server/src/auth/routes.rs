@@ -525,10 +525,17 @@ async fn register_local(
     let existing_users = state.repo.list_users().await?;
     let is_first_user = existing_users.is_empty();
 
+    if existing_users.iter().any(|u| u.email == email) {
+        return Err(AuthError::conflict(
+            "email_taken",
+            "an account with this email already exists",
+        ));
+    }
+
     let role = if is_first_user {
         UserRole::Admin
     } else {
-        enforce_signup_policy(&state, req.invite_token.as_deref())?;
+        enforce_signup_policy(&state, req.invite_token.as_deref()).await?;
         UserRole::Member
     };
 
@@ -1538,7 +1545,10 @@ async fn build_user_profile(
     })
 }
 
-fn enforce_signup_policy(state: &AuthState, invite_token: Option<&str>) -> Result<(), AuthError> {
+async fn enforce_signup_policy(
+    state: &AuthState,
+    invite_token: Option<&str>,
+) -> Result<(), AuthError> {
     match state.config.signup_policy {
         SignupPolicy::Open => Ok(()),
         SignupPolicy::Closed => Err(AuthError::forbidden(
@@ -1552,19 +1562,32 @@ fn enforce_signup_policy(state: &AuthState, invite_token: Option<&str>) -> Resul
                     "an invitation token is required to register",
                 ));
             };
-            let matched = state
+            let matched_static = state
                 .config
                 .invite_tokens
                 .iter()
                 .any(|allowed| constant_time_str_eq(allowed, token));
-            if matched {
-                Ok(())
-            } else {
-                Err(AuthError::forbidden(
-                    "invalid_invite_token",
-                    "invalid registration invitation token",
-                ))
+            if matched_static {
+                return Ok(());
             }
+
+            if let Some(store) = &state.signup_invites {
+                let consumed =
+                    store
+                        .consume_invite(token, now_timestamp())
+                        .await
+                        .map_err(|err| {
+                            AuthError::Internal(format!("failed to verify signup invite: {err}"))
+                        })?;
+                if consumed {
+                    return Ok(());
+                }
+            }
+
+            Err(AuthError::forbidden(
+                "invalid_invite_token",
+                "invalid registration invitation token",
+            ))
         }
     }
 }

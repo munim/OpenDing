@@ -109,15 +109,39 @@ where
     let auth = authenticate_realtime(&auth_state, &headers, &query).await?;
     let event_stream = resolve_user_stream(&auth_state, &hub, &auth).await?;
     let heartbeat_interval = hub.heartbeat_interval();
+    let metrics = hub.metrics();
 
-    Ok(ws.on_upgrade(move |socket| handle_ws_connection(socket, event_stream, heartbeat_interval)))
+    Ok(ws.on_upgrade(move |socket| {
+        handle_ws_connection(socket, event_stream, heartbeat_interval, metrics)
+    }))
+}
+
+struct ActiveWsConnectionGuard(Option<std::sync::Arc<crate::observability::MetricsRegistry>>);
+
+impl ActiveWsConnectionGuard {
+    fn new(metrics: Option<std::sync::Arc<crate::observability::MetricsRegistry>>) -> Self {
+        if let Some(m) = &metrics {
+            m.inc_active_ws_connections();
+        }
+        Self(metrics)
+    }
+}
+
+impl Drop for ActiveWsConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(m) = &self.0 {
+            m.dec_active_ws_connections();
+        }
+    }
 }
 
 async fn handle_ws_connection(
     mut socket: WebSocket,
     mut event_stream: UserEventStream,
     heartbeat_interval: std::time::Duration,
+    metrics: Option<std::sync::Arc<crate::observability::MetricsRegistry>>,
 ) {
+    let _ws_guard = ActiveWsConnectionGuard::new(metrics);
     let mut heartbeat = tokio::time::interval(heartbeat_interval);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the immediate tick at t=0 so the first heartbeat fires after `heartbeat_interval`.

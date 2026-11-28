@@ -21,6 +21,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::admin_cli::AdminInviteStore;
 use crate::api::{
     ApiRateLimitConfig, ApiRateLimiter, ApiState, IDEMPOTENCY_KEY_HEADER, X_RATELIMIT_LIMIT,
     X_RATELIMIT_REMAINING, X_RATELIMIT_RESET, api_rate_limit_middleware, api_router,
@@ -110,26 +111,6 @@ impl AppState {
         realtime: RealtimeHub,
         webhook_config: WebhookConfig,
     ) -> Result<Self, AuthError> {
-        let auth = AuthState::new(Arc::clone(&repo), auth_config)?;
-        let sharing = Arc::new(SharingService::new(Arc::clone(&repo)));
-        let webhooks = Arc::new(WebhookService::new(Arc::clone(&repo), webhook_config));
-        let sync = Arc::new(
-            SyncService::new(Arc::clone(&repo), Arc::clone(&sharing), realtime.clone())
-                .with_post_commit_hook(
-                    Arc::clone(&webhooks) as Arc<dyn crate::sync::PostCommitHook>
-                ),
-        );
-        let email_ingest = EmailIngestState::from_server_config(&config);
-        let reminders = Arc::new(ReminderService::from_server_config(
-            &config,
-            Arc::clone(&repo),
-            Arc::clone(&sync),
-            realtime.clone(),
-        ));
-        let calendar_sync = Arc::new(CalendarSyncService::from_server_config(
-            &config,
-            Arc::clone(&repo),
-        ));
         let observability = ObservabilityState::default();
         let configured_db_conns = match config.database_backend {
             DatabaseBackend::Sqlite => {
@@ -140,6 +121,40 @@ impl AppState {
         observability
             .metrics
             .set_db_pool_connections(configured_db_conns);
+        let metrics = Arc::new(observability.metrics.clone());
+
+        realtime.attach_metrics(Arc::clone(&metrics));
+
+        let signup_invites = AdminInviteStore::from_server_config(&config);
+        let auth =
+            AuthState::new(Arc::clone(&repo), auth_config)?.with_signup_invites(signup_invites);
+        let sharing = Arc::new(SharingService::new(Arc::clone(&repo)));
+        let webhooks = Arc::new(
+            WebhookService::new(Arc::clone(&repo), webhook_config)
+                .with_metrics(Arc::clone(&metrics)),
+        );
+        let sync =
+            Arc::new(
+                SyncService::new(Arc::clone(&repo), Arc::clone(&sharing), realtime.clone())
+                    .with_post_commit_hook(
+                        Arc::clone(&webhooks) as Arc<dyn crate::sync::PostCommitHook>
+                    )
+                    .with_metrics(Arc::clone(&metrics)),
+            );
+        let email_ingest = EmailIngestState::from_server_config(&config);
+        let reminders = Arc::new(
+            ReminderService::from_server_config(
+                &config,
+                Arc::clone(&repo),
+                Arc::clone(&sync),
+                realtime.clone(),
+            )
+            .with_metrics(Arc::clone(&metrics)),
+        );
+        let calendar_sync = Arc::new(CalendarSyncService::from_server_config(
+            &config,
+            Arc::clone(&repo),
+        ));
         Ok(Self {
             config,
             repo,
@@ -206,6 +221,13 @@ impl AppState {
     #[must_use]
     pub fn with_observability(mut self, observability: ObservabilityState) -> Self {
         self.observability = observability;
+        self
+    }
+
+    /// Overrides the durable [`AdminInviteStore`] used by `/api/v1/auth/register`.
+    #[must_use]
+    pub fn with_signup_invites(mut self, store: AdminInviteStore) -> Self {
+        self.auth.signup_invites = Some(store);
         self
     }
 }

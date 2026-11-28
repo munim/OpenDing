@@ -12,16 +12,22 @@ use serde_json::Value;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION};
+use opending_core::{ActorId, ActorType, DomainAction, OpId, ProcessingState, TaskId};
+
+use crate::admin_cli::admin_create_user;
 use crate::app::{AppState, build_app};
 use crate::auth::AuthConfig;
+use crate::auth::crypto::{generate_pat, now_timestamp};
 use crate::config::ServerConfig;
-use crate::db::{Repository, SqliteRepository};
+use crate::db::{PersonalAccessToken, Repository, SqliteRepository, UserRole};
 use crate::observability::{
     LogFormat, LoggingConfig, MetricsConfig, ObservabilityState, PROMETHEUS_CONTENT_TYPE, REDACTED,
-    SERVER_VERSION, build_dedicated_metrics_router, normalize_route_path, redact_headers,
-    redact_sensitive_text, redact_uri,
+    SERVER_VERSION, authorize_metrics_bearer, build_dedicated_metrics_router, normalize_route_path,
+    redact_headers, redact_sensitive_text, redact_uri,
 };
 use crate::realtime::RealtimeHub;
+use crate::sync::PushRequest;
 
 async fn build_state_with_metrics(
     repo: Arc<dyn Repository>,
@@ -529,4 +535,185 @@ fn logging_and_metrics_config_parse_env_and_redact_debug() {
     assert!(obs.metrics.render_prometheus().contains(
         "opending_http_request_duration_seconds_count{method=\"GET\",route=\"/healthz\"} 1"
     ));
+    obs.metrics.set_backup_metrics(1_733_000_000, 2);
+    let rendered = obs.metrics.render_prometheus();
+    assert!(rendered.contains("opending_backup_last_success_timestamp 1733000000"));
+    assert!(rendered.contains("opending_backup_failures_total 2"));
+}
+
+#[test]
+fn authorize_metrics_bearer_handles_non_ascii_headers_without_panic() {
+    for raw in [
+        "🚀token",
+        "ééééééé",
+        "Bearer 🚀",
+        "Bearer ééééééé",
+        "éBearer secret",
+        "",
+        "Bearer ",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_bytes(raw.as_bytes()).unwrap(),
+        );
+        assert!(
+            !authorize_metrics_bearer("secret", &headers),
+            "unexpectedly authorized header: {raw:?}"
+        );
+    }
+
+    let mut valid_headers = HeaderMap::new();
+    valid_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer secret"));
+    assert!(authorize_metrics_bearer("secret", &valid_headers));
+}
+
+#[tokio::test]
+async fn live_sync_push_and_ws_connect_disconnect_update_prometheus_metrics() {
+    let repo: Arc<dyn Repository> = Arc::new(
+        SqliteRepository::connect("sqlite::memory:", 1)
+            .await
+            .unwrap(),
+    );
+    let user = admin_create_user(
+        repo.as_ref(),
+        "metrics-live@example.com",
+        "Metrics Live",
+        "StrongMetricsPass123!",
+        UserRole::Admin,
+    )
+    .await
+    .unwrap();
+    let pat_gen = generate_pat();
+    let now = now_timestamp();
+    repo.create_pat(&PersonalAccessToken {
+        id: Uuid::now_v7(),
+        user_id: user.id,
+        name: "live-metrics-pat".to_string(),
+        token_prefix: pat_gen.prefix,
+        token_hash: pat_gen.hash,
+        scopes: vec![
+            "sync".to_string(),
+            "read".to_string(),
+            "write_tasks".to_string(),
+        ],
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+        created_at: now,
+    })
+    .await
+    .unwrap();
+
+    let metrics_token = "live-scrape-token-99";
+    let state = build_state_with_metrics(
+        repo,
+        MetricsConfig {
+            token: Some(metrics_token.to_string()),
+            bind_addr: None,
+        },
+    )
+    .await;
+    let app = build_app(state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Live POST /api/v1/sync/push increments opending_sync_push_ops_total{outcome="applied"}.
+    let envelope = OpEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        op_id: OpId::new(),
+        actor_id: ActorId::from_uuid(user.id.as_uuid()),
+        actor_type: ActorType::Human,
+        timestamp_ms: now,
+        client_seq: 1,
+        action: DomainAction::CreateTask {
+            task_id: TaskId::new(),
+            title: "Live metrics task".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Inbox,
+            parent: None,
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: Vec::new(),
+        },
+    };
+    let push_resp = client
+        .post(format!("http://{addr}/api/v1/sync/push"))
+        .header(AUTHORIZATION, format!("Bearer {}", pat_gen.plaintext))
+        .json(&PushRequest {
+            protocol_version: PROTOCOL_VERSION,
+            device_id: "metrics-test-device".to_string(),
+            ops: vec![envelope],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(push_resp.status(), reqwest::StatusCode::OK);
+
+    // 2. Connect real WebSocket -> opending_active_ws_connections increments to 1.
+    let ws_url = format!("ws://{addr}/api/v1/realtime/ws?token={}", pat_gen.plaintext);
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    let mut saw_ws_one = false;
+    let mut metrics_text = String::new();
+    for _ in 0..20 {
+        metrics_text = client
+            .get(format!("http://{addr}/metrics"))
+            .header(AUTHORIZATION, format!("Bearer {metrics_token}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if metrics_text.contains("opending_active_ws_connections 1") {
+            saw_ws_one = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_ws_one,
+        "expected opending_active_ws_connections 1 while WS connected:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("opending_sync_push_ops_total{outcome=\"applied\"} 1"),
+        "expected live sync push metric on /metrics:\n{metrics_text}"
+    );
+
+    // 3. Disconnect WebSocket -> RAII guard decrements opending_active_ws_connections back to 0.
+    let _ = ws_stream.close(None).await;
+    drop(ws_stream);
+
+    let mut saw_ws_zero = false;
+    for _ in 0..40 {
+        metrics_text = client
+            .get(format!("http://{addr}/metrics"))
+            .header(AUTHORIZATION, format!("Bearer {metrics_token}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if metrics_text.contains("opending_active_ws_connections 0") {
+            saw_ws_zero = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_ws_zero,
+        "expected opending_active_ws_connections 0 after WS disconnect:\n{metrics_text}"
+    );
+
+    server_handle.abort();
 }

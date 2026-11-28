@@ -179,6 +179,7 @@ pub struct ReminderService {
     ws: WsChannel,
     http_client: Client,
     config: ReminderConfig,
+    metrics: Option<Arc<crate::observability::MetricsRegistry>>,
     wake: Arc<Notify>,
     client_seq: AtomicU64,
 }
@@ -201,9 +202,17 @@ impl ReminderService {
             ws: WsChannel::new(realtime),
             http_client,
             config,
+            metrics: None,
             wake: Arc::new(Notify::new()),
             client_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Attaches an optional Prometheus [`crate::observability::MetricsRegistry`] to track reminder dispatches.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<crate::observability::MetricsRegistry>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Constructs a [`ReminderService`] derived from [`ServerConfig`].
@@ -797,6 +806,20 @@ impl ReminderService {
             }
             let res = self.dispatch_external_channel(&ch, payload).await;
             channel_results.push(res);
+        }
+
+        if let Some(metrics) = &self.metrics {
+            if ws_receivers > 0 {
+                metrics.inc_reminders_dispatched("ws", "delivered");
+            }
+            for res in &web_push_results {
+                let outcome = if res.ok { "delivered" } else { "failed" };
+                metrics.inc_reminders_dispatched("web_push", outcome);
+            }
+            for res in &channel_results {
+                let outcome = if res.ok { "delivered" } else { "failed" };
+                metrics.inc_reminders_dispatched(res.kind.as_str(), outcome);
+            }
         }
 
         Ok(DispatchReport {

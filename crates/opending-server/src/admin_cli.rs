@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,14 +15,19 @@ use hmac::{Hmac, Mac};
 use opending_core::{Timestamp, UserId};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use sqlx::Row;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::auth::crypto::{
     generate_random_token, hash_password, now_timestamp, sha256_hex, validate_password_policy,
 };
-use crate::config::{DatabaseBackend, ServerConfig};
+use crate::config::{DatabaseBackend, ServerConfig, sqlite_file_path};
 use crate::db::{DbError, Repository, User, UserRole, connect_repository};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -34,6 +40,8 @@ const SIGNUP_INVITE_HMAC_DOMAIN: &[u8] = b"opending:signup-invite:v1:";
 pub const INVITE_SIGNING_SECRET_ENV: &str = "OPENDING_INVITE_SECRET";
 /// Fallback master secret environment variable when `OPENDING_INVITE_SECRET` is unset.
 const MASTER_KEY_ENV: &str = "OPENDING_MASTER_KEY";
+/// Environment variable overriding the file path for the durable admin signup invites SQLite store.
+pub const ADMIN_INVITES_DB_PATH_ENV: &str = "OPENDING_ADMIN_INVITES_DB_PATH";
 
 /// Top-level `opending-server` binary CLI arguments.
 #[derive(Debug, Parser)]
@@ -186,6 +194,275 @@ pub enum AdminError {
     /// Standard I/O error reading stdin or writing output.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// Durable invite store error.
+    #[error("invite store error: {0}")]
+    InviteStore(String),
+}
+
+/// Persisted record of a CLI-created signup invite stored in [`AdminInviteStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedSignupInvite {
+    /// Unique invite identifier.
+    pub id: Uuid,
+    /// SHA-256 hex digest of the plaintext invite token.
+    pub token_hash: String,
+    /// Maximum allowed redemptions.
+    pub max_uses: u32,
+    /// Number of times this invite has been redeemed.
+    pub used_count: u32,
+    /// Expiration timestamp (UTC epoch ms).
+    pub expires_at: Timestamp,
+    /// Creation timestamp (UTC epoch ms).
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone)]
+enum InviteStoreLocation {
+    InMemory,
+    File(PathBuf),
+}
+
+#[derive(Debug)]
+struct InviteStoreInner {
+    location: InviteStoreLocation,
+    pool: OnceCell<SqlitePool>,
+}
+
+/// Durable SQLite WAL (`0o600` on Unix) or in-memory store for CLI-created signup invites.
+///
+/// Shared between `opending-server admin invite create` and `POST /api/v1/auth/register` so
+/// offline/online CLI invites work seamlessly across both SQLite and PostgreSQL deployments.
+#[derive(Debug, Clone)]
+pub struct AdminInviteStore {
+    inner: Arc<InviteStoreInner>,
+}
+
+impl AdminInviteStore {
+    /// Creates an isolated in-memory invite store (ideal for deterministic tests).
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self {
+            inner: Arc::new(InviteStoreInner {
+                location: InviteStoreLocation::InMemory,
+                pool: OnceCell::new(),
+            }),
+        }
+    }
+
+    /// Creates a file-backed SQLite WAL invite store at `path` (enforcing `0o600` on Unix).
+    #[must_use]
+    pub fn from_file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(InviteStoreInner {
+                location: InviteStoreLocation::File(path.into()),
+                pool: OnceCell::new(),
+            }),
+        }
+    }
+
+    /// Derives an [`AdminInviteStore`] alongside the configured server database:
+    /// - Uses `OPENDING_ADMIN_INVITES_DB_PATH` when set.
+    /// - Otherwise derives a sibling `<stem>-admin-invites.db` next to file-backed SQLite DBs.
+    /// - Uses `./data/opending-admin-invites.db` for PostgreSQL deployments.
+    /// - Uses an isolated in-memory SQLite store for in-memory SQLite test configs.
+    #[must_use]
+    pub fn from_server_config(config: &ServerConfig) -> Self {
+        let location = if let Ok(explicit) = std::env::var(ADMIN_INVITES_DB_PATH_ENV)
+            && !explicit.trim().is_empty()
+        {
+            InviteStoreLocation::File(PathBuf::from(explicit.trim()))
+        } else if let Some(main_db_path) = sqlite_file_path(&config.database_url) {
+            InviteStoreLocation::File(derive_sibling_invites_path(&main_db_path))
+        } else if config.database_backend == DatabaseBackend::Postgres {
+            InviteStoreLocation::File(PathBuf::from("./data/opending-admin-invites.db"))
+        } else {
+            InviteStoreLocation::InMemory
+        };
+
+        Self {
+            inner: Arc::new(InviteStoreInner {
+                location,
+                pool: OnceCell::new(),
+            }),
+        }
+    }
+
+    /// Returns the filesystem path when file-backed.
+    #[must_use]
+    pub fn file_path(&self) -> Option<&Path> {
+        match &self.inner.location {
+            InviteStoreLocation::File(p) => Some(p.as_path()),
+            InviteStoreLocation::InMemory => None,
+        }
+    }
+
+    async fn pool(&self) -> Result<&SqlitePool, AdminError> {
+        self.inner
+            .pool
+            .get_or_try_init(|| async {
+                let pool = match &self.inner.location {
+                    InviteStoreLocation::InMemory => {
+                        let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+                            .map_err(|err| AdminError::InviteStore(err.to_string()))?
+                            .create_if_missing(true)
+                            .journal_mode(SqliteJournalMode::Wal)
+                            .synchronous(SqliteSynchronous::Normal)
+                            .busy_timeout(Duration::from_millis(5000));
+                        SqlitePoolOptions::new()
+                            .max_connections(1)
+                            .connect_with(opts)
+                            .await
+                            .map_err(|err| AdminError::InviteStore(err.to_string()))?
+                    }
+                    InviteStoreLocation::File(path) => {
+                        if let Some(parent) = path.parent()
+                            && !parent.as_os_str().is_empty()
+                            && parent != Path::new(".")
+                            && !parent.exists()
+                        {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        let opts = SqliteConnectOptions::new()
+                            .filename(path)
+                            .create_if_missing(true)
+                            .journal_mode(SqliteJournalMode::Wal)
+                            .synchronous(SqliteSynchronous::Normal)
+                            .busy_timeout(Duration::from_millis(5000));
+                        let pool = SqlitePoolOptions::new()
+                            .max_connections(1)
+                            .connect_with(opts)
+                            .await
+                            .map_err(|err| AdminError::InviteStore(err.to_string()))?;
+
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let perms = std::fs::Permissions::from_mode(0o600);
+                            let _ = std::fs::set_permissions(path, perms);
+                        }
+
+                        pool
+                    }
+                };
+
+                sqlx::query(
+                    "CREATE TABLE IF NOT EXISTS admin_signup_invites (
+                        id TEXT PRIMARY KEY,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        max_uses INTEGER NOT NULL,
+                        used_count INTEGER NOT NULL DEFAULT 0,
+                        expires_at_ms INTEGER NOT NULL,
+                        created_at_ms INTEGER NOT NULL
+                    )",
+                )
+                .execute(&pool)
+                .await
+                .map_err(|err| AdminError::InviteStore(err.to_string()))?;
+
+                Ok(pool)
+            })
+            .await
+    }
+
+    /// Persists a newly generated signup invite (hashed token only — never plaintext).
+    pub async fn insert_invite(&self, invite: &CreatedSignupInvite) -> Result<(), AdminError> {
+        let pool = self.pool().await?;
+        sqlx::query(
+            "INSERT INTO admin_signup_invites
+                (id, token_hash, max_uses, used_count, expires_at_ms, created_at_ms)
+             VALUES (?, ?, ?, 0, ?, ?)",
+        )
+        .bind(invite.id.to_string())
+        .bind(&invite.token_hash)
+        .bind(i64::from(invite.max_uses))
+        .bind(invite.expires_at.as_millis())
+        .bind(invite.issued_at.as_millis())
+        .execute(pool)
+        .await
+        .map_err(|err| AdminError::InviteStore(err.to_string()))?;
+        Ok(())
+    }
+
+    /// Atomically validates and consumes one use of `plaintext_token` if it exists, has not
+    /// expired (`expires_at_ms > now`), and has remaining uses (`used_count < max_uses`).
+    ///
+    /// Returns `Ok(true)` if consumed, `Ok(false)` if invalid, exhausted, or expired.
+    pub async fn consume_invite(
+        &self,
+        plaintext_token: &str,
+        now: Timestamp,
+    ) -> Result<bool, AdminError> {
+        let trimmed = plaintext_token.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let token_hash = sha256_hex(trimmed.as_bytes());
+        let pool = self.pool().await?;
+        let res = sqlx::query(
+            "UPDATE admin_signup_invites
+             SET used_count = used_count + 1
+             WHERE token_hash = ?
+               AND used_count < max_uses
+               AND expires_at_ms > ?",
+        )
+        .bind(&token_hash)
+        .bind(now.as_millis())
+        .execute(pool)
+        .await
+        .map_err(|err| AdminError::InviteStore(err.to_string()))?;
+
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Fetches a persisted invite record by its SHA-256 hex `token_hash`.
+    pub async fn get_invite_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PersistedSignupInvite>, AdminError> {
+        let pool = self.pool().await?;
+        let row = sqlx::query(
+            "SELECT id, token_hash, max_uses, used_count, expires_at_ms, created_at_ms
+             FROM admin_signup_invites
+             WHERE token_hash = ?",
+        )
+        .bind(token_hash)
+        .fetch_optional(pool)
+        .await
+        .map_err(|err| AdminError::InviteStore(err.to_string()))?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id_str: String = row.get("id");
+        let id = Uuid::parse_str(&id_str)
+            .map_err(|err| AdminError::InviteStore(format!("malformed invite id: {err}")))?;
+        let max_uses: i64 = row.get("max_uses");
+        let used_count: i64 = row.get("used_count");
+        let expires_at_ms: i64 = row.get("expires_at_ms");
+        let created_at_ms: i64 = row.get("created_at_ms");
+
+        Ok(Some(PersistedSignupInvite {
+            id,
+            token_hash: row.get("token_hash"),
+            max_uses: u32::try_from(max_uses.max(0)).unwrap_or(u32::MAX),
+            used_count: u32::try_from(used_count.max(0)).unwrap_or(u32::MAX),
+            expires_at: Timestamp::from_millis(expires_at_ms),
+            created_at: Timestamp::from_millis(created_at_ms),
+        }))
+    }
+}
+
+fn derive_sibling_invites_path(main_db_path: &Path) -> PathBuf {
+    let stem = main_db_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("opending");
+    let file_name = format!("{stem}-admin-invites.db");
+    match main_db_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
 }
 
 /// Result of `admin user reset-password`.
@@ -336,12 +613,15 @@ pub async fn run_admin_command<R: BufRead, W: Write>(
             InviteCommand::Create { uses, expires } => {
                 let duration = parse_duration_str(&expires)?;
                 let signing_secret = load_invite_signing_secret_from_env();
-                let created = admin_create_signup_invite(
+                let invite_store = AdminInviteStore::from_server_config(server_config);
+                let created = admin_create_and_persist_signup_invite(
+                    &invite_store,
                     uses,
                     duration,
                     signing_secret.as_deref(),
                     now_timestamp(),
-                )?;
+                )
+                .await?;
                 writeln!(
                     stdout,
                     "Created signup invite (save this token now — it will not be shown again):\n  token: {}\n  id: {}\n  token_hash: {}\n  max_uses: {}\n  expires_at_ms: {}\n  signed: {}",
@@ -623,6 +903,20 @@ pub fn admin_create_signup_invite(
         expires_at,
         signed,
     })
+}
+
+/// Generates a signup invite token and persists its SHA-256 hash, `max_uses`, and expiration
+/// in `store` so `POST /api/v1/auth/register` can verify and atomically consume it.
+pub async fn admin_create_and_persist_signup_invite(
+    store: &AdminInviteStore,
+    max_uses: u32,
+    expires_in: Duration,
+    signing_secret: Option<&[u8]>,
+    now: Timestamp,
+) -> Result<CreatedSignupInvite, AdminError> {
+    let created = admin_create_signup_invite(max_uses, expires_in, signing_secret, now)?;
+    store.insert_invite(&created).await?;
+    Ok(created)
 }
 
 /// Verifies an HMAC-signed signup invite token's signature and expiration timestamp in constant time.
@@ -1236,6 +1530,141 @@ mod tests {
         let inv_str = String::from_utf8(inv_out).unwrap();
         assert!(inv_str.contains("token: od_inv_"));
         assert!(inv_str.contains("max_uses: 3"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn admin_invite_create_succeeds_once_on_register_and_rejects_second_use_and_expired() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("opending-admin-invite-e2e-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("server.db");
+        let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+        let mut cfg = ServerConfig::with_database_url(&db_url).unwrap();
+        cfg.signup_policy = crate::config::SignupPolicy::InviteOnly;
+
+        // Bootstrap first admin user so subsequent registrations enforce InviteOnly.
+        let repo = connect_repository(&cfg).await.unwrap();
+        admin_create_user(
+            repo.as_ref(),
+            "owner@example.com",
+            "Owner Admin",
+            "OwnerStrongPass123!",
+            UserRole::Admin,
+        )
+        .await
+        .unwrap();
+
+        // Run `admin invite create --uses 1 --expires 7d` via CLI dispatch (persists sibling SQLite store).
+        let invite_cli = ServerCli::try_parse_from([
+            "opending-server",
+            "admin",
+            "invite",
+            "create",
+            "--uses",
+            "1",
+            "--expires",
+            "7d",
+        ])
+        .unwrap();
+        let TopLevelCommand::Admin(invite_args) = invite_cli.command.unwrap();
+        let mut inv_out = Vec::new();
+        run_admin_command(
+            invite_args,
+            &cfg,
+            &mut Cursor::new(Vec::new()),
+            &mut inv_out,
+        )
+        .await
+        .unwrap();
+        let inv_str = String::from_utf8(inv_out).unwrap();
+        let plaintext_token = inv_str
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("token: "))
+            .expect("CLI output must print plaintext invite token")
+            .trim()
+            .to_string();
+        assert!(plaintext_token.starts_with(SIGNUP_INVITE_PREFIX));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sibling_path = temp_dir.join("server-admin-invites.db");
+            assert!(sibling_path.exists());
+            let mode = std::fs::metadata(&sibling_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Build HTTP app from the exact same ServerConfig (automatically discovers sibling invite store).
+        let auth_cfg = AuthConfig::from_server_config(&cfg);
+        let state = AppState::new(cfg.clone(), repo, auth_cfg, RealtimeHub::default()).unwrap();
+        let app = build_app(state);
+
+        // 1st registration with the CLI-created 1-use invite MUST succeed (201 Created).
+        let first_reg = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/register")
+            .header(CONTENT_TYPE, "application/json")
+            .header(ORIGIN, "http://localhost:8080")
+            .body(Body::from(
+                json!({
+                    "email": "invitee1@example.com",
+                    "password": "Invitee1Password123!",
+                    "invite_token": plaintext_token
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let first_resp = app.clone().oneshot(first_reg).await.unwrap();
+        assert_eq!(first_resp.status(), StatusCode::CREATED);
+
+        // 2nd registration reusing the exhausted 1-use invite MUST fail (403 Forbidden).
+        let second_reg = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/register")
+            .header(CONTENT_TYPE, "application/json")
+            .header(ORIGIN, "http://localhost:8080")
+            .body(Body::from(
+                json!({
+                    "email": "invitee2@example.com",
+                    "password": "Invitee2Password123!",
+                    "invite_token": plaintext_token
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let second_resp = app.clone().oneshot(second_reg).await.unwrap();
+        assert_eq!(second_resp.status(), StatusCode::FORBIDDEN);
+
+        // Expired invite persisted in the same store MUST also fail (403 Forbidden).
+        let store = AdminInviteStore::from_server_config(&cfg);
+        let past = Timestamp::from_millis(now_timestamp().as_millis() - 10_000);
+        let expired =
+            admin_create_and_persist_signup_invite(&store, 5, Duration::from_secs(1), None, past)
+                .await
+                .unwrap();
+        let expired_reg = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/register")
+            .header(CONTENT_TYPE, "application/json")
+            .header(ORIGIN, "http://localhost:8080")
+            .body(Body::from(
+                json!({
+                    "email": "invitee3@example.com",
+                    "password": "Invitee3Password123!",
+                    "invite_token": expired.token
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let expired_resp = app.oneshot(expired_reg).await.unwrap();
+        assert_eq!(expired_resp.status(), StatusCode::FORBIDDEN);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

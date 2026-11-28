@@ -90,14 +90,24 @@ impl MetricsConfig {
 /// [`subtle::ConstantTimeEq`] over SHA-256 digests so neither token bytes nor token length leak.
 #[must_use]
 pub fn authorize_metrics_bearer(expected: &str, headers: &HeaderMap) -> bool {
-    let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+    let Some(raw) = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+    else {
         return false;
     };
     let trimmed = raw.trim();
-    if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    let bytes = trimmed.as_bytes();
+    let (Some(prefix), Some(rest)) = (bytes.get(..7), bytes.get(7..)) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(b"bearer ") {
         return false;
     }
-    let provided = trimmed[7..].trim();
+    let Ok(rest_str) = std::str::from_utf8(rest) else {
+        return false;
+    };
+    let provided = rest_str.trim();
     if provided.is_empty() {
         return false;
     }
@@ -293,6 +303,17 @@ impl MetricsRegistry {
         self.inner
             .backup_failures_total
             .fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Sets both backup metrics (`opending_backup_last_success_timestamp` and
+    /// `opending_backup_failures_total`) from a backup service snapshot.
+    pub fn set_backup_metrics(&self, last_success_timestamp: i64, failures_total: u64) {
+        self.inner
+            .backup_last_success_timestamp
+            .store(last_success_timestamp.max(0), Ordering::Relaxed);
+        self.inner
+            .backup_failures_total
+            .store(failures_total, Ordering::Relaxed);
     }
 
     /// Serializes all metrics in Prometheus text exposition format (`0.0.4`).

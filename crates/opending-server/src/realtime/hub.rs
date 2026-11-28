@@ -102,6 +102,7 @@ struct HubInner {
     channels: RwLock<HashMap<String, broadcast::Sender<HubEnvelope>>>,
     next_event_id: AtomicU64,
     config: RealtimeConfig,
+    metrics: RwLock<Option<Arc<crate::observability::MetricsRegistry>>>,
 }
 
 /// Scoped broadcast pub/sub hub keyed by `user:{id}`, `area:{id}`, and `project:{id}`.
@@ -137,8 +138,29 @@ impl RealtimeHub {
                     channel_capacity: capacity,
                     heartbeat_interval,
                 },
+                metrics: RwLock::new(None),
             }),
         }
+    }
+
+    /// Attaches a Prometheus [`crate::observability::MetricsRegistry`] to track active WS connections.
+    pub fn attach_metrics(&self, metrics: Arc<crate::observability::MetricsRegistry>) {
+        let mut guard = self
+            .inner
+            .metrics
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(metrics);
+    }
+
+    /// Returns the attached Prometheus [`crate::observability::MetricsRegistry`], if configured.
+    #[must_use]
+    pub fn metrics(&self) -> Option<Arc<crate::observability::MetricsRegistry>> {
+        self.inner
+            .metrics
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Creates a [`RealtimeHub`] with a custom heartbeat interval (useful in tests).

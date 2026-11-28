@@ -332,6 +332,7 @@ pub struct WebhookService {
     health: RwLock<HashMap<Uuid, EndpointHealth>>,
     latencies: StdMutex<LatencyCache>,
     in_flight: StdMutex<HashSet<Uuid>>,
+    metrics: Option<Arc<crate::observability::MetricsRegistry>>,
 }
 
 impl fmt::Debug for WebhookService {
@@ -357,6 +358,20 @@ impl WebhookService {
             health: RwLock::new(HashMap::new()),
             latencies: StdMutex::new(LatencyCache::default()),
             in_flight: StdMutex::new(HashSet::new()),
+            metrics: None,
+        }
+    }
+
+    /// Attaches an optional Prometheus [`crate::observability::MetricsRegistry`] to track failed webhook deliveries.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<crate::observability::MetricsRegistry>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    fn record_failed_delivery_metric(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.inc_webhooks_failed(1);
         }
     }
 
@@ -556,6 +571,7 @@ impl WebhookService {
             delivery.delivered_at = Some(now_timestamp());
         } else {
             delivery.status = WebhookDeliveryStatus::Failed;
+            self.record_failed_delivery_metric();
         }
         self.repo.upsert_webhook_delivery(&delivery).await?;
 
@@ -926,9 +942,11 @@ impl WebhookService {
                 }
                 delivery.status = WebhookDeliveryStatus::Failed;
                 delivery.next_attempt_at = None;
+                self.record_failed_delivery_metric();
             } else if delivery.attempt_count >= self.config.max_attempts.max(1) {
                 delivery.status = WebhookDeliveryStatus::Failed;
                 delivery.next_attempt_at = None;
+                self.record_failed_delivery_metric();
             } else {
                 let delay = self.backoff_for_attempt(delivery.attempt_count);
                 let next_at = Timestamp::from_millis(
