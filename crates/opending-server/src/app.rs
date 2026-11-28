@@ -1,0 +1,296 @@
+//! Top-level Axum 0.8 server assembly (`AppState`, `build_app`), middleware layers,
+//! auth-to-sharing bridge with `ScopeRevoked` fan-out, and optional SPA static serving.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{FromRef, Request, State};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName};
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Serialize;
+use tower::ServiceExt;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::request_id::{
+    MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
+};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::TraceLayer;
+use uuid::Uuid;
+
+use crate::auth::extractor::resolve_auth_context;
+use crate::auth::passkey::normalize_origin;
+use crate::auth::{
+    ApiErrorBody, AuthConfig, AuthState, Error as AuthError, Scope, auth_router, tokens_router,
+};
+use crate::config::ServerConfig;
+use crate::db::Repository;
+use crate::realtime::{RealtimeHub, realtime_router};
+use crate::sharing::{RemoveMemberResponse, SharingActor, SharingService, sharing_router};
+use crate::sync::{SyncService, sync_router};
+
+/// Canonical `X-Request-Id` header name.
+pub const X_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+
+/// Environment variable pointing to an optional prebuilt web UI directory for static/SPA serving.
+pub const STATIC_DIR_ENV: &str = "OPENDING_STATIC_DIR";
+
+/// Maximum body size buffered when inspecting `DELETE /api/v1/shares/...` revocation responses.
+const MAX_REVOCATION_BODY_BYTES: usize = 1024 * 1024;
+
+/// Unified application state shared across all HTTP, WebSocket, and SSE handlers.
+#[derive(Debug, Clone)]
+pub struct AppState {
+    /// Server runtime configuration.
+    pub config: ServerConfig,
+    /// Unified SQLite/PostgreSQL storage repository.
+    pub repo: Arc<dyn Repository>,
+    /// Authentication subsystem state.
+    pub auth: AuthState,
+    /// Container sharing and RBAC service.
+    pub sharing: Arc<SharingService<dyn Repository>>,
+    /// Authoritative sync engine service.
+    pub sync: Arc<SyncService>,
+    /// Scoped WebSocket/SSE pub/sub fan-out hub.
+    pub realtime: RealtimeHub,
+    /// Optional static frontend asset directory (`OPENDING_STATIC_DIR`).
+    pub static_dir: Option<PathBuf>,
+}
+
+impl AppState {
+    /// Constructs a new [`AppState`] with explicit [`AuthConfig`] and [`RealtimeHub`].
+    pub fn new(
+        config: ServerConfig,
+        repo: Arc<dyn Repository>,
+        auth_config: AuthConfig,
+        realtime: RealtimeHub,
+    ) -> Result<Self, AuthError> {
+        let auth = AuthState::new(Arc::clone(&repo), auth_config)?;
+        let sharing = Arc::new(SharingService::new(Arc::clone(&repo)));
+        let sync = Arc::new(SyncService::new(
+            Arc::clone(&repo),
+            Arc::clone(&sharing),
+            realtime.clone(),
+        ));
+        Ok(Self {
+            config,
+            repo,
+            auth,
+            sharing,
+            sync,
+            realtime,
+            static_dir: None,
+        })
+    }
+
+    /// Constructs a new [`AppState`] deriving [`AuthConfig`] from [`ServerConfig`] and using
+    /// default [`RealtimeHub`] settings.
+    pub fn from_config_and_repo(
+        config: ServerConfig,
+        repo: Arc<dyn Repository>,
+    ) -> Result<Self, AuthError> {
+        let auth_config = AuthConfig::from_server_config(&config);
+        Self::new(config, repo, auth_config, RealtimeHub::default())
+    }
+
+    /// Configures an optional static asset directory for SPA serving.
+    #[must_use]
+    pub fn with_static_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.static_dir = dir;
+        self
+    }
+}
+
+impl FromRef<AppState> for AuthState {
+    fn from_ref(input: &AppState) -> Self {
+        input.auth.clone()
+    }
+}
+
+impl FromRef<AppState> for Arc<SyncService> {
+    fn from_ref(input: &AppState) -> Self {
+        Arc::clone(&input.sync)
+    }
+}
+
+impl FromRef<AppState> for RealtimeHub {
+    fn from_ref(input: &AppState) -> Self {
+        input.realtime.clone()
+    }
+}
+
+impl FromRef<AppState> for Arc<SharingService<dyn Repository>> {
+    fn from_ref(input: &AppState) -> Self {
+        Arc::clone(&input.sharing)
+    }
+}
+
+/// Health check response body returned by `GET /healthz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HealthResponse {
+    /// Static `"ok"` health indicator.
+    pub status: &'static str,
+}
+
+async fn healthz_handler() -> (StatusCode, Json<HealthResponse>) {
+    (StatusCode::OK, Json(HealthResponse { status: "ok" }))
+}
+
+/// Generates time-ordered UUIDv7 request IDs for the `X-Request-Id` header.
+#[derive(Debug, Clone, Copy, Default)]
+struct UuidV7RequestId;
+
+impl MakeRequestId for UuidV7RequestId {
+    fn make_request_id<B>(&mut self, _request: &axum::http::Request<B>) -> Option<RequestId> {
+        let value = HeaderValue::from_str(&Uuid::now_v7().to_string()).ok()?;
+        Some(RequestId::new(value))
+    }
+}
+
+/// Assembles the complete Axum 0.8 HTTP + WebSocket + SSE [`Router`].
+pub fn build_app(state: AppState) -> Router {
+    let auth_routes = auth_router()
+        .merge(tokens_router())
+        .with_state(state.auth.clone());
+
+    let sharing_routes = sharing_router(Arc::clone(&state.sharing)).layer(
+        middleware::from_fn_with_state(state.clone(), sharing_auth_and_revocation_middleware),
+    );
+
+    let sync_routes = sync_router::<AppState>().with_state(state.clone());
+    let realtime_routes = realtime_router::<AppState>().with_state(state.clone());
+
+    let mut router = Router::new()
+        .route("/healthz", get(healthz_handler))
+        .merge(auth_routes)
+        .merge(sharing_routes)
+        .merge(sync_routes)
+        .merge(realtime_routes);
+
+    if let Some(static_dir) = state.static_dir.as_ref().filter(|dir| dir.is_dir()) {
+        let dir = static_dir.clone();
+        router = router.fallback(move |req: Request| {
+            let dir = dir.clone();
+            async move { serve_static_or_api_404(dir, req).await }
+        });
+    } else {
+        router = router.fallback(api_not_found_handler);
+    }
+
+    let cors = build_cors_layer(&state.config);
+
+    router
+        .layer(cors)
+        .layer(PropagateRequestIdLayer::new(X_REQUEST_ID_HEADER))
+        .layer(TraceLayer::new_for_http())
+        .layer(SetRequestIdLayer::new(X_REQUEST_ID_HEADER, UuidV7RequestId))
+}
+
+/// Authenticates `/api/v1/shares/*` requests, injects [`SharingActor`], and publishes
+/// [`crate::realtime::LiveDeltaEvent::ScopeRevoked`] + persistent `scope_revoked` sync ops
+/// whenever a member is removed or leaves a shared container.
+async fn sharing_auth_and_revocation_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, AuthError> {
+    let auth = resolve_auth_context(&state.auth, req.method(), req.headers()).await?;
+    if req.method() == Method::GET {
+        auth.require_any_scope(&[Scope::Read, Scope::Sync, Scope::Admin])?;
+    } else {
+        auth.require_any_scope(&[Scope::WriteTasks, Scope::Sync, Scope::Admin])?;
+    }
+
+    let is_member_delete = req.method() == Method::DELETE;
+    req.extensions_mut().insert(SharingActor {
+        user_id: auth.user_id,
+    });
+
+    let response = next.run(req).await;
+
+    if is_member_delete && response.status() == StatusCode::OK {
+        let (parts, body) = response.into_parts();
+        if let Ok(bytes) = to_bytes(body, MAX_REVOCATION_BODY_BYTES).await {
+            if let Ok(parsed) = serde_json::from_slice::<RemoveMemberResponse>(&bytes)
+                && !parsed.revoked.is_empty()
+                && let Err(err) = state
+                    .sync
+                    .publish_scope_revocations(auth.user_id, &parsed.revoked)
+                    .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    actor_id = %auth.user_id,
+                    "failed to persist/broadcast scope revocation events"
+                );
+            }
+            return Ok(Response::from_parts(parts, Body::from(bytes)));
+        }
+        return Ok(Response::from_parts(parts, Body::empty()));
+    }
+
+    Ok(response)
+}
+
+async fn api_not_found_handler() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiErrorBody {
+            code: "not_found".to_string(),
+            message: "endpoint not found".to_string(),
+            details: None,
+        }),
+    )
+        .into_response()
+}
+
+async fn serve_static_or_api_404(static_dir: PathBuf, req: Request) -> Response {
+    let path = req.uri().path();
+    if path == "/api" || path.starts_with("/api/") {
+        return api_not_found_handler().await;
+    }
+
+    let index_path = static_dir.join("index.html");
+    let service = ServeDir::new(&static_dir).fallback(ServeFile::new(index_path));
+    match service.oneshot(req).await {
+        Ok(resp) => resp.into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "static file service error");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+fn build_cors_layer(config: &ServerConfig) -> CorsLayer {
+    let mut allowed: Vec<HeaderValue> = config
+        .cors_allowed_origins
+        .iter()
+        .filter_map(|raw| normalize_origin(raw))
+        .filter_map(|origin| HeaderValue::from_str(&origin).ok())
+        .collect();
+
+    if allowed.is_empty()
+        && let Some(origin) = normalize_origin(&config.public_url)
+        && let Ok(val) = HeaderValue::from_str(&origin)
+    {
+        allowed.push(val);
+    }
+
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT, X_REQUEST_ID_HEADER])
+        .expose_headers([X_REQUEST_ID_HEADER])
+        .allow_credentials(true)
+}
