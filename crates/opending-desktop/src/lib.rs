@@ -98,7 +98,7 @@ pub fn run() {
                 socket_path,
                 Arc::new(move |req| match req {
                     IpcRequest::OpenQuickEntry { prefill } => {
-                        hud::show_quick_entry(&app_handle, prefill)
+                        hud::show_quick_entry_on_main_thread(&app_handle, prefill)
                     }
                 }),
             ) {

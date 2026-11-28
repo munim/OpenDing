@@ -226,6 +226,20 @@ pub fn should_skip_explicit_positioning() -> bool {
     !capabilities().supports_explicit_positioning
 }
 
+/// Returns `true` when explicit main-thread marshaling is required on this host and the caller
+/// is currently executing off the UI/AppKit main thread.
+#[must_use]
+pub fn needs_main_thread_dispatch() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        !macos::is_main_thread()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Applies OS-specific borderless floating overlay polish to the `quick-entry` window.
 pub fn configure_hud_window(window: &WebviewWindow) -> Result<(), String> {
     #[cfg(target_os = "macos")]

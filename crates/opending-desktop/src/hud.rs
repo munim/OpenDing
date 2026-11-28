@@ -3,13 +3,13 @@
 //! The `quick-entry` WebView is pre-warmed on app boot pointing at `/quick-entry` and is never
 //! destroyed on dismiss; show/hide cycles only reposition, show/hide, and emit `opending://qe-reset`.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    App, AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Monitor, Position, Size,
+    App, AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, Position, Size,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
@@ -175,6 +175,70 @@ pub struct HudPosition {
     pub scale_factor: f64,
 }
 
+/// Physical-pixel monitor bounds and HiDPI scale factor from the OS virtual desktop.
+///
+/// Preserves the raw physical origin (`phys_x`, `phys_y`) untouched so mixed-DPI multi-monitor
+/// placement computes exact `Position::Physical` coordinates without cross-monitor DPI drift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicalMonitorRect {
+    /// Physical origin X coordinate in OS virtual screen pixels.
+    pub phys_x: i32,
+    /// Physical origin Y coordinate in OS virtual screen pixels.
+    pub phys_y: i32,
+    /// Physical monitor width in pixels.
+    pub phys_width: u32,
+    /// Physical monitor height in pixels.
+    pub phys_height: u32,
+    /// Display HiDPI scale factor (sanitized into `0.5..=4.0`).
+    pub scale_factor: f64,
+}
+
+impl PhysicalMonitorRect {
+    /// Constructs a [`PhysicalMonitorRect`] directly from a Tauri [`Monitor`] handle.
+    #[must_use]
+    pub fn from_tauri_monitor(monitor: &Monitor) -> Self {
+        let pos = monitor.position();
+        let size = monitor.size();
+        Self {
+            phys_x: pos.x,
+            phys_y: pos.y,
+            phys_width: size.width,
+            phys_height: size.height,
+            scale_factor: sanitize_scale_factor(monitor.scale_factor()),
+        }
+    }
+
+    /// Returns `true` when `phys_point` lies within this monitor's physical bounds.
+    #[must_use]
+    pub fn contains_physical_point(&self, phys_point: ScreenPoint) -> bool {
+        if self.phys_width == 0 || self.phys_height == 0 || !phys_point.is_finite() {
+            return false;
+        }
+        let left = f64::from(self.phys_x);
+        let top = f64::from(self.phys_y);
+        let right = left + f64::from(self.phys_width);
+        let bottom = top + f64::from(self.phys_height);
+        phys_point.x >= left && phys_point.x < right && phys_point.y >= top && phys_point.y < bottom
+    }
+
+    /// Returns `true` when dimensions are strictly positive.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.phys_width > 0 && self.phys_height > 0
+    }
+}
+
+/// Computed physical top-left position for `Position::Physical` placement on mixed-DPI displays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicalHudPosition {
+    /// Physical X coordinate in virtual screen pixels.
+    pub x: i32,
+    /// Physical Y coordinate in virtual screen pixels.
+    pub y: i32,
+    /// Target monitor's effective clamped HiDPI scale factor.
+    pub scale_factor: f64,
+}
+
 /// Payload emitted via [`HUD_RESET_EVENT`] (`opending://qe-reset`) whenever the HUD is revealed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickEntryResetPayload {
@@ -299,17 +363,71 @@ fn snap_to_scale(value: f64, scale: f64) -> f64 {
     (value * scale).round() / scale
 }
 
+/// Selects the physical monitor containing `cursor_phys`, falling back to the first valid monitor.
+#[must_use]
+pub fn select_active_physical_monitor(
+    monitors: &[PhysicalMonitorRect],
+    cursor_phys: Option<ScreenPoint>,
+) -> Option<PhysicalMonitorRect> {
+    if let Some(cursor) = cursor_phys.filter(ScreenPoint::is_finite)
+        && let Some(found) = monitors
+            .iter()
+            .copied()
+            .find(|monitor| monitor.contains_physical_point(cursor))
+    {
+        return Some(found);
+    }
+    monitors.iter().copied().find(PhysicalMonitorRect::is_valid)
+}
+
+/// Computes exact physical `(x, y)` coordinates on `monitor` for mixed-DPI multi-monitor setups.
+///
+/// Computes centered upper-third logical offsets relative to `(0, 0)` on `monitor`, scales ONLY
+/// those local offsets by `monitor.scale_factor`, and adds them directly to `monitor.phys_x/y`.
+#[must_use]
+pub fn compute_hud_physical_position(
+    monitor: PhysicalMonitorRect,
+    cursor_phys: Option<ScreenPoint>,
+    hud_size: HudSize,
+) -> PhysicalHudPosition {
+    let scale = sanitize_scale_factor(monitor.scale_factor);
+    let local_rect = MonitorRect {
+        x: 0.0,
+        y: 0.0,
+        width: f64::from(monitor.phys_width) / scale,
+        height: f64::from(monitor.phys_height) / scale,
+        scale_factor: scale,
+    };
+    let local_cursor = cursor_phys.filter(ScreenPoint::is_finite).map(|cursor| {
+        ScreenPoint::new(
+            (cursor.x - f64::from(monitor.phys_x)) / scale,
+            (cursor.y - f64::from(monitor.phys_y)) / scale,
+        )
+    });
+    let offset = compute_hud_position(local_rect, local_cursor, hud_size);
+    let dx = (offset.x * scale).round() as i32;
+    let dy = (offset.y * scale).round() as i32;
+
+    PhysicalHudPosition {
+        x: monitor.phys_x.saturating_add(dx),
+        y: monitor.phys_y.saturating_add(dy),
+        scale_factor: scale,
+    }
+}
+
 /// Platform window operations required by [`HudController`].
 ///
 /// Abstracted behind a trait so the full show/hide/blur/resize state machine and `<50 ms`
 /// latency harness run deterministically in unit tests without spawning a GUI WebView.
 pub trait HudWindowDriver {
-    /// Returns the active monitor rect and optional cursor position in logical coordinates.
-    fn active_monitor_and_cursor(&self) -> (Option<MonitorRect>, Option<ScreenPoint>);
+    /// Returns the active physical monitor rect and optional physical cursor position.
+    fn active_physical_monitor_and_cursor(
+        &self,
+    ) -> (Option<PhysicalMonitorRect>, Option<ScreenPoint>);
     /// Returns `true` when explicit `(x, y)` positioning should be applied (false on Wayland).
     fn should_position(&self) -> bool;
-    /// Moves ONLY the `quick-entry` window to `position`.
-    fn set_position(&self, position: HudPosition) -> Result<(), String>;
+    /// Moves ONLY the `quick-entry` window to physical `position`.
+    fn set_physical_position(&self, position: PhysicalHudPosition) -> Result<(), String>;
     /// Resizes ONLY the `quick-entry` window to `(width, height)` in logical points.
     fn set_size(&self, width: f64, height: f64) -> Result<(), String>;
     /// Shows and focuses ONLY the `quick-entry` window without raising the main window.
@@ -428,14 +546,14 @@ impl HudController {
         }
 
         if driver.should_position() {
-            let (monitor, cursor) = driver.active_monitor_and_cursor();
+            let (monitor, cursor) = driver.active_physical_monitor_and_cursor();
             if let Some(monitor_rect) = monitor {
-                let pos = compute_hud_position(
+                let pos = compute_hud_physical_position(
                     monitor_rect,
                     cursor,
                     HudSize::new(HUD_WIDTH, self.current_height()),
                 );
-                driver.set_position(pos)?;
+                driver.set_physical_position(pos)?;
             }
         }
 
@@ -466,9 +584,12 @@ impl HudController {
     }
 
     /// Hides the Quick Entry HUD without destroying the WebView and restores OS focus cleanly.
+    ///
+    /// Clears `visible` and `sub_picker_open` and takes `previous_app` BEFORE invoking
+    /// `driver.hide_hud()` so any synchronous `WindowEvent::Focused(false)` blur callback fired
+    /// while hiding never re-enters `hide_with_driver` or double-restores OS focus.
     pub fn hide_with_driver(&self, driver: &dyn HudWindowDriver) -> Result<(), String> {
-        driver.hide_hud()?;
-        self.visible.store(false, Ordering::Release);
+        let was_visible = self.visible.swap(false, Ordering::AcqRel);
         self.sub_picker_open.store(false, Ordering::Release);
 
         let previous = self
@@ -476,7 +597,22 @@ impl HudController {
             .lock()
             .ok()
             .and_then(|mut guard| guard.take());
-        let _ = driver.restore_previous_app(previous.as_ref());
+
+        if let Err(err) = driver.hide_hud() {
+            if was_visible {
+                self.visible.store(true, Ordering::Release);
+            }
+            if let Ok(mut guard) = self.previous_app.lock()
+                && guard.is_none()
+            {
+                *guard = previous;
+            }
+            return Err(err);
+        }
+
+        if was_visible || previous.is_some() {
+            let _ = driver.restore_previous_app(previous.as_ref());
+        }
         Ok(())
     }
 
@@ -528,33 +664,31 @@ impl<'a> TauriHudDriver<'a> {
 }
 
 impl HudWindowDriver for TauriHudDriver<'_> {
-    fn active_monitor_and_cursor(&self) -> (Option<MonitorRect>, Option<ScreenPoint>) {
+    fn active_physical_monitor_and_cursor(
+        &self,
+    ) -> (Option<PhysicalMonitorRect>, Option<ScreenPoint>) {
         let window = self.app.get_webview_window(HUD_WINDOW_LABEL);
-        let raw_cursor = self.app.cursor_position().ok();
+        let cursor_phys = self
+            .app
+            .cursor_position()
+            .ok()
+            .map(|pos| ScreenPoint::new(pos.x, pos.y));
 
-        let monitors: Vec<Monitor> = window
+        let monitors: Vec<PhysicalMonitorRect> = window
             .as_ref()
             .and_then(|win| win.available_monitors().ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .iter()
+            .map(PhysicalMonitorRect::from_tauri_monitor)
+            .collect();
 
-        // First match cursor directly in physical virtual-screen coordinates for mixed-DPI accuracy.
-        if let Some(cursor) = raw_cursor {
-            for monitor in &monitors {
-                let pos = monitor.position();
-                let size = monitor.size();
-                let left = f64::from(pos.x);
-                let top = f64::from(pos.y);
-                let right = left + f64::from(size.width);
-                let bottom = top + f64::from(size.height);
-                if cursor.x >= left && cursor.x < right && cursor.y >= top && cursor.y < bottom {
-                    let rect = MonitorRect::from_tauri_monitor(monitor);
-                    let scale = sanitize_scale_factor(monitor.scale_factor());
-                    return (
-                        Some(rect),
-                        Some(ScreenPoint::new(cursor.x / scale, cursor.y / scale)),
-                    );
-                }
-            }
+        if let Some(cursor) = cursor_phys
+            && let Some(found) = monitors
+                .iter()
+                .copied()
+                .find(|monitor| monitor.contains_physical_point(cursor))
+        {
+            return (Some(found), Some(cursor));
         }
 
         // Fall back to current/primary monitor when cursor is unavailable or out of bounds.
@@ -566,26 +700,20 @@ impl HudWindowDriver for TauriHudDriver<'_> {
                     .as_ref()
                     .and_then(|win| win.primary_monitor().ok().flatten())
             })
-            .or_else(|| monitors.into_iter().next());
+            .map(|monitor| PhysicalMonitorRect::from_tauri_monitor(&monitor))
+            .or_else(|| select_active_physical_monitor(&monitors, None));
 
-        let rect = fallback_monitor
-            .as_ref()
-            .map(MonitorRect::from_tauri_monitor);
-        let logical_cursor = raw_cursor.map(|cursor| {
-            let scale = rect.map_or(1.0, |m| m.scale_factor);
-            ScreenPoint::new(cursor.x / scale, cursor.y / scale)
-        });
-        (rect, logical_cursor)
+        (fallback_monitor, cursor_phys)
     }
 
     fn should_position(&self) -> bool {
         !window_platform::should_skip_explicit_positioning()
     }
 
-    fn set_position(&self, position: HudPosition) -> Result<(), String> {
+    fn set_physical_position(&self, position: PhysicalHudPosition) -> Result<(), String> {
         let window = self.hud_window()?;
         window
-            .set_position(Position::Logical(LogicalPosition::new(
+            .set_position(Position::Physical(PhysicalPosition::new(
                 position.x, position.y,
             )))
             .map_err(|err| format!("failed to position quick-entry window: {err}"))
@@ -675,9 +803,27 @@ fn ensure_quick_entry_route(window: &WebviewWindow) {
     }
 }
 
-/// Reveals ONLY the pre-warmed `quick-entry` HUD on the active monitor without pulling the main
-/// window forward, emitting `opending://qe-reset` with optional prefill data.
-pub fn show_quick_entry(app: &AppHandle, prefill: Option<QuickEntryPrefill>) -> Result<(), String> {
+fn run_on_main_thread_sync<T, F>(app: &AppHandle, task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppHandle) -> Result<T, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel::<Result<T, String>>(1);
+    let app_handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = task(&app_handle);
+        let _ = tx.send(result);
+    })
+    .map_err(|err| format!("failed to dispatch HUD action to main thread: {err}"))?;
+
+    rx.recv()
+        .map_err(|err| format!("main-thread HUD dispatch channel closed: {err}"))?
+}
+
+fn show_quick_entry_direct(
+    app: &AppHandle,
+    prefill: Option<QuickEntryPrefill>,
+) -> Result<(), String> {
     let driver = TauriHudDriver { app };
     if let Some(state) = app.try_state::<DesktopState>() {
         state.hud().show_with_driver(&driver, prefill).map(|_| ())
@@ -687,9 +833,7 @@ pub fn show_quick_entry(app: &AppHandle, prefill: Option<QuickEntryPrefill>) -> 
     }
 }
 
-/// Hides the pre-warmed `quick-entry` HUD (never destroying its WebView) and restores focus to
-/// the previously active external OS application.
-pub fn hide_quick_entry(app: &AppHandle) -> Result<(), String> {
+fn hide_quick_entry_direct(app: &AppHandle) -> Result<(), String> {
     let driver = TauriHudDriver { app };
     if let Some(state) = app.try_state::<DesktopState>() {
         state.hud().hide_with_driver(&driver)
@@ -698,6 +842,39 @@ pub fn hide_quick_entry(app: &AppHandle) -> Result<(), String> {
         let _ = window_platform::restore_previous_app();
         Ok(())
     }
+}
+
+/// Marshals [`show_quick_entry`] onto the UI/AppKit main thread (safe for background callers
+/// such as the Tokio IPC server).
+pub fn show_quick_entry_on_main_thread(
+    app: &AppHandle,
+    prefill: Option<QuickEntryPrefill>,
+) -> Result<(), String> {
+    run_on_main_thread_sync(app, move |main_app| {
+        show_quick_entry_direct(main_app, prefill)
+    })
+}
+
+/// Reveals ONLY the pre-warmed `quick-entry` HUD on the active monitor without pulling the main
+/// window forward, emitting `opending://qe-reset` with optional prefill data.
+///
+/// Automatically dispatches onto the AppKit/UI main thread when invoked from a background thread.
+pub fn show_quick_entry(app: &AppHandle, prefill: Option<QuickEntryPrefill>) -> Result<(), String> {
+    if window_platform::needs_main_thread_dispatch() {
+        return show_quick_entry_on_main_thread(app, prefill);
+    }
+    show_quick_entry_direct(app, prefill)
+}
+
+/// Hides the pre-warmed `quick-entry` HUD (never destroying its WebView) and restores focus to
+/// the previously active external OS application.
+///
+/// Automatically dispatches onto the AppKit/UI main thread when invoked from a background thread.
+pub fn hide_quick_entry(app: &AppHandle) -> Result<(), String> {
+    if window_platform::needs_main_thread_dispatch() {
+        return run_on_main_thread_sync(app, hide_quick_entry_direct);
+    }
+    hide_quick_entry_direct(app)
 }
 
 /// Handles a `quick-entry` blur event, dismissing ONLY when no floating sub-picker is open.
@@ -737,7 +914,7 @@ mod tests {
 
     #[derive(Debug)]
     struct MockHudDriver {
-        monitor: Option<MonitorRect>,
+        monitor: Option<PhysicalMonitorRect>,
         cursor: Option<ScreenPoint>,
         should_position: bool,
         previous_to_capture: Option<PreviousAppHandle>,
@@ -746,14 +923,14 @@ mod tests {
         main_window_pulled: AtomicBool,
         webview_destroyed: AtomicBool,
         restore_count: AtomicUsize,
-        last_position: Mutex<Option<HudPosition>>,
+        last_position: Mutex<Option<PhysicalHudPosition>>,
         last_size: Mutex<Option<(f64, f64)>>,
         emitted_resets: Mutex<Vec<QuickEntryResetPayload>>,
         restored_handles: Mutex<Vec<PreviousAppHandle>>,
     }
 
     impl MockHudDriver {
-        fn new(monitor: MonitorRect, cursor: Option<ScreenPoint>) -> Self {
+        fn new(monitor: PhysicalMonitorRect, cursor: Option<ScreenPoint>) -> Self {
             Self {
                 monitor: Some(monitor),
                 cursor,
@@ -773,7 +950,9 @@ mod tests {
     }
 
     impl HudWindowDriver for MockHudDriver {
-        fn active_monitor_and_cursor(&self) -> (Option<MonitorRect>, Option<ScreenPoint>) {
+        fn active_physical_monitor_and_cursor(
+            &self,
+        ) -> (Option<PhysicalMonitorRect>, Option<ScreenPoint>) {
             (self.monitor, self.cursor)
         }
 
@@ -781,7 +960,7 @@ mod tests {
             self.should_position
         }
 
-        fn set_position(&self, position: HudPosition) -> Result<(), String> {
+        fn set_physical_position(&self, position: PhysicalHudPosition) -> Result<(), String> {
             *self.last_position.lock().unwrap() = Some(position);
             Ok(())
         }
@@ -917,14 +1096,14 @@ mod tests {
     fn hud_controller_blur_guard_suppresses_dismiss_while_sub_picker_is_open() {
         let controller = HudController::new();
         let driver = MockHudDriver::new(
-            MonitorRect {
-                x: 0.0,
-                y: 0.0,
-                width: 1440.0,
-                height: 900.0,
+            PhysicalMonitorRect {
+                phys_x: 0,
+                phys_y: 0,
+                phys_width: 2880,
+                phys_height: 1800,
                 scale_factor: 2.0,
             },
-            Some(ScreenPoint::new(500.0, 400.0)),
+            Some(ScreenPoint::new(1000.0, 800.0)),
         );
 
         let _ = controller.show_with_driver(&driver, None).unwrap();
@@ -946,14 +1125,14 @@ mod tests {
     fn hud_controller_warm_show_hide_cycle_stays_under_50ms_and_never_pulls_main_window() {
         let controller = HudController::new();
         let driver = MockHudDriver::new(
-            MonitorRect {
-                x: 0.0,
-                y: 0.0,
-                width: 1920.0,
-                height: 1080.0,
+            PhysicalMonitorRect {
+                phys_x: 0,
+                phys_y: 0,
+                phys_width: 3840,
+                phys_height: 2160,
                 scale_factor: 2.0,
             },
-            Some(ScreenPoint::new(960.0, 540.0)),
+            Some(ScreenPoint::new(1920.0, 1080.0)),
         );
 
         for cycle in 0..10 {
@@ -993,11 +1172,11 @@ mod tests {
     fn hud_controller_resize_clamps_without_changing_width() {
         let controller = HudController::new();
         let driver = MockHudDriver::new(
-            MonitorRect {
-                x: 0.0,
-                y: 0.0,
-                width: 1440.0,
-                height: 900.0,
+            PhysicalMonitorRect {
+                phys_x: 0,
+                phys_y: 0,
+                phys_width: 2880,
+                phys_height: 1800,
                 scale_factor: 2.0,
             },
             None,
@@ -1010,5 +1189,149 @@ mod tests {
         let h2 = controller.resize_with_driver(&driver, 900.0).unwrap();
         assert_eq!(h2, HUD_MAX_HEIGHT);
         assert_eq!(*driver.last_size.lock().unwrap(), Some((HUD_WIDTH, 560.0)));
+    }
+
+    #[test]
+    fn hud_controller_hide_handles_synchronous_reentrant_blur_without_double_hide_or_restore() {
+        struct ReentrantBlurDriver<'a> {
+            controller: &'a HudController,
+            hide_count: AtomicUsize,
+            restore_count: AtomicUsize,
+            blur_reentry_dismissed: AtomicBool,
+        }
+
+        impl HudWindowDriver for ReentrantBlurDriver<'_> {
+            fn active_physical_monitor_and_cursor(
+                &self,
+            ) -> (Option<PhysicalMonitorRect>, Option<ScreenPoint>) {
+                (
+                    Some(PhysicalMonitorRect {
+                        phys_x: 0,
+                        phys_y: 0,
+                        phys_width: 1920,
+                        phys_height: 1080,
+                        scale_factor: 1.0,
+                    }),
+                    None,
+                )
+            }
+
+            fn should_position(&self) -> bool {
+                true
+            }
+
+            fn set_physical_position(&self, _position: PhysicalHudPosition) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn set_size(&self, _width: f64, _height: f64) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn show_and_focus_hud(&self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn hide_hud(&self) -> Result<(), String> {
+                self.hide_count.fetch_add(1, Ordering::SeqCst);
+                // Simulate OS synchronously dispatching WindowEvent::Focused(false) inside hide().
+                let dismissed = self.controller.on_blur_with_driver(self)?;
+                self.blur_reentry_dismissed
+                    .store(dismissed, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn emit_reset(&self, _payload: &QuickEntryResetPayload) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn capture_previous_app(&self) -> Option<PreviousAppHandle> {
+                Some(PreviousAppHandle::synthetic(99))
+            }
+
+            fn restore_previous_app(&self, handle: Option<&PreviousAppHandle>) -> bool {
+                self.restore_count.fetch_add(1, Ordering::SeqCst);
+                handle == Some(&PreviousAppHandle::synthetic(99))
+            }
+        }
+
+        let controller = HudController::new();
+        let driver = ReentrantBlurDriver {
+            controller: &controller,
+            hide_count: AtomicUsize::new(0),
+            restore_count: AtomicUsize::new(0),
+            blur_reentry_dismissed: AtomicBool::new(false),
+        };
+
+        let _ = controller.show_with_driver(&driver, None).unwrap();
+        assert!(controller.is_visible());
+
+        controller.hide_with_driver(&driver).unwrap();
+        assert!(!controller.is_visible());
+        assert!(!driver.blur_reentry_dismissed.load(Ordering::SeqCst));
+        assert_eq!(driver.hide_count.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.restore_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn compute_hud_physical_position_handles_mixed_dpi_multi_monitor_without_origin_scaling_drift()
+    {
+        // Primary 4K @ 2.0x (physical 0..3840) + secondary 1080p @ 1.0x to the right (3840..5760).
+        let primary_2x = PhysicalMonitorRect {
+            phys_x: 0,
+            phys_y: 0,
+            phys_width: 3840,
+            phys_height: 2160,
+            scale_factor: 2.0,
+        };
+        let right_1x = PhysicalMonitorRect {
+            phys_x: 3840,
+            phys_y: 0,
+            phys_width: 1920,
+            phys_height: 1080,
+            scale_factor: 1.0,
+        };
+
+        let cursor_on_right = ScreenPoint::new(4600.0, 400.0);
+        let selected =
+            select_active_physical_monitor(&[primary_2x, right_1x], Some(cursor_on_right)).unwrap();
+        assert_eq!(selected, right_1x);
+
+        let pos_right =
+            compute_hud_physical_position(selected, Some(cursor_on_right), HudSize::default());
+        // Logical offset on 1920x1080 @ 1x: dx = (1920 - 540)/2 = 690, dy = round((1080 - 320)/3) = 253
+        // Physical target: (3840 + 690, 0 + 253) = (4530, 253)
+        assert_eq!(pos_right.x, 4530);
+        assert_eq!(pos_right.y, 253);
+
+        // Secondary 4K @ 2.0x to the LEFT with negative physical origin (-3840..0) beside 1x primary.
+        let left_2x = PhysicalMonitorRect {
+            phys_x: -3840,
+            phys_y: 0,
+            phys_width: 3840,
+            phys_height: 2160,
+            scale_factor: 2.0,
+        };
+        let cursor_on_left = ScreenPoint::new(-1000.0, 500.0);
+        let pos_left =
+            compute_hud_physical_position(left_2x, Some(cursor_on_left), HudSize::default());
+        // Logical offset on 1920x1080 @ 2x: dx = 690.0 -> 1380px, dy = 253.5 -> 507px
+        // Physical target: (-3840 + 1380, 507) = (-2460, 507)
+        assert_eq!(pos_left.x, -2460);
+        assert_eq!(pos_left.y, 507);
+
+        // Fractional Windows 150% DPI display (2560x1440 @ 1.5x -> ~1706.67x960 logical) at (1920, 0).
+        let fractional_150 = PhysicalMonitorRect {
+            phys_x: 1920,
+            phys_y: 0,
+            phys_width: 2560,
+            phys_height: 1440,
+            scale_factor: 1.5,
+        };
+        let pos_frac = compute_hud_physical_position(fractional_150, None, HudSize::default());
+        // HUD physical width at 1.5x is 810px; centered on 2560px => dx = (2560 - 810)/2 = 875px
+        assert_eq!(pos_frac.x, 1920 + 875);
+        // HUD physical height at 1.5x is 480px; upper third => (1440 - 480)/3 = 320px
+        assert_eq!(pos_frac.y, 320);
     }
 }

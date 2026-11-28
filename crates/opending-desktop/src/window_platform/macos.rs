@@ -3,6 +3,8 @@
 //! Uses `objc2-app-kit` directly against Tauri's `NSWindow` handle so the Quick Entry HUD floats
 //! over fullscreen macOS Spaces without switching Spaces and restores focus cleanly on dismiss.
 
+use objc2::MainThreadMarker;
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSFloatingWindowLevel, NSRunningApplication, NSWindow,
     NSWindowCollectionBehavior, NSWorkspace,
@@ -10,6 +12,12 @@ use objc2_app_kit::{
 use tauri::WebviewWindow;
 
 use crate::window_platform::PreviousAppHandle;
+
+/// Returns `true` when executing on the macOS AppKit main thread.
+#[must_use]
+pub fn is_main_thread() -> bool {
+    MainThreadMarker::new().is_some()
+}
 
 /// Returns the AppKit [`NSWindowCollectionBehavior`] used for the borderless Quick Entry HUD.
 ///
@@ -37,32 +45,36 @@ pub fn configure_hud_window(window: &WebviewWindow) -> Result<(), String> {
         return Err("NSWindow handle was null".to_string());
     }
 
-    // SAFETY: Tauri guarantees `ns_window()` points to a valid AppKit `NSWindow` instance on the
-    // main thread during window setup/runtime. We borrow it only for the duration of this call.
-    unsafe {
-        let ns_window = &*(raw_ns_window.cast::<NSWindow>());
-        ns_window.setCollectionBehavior(hud_collection_behavior());
-        ns_window.setLevel(NSFloatingWindowLevel);
-        ns_window.setHidesOnDeactivate(false);
-    }
+    autoreleasepool(|_| {
+        // SAFETY: Tauri guarantees `ns_window()` points to a valid AppKit `NSWindow` instance on
+        // the main thread during window setup/runtime. We borrow it only for this call.
+        unsafe {
+            let ns_window = &*(raw_ns_window.cast::<NSWindow>());
+            ns_window.setCollectionBehavior(hud_collection_behavior());
+            ns_window.setLevel(NSFloatingWindowLevel);
+            ns_window.setHidesOnDeactivate(false);
+        }
+    });
 
     Ok(())
 }
 
 /// Captures the currently frontmost external macOS application via `NSWorkspace`.
 ///
-/// Returns `None` if OpenDing itself is already frontmost so re-summoning never clobbers the
-/// external return target.
+/// Must be invoked on the AppKit main thread. Returns `None` if OpenDing itself is already
+/// frontmost so re-summoning never clobbers the external return target.
 #[must_use]
 pub fn capture_previous_app() -> Option<PreviousAppHandle> {
-    let workspace = NSWorkspace::sharedWorkspace();
-    let frontmost = workspace.frontmostApplication()?;
-    let pid = frontmost.processIdentifier();
-    let self_pid = i32::try_from(std::process::id()).ok();
-    if pid <= 0 || self_pid == Some(pid) {
-        return None;
-    }
-    Some(PreviousAppHandle::macos(pid))
+    autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let frontmost = workspace.frontmostApplication()?;
+        let pid = frontmost.processIdentifier();
+        let self_pid = i32::try_from(std::process::id()).ok();
+        if pid <= 0 || self_pid == Some(pid) {
+            return None;
+        }
+        Some(PreviousAppHandle::macos(pid))
+    })
 }
 
 /// Restores focus to the previously active macOS application identified by `handle`.
@@ -74,12 +86,14 @@ pub fn restore_app_handle(handle: &PreviousAppHandle) -> bool {
         return false;
     }
 
-    let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
-        return false;
-    };
+    autoreleasepool(|_| {
+        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+            return false;
+        };
 
-    #[allow(deprecated)]
-    app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)
+        #[allow(deprecated)]
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)
+    })
 }
 
 #[cfg(test)]

@@ -592,11 +592,19 @@ pub fn init_tray(app: &App) -> tauri::Result<()> {
             TRAY_MENU_SYNC_NOW => {
                 let _ = app.emit(TRAY_SYNC_NOW_EVENT, ());
             }
-            TRAY_MENU_START_AT_LOGIN => {
-                if let Ok(next_enabled) = toggle_start_at_login(app) {
+            TRAY_MENU_START_AT_LOGIN => match toggle_start_at_login(app) {
+                Ok(next_enabled) => {
                     let _ = start_at_login_handle.set_checked(next_enabled);
                 }
-            }
+                Err(err) => {
+                    eprintln!("warning: failed to toggle Start at Login: {err}");
+                    let current = app
+                        .try_state::<DesktopState>()
+                        .map(|state| state.tray().start_at_login_enabled())
+                        .unwrap_or(false);
+                    let _ = start_at_login_handle.set_checked(current);
+                }
+            },
             TRAY_MENU_QUIT => {
                 if let Some(state) = app.try_state::<DesktopState>() {
                     state.set_tray_residency(false);
