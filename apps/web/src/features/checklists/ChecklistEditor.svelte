@@ -575,7 +575,8 @@
     const focusTargetId =
       idx > 0 ? steps[idx - 1]?.id : steps[idx + 1]?.id;
 
-    if (focusedStepId === stepId) {
+    const wasFocusedStep = focusedStepId === stepId;
+    if (wasFocusedStep) {
       focusedStepId = null;
       focusedStepBaseline = '';
     }
@@ -590,8 +591,10 @@
       }
     }
 
-    if (shouldFocusAdjacent && focusTargetId) {
+    if (shouldFocusAdjacent && focusTargetId && steps.some((s) => s.id === focusTargetId)) {
       await focusStep(focusTargetId);
+    } else if (wasFocusedStep && !footerFocused) {
+      emitChecklistBlur();
     }
   }
 

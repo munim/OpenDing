@@ -4163,8 +4163,8 @@
       draftScope={activeUserId || 'local'}
       shareMembers={taskSharing.members}
       editingNotice={syncRuntime.presence.formatEditingNotice('task', capturedTaskId, presenceUserId)}
-      onBeginEditing={(field) => syncRuntime.presence.beginEditing('task', capturedTaskId, field)}
-      onEndEditing={() => syncRuntime.presence.endEditing('task', capturedTaskId)}
+      onBeginEditing={(id, field) => syncRuntime.presence.beginEditing('task', id, field)}
+      onEndEditing={(id) => syncRuntime.presence.endEditing('task', id)}
       onSelectAssignee={handleEditorSelectAssignee}
       onSaveContent={handleSaveTaskContent}
       onToggleComplete={handleToggleComplete}
@@ -4254,8 +4254,8 @@
       repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
       draftScope={activeUserId || 'local'}
       editingNotice={syncRuntime.presence.formatEditingNotice('task', capturedTaskId, presenceUserId)}
-      onBeginEditing={(field) => syncRuntime.presence.beginEditing('task', capturedTaskId, field)}
-      onEndEditing={() => syncRuntime.presence.endEditing('task', capturedTaskId)}
+      onBeginEditing={(id, field) => syncRuntime.presence.beginEditing('task', id, field)}
+      onEndEditing={(id) => syncRuntime.presence.endEditing('task', id)}
       onSaveContent={handleSaveTaskContent}
       onToggleComplete={handleToggleComplete}
       onSelectWhen={handleEditorSelectWhen}
@@ -4488,12 +4488,9 @@
               projectEditingNotice={mobileProjId
                 ? syncRuntime.presence.formatEditingNotice('project', mobileProjId, presenceUserId)
                 : null}
-              onProjectBeginEditing={mobileProjId
-                ? (field) => syncRuntime.presence.beginEditing('project', mobileProjId, field)
-                : undefined}
-              onProjectEndEditing={mobileProjId
-                ? () => syncRuntime.presence.endEditing('project', mobileProjId)
-                : undefined}
+              onProjectBeginEditing={(id, field) =>
+                syncRuntime.presence.beginEditing('project', id, field)}
+              onProjectEndEditing={(id) => syncRuntime.presence.endEditing('project', id)}
               draftScope={activeUserId || 'local'}
               tags={mobileTagItems}
               tagsOpen={mobileShell.tagsStripOpen}
@@ -4803,12 +4800,8 @@
             editingNotice={activeProjId
               ? syncRuntime.presence.formatEditingNotice('project', activeProjId, presenceUserId)
               : null}
-            onBeginEditing={activeProjId
-              ? (field) => syncRuntime.presence.beginEditing('project', activeProjId, field)
-              : undefined}
-            onEndEditing={activeProjId
-              ? () => syncRuntime.presence.endEditing('project', activeProjId)
-              : undefined}
+            onBeginEditing={(id, field) => syncRuntime.presence.beginEditing('project', id, field)}
+            onEndEditing={(id) => syncRuntime.presence.endEditing('project', id)}
             {engineClient}
             onMutated={refreshSnapshot}
             {canEditProject}

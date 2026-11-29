@@ -18,8 +18,8 @@
     draftScope?: string;
     placeholder?: string;
     editingNotice?: string | null;
-    onBeginEditing?: (field?: string) => void;
-    onEndEditing?: () => void;
+    onBeginEditing?: (projectId: string, field?: string) => void;
+    onEndEditing?: (projectId: string) => void;
     onNotesChange?: (
       nextNotes: string,
       projectId?: string,
@@ -49,12 +49,13 @@
   let trackedDraftScope = '';
   let trackedProjectId: string | undefined = undefined;
   let trackedReadOnly = false;
+  let trackedSoftLocked = false;
   let draftNotes = $state('');
   let lastCommittedNotes = $state('');
   let notesFocused = $state(false);
+  let hasLiveSessionEdit = $state(false);
   let editAnywayOverride = $state(false);
-  let presenceEntityKey: string | null = null;
-  let presenceEndFn: (() => void) | null = null;
+  let activePresenceProjectId: string | null = null;
   let notesDraftKey: string | null = null;
   let notesDraftToken: string | null = null;
   const pendingSavesByFieldKey: Record<string, number> = {};
@@ -68,7 +69,9 @@
     return `${scope}:${key}:notes`;
   }
 
-  const hasUncommittedLocalEdit = $derived(!readOnly && draftNotes !== lastCommittedNotes);
+  const hasUncommittedLocalEdit = $derived(
+    !readOnly && hasLiveSessionEdit && draftNotes !== lastCommittedNotes,
+  );
   const isLocallyEditing = $derived(notesFocused || hasUncommittedLocalEdit);
   const effectiveTextReadOnly = $derived(
     readOnly || (Boolean(editingNotice) && !editAnywayOverride && !isLocallyEditing),
@@ -80,19 +83,18 @@
 
   function emitBeginEditing(): void {
     if (readOnly || effectiveTextReadOnly) return;
-    const key = trackedProjectKey ?? (projectId ?? '__anonymous__');
-    if (presenceEntityKey === key) return;
-    presenceEntityKey = key;
-    presenceEndFn = onEndEditing ?? null;
-    onBeginEditing?.('notes');
+    const id = trackedProjectId ?? projectId;
+    if (!id) return;
+    if (activePresenceProjectId === id) return;
+    activePresenceProjectId = id;
+    onBeginEditing?.(id, 'notes');
   }
 
   function emitEndEditing(): void {
-    if (presenceEntityKey === null) return;
-    const endFn = presenceEndFn ?? onEndEditing;
-    presenceEntityKey = null;
-    presenceEndFn = null;
-    endFn?.();
+    if (activePresenceProjectId === null) return;
+    const id = activePresenceProjectId;
+    activePresenceProjectId = null;
+    onEndEditing?.(id);
   }
 
   function getPendingCount(scope: string, key: string): number {
@@ -180,7 +182,7 @@
     const targetKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
     const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     const saveKey = projectSaveKey(capturedScope, targetKey);
-    if (readOnly) return pendingSavesByProject[saveKey] ?? Promise.resolve(true);
+    if (effectiveTextReadOnly) return pendingSavesByProject[saveKey] ?? Promise.resolve(true);
     const targetProjectId = trackedProjectId;
     const nextNotes = draftNotes;
     const prevBaseline = lastCommittedNotes;
@@ -214,8 +216,9 @@
       const prevKey = untrack(() => trackedProjectKey);
       const prevProjectId = trackedProjectId;
       const prevReadOnly = trackedReadOnly;
+      const prevSoftLocked = trackedSoftLocked;
       const prevScope = trackedDraftScope || currentScope;
-      if (prevKey !== null && !prevReadOnly && !scopeChanged) {
+      if (prevKey !== null && !prevReadOnly && !prevSoftLocked && !scopeChanged) {
         const prevNotes = untrack(() => draftNotes);
         const prevBaseline = untrack(() => lastCommittedNotes);
         if (prevNotes !== prevBaseline) {
@@ -236,6 +239,7 @@
       trackedProjectId = nextProjectId;
       trackedReadOnly = currentReadOnly;
       editAnywayOverride = false;
+      hasLiveSessionEdit = false;
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
       notesFocused =
         !(currentReadOnly || untrack(() => Boolean(editingNotice))) &&
@@ -259,6 +263,7 @@
     if (currentReadOnly) {
       notesFocused = false;
       editAnywayOverride = false;
+      hasLiveSessionEdit = false;
       emitEndEditing();
       draftNotes = incomingNotes;
       lastCommittedNotes = incomingNotes;
@@ -274,6 +279,10 @@
       draftNotes = incomingNotes;
       lastCommittedNotes = incomingNotes;
     }
+  });
+
+  $effect(() => {
+    trackedSoftLocked = effectiveTextReadOnly;
   });
 
   $effect(() => {
@@ -334,6 +343,7 @@
 
   function handleInput(event: Event): void {
     if (effectiveTextReadOnly) return;
+    hasLiveSessionEdit = true;
     const target = event.currentTarget as HTMLTextAreaElement;
     const nextValue = target.value;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
@@ -362,7 +372,7 @@
     notesFocused = false;
     onEditingChange?.(false);
     emitEndEditing();
-    if (readOnly) return;
+    if (effectiveTextReadOnly) return;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
     const activeKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
     if (draftNotes === lastCommittedNotes) {
@@ -381,25 +391,36 @@
   }
 
   onMount(() => {
+    const reacquirePresenceIfFocused = (): void => {
+      if (readOnly || effectiveTextReadOnly || !notesFocused) return;
+      emitBeginEditing();
+    };
     const onVisibilityChange = (): void => {
       if (document.visibilityState === 'hidden') {
-        if (!readOnly) {
+        if (!effectiveTextReadOnly) {
           void flushNotesNow();
         }
         emitEndEditing();
+      } else if (document.visibilityState === 'visible') {
+        reacquirePresenceIfFocused();
       }
     };
     const onPageHide = (): void => {
-      if (!readOnly) {
+      if (!effectiveTextReadOnly) {
         void flushNotesNow();
       }
       emitEndEditing();
     };
+    const onPageShow = (): void => {
+      reacquirePresenceIfFocused();
+    };
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
     };
   });
 </script>

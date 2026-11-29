@@ -605,11 +605,13 @@ describe('ProjectView (v57)', () => {
     clearFieldDraft(makeDraftKey('project', 'p-ro-2', 'notes'));
   });
 
-  it('supports soft read-only presence banner, Edit anyway unlock, Viewer suppression, mid-edit protection, and project-scoped focus/blur/switch/hide emission', async () => {
+  it('supports soft read-only presence banner, recovered draft lock, Edit anyway unlock, Viewer suppression, mid-edit protection, visibility restore, and project-scoped focus/blur/switch emission', async () => {
     const began: Array<{ id: string; field?: string }> = [];
     const ended: string[] = [];
     const projA = makeProject({ id: 'p-pres-a', title: 'Alpha', notes: 'Alpha notes' });
     const projB = makeProject({ id: 'p-pres-b', title: 'Beta', notes: 'Beta notes' });
+    saveFieldDraft(makeDraftKey('project', projA.id, 'notes'), 'Recovered Alpha notes', 'Alpha notes');
+    const onSaveProjectNotes = vi.fn(async () => true);
 
     const { rerender } = render(ProjectView, {
       props: {
@@ -626,16 +628,23 @@ describe('ProjectView (v57)', () => {
         userId: 'u1',
         shareRole: 'editor',
         editingNotice: 'Alice is editing',
-        onBeginEditing: (field) => began.push({ id: projA.id, field }),
-        onEndEditing: () => ended.push(projA.id),
+        onSaveProjectNotes,
+        onBeginEditing: (id, field) => began.push({ id, field }),
+        onEndEditing: (id) => ended.push(id),
       },
     });
 
+    // Recovered draft stays soft read-only and is NOT flushed on hide until Edit anyway
     expect(screen.getByTestId('project-presence-banner')).toHaveTextContent('Alice is editing');
     const titleBtn = screen.getByTestId('proj-title').querySelector('button')!;
     expect(titleBtn).toBeDisabled();
     expect(screen.getByTestId('proj-notes-preview')).toHaveAttribute('role', 'region');
+    expect(screen.getByTestId('proj-notes-preview')).toHaveTextContent('Recovered Alpha notes');
     expect(began).toEqual([]);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(onSaveProjectNotes).not.toHaveBeenCalled();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
 
     // Edit anyway unlocks title and notes
     await fireEvent.click(screen.getByTestId('presence-edit-anyway'));
@@ -643,7 +652,7 @@ describe('ProjectView (v57)', () => {
     expect(screen.getByTestId('proj-notes-preview')).toHaveAttribute('role', 'textbox');
     expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
 
-    // Edit notes -> emits beginEditing('notes'); switch project while editing -> emits endEditing for outgoing projA
+    // Edit notes -> emits beginEditing('p-pres-a', 'notes'); switch project A -> B without blurring -> emits endEditing('p-pres-a') via single shared callback!
     await fireEvent.click(screen.getByTestId('proj-notes-preview'));
     const notesInput = screen.getByTestId('proj-notes-input') as HTMLTextAreaElement;
     await fireEvent.focus(notesInput);
@@ -652,8 +661,6 @@ describe('ProjectView (v57)', () => {
     await rerender({
       project: projB,
       editingNotice: null,
-      onBeginEditing: (field) => began.push({ id: projB.id, field }),
-      onEndEditing: () => ended.push(projB.id),
     });
     expect(ended).toEqual(['p-pres-a']);
 
@@ -664,17 +671,17 @@ describe('ProjectView (v57)', () => {
     await rerender({
       project: projB,
       editingNotice: 'Editing on another device',
-      onBeginEditing: (field) => began.push({ id: projB.id, field }),
-      onEndEditing: () => ended.push(projB.id),
     });
     expect(screen.getByTestId('proj-title-input')).toHaveValue('Beta Draft');
     expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
 
-    // Hide tab ends presence for projB
+    // Hide tab ends presence for projB; returning visible reacquires lease for projB
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
     expect(ended).toEqual(['p-pres-a', 'p-pres-b']);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(began[began.length - 1]).toEqual({ id: 'p-pres-b', field: 'title' });
 
     // Hard Viewer shareRole never shows Edit anyway
     await rerender({
@@ -684,6 +691,7 @@ describe('ProjectView (v57)', () => {
     });
     expect(screen.getByTestId('project-presence-banner')).toHaveTextContent('Alice is editing');
     expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+    clearFieldDraft(makeDraftKey('project', 'p-pres-a', 'notes'));
     clearFieldDraft(makeDraftKey('project', 'p-pres-b', 'title'));
   });
 });

@@ -14,8 +14,8 @@
     project?: MobileProjectItem | null;
     projectReadOnly?: boolean;
     projectEditingNotice?: string | null;
-    onProjectBeginEditing?: (field?: string) => void;
-    onProjectEndEditing?: () => void;
+    onProjectBeginEditing?: (projectId: string, field?: string) => void;
+    onProjectEndEditing?: (projectId: string) => void;
     draftScope?: string;
     tags?: readonly MobileTagItem[];
     tagsOpen?: boolean;

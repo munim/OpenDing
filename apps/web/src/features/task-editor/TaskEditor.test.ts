@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
+import { createRawSnippet, type Snippet } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../lib/drafts';
 import type { Area, EngineClient, Project, Task, UserTaskPlan } from '../../lib/engine/client';
@@ -18,7 +19,7 @@ import {
   type ChecklistItemEntity,
 } from './model';
 import TagManagerView from './TagManagerView.svelte';
-import TaskEditorCard from './TaskEditorCard.svelte';
+import TaskEditorCard, { type ChecklistSlotProps } from './TaskEditorCard.svelte';
 import TaskRowSlotHarness from './TaskRowSlotHarness.svelte';
 import { TaskUndoStack } from './undo';
 
@@ -318,8 +319,9 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     readOnly?: boolean;
     draftScope?: string;
     editingNotice?: string | null;
-    onBeginEditing?: (field?: string) => void;
-    onEndEditing?: () => void;
+    onBeginEditing?: (taskId: string, field?: string) => void;
+    onEndEditing?: (taskId: string) => void;
+    checklistSlot?: Snippet<[ChecklistSlotProps]>;
     onSaveContent?: (
       taskId: string,
       patch: { title?: string; notes?: string },
@@ -369,6 +371,9 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
         ...(overrides.draftScope !== undefined ? { draftScope: overrides.draftScope } : {}),
         ...(overrides.editingNotice !== undefined
           ? { editingNotice: overrides.editingNotice }
+          : {}),
+        ...(overrides.checklistSlot !== undefined
+          ? { checklistSlot: overrides.checklistSlot }
           : {}),
         ...callbacks,
       },
@@ -1442,13 +1447,14 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(screen.getByTestId('task-editor-presence-banner')).toHaveTextContent('Alice is editing');
     expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
 
-    // Focusing title emits beginEditing; editing and blurring commits and emits endEditing
+    // Focusing title emits beginEditing with explicit taskId; editing and blurring commits and emits endEditing
     await fireEvent.focus(titleInput);
-    expect(onBeginEditing).toHaveBeenCalledWith('title');
+    expect(onBeginEditing).toHaveBeenCalledWith('t-pres-1', 'title');
     await fireEvent.input(titleInput, { target: { value: 'Collab task edited' } });
     await fireEvent.blur(titleInput);
     expect(onSaveContent).toHaveBeenCalledWith('t-pres-1', { title: 'Collab task edited' });
     expect(onEndEditing).toHaveBeenCalledTimes(1);
+    expect(onEndEditing).toHaveBeenCalledWith('t-pres-1');
 
     // Hard Viewer readOnly NEVER renders Edit anyway
     await view.rerender({
@@ -1461,78 +1467,137 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     clearFieldDraft(makeDraftKey('task', 't-pres-1', 'title'));
   });
 
-  it('never yanks focus when remote presence arrives mid-edit and emits exact entity IDs across focus/blur/switch/close/hide', async () => {
+  it('never yanks focus when remote presence arrives mid-edit, preserves checklist->title focus transfer, reacquires on visibility restore, and emits exact entity IDs', async () => {
     const began: Array<{ id: string; field?: string }> = [];
     const ended: string[] = [];
     const taskA = makeTask({ id: 't-live-a', title: 'Task A', notes: '' });
     const taskB = makeTask({ id: 't-live-b', title: 'Task B', notes: '' });
 
+    const checklistSlot = createRawSnippet<[ChecklistSlotProps]>((getProps) => ({
+      render: () => `<input type="text" data-testid="mock-checklist-input" />`,
+      setup: (el) => {
+        const input = el as HTMLInputElement;
+        const onFocus = () => getProps().onFocusStep?.();
+        const onBlur = (e: FocusEvent) => getProps().onBlurStep?.(e);
+        input.addEventListener('focus', onFocus);
+        input.addEventListener('blur', onBlur);
+        return () => {
+          input.removeEventListener('focus', onFocus);
+          input.removeEventListener('blur', onBlur);
+        };
+      },
+    }));
+
     const { view } = renderEditor({
       task: taskA,
       editingNotice: null,
-      onBeginEditing: (field) => began.push({ id: taskA.id, field }),
-      onEndEditing: () => ended.push(taskA.id),
+      checklistSlot,
+      onBeginEditing: (id, field) => began.push({ id, field }),
+      onEndEditing: (id) => ended.push(id),
     });
 
     const titleInput = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
     const notesInput = screen.getByTestId('task-editor-notes') as HTMLTextAreaElement;
+    const checklistInput = screen.getByTestId('mock-checklist-input') as HTMLInputElement;
 
-    // onMount focused title -> emitted beginEditing('title')
+    // onMount focused title -> emitted beginEditing('t-live-a', 'title')
     expect(began).toEqual([{ id: 't-live-a', field: 'title' }]);
-    await fireEvent.input(titleInput, { target: { value: 'Typing mid-edit' } });
 
-    // Remote presence arrives while user is actively focused & typing -> must NOT yank focus or disable input
+    // Move focus to checklist, then remote presence arrives -> moving checklist -> title keeps exemption!
+    await fireEvent.blur(titleInput, { relatedTarget: checklistInput });
+    await fireEvent.focus(checklistInput);
     await view.rerender({
       editingNotice: 'Editing on another device',
     });
-    expect(titleInput).not.toBeDisabled();
-    expect(titleInput.value).toBe('Typing mid-edit');
-    expect(screen.getByTestId('task-editor-presence-banner')).toHaveTextContent(
-      'Editing on another device',
-    );
-    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
     expect(ended).toEqual([]);
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+
+    // Transfer checklist -> title must NOT relock title or emit endEditing
+    await fireEvent.blur(checklistInput, { relatedTarget: titleInput });
+    expect(ended).toEqual([]);
+    expect(titleInput).not.toBeDisabled();
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Typing mid-edit' } });
+    expect(titleInput.value).toBe('Typing mid-edit');
 
     // Moving focus from title -> notes updates field without spurious endEditing flicker
     await fireEvent.blur(titleInput, { relatedTarget: notesInput });
     expect(ended).toEqual([]);
+    expect(notesInput).not.toBeDisabled();
     await fireEvent.focus(notesInput);
     expect(began).toEqual([
+      { id: 't-live-a', field: 'title' },
+      { id: 't-live-a', field: 'checklist' },
       { id: 't-live-a', field: 'title' },
       { id: 't-live-a', field: 'notes' },
     ]);
 
-    // Switching entity while editing ends presence for outgoing taskA (never taskB) and opens taskB soft read-only
+    // Switching entity without blurring first ends presence for outgoing taskA (single shared callback!)
     await view.rerender({
       task: taskB,
       editingNotice: 'Alice is editing',
-      onBeginEditing: (field) => began.push({ id: taskB.id, field }),
-      onEndEditing: () => ended.push(taskB.id),
     });
     expect(ended).toEqual(['t-live-a']);
     expect(titleInput).toBeDisabled();
     expect(screen.getByTestId('presence-edit-anyway')).toBeInTheDocument();
 
-    // Override on taskB, focus title, then hide tab -> emits endEditing for taskB
+    // Override on taskB, focus title, hide tab -> ends lease; return visible -> reacquires lease!
     await fireEvent.click(screen.getByTestId('presence-edit-anyway'));
     await fireEvent.focus(titleInput);
-    expect(began).toEqual([
-      { id: 't-live-a', field: 'title' },
-      { id: 't-live-a', field: 'notes' },
-      { id: 't-live-b', field: 'title' },
-    ]);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
     expect(ended).toEqual(['t-live-a', 't-live-b']);
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
 
-    // Focus again then Escape close -> emits endEditing once
-    await fireEvent.focus(titleInput);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(began[began.length - 1]).toEqual({ id: 't-live-b', field: 'title' });
+
+    // Escape close -> emits endEditing for taskB
     await fireEvent.keyDown(screen.getByTestId('task-editor-card'), { key: 'Escape' });
     expect(ended).toEqual(['t-live-a', 't-live-b', 't-live-b']);
 
     clearFieldDraft(makeDraftKey('task', 't-live-a', 'title'));
     clearFieldDraft(makeDraftKey('task', 't-live-b', 'title'));
+  });
+
+  it('keeps recovered storage drafts in soft read-only without saving until Edit anyway is clicked', async () => {
+    const taskId = 't-rec-soft';
+    saveFieldDraft(makeDraftKey('task', taskId, 'title'), 'Recovered from another tab', 'Persisted');
+    const onSaveContent = vi.fn();
+    const onBeginEditing = vi.fn();
+
+    const { view } = renderEditor({
+      task: makeTask({ id: taskId, title: 'Persisted', notes: '' }),
+      editingNotice: 'Alice is editing',
+      onSaveContent,
+      onBeginEditing,
+    });
+
+    const titleInput = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    // Draft text is preserved visually, yet input remains soft-locked with Edit anyway button
+    expect(titleInput.value).toBe('Recovered from another tab');
+    expect(titleInput).toBeDisabled();
+    expect(screen.getByTestId('presence-edit-anyway')).toBeInTheDocument();
+    expect(onBeginEditing).not.toHaveBeenCalled();
+
+    // Hiding tab or switching away while soft-locked must NOT save or clear the recovered draft
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(onSaveContent).not.toHaveBeenCalled();
+    expect(loadFieldDraft(makeDraftKey('task', taskId, 'title'), 'Persisted')).toBe(
+      'Recovered from another tab',
+    );
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    // Clicking Edit anyway unlocks editing and allows saving the recovered draft
+    await fireEvent.click(screen.getByTestId('presence-edit-anyway'));
+    expect(titleInput).not.toBeDisabled();
+    await fireEvent.focus(titleInput);
+    await fireEvent.blur(titleInput);
+    expect(onSaveContent).toHaveBeenCalledWith(taskId, { title: 'Recovered from another tab' });
+
+    view.unmount();
+    clearFieldDraft(makeDraftKey('task', taskId, 'title'));
   });
 });
 

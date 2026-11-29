@@ -164,9 +164,15 @@ describe('MobileProjectNotesPreview', () => {
     expect(editor.value).toBe('Remote synced notes');
   });
 
-  it('enforces soft read-only presence with Edit anyway unlock, mid-edit protection, Viewer suppression, and project-scoped presence emission', async () => {
+  it('enforces soft read-only presence with recovered draft lock, Edit anyway unlock, mid-edit protection, visibility restore, Viewer suppression, and project-scoped presence emission', async () => {
     const began: Array<{ id: string; field?: string }> = [];
     const ended: string[] = [];
+    saveFieldDraft(
+      makeDraftKey('project', 'p-mob-pres-1', 'notes'),
+      'Recovered mobile notes',
+      'Initial mobile notes',
+    );
+    const onNotesChange = vi.fn();
 
     const { rerender } = render(MobileProjectNotesPreview, {
       props: {
@@ -174,15 +180,18 @@ describe('MobileProjectNotesPreview', () => {
         notes: 'Initial mobile notes',
         expanded: true,
         editingNotice: 'Alice is editing',
-        onBeginEditing: (field) => began.push({ id: 'p-mob-pres-1', field }),
-        onEndEditing: () => ended.push('p-mob-pres-1'),
+        onNotesChange,
+        onBeginEditing: (id, field) => began.push({ id, field }),
+        onEndEditing: (id) => ended.push(id),
       },
     });
 
     const editor = screen.getByTestId('mob-proj-notes-editor') as HTMLTextAreaElement;
     expect(screen.getByTestId('mob-proj-presence-banner')).toHaveTextContent('Alice is editing');
+    expect(editor.value).toBe('Recovered mobile notes');
     expect(editor).toBeDisabled();
     expect(began).toEqual([]);
+    expect(onNotesChange).not.toHaveBeenCalled();
 
     // Edit anyway unlocks textarea
     await fireEvent.click(screen.getByTestId('presence-edit-anyway'));
@@ -192,14 +201,12 @@ describe('MobileProjectNotesPreview', () => {
     await fireEvent.focus(editor);
     expect(began).toEqual([{ id: 'p-mob-pres-1', field: 'notes' }]);
 
-    // Switching project while focused emits endEditing for outgoing p-mob-pres-1
+    // Switching project without blurring emits endEditing for outgoing p-mob-pres-1 via single shared callback
     await rerender({
       projectId: 'p-mob-pres-2',
       notes: 'Second project notes',
       expanded: true,
       editingNotice: null,
-      onBeginEditing: (field) => began.push({ id: 'p-mob-pres-2', field }),
-      onEndEditing: () => ended.push('p-mob-pres-2'),
     });
     expect(ended).toEqual(['p-mob-pres-1']);
 
@@ -211,18 +218,18 @@ describe('MobileProjectNotesPreview', () => {
       notes: 'Second project notes',
       expanded: true,
       editingNotice: 'Editing on another device',
-      onBeginEditing: (field) => began.push({ id: 'p-mob-pres-2', field }),
-      onEndEditing: () => ended.push('p-mob-pres-2'),
     });
     expect(editor).not.toBeDisabled();
     expect(editor.value).toBe('Mid edit mobile');
     expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
 
-    // Hide emits endEditing for p-mob-pres-2
+    // Hide emits endEditing for p-mob-pres-2; returning visible reacquires lease
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
     expect(ended).toEqual(['p-mob-pres-1', 'p-mob-pres-2']);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(began[began.length - 1]).toEqual({ id: 'p-mob-pres-2', field: 'notes' });
 
     // Hard Viewer readOnly never shows Edit anyway
     await rerender({

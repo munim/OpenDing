@@ -911,4 +911,27 @@ describe('ChecklistEditor', () => {
     unmount();
     expect(onBlurStep).toHaveBeenCalledTimes(2);
   });
+
+  it('calls onBlurStep when backspacing away the last focused step', async () => {
+    const onFocusStep = vi.fn();
+    const onBlurStep = vi.fn();
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't-last-step',
+        items: [makeStep('c-only', '', false, 't-last-step', 1)],
+        onFocusStep,
+        onBlurStep,
+      },
+    });
+
+    const onlyStep = screen.getByTestId('checklist-step-input-c-only') as HTMLInputElement;
+    await fireEvent.focus(onlyStep);
+    expect(onFocusStep).toHaveBeenCalledTimes(1);
+
+    await fireEvent.keyDown(onlyStep, { key: 'Backspace' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('checklist-step-input-c-only')).not.toBeInTheDocument();
+      expect(onBlurStep).toHaveBeenCalledTimes(1);
+    });
+  });
 });
