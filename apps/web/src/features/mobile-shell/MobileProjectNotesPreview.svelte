@@ -27,7 +27,7 @@
 
   let {
     projectId,
-    notes = $bindable(''),
+    notes = '',
     expanded = $bindable(false),
     readOnly = false,
     draftScope,
@@ -47,8 +47,26 @@
   let notesFocused = $state(false);
   let notesDraftKey: string | null = null;
   let notesDraftToken: string | null = null;
-  let notesPendingSaves = 0;
+  const pendingSavesByFieldKey: Record<string, number> = {};
   const pendingSavesByProject: Record<string, Promise<boolean>> = {};
+
+  function fieldPendingKey(scope: string, key: string): string {
+    return `${scope}:${key}:notes`;
+  }
+
+  function getPendingCount(scope: string, key: string): number {
+    return pendingSavesByFieldKey[fieldPendingKey(scope, key)] ?? 0;
+  }
+
+  function adjustPendingCount(scope: string, key: string, delta: number): void {
+    const k = fieldPendingKey(scope, key);
+    const next = (pendingSavesByFieldKey[k] ?? 0) + delta;
+    if (next <= 0) {
+      delete pendingSavesByFieldKey[k];
+    } else {
+      pendingSavesByFieldKey[k] = next;
+    }
+  }
 
   function commitExplicitNotes(
     targetProjectKey: string,
@@ -59,9 +77,9 @@
     capturedToken: string | null,
     capturedScope: string,
   ): boolean | Promise<boolean> {
-    notesPendingSaves += 1;
+    adjustPendingCount(capturedScope, targetProjectKey, 1);
     const releasePending = (): void => {
-      notesPendingSaves = Math.max(0, notesPendingSaves - 1);
+      adjustPendingCount(capturedScope, targetProjectKey, -1);
     };
     const onSuccess = (): boolean => {
       releasePending();
@@ -129,7 +147,6 @@
     const capturedKey = notesDraftKey;
     const capturedToken = notesDraftToken;
     lastCommittedNotes = nextNotes;
-    notes = nextNotes;
     const res = commitExplicitNotes(
       targetKey,
       targetProjectId,
@@ -251,14 +268,17 @@
   function handleInput(event: Event): void {
     if (readOnly) return;
     const target = event.currentTarget as HTMLTextAreaElement;
-    draftNotes = target.value;
+    const nextValue = target.value;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
+    const pending = getPendingCount(activeScope, activeKey) > 0;
+    if (nextValue === draftNotes && pending) return;
+    draftNotes = nextValue;
     if (trackedProjectId) {
-      if (notesPendingSaves > 0 && draftNotes === lastCommittedNotes) return;
-      const activeScope = trackedDraftScope || draftScope || getDraftScope();
       const storageKey = resolveFieldDraftKey(
         makeDraftKey('project', trackedProjectId, 'notes', activeScope),
       );
-      const base = notesPendingSaves > 0 ? notes : lastCommittedNotes;
+      const base = pending ? notes : lastCommittedNotes;
       notesDraftToken = saveFieldDraft(storageKey, draftNotes, base, notesDraftToken);
       notesDraftKey = notesDraftToken ? storageKey : null;
     }
@@ -274,8 +294,10 @@
     notesFocused = false;
     onEditingChange?.(false);
     if (readOnly) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
     if (draftNotes === lastCommittedNotes) {
-      if (notesPendingSaves > 0) return;
+      if (getPendingCount(activeScope, activeKey) > 0) return;
       // Clean blur: adopt latest remote notes and clear owned draft.
       draftNotes = notes;
       lastCommittedNotes = notes;

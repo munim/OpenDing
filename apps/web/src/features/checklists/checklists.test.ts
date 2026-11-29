@@ -5,6 +5,8 @@ import ChecklistEditor from './ChecklistEditor.svelte';
 import InlineChecklistPeek from './InlineChecklistPeek.svelte';
 import TaskRowWithPeek from './TaskRowWithPeek.svelte';
 import {
+  buildOrderKeysBetween,
+  midpointOrderKey,
   parsePastedChecklistLines,
   sortChecklistItems,
   type ChecklistItemEntity,
@@ -128,6 +130,20 @@ describe('checklist helpers', () => {
     ];
 
     expect(sortChecklistItems('t1', items, orders).map((s) => s.id)).toEqual(['c3', 'c1', 'c2']);
+  });
+
+  it('validates strict lexicographic bounds in midpointOrderKey/buildOrderKeysBetween', () => {
+    // Tight/impossible bounds return null so callers cleanly re-index affected span
+    expect(midpointOrderKey('a', 'a0')).toBeNull();
+    expect(midpointOrderKey('00001000', '00001000')).toBeNull();
+    expect(buildOrderKeysBetween('a', 'a0', 2)).toBeNull();
+
+    const between = buildOrderKeysBetween('00001000', '00002000', 3);
+    expect(between).not.toBeNull();
+    expect('00001000' < between![0]!).toBe(true);
+    expect(between![0]! < between![1]!).toBe(true);
+    expect(between![1]! < between![2]!).toBe(true);
+    expect(between![2]! < '00002000').toBe(true);
   });
 });
 
@@ -748,6 +764,97 @@ describe('ChecklistEditor', () => {
       // Positioned strictly after c1 ('00002000') in ascending order
       expect('00002000' < reorders[0]!.position).toBe(true);
       expect(reorders[0]!.position < reorders[1]!.position).toBe(true);
+    });
+  });
+
+  it('keeps appended steps at the bottom of an unkeyed checklist and resolves tight collided bounds', async () => {
+    // 1. Appending to an unkeyed checklist keys preceding unkeyed rows so appended step stays at bottom
+    const { client, dispatched } = makeMockEngine();
+    const initial = [
+      makeStep('c1', 'First', false, 't1', 1),
+      makeStep('c2', 'Second', false, 't1', 2),
+    ];
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        orderEntries: [],
+        engineClient: client,
+      },
+    });
+    const addInput = screen.getByTestId('checklist-add-input');
+    await fireEvent.input(addInput, { target: { value: 'Third' } });
+    await fireEvent.keyDown(addInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      const reorders = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as Array<{ item_id: string; position: string; context: { checklist: string } }>;
+      expect(reorders).toHaveLength(3);
+      const thirdUpsert = dispatched.find(
+        (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
+      ) as { item_id: string };
+      const allItems = [...initial, makeStep(thirdUpsert.item_id, 'Third', false, 't1', 3)];
+      const orderEntries: OrderEntry[] = reorders.map((r) => ({
+        context: r.context,
+        item_id: r.item_id,
+        position: r.position,
+        updated_at: 10,
+      }));
+      expect(sortChecklistItems('t1', allItems, orderEntries).map((s) => s.text)).toEqual([
+        'First',
+        'Second',
+        'Third',
+      ]);
+    });
+
+    // 2. Tight collided bounds ("a" vs "a0") cleanly re-index affected span so order stays valid
+    const { client: client2, dispatched: dispatched2 } = makeMockEngine();
+    const tightItems = [
+      makeStep('k1', 'One', false, 't2', 1),
+      makeStep('k2', 'Two', false, 't2', 2),
+    ];
+    const tightOrders: OrderEntry[] = [
+      { context: { checklist: 't2' }, item_id: 'k1', position: 'a', updated_at: 1 },
+      { context: { checklist: 't2' }, item_id: 'k2', position: 'a0', updated_at: 1 },
+    ];
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't2',
+        items: tightItems,
+        orderEntries: tightOrders,
+        engineClient: client2,
+      },
+    });
+    const k1Input = screen.getByTestId('checklist-step-input-k1');
+    await fireEvent.paste(k1Input, {
+      clipboardData: { getData: () => '- Mid A\n- Mid B' },
+    });
+
+    await waitFor(() => {
+      const reorders = dispatched2.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as Array<{ item_id: string; position: string; context: { checklist: string } }>;
+      expect(reorders.length).toBeGreaterThanOrEqual(3);
+      const upserts = dispatched2.filter(
+        (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
+      ) as Array<{ item_id: string; text: string }>;
+      const allItems = [
+        ...tightItems,
+        ...upserts.map((u, idx) => makeStep(u.item_id, u.text, false, 't2', 10 + idx)),
+      ];
+      const mergedOrders = new Map(tightOrders.map((o) => [o.item_id, o]));
+      for (const r of reorders) {
+        mergedOrders.set(r.item_id, {
+          context: r.context,
+          item_id: r.item_id,
+          position: r.position,
+          updated_at: 20,
+        });
+      }
+      expect(
+        sortChecklistItems('t2', allItems, Array.from(mergedOrders.values())).map((s) => s.text),
+      ).toEqual(['One', 'Mid A', 'Mid B', 'Two']);
     });
   });
 });

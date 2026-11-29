@@ -298,33 +298,57 @@
     }
     const existingLive = liveBase.filter((item) => !insertedIdMap[item.id]);
     const posById = getChecklistOrderPositions(capturedTaskId);
-    const keyForExisting = (idx: number): string => {
-      const item = existingLive[idx]!;
-      return posById[item.id] ?? String((idx + 1) * 1000).padStart(8, '0');
-    };
 
-    let prevKey: string | null = null;
-    let nextKey: string | null = null;
+    // Determine exact insertion index in `existingLive`.
+    let insertPos = existingLive.length;
     if (anchorStepId !== null) {
       const anchorIdx = existingLive.findIndex((item) => item.id === anchorStepId);
       if (anchorIdx >= 0) {
-        prevKey = keyForExisting(anchorIdx);
-        nextKey = anchorIdx + 1 < existingLive.length ? keyForExisting(anchorIdx + 1) : null;
-      } else if (existingLive.length > 0) {
-        prevKey = keyForExisting(existingLive.length - 1);
+        insertPos = anchorIdx + 1;
       }
     } else if (insertAtStartWhenNoAnchor) {
-      nextKey = existingLive.length > 0 ? keyForExisting(0) : null;
-    } else if (existingLive.length > 0) {
-      prevKey = keyForExisting(existingLive.length - 1);
+      insertPos = 0;
     }
 
-    const keys = buildOrderKeysBetween(prevKey, nextKey, persistableNew.length);
+    // Because `sortChecklistItems` places keyed rows before unkeyed rows, include any
+    // unkeyed existing rows preceding `insertPos` so inserted steps remain below them.
+    let startIdx = insertPos;
+    while (startIdx > 0 && posById[existingLive[startIdx - 1]!.id] === undefined) {
+      startIdx -= 1;
+    }
+    let endIdx = insertPos;
+
+    let spanItems: Array<{ id: string }> = [];
+    let keys: string[] = [];
+    while (true) {
+      const prevKey = startIdx > 0 ? (posById[existingLive[startIdx - 1]!.id] ?? null) : null;
+      const nextKey = endIdx < existingLive.length ? (posById[existingLive[endIdx]!.id] ?? null) : null;
+      spanItems = [
+        ...existingLive.slice(startIdx, insertPos),
+        ...persistableNew,
+        ...existingLive.slice(insertPos, endIdx),
+      ];
+      const computed = buildOrderKeysBetween(prevKey, nextKey, spanItems.length);
+      if (computed !== null) {
+        keys = computed;
+        break;
+      }
+      // Collided/tight bounds (e.g. "a" vs "a0"): expand affected span minimally.
+      if (endIdx < existingLive.length && posById[existingLive[endIdx]!.id] !== undefined) {
+        endIdx += 1;
+      } else if (startIdx > 0) {
+        startIdx -= 1;
+      } else {
+        keys = buildSequenceOrderKeys(spanItems.length);
+        break;
+      }
+    }
+
     let anyDispatched = false;
-    for (let i = 0; i < persistableNew.length; i += 1) {
+    for (let i = 0; i < spanItems.length; i += 1) {
       const res = await dispatchReorderChecklistItem(engineClient, {
         taskId: capturedTaskId,
-        itemId: persistableNew[i]!.id,
+        itemId: spanItems[i]!.id,
         position: keys[i]!,
       });
       if (res.dispatched) anyDispatched = true;

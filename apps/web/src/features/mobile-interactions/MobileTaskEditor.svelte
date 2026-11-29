@@ -156,12 +156,34 @@
   let titleDraftToken: string | null = null;
   let notesDraftKey: string | null = null;
   let notesDraftToken: string | null = null;
-  let titlePendingSaves = 0;
-  let notesPendingSaves = 0;
+  const pendingFieldSaves: Record<string, number> = {};
   const pendingTitleTokens: Record<string, true> = {};
   const pendingNotesTokens: Record<string, true> = {};
   let canceling = false;
   const pendingSavesByTask: Record<string, Promise<boolean>> = {};
+
+  function pendingFieldKey(scope: string, taskId: string, field: 'title' | 'notes'): string {
+    return `${scope}:${taskId}:${field}`;
+  }
+
+  function hasPendingFieldSave(scope: string, taskId: string, field: 'title' | 'notes'): boolean {
+    return (pendingFieldSaves[pendingFieldKey(scope, taskId, field)] ?? 0) > 0;
+  }
+
+  function adjustPendingFieldSave(
+    scope: string,
+    taskId: string,
+    field: 'title' | 'notes',
+    delta: number,
+  ): void {
+    const key = pendingFieldKey(scope, taskId, field);
+    const next = (pendingFieldSaves[key] ?? 0) + delta;
+    if (next <= 0) {
+      delete pendingFieldSaves[key];
+    } else {
+      pendingFieldSaves[key] = next;
+    }
+  }
 
   function syncFocusFromDom(isReadOnly: boolean): void {
     if (isReadOnly || typeof document === 'undefined') {
@@ -313,21 +335,21 @@
     const hasTitle = patch.title !== undefined;
     const hasNotes = patch.notes !== undefined;
     if (hasTitle) {
-      titlePendingSaves += 1;
+      adjustPendingFieldSave(capturedScope, targetTaskId, 'title', 1);
       if (capturedTitleToken) pendingTitleTokens[capturedTitleToken] = true;
     }
     if (hasNotes) {
-      notesPendingSaves += 1;
+      adjustPendingFieldSave(capturedScope, targetTaskId, 'notes', 1);
       if (capturedNotesToken) pendingNotesTokens[capturedNotesToken] = true;
     }
 
     const releasePending = (): void => {
       if (hasTitle) {
-        titlePendingSaves = Math.max(0, titlePendingSaves - 1);
+        adjustPendingFieldSave(capturedScope, targetTaskId, 'title', -1);
         if (capturedTitleToken) delete pendingTitleTokens[capturedTitleToken];
       }
       if (hasNotes) {
-        notesPendingSaves = Math.max(0, notesPendingSaves - 1);
+        adjustPendingFieldSave(capturedScope, targetTaskId, 'notes', -1);
         if (capturedNotesToken) delete pendingNotesTokens[capturedNotesToken];
       }
     };
@@ -476,9 +498,11 @@
   async function handleTitleBlur(): Promise<void> {
     titleFocused = false;
     if (canceling || readOnly) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeTaskId = trackedTaskId || task.id;
     const trimmed = draftTitle.trim();
     if (!trimmed || trimmed === lastCommittedTitle) {
-      if (titlePendingSaves > 0) return;
+      if (hasPendingFieldSave(activeScope, activeTaskId, 'title')) return;
       draftTitle = task.title;
       lastCommittedTitle = task.title;
       if (titleDraftKey && titleDraftToken) {
@@ -515,8 +539,10 @@
     if (nextValue !== undefined && nextValue !== draftNotes) {
       handleNotesInput(nextValue);
     }
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeTaskId = trackedTaskId || task.id;
     if (draftNotes === lastCommittedNotes) {
-      if (notesPendingSaves > 0) return;
+      if (hasPendingFieldSave(activeScope, activeTaskId, 'notes')) return;
       draftNotes = task.notes;
       lastCommittedNotes = task.notes;
       if (notesDraftKey && notesDraftToken) {
@@ -531,16 +557,15 @@
 
   function handleNotesInput(value: string): void {
     if (readOnly) return;
-    if (value === draftNotes && notesPendingSaves > 0) return;
-    draftNotes = value;
-    if (notesPendingSaves > 0 && draftNotes === lastCommittedNotes) {
-      return;
-    }
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeTaskId = trackedTaskId || task.id;
+    const notesPending = hasPendingFieldSave(activeScope, activeTaskId, 'notes');
+    if (value === draftNotes && notesPending) return;
+    draftNotes = value;
     const notesStorageKey = resolveFieldDraftKey(
-      makeDraftKey('task', trackedTaskId || task.id, 'notes', activeScope),
+      makeDraftKey('task', activeTaskId, 'notes', activeScope),
     );
-    const notesBase = notesPendingSaves > 0 ? task.notes : lastCommittedNotes;
+    const notesBase = notesPending ? task.notes : lastCommittedNotes;
     notesDraftToken = saveFieldDraft(notesStorageKey, draftNotes, notesBase, notesDraftToken);
     notesDraftKey = notesDraftToken ? notesStorageKey : null;
   }
@@ -636,15 +661,16 @@
           onfocus={handleTitleFocus}
           oninput={(event) => {
             if (readOnly) return;
-            draftTitle = readTitleField(event.currentTarget);
-            if (titlePendingSaves > 0 && draftTitle === lastCommittedTitle) {
-              return;
-            }
+            const nextTitle = readTitleField(event.currentTarget);
             const activeScope = trackedDraftScope || draftScope || getDraftScope();
+            const activeTaskId = trackedTaskId || task.id;
+            const titlePending = hasPendingFieldSave(activeScope, activeTaskId, 'title');
+            if (nextTitle === draftTitle && titlePending) return;
+            draftTitle = nextTitle;
             const titleStorageKey = resolveFieldDraftKey(
-              makeDraftKey('task', trackedTaskId || task.id, 'title', activeScope),
+              makeDraftKey('task', activeTaskId, 'title', activeScope),
             );
-            const titleBase = titlePendingSaves > 0 ? task.title : lastCommittedTitle;
+            const titleBase = titlePending ? task.title : lastCommittedTitle;
             titleDraftToken = saveFieldDraft(
               titleStorageKey,
               draftTitle,
@@ -676,7 +702,7 @@
       onfocusin={handleNotesFocusIn}
     >
       {#if notesSlot}
-        {#key task.id}
+        {#key `${draftScope ?? ''}:${task.id}`}
           {@render notesSlot({
             task,
             notes: draftNotes,

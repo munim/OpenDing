@@ -538,7 +538,6 @@
     if (nextNotes === notesDraft && notesPendingSaves > 0) return;
     notesDraft = nextNotes;
     if (activeProject && !isReadOnly) {
-      if (notesPendingSaves > 0 && nextNotes === notesBaseline) return;
       const activeScope = trackedDraftScope || draftScope || getDraftScope();
       const storageKey = resolveFieldDraftKey(
         makeDraftKey('project', activeProject.id, 'notes', activeScope),
@@ -1049,7 +1048,6 @@
             onfocus={() => (titleFocused = true)}
             oninput={() => {
               if (activeProject && !isReadOnly) {
-                if (titlePendingSaves > 0 && titleDraft === titleBaseline) return;
                 const activeScope = trackedDraftScope || draftScope || getDraftScope();
                 const storageKey = resolveFieldDraftKey(
                   makeDraftKey('project', activeProject.id, 'title', activeScope),
@@ -1253,7 +1251,7 @@
     {/if}
 
     <!-- Spine-aligned auto-growing Clean Live Markdown Notes (zero toolbar, zero WikiLinks) -->
-    {#key activeProject?.id}
+    {#key `${draftScope ?? ''}:${activeProject?.id ?? ''}`}
       <MarkdownNotes
         value={notesDraft}
         spineAligned={true}

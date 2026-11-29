@@ -118,59 +118,79 @@ function orderCharRank(ch: string | undefined, fallback: number): number {
 /**
  * Generates a lexicographic order key strictly between `prev` and `next`
  * without requiring existing neighbors' keys to be rewritten.
+ * Returns `null` if no valid key fits strictly between `prev` and `next`
+ * (e.g. equal/inverted bounds or tight adjacent prefix like `"a"` and `"a0"`).
  */
-export function midpointOrderKey(prev: string | null, next: string | null): string {
-  const effectiveNext = prev !== null && next !== null && prev >= next ? null : next;
+export function midpointOrderKey(prev: string | null, next: string | null): string | null {
+  if (prev !== null && next !== null && prev >= next) {
+    return null;
+  }
   const a = prev ?? '';
-  if (effectiveNext === null) {
-    if (!a) return '00001000';
-    if (/^\d{8}$/.test(a)) {
+  let candidate: string;
+  if (next === null) {
+    if (!a) {
+      candidate = '00001000';
+    } else if (/^\d{8}$/.test(a)) {
       const num = Number.parseInt(a, 10);
-      if (num + 1000 <= 99_999_000) {
-        return String(num + 1000).padStart(8, '0');
+      candidate = num + 1000 <= 99_999_000 ? String(num + 1000).padStart(8, '0') : `${a}i`;
+    } else {
+      candidate = `${a}i`;
+    }
+  } else {
+    const b = next;
+    const maxLen = Math.max(a.length, b.length) + 1;
+    let prefix = '';
+    candidate = '';
+    for (let i = 0; i < maxLen; i += 1) {
+      const lo = i < a.length ? orderCharRank(a[i], 0) : 0;
+      const hi = i < b.length ? orderCharRank(b[i], ORDER_BASE) : ORDER_BASE;
+      if (lo === hi) {
+        prefix += i < a.length ? a[i]! : ORDER_ALPHABET[0]!;
+        continue;
       }
-    }
-    return `${a}i`;
-  }
-  const b = effectiveNext;
-  const maxLen = Math.max(a.length, b.length) + 1;
-  let prefix = '';
-  for (let i = 0; i < maxLen; i += 1) {
-    const lo = i < a.length ? orderCharRank(a[i], 0) : 0;
-    const hi = i < b.length ? orderCharRank(b[i], ORDER_BASE) : ORDER_BASE;
-    if (lo === hi) {
-      prefix += a[i] ?? ORDER_ALPHABET[0]!;
-      continue;
-    }
-    if (hi - lo > 1) {
-      return prefix + ORDER_ALPHABET[Math.floor((lo + hi) / 2)]!;
-    }
-    prefix += ORDER_ALPHABET[lo]!;
-    for (let j = i + 1; j <= a.length; j += 1) {
-      const tailLo = j < a.length ? orderCharRank(a[j], 0) : 0;
-      if (tailLo < ORDER_BASE - 1) {
-        return prefix + ORDER_ALPHABET[Math.floor((tailLo + ORDER_BASE) / 2)]!;
+      if (hi - lo > 1) {
+        candidate = prefix + ORDER_ALPHABET[Math.floor((lo + hi) / 2)]!;
+        break;
       }
-      prefix += ORDER_ALPHABET[ORDER_BASE - 1]!;
+      prefix += ORDER_ALPHABET[lo]!;
+      for (let j = i + 1; j <= a.length; j += 1) {
+        const tailLo = j < a.length ? orderCharRank(a[j], 0) : 0;
+        if (tailLo < ORDER_BASE - 1) {
+          candidate = prefix + ORDER_ALPHABET[Math.floor((tailLo + ORDER_BASE) / 2)]!;
+          break;
+        }
+        prefix += ORDER_ALPHABET[ORDER_BASE - 1]!;
+      }
+      if (!candidate) {
+        candidate = `${prefix}i`;
+      }
+      break;
     }
-    return `${prefix}i`;
   }
-  return `${a}i`;
+
+  if (!candidate) return null;
+  if (prev !== null && !(prev < candidate)) return null;
+  if (next !== null && !(candidate < next)) return null;
+  return candidate;
 }
 
 /**
  * Generates `count` strictly ascending order keys between `prev` and `next`.
+ * Returns `null` if the bounds cannot strictly accommodate `count` keys.
  */
 export function buildOrderKeysBetween(
   prev: string | null,
   next: string | null,
   count: number,
-): string[] {
+): string[] | null {
   if (count <= 0) return [];
   const keys: string[] = [];
   let cursor = prev;
   for (let i = 0; i < count; i += 1) {
     const key = midpointOrderKey(cursor, next);
+    if (key === null) return null;
+    if (cursor !== null && !(cursor < key)) return null;
+    if (next !== null && !(key < next)) return null;
     keys.push(key);
     cursor = key;
   }

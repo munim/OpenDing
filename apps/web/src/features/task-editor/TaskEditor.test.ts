@@ -1327,7 +1327,47 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     );
     notesView.view.unmount();
 
-    // 3. Failed save for Task A does NOT block actions on Task B after switching tasks
+    // 3. Failed save for Task A does NOT block actions on Task B after switching tasks,
+    //    and Task A's pending save does not block Task B's clean blur or leave stale C on B->C->B
+    let resolveB!: (ok: boolean) => void;
+    const withdrawSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveB = resolve;
+        }),
+    );
+    const withdrawView = renderEditor({
+      task: makeTask({ id: 't-withdraw', title: 'A', notes: '' }),
+      onSaveContent: withdrawSave,
+    });
+    const wTitle = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    await fireEvent.focus(wTitle);
+    await fireEvent.input(wTitle, { target: { value: 'B' } });
+    const blurPendingB = fireEvent.blur(wTitle);
+
+    // While B is pending: type C, then withdraw back to B -> recovery storage must hold B, not stale C!
+    await fireEvent.focus(wTitle);
+    await fireEvent.input(wTitle, { target: { value: 'C' } });
+    expect(loadFieldDraft(makeDraftKey('task', 't-withdraw', 'title'), 'A')).toBe('C');
+    await fireEvent.input(wTitle, { target: { value: 'B' } });
+    expect(loadFieldDraft(makeDraftKey('task', 't-withdraw', 'title'), 'A')).toBe('B');
+
+    // Switch to Task B while Task A's save is STILL pending -> Task B clean blur adopts remote title
+    await withdrawView.view.rerender({
+      task: makeTask({ id: 't-clean-b', title: 'B Initial', notes: '' }),
+    });
+    await fireEvent.focus(wTitle);
+    await withdrawView.view.rerender({
+      task: makeTask({ id: 't-clean-b', title: 'B Remote', notes: '' }),
+    });
+    await fireEvent.blur(wTitle);
+    expect(wTitle.value).toBe('B Remote');
+
+    resolveB(true);
+    await blurPendingB;
+    clearFieldDraft(makeDraftKey('task', 't-withdraw', 'title'));
+    withdrawView.view.unmount();
+
     let rejectTaskA!: (err: Error) => void;
     const perTaskSave = vi.fn((id: string) => {
       if (id === 't-a') {
