@@ -331,46 +331,59 @@ describe('PresenceManager', () => {
         entity_kind: 'task',
         entity_id: 'task-42',
         client_id: 'dev-1:tab-1',
+        client_seq: 1,
         field: 'title',
       },
     ]);
     expect(fetchMock).not.toHaveBeenCalled();
 
-    // Renewal after 15s
+    // Renewal after 15s carries monotonically increasing client_seq
     vi.advanceTimersByTime(15_000);
     expect(wsSent).toHaveLength(2);
+    expect((wsSent[1] as { client_seq: number }).client_seq).toBe(2);
 
     // Explicit reconnect resend
     pm.resendActive();
     expect(wsSent).toHaveLength(3);
+    expect((wsSent[2] as { client_seq: number }).client_seq).toBe(3);
 
-    // End editing sends presence_clear and stops timer
+    // End editing sends presence_clear with next client_seq, stops timer, and cleans up entity tracking
     pm.endEditing('task', 'task-42');
     expect(wsSent[3]).toEqual({
       type: 'presence_clear',
       entity_kind: 'task',
       entity_id: 'task-42',
       client_id: 'dev-1:tab-1',
+      client_seq: 4,
     });
+    expect(pm.getTrackedEntityStateCount()).toBe(0);
 
     vi.advanceTimersByTime(60_000);
     expect(wsSent).toHaveLength(4);
     pm.destroy();
   });
 
-  it('serializes HTTP/WS mutations per entity so a late heartbeat never recreates a cleared lease', async () => {
-    let resolveFirstFetch!: () => void;
-    const order: string[] = [];
+  it('aborts stalled/superseded HTTP heartbeats, enforces timeout, coalesces renewals, and preserves client_seq ordering', async () => {
+    const events: string[] = [];
+    const signals: AbortSignal[] = [];
     let wsOpen = false;
     const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body)) as { action: string; field?: string };
-      order.push(`http:${body.action}:${body.field ?? ''}`);
-      if (order.length === 1) {
-        return new Promise<Response>((resolve) => {
-          resolveFirstFetch = () => resolve(new Response(null, { status: 204 }));
+      const body = JSON.parse(String(init?.body)) as {
+        action: string;
+        field?: string;
+        client_seq?: number;
+      };
+      events.push(`http:${body.action}:${body.field ?? ''}:seq=${body.client_seq}`);
+      const signal = init?.signal;
+      if (signal) signals.push(signal);
+
+      // Simulate a stalled HTTP request that only settles when aborted.
+      return new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          events.push(`aborted:seq=${body.client_seq}`);
+          reject(new DOMException('Aborted', 'AbortError'));
         });
-      }
-      return Promise.resolve(new Response(null, { status: 204 }));
+      });
     });
 
     const pm = new PresenceManager({
@@ -380,38 +393,46 @@ describe('PresenceManager', () => {
       isOnline: () => true,
       sendWsJson: (payload) => {
         if (!wsOpen) return false;
-        const p = payload as { type: string };
-        order.push(`ws:${p.type}`);
+        const p = payload as { type: string; client_seq?: number };
+        events.push(`ws:${p.type}:seq=${p.client_seq}`);
         return true;
       },
       fetch: fetchMock,
-      renewIntervalMs: 15_000,
+      renewIntervalMs: 1_000,
+      httpTimeoutMs: 5_000,
     });
 
-    // 1. Start editing while WS is closed -> HTTP heartbeat #1 is in flight.
+    // 1. Stalled HTTP heartbeat #1 starts.
     pm.beginEditing('project', 'proj-7', 'title');
-    expect(order).toEqual(['http:heartbeat:title']);
+    expect(events).toEqual(['http:heartbeat:title:seq=1']);
+    expect(signals[0].aborted).toBe(false);
 
-    // 2. Renewal timer queues heartbeat #2 while #1 is still in flight.
-    vi.advanceTimersByTime(15_000);
-    expect(order).toEqual(['http:heartbeat:title']);
+    // 2. Multiple renewal ticks fire while #1 is stalled -> coalesced (zero extra fetches appended!).
+    vi.advanceTimersByTime(3_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // 3. Before #1 finishes, WS opens and user ends editing -> queued heartbeat #2 MUST be dropped,
-    //    and clear MUST wait until HTTP heartbeat #1 settles before firing!
+    // 3. Before 5s timeout, user calls endEditing (with WS open) -> stalled HTTP heartbeat #1
+    //    is IMMEDIATELY aborted and clear runs with strictly higher client_seq=2!
     wsOpen = true;
     pm.endEditing('project', 'proj-7');
-    expect(order).toEqual(['http:heartbeat:title']);
-
-    // 4. First HTTP heartbeat finishes -> queued clear executes strictly AFTER it (never before),
-    //    and stale heartbeat #2 is skipped completely.
-    resolveFirstFetch();
     await vi.advanceTimersByTimeAsync(0);
+    expect(signals[0].aborted).toBe(true);
+    expect(events).toEqual([
+      'http:heartbeat:title:seq=1',
+      'aborted:seq=1',
+      'ws:presence_clear:seq=2',
+    ]);
+    expect(pm.getTrackedEntityStateCount()).toBe(0);
 
-    expect(order).toEqual(['http:heartbeat:title', 'ws:presence_clear']);
-
-    // Also verify keepalive: true when clearing over HTTP with no in-flight op
+    // 4. Stalled HTTP heartbeat with no clear is automatically aborted at httpTimeoutMs (5000ms).
     wsOpen = false;
-    const httpCalls: RequestInit[] = [];
+    pm.beginEditing('project', 'proj-timeout', 'notes');
+    expect(signals[1].aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(signals[1].aborted).toBe(true);
+
+    // 5. Verify keepalive: true when clearing over HTTP with no in-flight op.
+    const httpCalls: Array<{ init: RequestInit; body: Record<string, unknown> }> = [];
     const pmHttp = new PresenceManager({
       getDeviceId: () => 'dev-sse',
       tabId: 'tab-10',
@@ -419,7 +440,12 @@ describe('PresenceManager', () => {
       isOnline: () => true,
       sendWsJson: () => false,
       fetch: vi.fn(async (_url, init) => {
-        if (init) httpCalls.push(init);
+        if (init) {
+          httpCalls.push({
+            init,
+            body: JSON.parse(String(init.body)) as Record<string, unknown>,
+          });
+        }
         return new Response(null, { status: 204 });
       }),
     });
@@ -428,11 +454,50 @@ describe('PresenceManager', () => {
     pmHttp.endEditing('project', 'proj-8');
     await vi.advanceTimersByTimeAsync(0);
     expect(httpCalls).toHaveLength(2);
-    expect(httpCalls[0].keepalive).toBeUndefined();
-    expect(httpCalls[1].keepalive).toBe(true);
+    expect(httpCalls[0].init.keepalive).toBeUndefined();
+    expect(httpCalls[0].body.client_seq).toBe(1);
+    expect(httpCalls[1].init.keepalive).toBe(true);
+    expect(httpCalls[1].body.client_seq).toBe(2);
+    expect(pmHttp.getTrackedEntityStateCount()).toBe(0);
 
     pm.destroy();
     pmHttp.destroy();
+  });
+
+  it('does not self-filter by client_id alone when currentUserId is unknown', () => {
+    const pm = new PresenceManager({
+      getDeviceId: () => 'shared-dev',
+      tabId: 'same-tab',
+      getRemoteConfig: () => ({ baseUrl: 'https://sync.example.com' }), // userId intentionally unset
+      now: () => Date.now(),
+    });
+
+    pm.handleEvent({
+      type: 'presence_update',
+      entity_kind: 'task',
+      entity_id: 'task-collision',
+      revision: 1,
+      server_time_ms: 100_000,
+      editors: [
+        makeRecord({
+          entity_id: 'task-collision',
+          user_id: 'user-other',
+          display_name: 'Other User',
+          client_id: 'shared-dev:same-tab',
+          expires_at_ms: 130_000,
+        }),
+      ],
+    });
+
+    // Without known userId, another user sharing client_id MUST NOT be hidden.
+    expect(pm.getActiveEditors('task', 'task-collision')).toHaveLength(1);
+    expect(pm.formatEditingNotice('task', 'task-collision')).toBe('Other User is editing');
+
+    // Once exact matching currentUserId is supplied, self is filtered out cleanly.
+    expect(pm.getActiveEditors('task', 'task-collision', 'user-other')).toEqual([]);
+    expect(pm.formatEditingNotice('task', 'task-collision', 'user-other')).toBeNull();
+
+    pm.destroy();
   });
 
   it('is a no-op when offline or remote sync is unconfigured, and reset() reactivates after destroy()', () => {

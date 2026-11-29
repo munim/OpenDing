@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::Stream;
 use opending_core::wire::ServerOpRecord;
-use opending_core::{DomainAction, OrderContext, Timestamp, UserId};
+use opending_core::{DomainAction, FieldPatch, OrderContext, PurgeTarget, Timestamp, UserId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio_stream::StreamMap;
@@ -29,6 +29,10 @@ pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Default ephemeral editing presence TTL (30 seconds).
 pub const DEFAULT_PRESENCE_TTL: Duration = Duration::from_secs(30);
 
+/// Default minimum interval between non-clear presence heartbeats for the same
+/// `(user_id, client_id, entity)` lease (250 milliseconds).
+pub const DEFAULT_PRESENCE_MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Maximum active presence leases allowed across all entities for a single user.
 pub const MAX_PRESENCE_LEASES_PER_USER: usize = 64;
 
@@ -44,8 +48,26 @@ pub const MAX_PRESENCE_FIELD_LEN: usize = 64;
 /// Maximum throttle window (ms) for suppressing identical duplicate heartbeats.
 const MAX_DUPLICATE_HEARTBEAT_THROTTLE_MS: i64 = 1_000;
 
+/// Minimum retention window (ms) for per-client sequence watermarks to reject stale WS/HTTP frames.
+const CLIENT_SEQ_RETENTION_MIN_MS: i64 = 60_000;
+
 /// Maximum number of recent event IDs retained per connection for cross-scope deduplication.
 const DEDUP_WINDOW_SIZE: usize = 1024;
+
+/// Outcome of attempting to upsert an ephemeral editing presence lease on [`RealtimeHub`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresenceUpsertOutcome {
+    /// Lease was created or updated and broadcast to authorized scopes.
+    Accepted(EditingPresenceRecord),
+    /// Mutation arrived within the per-lease rate-limit/throttle window; existing lease retained.
+    Throttled(EditingPresenceRecord),
+    /// Mutation carried a `client_seq` older than or equal to an already-processed sequence number.
+    StaleSequence,
+    /// Caller reached the per-user or per-(user, entity) active lease cap.
+    LimitExceeded,
+    /// `client_id` or `field` failed validation.
+    Invalid,
+}
 
 /// Entity kind supporting ephemeral soft editing presence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -154,6 +176,8 @@ pub struct RealtimeConfig {
     pub heartbeat_interval: Duration,
     /// Time-to-live for ephemeral editing presence entries before automatic expiry.
     pub presence_ttl: Duration,
+    /// Minimum interval between non-clear presence heartbeat mutations for the same lease.
+    pub presence_min_heartbeat_interval: Duration,
 }
 
 impl Default for RealtimeConfig {
@@ -162,6 +186,7 @@ impl Default for RealtimeConfig {
             channel_capacity: DEFAULT_BROADCAST_CAPACITY,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             presence_ttl: DEFAULT_PRESENCE_TTL,
+            presence_min_heartbeat_interval: DEFAULT_PRESENCE_MIN_HEARTBEAT_INTERVAL,
         }
     }
 }
@@ -185,10 +210,13 @@ struct PresenceEntityBucket {
     entries: HashMap<(UserId, String), StoredPresenceEntry>,
 }
 
+type ClientSeqKey = (UserId, String, PresenceEntityKey);
+
 #[derive(Debug, Default)]
 struct PresenceState {
     revision: u64,
     entities: HashMap<PresenceEntityKey, PresenceEntityBucket>,
+    client_seqs: HashMap<ClientSeqKey, (u64, Timestamp)>,
 }
 
 impl PresenceState {
@@ -209,6 +237,36 @@ impl PresenceState {
             })
             .sum()
     }
+
+    fn check_and_record_client_seq(
+        &mut self,
+        user_id: UserId,
+        client_id: &str,
+        key: &PresenceEntityKey,
+        client_seq: Option<u64>,
+        now_ms: Timestamp,
+        ttl_ms: i64,
+    ) -> bool {
+        let Some(seq) = client_seq else {
+            return true;
+        };
+        let seq_key = (user_id, client_id.to_string(), key.clone());
+        if let Some(&(last_seq, expires_at)) = self.client_seqs.get(&seq_key)
+            && expires_at > now_ms
+            && seq <= last_seq
+        {
+            return false;
+        }
+        let retain_ms = ttl_ms.max(CLIENT_SEQ_RETENTION_MIN_MS);
+        self.client_seqs.insert(
+            seq_key,
+            (
+                seq,
+                Timestamp::from_millis(now_ms.0.saturating_add(retain_ms)),
+            ),
+        );
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +278,7 @@ struct HubEnvelope {
 #[derive(Debug)]
 struct HubInner {
     channels: RwLock<HashMap<String, broadcast::Sender<HubEnvelope>>>,
+    presence_channels: RwLock<HashMap<String, broadcast::Sender<HubEnvelope>>>,
     presence: RwLock<PresenceState>,
     next_event_id: AtomicU64,
     next_connection_id: AtomicU64,
@@ -261,6 +320,7 @@ impl RealtimeHub {
         Self {
             inner: Arc::new(HubInner {
                 channels: RwLock::new(HashMap::new()),
+                presence_channels: RwLock::new(HashMap::new()),
                 presence: RwLock::new(PresenceState::default()),
                 next_event_id: AtomicU64::new(1),
                 next_connection_id: AtomicU64::new(1),
@@ -269,6 +329,7 @@ impl RealtimeHub {
                     channel_capacity: capacity,
                     heartbeat_interval,
                     presence_ttl,
+                    presence_min_heartbeat_interval: config.presence_min_heartbeat_interval,
                 },
                 metrics: RwLock::new(None),
             }),
@@ -368,13 +429,37 @@ impl RealtimeHub {
             _guard: ScopePruneGuard {
                 hub: self.clone(),
                 scope,
+                is_presence: false,
+            },
+        }
+    }
+
+    fn subscribe_presence_raw(&self, scope: String) -> RawScopeSubscription {
+        let rx = {
+            let mut map = self
+                .inner
+                .presence_channels
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let sender = map
+                .entry(scope.clone())
+                .or_insert_with(|| broadcast::channel(self.inner.config.channel_capacity).0);
+            sender.subscribe()
+        };
+
+        RawScopeSubscription {
+            stream: BroadcastStream::new(rx),
+            _guard: ScopePruneGuard {
+                hub: self.clone(),
+                scope,
+                is_presence: true,
             },
         }
     }
 
     /// Subscribes a connected user to all provided authorized scope keys with built-in
-    /// cross-scope event deduplication, automatic revocation unsubscribe, and
-    /// defense-in-depth `UserTaskPlan` isolation.
+    /// cross-scope event deduplication, automatic revocation unsubscribe, isolated
+    /// presence ring buffers, and defense-in-depth `UserTaskPlan` isolation.
     #[must_use]
     pub fn subscribe_user_scopes<I, S>(&self, user_id: UserId, scopes: I) -> UserEventStream
     where
@@ -382,16 +467,20 @@ impl RealtimeHub {
         S: Into<String>,
     {
         let mut streams = StreamMap::new();
+        let mut presence_streams = StreamMap::new();
         for scope in scopes {
             let key = scope.into();
             if !streams.contains_key(&key) {
                 let sub = self.subscribe_raw(key.clone());
-                streams.insert(key, sub);
+                let presence_sub = self.subscribe_presence_raw(key.clone());
+                streams.insert(key.clone(), sub);
+                presence_streams.insert(key, presence_sub);
             }
         }
         UserEventStream {
             user_id,
             streams,
+            presence_streams,
             seen_ids: HashSet::new(),
             seen_order: VecDeque::new(),
         }
@@ -408,9 +497,25 @@ impl RealtimeHub {
     /// (`AssignPersonalPlan` and `ReorderItem` on `OrderContext::PersonalToday`) are NEVER
     /// broadcast over `area:*` or `project:*` channels — they are strictly routed to
     /// `user:{owner_id}`.
+    ///
+    /// Presence events are routed to isolated `presence_channels` so ephemeral presence traffic
+    /// can never lag or degrade durable sync channels. Structural move/trash/purge sync ops also
+    /// immediately invalidate cached presence for affected entities.
     pub fn publish_to_scopes(&self, scopes: &[String], event: LiveDeltaEvent) -> usize {
         if scopes.is_empty() {
             return 0;
+        }
+
+        let is_presence_event = matches!(
+            event,
+            LiveDeltaEvent::PresenceUpdate { .. } | LiveDeltaEvent::PresenceSnapshot { .. }
+        );
+
+        let mut presence_invalidations: Vec<(PresenceEntityKind, String)> = Vec::new();
+        if let LiveDeltaEvent::OpsAvailable { ops, .. } = &event {
+            for rec in ops {
+                collect_presence_invalidations(&rec.envelope.action, &mut presence_invalidations);
+            }
         }
 
         // Enforce strict UserTaskPlan isolation at the hub boundary.
@@ -435,41 +540,54 @@ impl RealtimeHub {
             _ => scopes.to_vec(),
         };
 
-        if filtered_scopes.is_empty() {
-            return 0;
-        }
-
-        let event_id = self.inner.next_event_id.fetch_add(1, Ordering::Relaxed);
-        let envelope = HubEnvelope {
-            event_id,
-            event: Arc::new(event),
-        };
-
-        let mut unique_scopes = HashSet::with_capacity(filtered_scopes.len());
         let mut delivered = 0usize;
-        let mut stale_scopes = Vec::new();
+        if !filtered_scopes.is_empty() {
+            let event_id = self.inner.next_event_id.fetch_add(1, Ordering::Relaxed);
+            let envelope = HubEnvelope {
+                event_id,
+                event: Arc::new(event),
+            };
 
-        {
-            let map = self
-                .inner
-                .channels
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for scope in &filtered_scopes {
-                if !unique_scopes.insert(scope.as_str()) {
-                    continue;
-                }
-                if let Some(sender) = map.get(scope.as_str()) {
-                    match sender.send(envelope.clone()) {
-                        Ok(count) => delivered += count,
-                        Err(_) => stale_scopes.push(scope.clone()),
+            let mut unique_scopes = HashSet::with_capacity(filtered_scopes.len());
+            let mut stale_scopes = Vec::new();
+
+            let channel_lock = if is_presence_event {
+                &self.inner.presence_channels
+            } else {
+                &self.inner.channels
+            };
+
+            {
+                let map = channel_lock
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for scope in &filtered_scopes {
+                    if !unique_scopes.insert(scope.as_str()) {
+                        continue;
                     }
+                    if let Some(sender) = map.get(scope.as_str()) {
+                        match sender.send(envelope.clone()) {
+                            Ok(count) => delivered += count,
+                            Err(_) => stale_scopes.push(scope.clone()),
+                        }
+                    }
+                }
+            }
+
+            for scope in stale_scopes {
+                if is_presence_event {
+                    self.prune_presence_scope_if_empty(&scope);
+                } else {
+                    self.prune_scope_if_empty(&scope);
                 }
             }
         }
 
-        for scope in stale_scopes {
-            self.prune_scope_if_empty(&scope);
+        if !presence_invalidations.is_empty() {
+            let now_ms = crate::auth::crypto::now_timestamp();
+            for (kind, entity_id) in presence_invalidations {
+                self.invalidate_entity_presence(kind, &entity_id, now_ms);
+            }
         }
 
         delivered
@@ -507,6 +625,21 @@ impl RealtimeHub {
         }
     }
 
+    /// Removes an isolated presence scope channel if it currently has zero active receivers.
+    pub fn prune_presence_scope_if_empty(&self, scope: &str) {
+        let mut map = self
+            .inner
+            .presence_channels
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map
+            .get(scope)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            map.remove(scope);
+        }
+    }
+
     /// Removes all scope channels with zero active receivers.
     pub fn prune_empty_scopes(&self) {
         let mut map = self
@@ -515,6 +648,13 @@ impl RealtimeHub {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.retain(|_, sender| sender.receiver_count() > 0);
+        drop(map);
+        let mut pmap = self
+            .inner
+            .presence_channels
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pmap.retain(|_, sender| sender.receiver_count() > 0);
     }
 
     /// Returns the number of currently tracked active scope channels.
@@ -572,10 +712,9 @@ impl RealtimeHub {
 
     /// Records or renews an ephemeral editing presence lease for `(user_id, client_id)` on
     /// `(entity_kind, entity_id)`, prunes expired entries, invalidates removed scopes when an
-    /// entity moved, enforces per-user/entity lease caps and duplicate-heartbeat throttling,
-    /// and broadcasts [`LiveDeltaEvent::PresenceUpdate`] to the entity's latest authoritative scopes.
-    ///
-    /// Returns `None` if `client_id`/`field` fails validation or per-user/entity lease caps are exceeded.
+    /// entity moved, enforces per-user/entity lease caps, monotonic `client_seq`, and per-lease
+    /// heartbeat rate limiting, and broadcasts [`LiveDeltaEvent::PresenceUpdate`] to the entity's
+    /// latest authoritative scopes.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_presence(
         &self,
@@ -587,11 +726,12 @@ impl RealtimeHub {
         field: Option<String>,
         scopes: Vec<String>,
         connection_id: Option<u64>,
+        client_seq: Option<u64>,
         now_ms: Timestamp,
-    ) -> Option<EditingPresenceRecord> {
+    ) -> PresenceUpsertOutcome {
         let client_id = client_id.trim().to_string();
         if client_id.is_empty() || client_id.len() > MAX_PRESENCE_CLIENT_ID_LEN {
-            return None;
+            return PresenceUpsertOutcome::Invalid;
         }
         let field = match field {
             Some(raw) => {
@@ -599,7 +739,7 @@ impl RealtimeHub {
                 if trimmed.is_empty() {
                     None
                 } else if trimmed.len() > MAX_PRESENCE_FIELD_LEN {
-                    return None;
+                    return PresenceUpsertOutcome::Invalid;
                 } else {
                     Some(trimmed.to_string())
                 }
@@ -611,7 +751,15 @@ impl RealtimeHub {
         let ttl_ms = i64::try_from(self.inner.config.presence_ttl.as_millis())
             .unwrap_or(30_000)
             .max(1);
-        let throttle_ms = (ttl_ms / 4).min(MAX_DUPLICATE_HEARTBEAT_THROTTLE_MS);
+        let min_interval_ms = i64::try_from(
+            self.inner
+                .config
+                .presence_min_heartbeat_interval
+                .as_millis(),
+        )
+        .unwrap_or(250)
+        .min(ttl_ms / 4);
+        let dup_throttle_ms = (ttl_ms / 4).min(MAX_DUPLICATE_HEARTBEAT_THROTTLE_MS);
         let expires_at_ms = Timestamp::from_millis(now_ms.0.saturating_add(ttl_ms));
 
         let key = PresenceEntityKey {
@@ -619,7 +767,7 @@ impl RealtimeHub {
             entity_id: entity_id.clone(),
         };
 
-        let (result_record, notifications) = {
+        let (outcome, notifications) = {
             let mut state = self
                 .inner
                 .presence
@@ -638,7 +786,18 @@ impl RealtimeHub {
                 .get(&key)
                 .is_some_and(|bucket| bucket.entries.contains_key(&lease_key));
 
-            if !is_existing {
+            if !state
+                .check_and_record_client_seq(user_id, &client_id, &key, client_seq, now_ms, ttl_ms)
+            {
+                emit_pruned_target_if_needed(
+                    &mut state,
+                    &key,
+                    target_pruned_scopes,
+                    now_ms,
+                    &mut notices,
+                );
+                (PresenceUpsertOutcome::StaleSequence, notices)
+            } else if !is_existing {
                 let entity_user_count = state.entities.get(&key).map_or(0, |bucket| {
                     bucket
                         .entries
@@ -650,25 +809,14 @@ impl RealtimeHub {
                 if entity_user_count >= MAX_PRESENCE_LEASES_PER_USER_ENTITY
                     || total_user_count >= MAX_PRESENCE_LEASES_PER_USER
                 {
-                    if let Some(pruned_scopes) = target_pruned_scopes {
-                        let editors = state
-                            .entities
-                            .get(&key)
-                            .map(|b| collect_sorted_editors(&b.entries))
-                            .unwrap_or_default();
-                        let rev = state.next_revision();
-                        notices.push((
-                            pruned_scopes,
-                            LiveDeltaEvent::PresenceUpdate {
-                                entity_kind: key.entity_kind,
-                                entity_id: key.entity_id,
-                                editors,
-                                revision: rev,
-                                server_time_ms: now_ms,
-                            },
-                        ));
-                    }
-                    (None, notices)
+                    emit_pruned_target_if_needed(
+                        &mut state,
+                        &key,
+                        target_pruned_scopes,
+                        now_ms,
+                        &mut notices,
+                    );
+                    (PresenceUpsertOutcome::LimitExceeded, notices)
                 } else {
                     let record = EditingPresenceRecord {
                         entity_kind,
@@ -679,7 +827,7 @@ impl RealtimeHub {
                         field,
                         expires_at_ms,
                     };
-                    apply_upsert_locked(
+                    let (rec, out_notices) = apply_upsert_locked(
                         &mut state,
                         key,
                         lease_key,
@@ -688,20 +836,28 @@ impl RealtimeHub {
                         connection_id,
                         now_ms,
                         &mut notices,
-                    )
+                    );
+                    (PresenceUpsertOutcome::Accepted(rec), out_notices)
                 }
             } else {
-                // Existing lease: check if unchanged within throttle window before rewriting/broadcasting.
+                // Existing lease: rate-limit ALL non-clear mutations within `min_interval_ms`
+                // (unless entity scopes changed due to a move) and suppress identical duplicate
+                // heartbeats within `dup_throttle_ms`.
                 let throttled = state.entities.get(&key).and_then(|bucket| {
                     let existing = bucket.entries.get(&lease_key)?;
-                    if target_pruned_scopes.is_none()
-                        && bucket.scopes == new_scopes
-                        && existing.record.field == field
+                    if target_pruned_scopes.is_some()
+                        || bucket.scopes != new_scopes
+                        || existing.record.expires_at_ms <= now_ms
+                    {
+                        return None;
+                    }
+                    let elapsed = now_ms.0.saturating_sub(existing.last_heartbeat_ms.0);
+                    let within_rate_limit = elapsed < min_interval_ms;
+                    let identical_within_dup_window = existing.record.field == field
                         && existing.record.display_name == display_name
                         && existing.connection_id == connection_id
-                        && existing.record.expires_at_ms > now_ms
-                        && now_ms.0.saturating_sub(existing.last_heartbeat_ms.0) < throttle_ms
-                    {
+                        && elapsed < dup_throttle_ms;
+                    if within_rate_limit || identical_within_dup_window {
                         Some(existing.record.clone())
                     } else {
                         None
@@ -709,7 +865,7 @@ impl RealtimeHub {
                 });
 
                 if let Some(existing_record) = throttled {
-                    (Some(existing_record), notices)
+                    (PresenceUpsertOutcome::Throttled(existing_record), notices)
                 } else {
                     let record = EditingPresenceRecord {
                         entity_kind,
@@ -720,7 +876,7 @@ impl RealtimeHub {
                         field,
                         expires_at_ms,
                     };
-                    apply_upsert_locked(
+                    let (rec, out_notices) = apply_upsert_locked(
                         &mut state,
                         key,
                         lease_key,
@@ -729,12 +885,16 @@ impl RealtimeHub {
                         connection_id,
                         now_ms,
                         &mut notices,
-                    )
+                    );
+                    (PresenceUpsertOutcome::Accepted(rec), out_notices)
                 }
             }
         };
 
-        if result_record.is_some() {
+        if matches!(
+            outcome,
+            PresenceUpsertOutcome::Accepted(_) | PresenceUpsertOutcome::Throttled(_)
+        ) {
             self.ensure_presence_sweeper();
         }
 
@@ -742,23 +902,30 @@ impl RealtimeHub {
             self.publish_to_scopes(&target_scopes, event);
         }
 
-        result_record
+        outcome
     }
 
     /// Removes a specific `(user_id, client_id)` presence entry for `(entity_kind, entity_id)`
     /// and broadcasts [`LiveDeltaEvent::PresenceUpdate`] if it existed or had just expired.
+    ///
+    /// If `client_seq` is provided and is older than or equal to an already-processed sequence
+    /// number for `(user_id, client_id, entity)`, the stale clear is ignored.
     pub fn clear_presence_entry(
         &self,
         entity_kind: PresenceEntityKind,
         entity_id: &str,
         user_id: UserId,
         client_id: &str,
+        client_seq: Option<u64>,
         now_ms: Timestamp,
     ) -> bool {
         let key = PresenceEntityKey {
             entity_kind,
             entity_id: entity_id.to_string(),
         };
+        let ttl_ms = i64::try_from(self.inner.config.presence_ttl.as_millis())
+            .unwrap_or(30_000)
+            .max(1);
 
         let (removed, notifications) = {
             let mut state = self
@@ -772,6 +939,26 @@ impl RealtimeHub {
                 skipped_key_pruned_scopes: target_pruned_scopes,
                 ..
             } = prune_expired_locked(&mut state, now_ms, Some(&key));
+
+            if !state
+                .check_and_record_client_seq(user_id, client_id, &key, client_seq, now_ms, ttl_ms)
+            {
+                emit_pruned_target_if_needed(
+                    &mut state,
+                    &key,
+                    target_pruned_scopes,
+                    now_ms,
+                    &mut notices,
+                );
+                return {
+                    drop(state);
+                    for (target_scopes, event) in notices {
+                        self.publish_to_scopes(&target_scopes, event);
+                    }
+                    false
+                };
+            }
+
             let mut removed_entry = false;
             let mut notify_scopes: Option<Vec<String>> = target_pruned_scopes;
             let mut remaining_editors = Vec::new();
@@ -806,6 +993,52 @@ impl RealtimeHub {
             }
 
             (removed_entry, notices)
+        };
+
+        for (target_scopes, event) in notifications {
+            self.publish_to_scopes(&target_scopes, event);
+        }
+
+        removed
+    }
+
+    /// Invalidates and clears all cached editing presence leases for `(entity_kind, entity_id)`
+    /// (for example when a task/project moves across scopes or is trashed/purged) and broadcasts
+    /// an empty `editors: []` [`LiveDeltaEvent::PresenceUpdate`] to its previously cached scopes.
+    pub fn invalidate_entity_presence(
+        &self,
+        entity_kind: PresenceEntityKind,
+        entity_id: &str,
+        now_ms: Timestamp,
+    ) -> usize {
+        let key = PresenceEntityKey {
+            entity_kind,
+            entity_id: entity_id.to_string(),
+        };
+
+        let (removed, notifications) = {
+            let mut state = self
+                .inner
+                .presence
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            let Some(bucket) = state.entities.remove(&key) else {
+                return 0;
+            };
+            let count = bucket.entries.len();
+            let rev = state.next_revision();
+            let notices = vec![(
+                bucket.scopes,
+                LiveDeltaEvent::PresenceUpdate {
+                    entity_kind: key.entity_kind,
+                    entity_id: key.entity_id,
+                    editors: Vec::new(),
+                    revision: rev,
+                    server_time_ms: now_ms,
+                },
+            )];
+            (count, notices)
         };
 
         for (target_scopes, event) in notifications {
@@ -1017,7 +1250,7 @@ impl RealtimeHub {
                     .entries
                     .values()
                     .any(|entry| entry.record.expires_at_ms <= now_ms)
-            })
+            }) || state.client_seqs.values().any(|(_, exp)| *exp <= now_ms)
         };
         if !has_expired {
             return 0;
@@ -1153,6 +1386,62 @@ struct PruneOutcome {
     skipped_key_pruned_scopes: Option<Vec<String>>,
 }
 
+fn collect_presence_invalidations(
+    action: &DomainAction,
+    out: &mut Vec<(PresenceEntityKind, String)>,
+) {
+    match action {
+        DomainAction::MoveTask { task_id, .. }
+        | DomainAction::TrashTask { task_id }
+        | DomainAction::ConvertTaskToProject { task_id, .. } => {
+            out.push((PresenceEntityKind::Task, task_id.to_string()));
+        }
+        DomainAction::PurgeTrashed { target } => match target {
+            PurgeTarget::Task(task_id) => {
+                out.push((PresenceEntityKind::Task, task_id.to_string()));
+            }
+            PurgeTarget::Project(project_id) => {
+                out.push((PresenceEntityKind::Project, project_id.to_string()));
+            }
+        },
+        DomainAction::UpdateProject {
+            project_id,
+            area_id,
+            ..
+        } if !matches!(area_id, FieldPatch::Unchanged) => {
+            out.push((PresenceEntityKind::Project, project_id.to_string()));
+        }
+        _ => {}
+    }
+}
+
+fn emit_pruned_target_if_needed(
+    state: &mut PresenceState,
+    key: &PresenceEntityKey,
+    target_pruned_scopes: Option<Vec<String>>,
+    now_ms: Timestamp,
+    notices: &mut Vec<PresenceNotification>,
+) {
+    if let Some(pruned_scopes) = target_pruned_scopes {
+        let editors = state
+            .entities
+            .get(key)
+            .map(|b| collect_sorted_editors(&b.entries))
+            .unwrap_or_default();
+        let rev = state.next_revision();
+        notices.push((
+            pruned_scopes,
+            LiveDeltaEvent::PresenceUpdate {
+                entity_kind: key.entity_kind,
+                entity_id: key.entity_id.clone(),
+                editors,
+                revision: rev,
+                server_time_ms: now_ms,
+            },
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_upsert_locked(
     state: &mut PresenceState,
@@ -1163,7 +1452,7 @@ fn apply_upsert_locked(
     connection_id: Option<u64>,
     now_ms: Timestamp,
     notices: &mut Vec<PresenceNotification>,
-) -> (Option<EditingPresenceRecord>, Vec<PresenceNotification>) {
+) -> (EditingPresenceRecord, Vec<PresenceNotification>) {
     let new_scope_set: HashSet<&str> = new_scopes.iter().map(String::as_str).collect();
     let removed_scopes: Vec<String> = state
         .entities
@@ -1222,7 +1511,7 @@ fn apply_upsert_locked(
         },
     ));
 
-    (Some(record), std::mem::take(notices))
+    (record, std::mem::take(notices))
 }
 
 fn collect_sorted_editors(
@@ -1284,6 +1573,8 @@ fn prune_expired_locked(
         state.entities.remove(&key);
     }
 
+    state.client_seqs.retain(|_, (_, exp)| *exp > now_ms);
+
     for (scopes, entity_kind, entity_id, editors) in updates_to_emit {
         let rev = state.next_revision();
         notices.push((
@@ -1309,11 +1600,16 @@ fn prune_expired_locked(
 struct ScopePruneGuard {
     hub: RealtimeHub,
     scope: String,
+    is_presence: bool,
 }
 
 impl Drop for ScopePruneGuard {
     fn drop(&mut self) {
-        self.hub.prune_scope_if_empty(&self.scope);
+        if self.is_presence {
+            self.hub.prune_presence_scope_if_empty(&self.scope);
+        } else {
+            self.hub.prune_scope_if_empty(&self.scope);
+        }
     }
 }
 
@@ -1372,6 +1668,7 @@ impl Stream for ScopeSubscription {
 pub struct UserEventStream {
     user_id: UserId,
     streams: StreamMap<String, RawScopeSubscription>,
+    presence_streams: StreamMap<String, RawScopeSubscription>,
     seen_ids: HashSet<u64>,
     seen_order: VecDeque<u64>,
 }
@@ -1412,52 +1709,87 @@ impl UserEventStream {
     }
 
     /// Receives the next deduplicated, user-isolated [`LiveDeltaEvent`].
+    ///
+    /// Durable sync events (`streams`) are prioritized over ephemeral presence events
+    /// (`presence_streams`), and lag on isolated presence channels never emits `ResyncRequired`.
     pub async fn next_event(&mut self) -> Option<LiveDeltaEvent> {
         use tokio_stream::StreamExt;
 
-        while let Some((_scope, item)) = self.streams.next().await {
-            match item {
-                Ok(envelope) => {
-                    if !self.record_event_id(envelope.event_id) {
+        loop {
+            if self.streams.is_empty() && self.presence_streams.is_empty() {
+                return None;
+            }
+
+            tokio::select! {
+                biased;
+
+                maybe_sync = self.streams.next(), if !self.streams.is_empty() => {
+                    let Some((_scope, item)) = maybe_sync else {
                         continue;
-                    }
-                    match envelope.event.as_ref() {
-                        LiveDeltaEvent::ScopeRevoked {
-                            resource_type,
-                            resource_id,
-                        } => {
-                            let revoked_key = share_scope_key(resource_type.to_scope(*resource_id));
-                            let _ = self.streams.remove(&revoked_key);
-                            return Some(LiveDeltaEvent::ScopeRevoked {
-                                resource_type: *resource_type,
-                                resource_id: *resource_id,
-                            });
-                        }
-                        LiveDeltaEvent::OpsAvailable { latest_seq, ops } => {
-                            let safe_ops: Vec<ServerOpRecord> = ops
-                                .iter()
-                                .filter(|rec| is_op_visible_to_user(rec, self.user_id))
-                                .cloned()
-                                .collect();
-                            if safe_ops.is_empty() {
+                    };
+                    match item {
+                        Ok(envelope) => {
+                            if !self.record_event_id(envelope.event_id) {
                                 continue;
                             }
-                            return Some(LiveDeltaEvent::OpsAvailable {
-                                latest_seq: *latest_seq,
-                                ops: safe_ops,
+                            match envelope.event.as_ref() {
+                                LiveDeltaEvent::ScopeRevoked {
+                                    resource_type,
+                                    resource_id,
+                                } => {
+                                    let revoked_key =
+                                        share_scope_key(resource_type.to_scope(*resource_id));
+                                    let _ = self.streams.remove(&revoked_key);
+                                    let _ = self.presence_streams.remove(&revoked_key);
+                                    return Some(LiveDeltaEvent::ScopeRevoked {
+                                        resource_type: *resource_type,
+                                        resource_id: *resource_id,
+                                    });
+                                }
+                                LiveDeltaEvent::OpsAvailable { latest_seq, ops } => {
+                                    let safe_ops: Vec<ServerOpRecord> = ops
+                                        .iter()
+                                        .filter(|rec| is_op_visible_to_user(rec, self.user_id))
+                                        .cloned()
+                                        .collect();
+                                    if safe_ops.is_empty() {
+                                        continue;
+                                    }
+                                    return Some(LiveDeltaEvent::OpsAvailable {
+                                        latest_seq: *latest_seq,
+                                        ops: safe_ops,
+                                    });
+                                }
+                                other => return Some(other.clone()),
+                            }
+                        }
+                        Err(BroadcastStreamRecvError::Lagged(_)) => {
+                            return Some(LiveDeltaEvent::ResyncRequired {
+                                reason: "stream_lagged".to_string(),
                             });
                         }
-                        other => return Some(other.clone()),
                     }
                 }
-                Err(BroadcastStreamRecvError::Lagged(_)) => {
-                    return Some(LiveDeltaEvent::ResyncRequired {
-                        reason: "stream_lagged".to_string(),
-                    });
+
+                maybe_presence = self.presence_streams.next(), if !self.presence_streams.is_empty() => {
+                    let Some((_scope, item)) = maybe_presence else {
+                        continue;
+                    };
+                    match item {
+                        Ok(envelope) => {
+                            if !self.record_event_id(envelope.event_id) {
+                                continue;
+                            }
+                            return Some((*envelope.event).clone());
+                        }
+                        Err(BroadcastStreamRecvError::Lagged(_)) => {
+                            // Ephemeral presence lag must NEVER trigger a durable sync ResyncRequired.
+                            continue;
+                        }
+                    }
                 }
             }
         }
-        None
     }
 }
 

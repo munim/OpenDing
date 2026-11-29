@@ -7,10 +7,11 @@ pub mod routes;
 mod tests;
 
 pub use hub::{
-    DEFAULT_BROADCAST_CAPACITY, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_PRESENCE_TTL,
-    EditingPresenceRecord, LiveDeltaEvent, MAX_PRESENCE_CLIENT_ID_LEN, MAX_PRESENCE_FIELD_LEN,
+    DEFAULT_BROADCAST_CAPACITY, DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_PRESENCE_MIN_HEARTBEAT_INTERVAL, DEFAULT_PRESENCE_TTL, EditingPresenceRecord,
+    LiveDeltaEvent, MAX_PRESENCE_CLIENT_ID_LEN, MAX_PRESENCE_FIELD_LEN,
     MAX_PRESENCE_LEASES_PER_USER, MAX_PRESENCE_LEASES_PER_USER_ENTITY, PresenceEntityKind,
-    RealtimeConfig, RealtimeHub, ScopeSubscription, UserEventStream, is_op_visible_to_user,
-    is_personal_plan_action, personal_plan_owner,
+    PresenceUpsertOutcome, RealtimeConfig, RealtimeHub, ScopeSubscription, UserEventStream,
+    is_op_visible_to_user, is_personal_plan_action, personal_plan_owner,
 };
 pub use routes::{PresenceHttpAction, PresenceHttpRequest, RealtimeQuery, realtime_router};

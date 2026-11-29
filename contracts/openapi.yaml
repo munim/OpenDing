@@ -1448,6 +1448,10 @@ components:
         field:
           type: string
           maxLength: 64
+        client_seq:
+          type: integer
+          minimum: 0
+          description: Optional monotonic client sequence number used to ignore stale out-of-order WS/HTTP presence mutations.
     LifecycleState:
       oneOf:
         - type: object

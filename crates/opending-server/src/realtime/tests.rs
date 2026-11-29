@@ -852,6 +852,7 @@ async fn hub_presence_upsert_clear_ttl_expiry_and_snapshot_filtering() {
         Some("title".to_string()),
         vec![pscope.clone(), user_scope_key(alice)],
         Some(1),
+        None,
         t0,
     );
 
@@ -865,6 +866,7 @@ async fn hub_presence_upsert_clear_ttl_expiry_and_snapshot_filtering() {
         None,
         vec![pscope.clone(), user_scope_key(alice)],
         Some(2),
+        None,
         Timestamp::from_millis(t0.0 + 50),
     );
 
@@ -878,6 +880,7 @@ async fn hub_presence_upsert_clear_ttl_expiry_and_snapshot_filtering() {
         None,
         vec![user_scope_key(alice)],
         Some(1),
+        None,
         t0,
     );
 
@@ -930,6 +933,7 @@ async fn hub_presence_upsert_clear_ttl_expiry_and_snapshot_filtering() {
         &shared_task_id,
         alice,
         "dev-b:tab-2",
+        None,
         Timestamp::from_millis(t0.0 + 220),
     ));
     let ev4 = timeout(Duration::from_secs(1), bob_stream.next_event())
@@ -1657,7 +1661,9 @@ async fn ws_closes_and_clears_presence_when_pat_is_revoked() {
 
 #[tokio::test]
 async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background_sweeper() {
-    use crate::realtime::{MAX_PRESENCE_LEASES_PER_USER, MAX_PRESENCE_LEASES_PER_USER_ENTITY};
+    use crate::realtime::{
+        MAX_PRESENCE_LEASES_PER_USER, MAX_PRESENCE_LEASES_PER_USER_ENTITY, PresenceUpsertOutcome,
+    };
 
     let hub = RealtimeHub::with_presence_ttl(Duration::from_secs(30));
     let alice = UserId::new();
@@ -1681,9 +1687,10 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
             Some("title".to_string()),
             vec![pscope.clone()],
             None,
+            None,
             Timestamp::from_millis(t0.0 + idx as i64),
         );
-        assert!(rec.is_some());
+        assert!(matches!(rec, PresenceUpsertOutcome::Accepted(_)));
         let ev = timeout(Duration::from_secs(1), bob_stream.next_event())
             .await
             .unwrap()
@@ -1697,7 +1704,7 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
         }
     }
     // 9th distinct client_id on the same entity is rejected.
-    assert!(
+    assert_eq!(
         hub.upsert_presence(
             PresenceEntityKind::Task,
             task_id.clone(),
@@ -1707,29 +1714,32 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
             None,
             vec![pscope.clone()],
             None,
+            None,
             Timestamp::from_millis(t0.0 + 100),
-        )
-        .is_none()
+        ),
+        PresenceUpsertOutcome::LimitExceeded,
     );
 
-    // 2. Identical duplicate heartbeat within throttle window emits NO redundant broadcast.
-    let dup = hub.upsert_presence(
+    // 2. Even a CHANGED-field heartbeat within min_heartbeat_interval (250ms) is rate-limited
+    //    and emits NO broadcast.
+    let changed_fast = hub.upsert_presence(
         PresenceEntityKind::Task,
         task_id.clone(),
         alice,
         "Alice".to_string(),
         "client-0".to_string(),
-        Some("title".to_string()),
+        Some("notes_flood".to_string()),
         vec![pscope.clone()],
+        None,
         None,
         Timestamp::from_millis(t0.0 + 100),
     );
-    assert!(dup.is_some());
+    assert!(matches!(changed_fast, PresenceUpsertOutcome::Throttled(_)));
     assert!(
         timeout(Duration::from_millis(40), bob_stream.next_event())
             .await
             .is_err(),
-        "identical heartbeat within throttle window must not broadcast"
+        "rapid changed-field heartbeat within min interval must be rate-limited"
     );
 
     // 3. Targeted clear right AFTER expiry still broadcasts empty PresenceUpdate.
@@ -1739,6 +1749,7 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
         &task_id,
         alice,
         "client-0",
+        None,
         expired_t,
     ));
     match timeout(Duration::from_secs(1), bob_stream.next_event())
@@ -1762,7 +1773,7 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
     // 4. Per-user global cap enforced across multiple entities at MAX_PRESENCE_LEASES_PER_USER (64).
     for idx in 0..MAX_PRESENCE_LEASES_PER_USER {
         let tid = TaskId::new().to_string();
-        assert!(
+        assert!(matches!(
             hub.upsert_presence(
                 PresenceEntityKind::Task,
                 tid,
@@ -1772,12 +1783,13 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
                 None,
                 vec![pscope.clone()],
                 None,
+                None,
                 expired_t,
-            )
-            .is_some()
-        );
+            ),
+            PresenceUpsertOutcome::Accepted(_)
+        ));
     }
-    assert!(
+    assert_eq!(
         hub.upsert_presence(
             PresenceEntityKind::Task,
             TaskId::new().to_string(),
@@ -1787,28 +1799,29 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
             None,
             vec![pscope.clone()],
             None,
+            None,
             expired_t,
-        )
-        .is_none()
+        ),
+        PresenceUpsertOutcome::LimitExceeded,
     );
 
     // 5. Hub-owned background sweeper clears expired HTTP-only leases even with ZERO streams connected.
     let sweep_hub = RealtimeHub::with_presence_ttl(Duration::from_millis(80));
-    assert!(
-        sweep_hub
-            .upsert_presence(
-                PresenceEntityKind::Project,
-                project_id.to_string(),
-                alice,
-                "Alice".to_string(),
-                "http-only:tab1".to_string(),
-                None,
-                vec![pscope],
-                None,
-                now_timestamp(),
-            )
-            .is_some()
-    );
+    assert!(matches!(
+        sweep_hub.upsert_presence(
+            PresenceEntityKind::Project,
+            project_id.to_string(),
+            alice,
+            "Alice".to_string(),
+            "http-only:tab1".to_string(),
+            None,
+            vec![pscope],
+            None,
+            None,
+            now_timestamp(),
+        ),
+        PresenceUpsertOutcome::Accepted(_)
+    ));
     assert_eq!(sweep_hub.active_presence_count(), 1);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
@@ -1816,4 +1829,466 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
         0,
         "hub-owned sweeper must prune expired leases even with zero active streams"
     );
+}
+
+#[tokio::test]
+async fn live_delivery_acl_blocks_post_move_disconnect_leak_and_move_op_invalidates_presence() {
+    let server = LiveServer::start(Duration::from_secs(30)).await;
+    let (alice, alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (bob, bob_pat) = server.create_user_with_pat("bob", &["sync"]).await;
+    let (carol, carol_pat) = server.create_user_with_pat("carol", &["sync"]).await;
+
+    // Project A shared with Bob + Carol; Project B shared ONLY with Carol.
+    let project_a = server.seed_shared_project(alice, bob).await;
+    server
+        .grant_project_role(alice, project_a, carol, ShareRole::Editor)
+        .await;
+    let project_b = server.seed_shared_project(alice, carol).await;
+
+    let task_id = server
+        .seed_task(
+            alice,
+            Some(TaskParent::Project {
+                project_id: project_a,
+                heading_id: None,
+            }),
+            "Disconnect Leak Test Task",
+        )
+        .await;
+
+    let (mut alice_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={alice_pat}")))
+            .await
+            .unwrap();
+    let (mut carol_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={carol_pat}")))
+            .await
+            .unwrap();
+    let (mut bob_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={bob_pat}")))
+            .await
+            .unwrap();
+
+    // Both Alice and Carol edit the task while it lives in Project A.
+    alice_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "presence_heartbeat",
+                "entity_kind": "task",
+                "entity_id": task_id.to_string(),
+                "client_id": "alice:t1",
+                "field": "title",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_ws_delta(&mut bob_ws).await,
+        LiveDeltaEvent::PresenceUpdate { ref editors, .. } if editors.len() == 1
+    ));
+
+    carol_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "presence_heartbeat",
+                "entity_kind": "task",
+                "entity_id": task_id.to_string(),
+                "client_id": "carol:t1",
+                "field": "secret_notes",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_ws_delta(&mut bob_ws).await,
+        LiveDeltaEvent::PresenceUpdate { ref editors, .. } if editors.len() == 2
+    ));
+
+    // Move task to Project B directly in repo (simulating move BEFORE any new heartbeat or move op).
+    let mut moved = server.repo.get_task(task_id).await.unwrap().unwrap();
+    moved.parent = Some(TaskParent::Project {
+        project_id: project_b,
+        heading_id: None,
+    });
+    server.repo.upsert_task(alice, &moved).await.unwrap();
+
+    // Now Alice disconnects! The hub broadcasts remaining editor (Carol) to cached scope Project A,
+    // BUT live delivery ACL filtering in `routes.rs` MUST rewrite Bob's frame to `editors: []`
+    // so Carol's identity/field is NEVER leaked to Bob!
+    drop(alice_ws);
+    match next_ws_delta(&mut bob_ws).await {
+        LiveDeltaEvent::PresenceUpdate {
+            entity_id, editors, ..
+        } => {
+            assert_eq!(entity_id, task_id.to_string());
+            assert!(
+                editors.is_empty(),
+                "live delivery ACL check must strip remaining editors after move, got {editors:?}"
+            );
+        }
+        other => panic!("expected sanitized empty PresenceUpdate for Bob, got {other:?}"),
+    }
+
+    // Also verify publishing a `MoveTask` op via hub immediately invalidates cached presence.
+    let move_op = make_envelope(
+        alice,
+        now_timestamp().0,
+        1,
+        DomainAction::MoveTask {
+            task_id,
+            parent: Some(TaskParent::Project {
+                project_id: project_b,
+                heading_id: None,
+            }),
+            processing: ProcessingState::Processed,
+        },
+    );
+    server.state.realtime.publish_to_scopes(
+        &[project_scope_key(project_a), project_scope_key(project_b)],
+        LiveDeltaEvent::OpsAvailable {
+            latest_seq: 1,
+            ops: vec![ServerOpRecord {
+                server_seq: 1,
+                received_at_ms: now_timestamp(),
+                envelope: move_op,
+            }],
+        },
+    );
+    assert!(
+        server
+            .state
+            .realtime
+            .active_presence_for_entity(
+                PresenceEntityKind::Task,
+                &task_id.to_string(),
+                now_timestamp()
+            )
+            .is_empty(),
+        "publishing MoveTask op must invalidate cached presence immediately"
+    );
+
+    let _ = carol_ws.close(None).await;
+    let _ = bob_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn presence_channel_isolation_prevents_durable_sync_resync_required() {
+    // Tiny capacity=2 ring buffer so presence flood immediately overflows presence ring.
+    let hub = RealtimeHub::new(RealtimeConfig {
+        channel_capacity: 2,
+        heartbeat_interval: Duration::from_secs(30),
+        presence_ttl: Duration::from_secs(30),
+        presence_min_heartbeat_interval: Duration::ZERO,
+    });
+    let alice = UserId::new();
+    let bob = UserId::new();
+    let project_id = ProjectId::new();
+    let pscope = project_scope_key(project_id);
+
+    let mut bob_stream = hub.subscribe_user_scopes(bob, [pscope.clone()]);
+
+    // Publish 1 durable sync op on `pscope`.
+    let durable_op = make_envelope(
+        alice,
+        1_764_201_600_000,
+        1,
+        DomainAction::CompleteTask {
+            task_id: TaskId::new(),
+            completed_by: alice,
+        },
+    );
+    hub.publish(
+        &pscope,
+        LiveDeltaEvent::OpsAvailable {
+            latest_seq: 42,
+            ops: vec![ServerOpRecord {
+                server_seq: 42,
+                received_at_ms: now_timestamp(),
+                envelope: durable_op,
+            }],
+        },
+    );
+
+    // Flood 20 presence updates on the exact same scope (10x ring buffer capacity!).
+    let t0 = Timestamp::from_millis(1_764_201_600_000);
+    for idx in 0..20u64 {
+        hub.upsert_presence(
+            PresenceEntityKind::Task,
+            TaskId::new().to_string(),
+            alice,
+            "Alice".to_string(),
+            format!("flood-{idx}"),
+            None,
+            vec![pscope.clone()],
+            None,
+            None,
+            Timestamp::from_millis(t0.0 + idx as i64),
+        );
+    }
+
+    // Durable sync op arrives intact first (prioritized, zero ResyncRequired!).
+    let first = timeout(Duration::from_secs(1), bob_stream.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(first, LiveDeltaEvent::OpsAvailable { latest_seq: 42, .. }),
+        "durable sync op must never be dropped by presence flood, got {first:?}"
+    );
+
+    // Subsequent presence events arrive without EVER emitting ResyncRequired!
+    let next = timeout(Duration::from_secs(1), bob_stream.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(next, LiveDeltaEvent::PresenceUpdate { .. }),
+        "presence ring lag must not emit ResyncRequired, got {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_revision_drops_stale_pre_snapshot_updates_when_empty_snapshot_omitted() {
+    let server = LiveServer::start(Duration::from_secs(30)).await;
+    let (alice, alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (bob, bob_pat) = server.create_user_with_pat("bob", &["sync"]).await;
+    let project_id = server.seed_shared_project(alice, bob).await;
+    let task_id = server
+        .seed_task(
+            alice,
+            Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            }),
+            "Snapshot Rev Floor Task",
+        )
+        .await;
+
+    // Advance hub presence revision by creating & clearing a lease so hub revision >= 2
+    // while active presence is now empty.
+    let now = now_timestamp();
+    server.state.realtime.upsert_presence(
+        PresenceEntityKind::Task,
+        task_id.to_string(),
+        alice,
+        "alice".to_string(),
+        "alice:pre".to_string(),
+        None,
+        vec![project_scope_key(project_id)],
+        None,
+        Some(1),
+        now,
+    );
+    server.state.realtime.clear_presence_entry(
+        PresenceEntityKind::Task,
+        &task_id.to_string(),
+        alice,
+        "alice:pre",
+        Some(2),
+        now,
+    );
+
+    // Bob connects when presence is empty (server omits PresenceSnapshot, but captures snapshot_rev >= 2).
+    let (mut bob_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={bob_pat}")))
+            .await
+            .unwrap();
+
+    // Inject a delayed pre-snapshot PresenceUpdate with revision=1 (<= snapshot_rev).
+    server.state.realtime.publish(
+        &project_scope_key(project_id),
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind: PresenceEntityKind::Task,
+            entity_id: task_id.to_string(),
+            editors: vec![crate::realtime::EditingPresenceRecord {
+                entity_kind: PresenceEntityKind::Task,
+                entity_id: task_id.to_string(),
+                user_id: alice,
+                display_name: "alice".to_string(),
+                client_id: "alice:stale".to_string(),
+                field: None,
+                expires_at_ms: Timestamp::from_millis(now.0 + 30_000),
+            }],
+            revision: 1,
+            server_time_ms: now,
+        },
+    );
+
+    // Stale pre-snapshot frame MUST be dropped even though empty snapshot was omitted!
+    assert!(
+        timeout(Duration::from_millis(80), bob_ws.next())
+            .await
+            .is_err(),
+        "stale pre-snapshot PresenceUpdate must be dropped when revision <= snapshot_rev"
+    );
+
+    // Newer presence mutation (revision > snapshot_rev) flows through normally.
+    let resp = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .bearer_auth(&alice_pat)
+        .json(&serde_json::json!({
+            "action": "heartbeat",
+            "entity_kind": "task",
+            "entity_id": task_id.to_string(),
+            "client_id": "alice:fresh",
+            "client_seq": 10,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    match next_ws_delta(&mut bob_ws).await {
+        LiveDeltaEvent::PresenceUpdate { editors, .. } => {
+            assert_eq!(editors.len(), 1);
+            assert_eq!(editors[0].client_id, "alice:fresh");
+        }
+        other => panic!("expected post-snapshot PresenceUpdate, got {other:?}"),
+    }
+
+    let _ = bob_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn server_client_seq_orders_ws_and_http_presence_mutations() {
+    let server = LiveServer::start(Duration::from_secs(30)).await;
+    let (alice, alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (bob, _bob_pat) = server.create_user_with_pat("bob", &["sync"]).await;
+    let project_id = server.seed_shared_project(alice, bob).await;
+    let task_id = server
+        .seed_task(
+            alice,
+            Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            }),
+            "Client Seq Ordering Task",
+        )
+        .await;
+
+    let (mut alice_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={alice_pat}")))
+            .await
+            .unwrap();
+
+    // 1. Newer HTTP fallback heartbeat arrives with client_seq=2.
+    let hb_resp = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .bearer_auth(&alice_pat)
+        .json(&serde_json::json!({
+            "action": "heartbeat",
+            "entity_kind": "task",
+            "entity_id": task_id.to_string(),
+            "client_id": "alice-dual:tab1",
+            "field": "notes",
+            "client_seq": 2,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hb_resp.status(), reqwest::StatusCode::NO_CONTENT);
+    // Drain the PresenceUpdate broadcast from step 1 on Alice's WS.
+    assert!(matches!(
+        next_ws_delta(&mut alice_ws).await,
+        LiveDeltaEvent::PresenceUpdate { ref editors, .. } if editors.len() == 1
+    ));
+
+    // 2. Older WS clear with client_seq=1 arrives late -> MUST NOT delete newer HTTP lease!
+    alice_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "presence_clear",
+                "entity_kind": "task",
+                "entity_id": task_id.to_string(),
+                "client_id": "alice-dual:tab1",
+                "client_seq": 1,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    alice_ws
+        .send(Message::Text("ping".to_string().into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_ws_delta(&mut alice_ws).await,
+        LiveDeltaEvent::Heartbeat { .. }
+    ));
+
+    let active = server.state.realtime.active_presence_for_entity(
+        PresenceEntityKind::Task,
+        &task_id.to_string(),
+        now_timestamp(),
+    );
+    assert_eq!(
+        active.len(),
+        1,
+        "stale WS clear (client_seq=1) must not delete newer HTTP lease (client_seq=2)"
+    );
+
+    // 3. Newer HTTP clear with client_seq=3 clears the lease.
+    let clear_resp = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .bearer_auth(&alice_pat)
+        .json(&serde_json::json!({
+            "action": "clear",
+            "entity_kind": "task",
+            "entity_id": task_id.to_string(),
+            "client_id": "alice-dual:tab1",
+            "client_seq": 3,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(
+        server
+            .state
+            .realtime
+            .active_presence_for_entity(
+                PresenceEntityKind::Task,
+                &task_id.to_string(),
+                now_timestamp()
+            )
+            .is_empty()
+    );
+
+    // 4. Stale HTTP heartbeat with client_seq=2 arrives late -> MUST NOT resurrect cleared lease!
+    let stale_hb = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .bearer_auth(&alice_pat)
+        .json(&serde_json::json!({
+            "action": "heartbeat",
+            "entity_kind": "task",
+            "entity_id": task_id.to_string(),
+            "client_id": "alice-dual:tab1",
+            "client_seq": 2,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_hb.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(
+        server
+            .state
+            .realtime
+            .active_presence_for_entity(
+                PresenceEntityKind::Task,
+                &task_id.to_string(),
+                now_timestamp()
+            )
+            .is_empty(),
+        "stale HTTP heartbeat (client_seq=2) must not resurrect lease cleared at client_seq=3"
+    );
+
+    let _ = alice_ws.close(None).await;
 }

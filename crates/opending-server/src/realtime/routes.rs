@@ -26,9 +26,11 @@ use crate::auth::extractor::{
 use crate::auth::{AuthContext, AuthState, Error as AuthError, Scope};
 use crate::realtime::hub::{
     EditingPresenceRecord, LiveDeltaEvent, MAX_PRESENCE_CLIENT_ID_LEN, MAX_PRESENCE_FIELD_LEN,
-    PresenceEntityKind, RealtimeHub, UserEventStream,
+    PresenceEntityKind, PresenceUpsertOutcome, RealtimeHub, UserEventStream,
 };
-use crate::sharing::{AclService, EntityRef, area_scope_key, project_scope_key, user_scope_key};
+use crate::sharing::{
+    AclService, EntityRef, area_scope_key, max_role, project_scope_key, user_scope_key,
+};
 
 /// Optional query parameters accepted by `/api/v1/realtime/ws` and `/api/v1/realtime/sse`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -63,6 +65,9 @@ pub struct PresenceHttpRequest {
     /// Optional field name currently being edited (e.g. `"title"` or `"notes"`).
     #[serde(default)]
     pub field: Option<String>,
+    /// Optional monotonic client sequence number for ordering WS and HTTP mutations.
+    #[serde(default)]
+    pub client_seq: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +79,8 @@ enum WsClientMessage {
         client_id: String,
         #[serde(default)]
         field: Option<String>,
+        #[serde(default)]
+        client_seq: Option<u64>,
     },
     PresenceClear {
         #[serde(default)]
@@ -82,6 +89,8 @@ enum WsClientMessage {
         entity_id: Option<String>,
         #[serde(default)]
         client_id: Option<String>,
+        #[serde(default)]
+        client_seq: Option<u64>,
     },
 }
 
@@ -171,66 +180,17 @@ async fn authorize_presence_target(
     match entity_kind {
         PresenceEntityKind::Task => {
             let task_id = TaskId::from_uuid(entity_uuid);
-            let role = acl
-                .effective_task_role(user_id, task_id)
-                .await
-                .map_err(|err| {
-                    AuthError::Internal(format!("failed to evaluate task ACL for presence: {err}"))
-                })?;
-            match role {
-                None => Ok(PresenceAuthResult::NotFound),
-                Some(ShareRole::Viewer) => Ok(PresenceAuthResult::Forbidden),
-                Some(ShareRole::Owner | ShareRole::Editor) => {
-                    let Some(task) = auth_state.repo.get_task(task_id).await.map_err(|err| {
-                        AuthError::Internal(format!("failed to load task for presence: {err}"))
-                    })?
-                    else {
-                        return Ok(PresenceAuthResult::NotFound);
-                    };
+            // Load task ONCE and derive both write role and broadcast scopes from the
+            // same consistent hierarchy snapshot.
+            let Some(task) = auth_state.repo.get_task(task_id).await.map_err(|err| {
+                AuthError::Internal(format!("failed to load task for presence: {err}"))
+            })?
+            else {
+                return Ok(PresenceAuthResult::NotFound);
+            };
 
-                    let mut scopes = Vec::new();
-                    match task.parent {
-                        Some(TaskParent::Project { project_id, .. }) => {
-                            scopes.push(project_scope_key(project_id));
-                            if let Some(project) = auth_state
-                                .repo
-                                .get_project(project_id)
-                                .await
-                                .map_err(|err| {
-                                    AuthError::Internal(format!(
-                                        "failed to load task parent project for presence: {err}"
-                                    ))
-                                })?
-                                && let Some(area_id) = project.area_id
-                            {
-                                scopes.push(area_scope_key(area_id));
-                            }
-                        }
-                        Some(TaskParent::Area(area_id)) => {
-                            scopes.push(area_scope_key(area_id));
-                        }
-                        None => {
-                            scopes.push(user_scope_key(task.created_by));
-                        }
-                    }
-                    Ok(PresenceAuthResult::Allowed { scopes })
-                }
-            }
-        }
-        PresenceEntityKind::Project => {
-            let project_id = ProjectId::from_uuid(entity_uuid);
-            let role = acl
-                .effective_project_role(user_id, project_id)
-                .await
-                .map_err(|err| {
-                    AuthError::Internal(format!(
-                        "failed to evaluate project ACL for presence: {err}"
-                    ))
-                })?;
-            match role {
-                None => Ok(PresenceAuthResult::NotFound),
-                Some(ShareRole::Viewer) => Ok(PresenceAuthResult::Forbidden),
-                Some(ShareRole::Owner | ShareRole::Editor) => {
+            let (role, scopes) = match task.parent {
+                Some(TaskParent::Project { project_id, .. }) => {
                     let Some(project) =
                         auth_state
                             .repo
@@ -238,14 +198,108 @@ async fn authorize_presence_target(
                             .await
                             .map_err(|err| {
                                 AuthError::Internal(format!(
-                                    "failed to load project for presence: {err}"
+                                    "failed to load task parent project for presence: {err}"
                                 ))
                             })?
                     else {
                         return Ok(PresenceAuthResult::NotFound);
                     };
+                    let direct =
+                        acl.direct_project_role(&project, user_id)
+                            .await
+                            .map_err(|err| {
+                                AuthError::Internal(format!(
+                                    "failed to evaluate direct project ACL for presence: {err}"
+                                ))
+                            })?;
+                    let inherited = match project.area_id {
+                        Some(area_id) => {
+                            acl.effective_area_role(user_id, area_id)
+                                .await
+                                .map_err(|err| {
+                                    AuthError::Internal(format!(
+                                        "failed to evaluate area ACL for presence: {err}"
+                                    ))
+                                })?
+                        }
+                        None => None,
+                    };
+                    let mut scopes = vec![project_scope_key(project.id)];
+                    if let Some(area_id) = project.area_id {
+                        scopes.push(area_scope_key(area_id));
+                    }
+                    (max_role(direct, inherited), scopes)
+                }
+                Some(TaskParent::Area(area_id)) => {
+                    let role = acl
+                        .effective_area_role(user_id, area_id)
+                        .await
+                        .map_err(|err| {
+                            AuthError::Internal(format!(
+                                "failed to evaluate area ACL for presence: {err}"
+                            ))
+                        })?;
+                    (role, vec![area_scope_key(area_id)])
+                }
+                None => {
+                    let role = if task.created_by == user_id {
+                        Some(ShareRole::Owner)
+                    } else {
+                        None
+                    };
+                    (role, vec![user_scope_key(task.created_by)])
+                }
+            };
 
-                    let mut scopes = vec![project_scope_key(project_id)];
+            match role {
+                None => Ok(PresenceAuthResult::NotFound),
+                Some(ShareRole::Viewer) => Ok(PresenceAuthResult::Forbidden),
+                Some(ShareRole::Owner | ShareRole::Editor) => {
+                    Ok(PresenceAuthResult::Allowed { scopes })
+                }
+            }
+        }
+        PresenceEntityKind::Project => {
+            let project_id = ProjectId::from_uuid(entity_uuid);
+            // Load project ONCE and derive both write role and broadcast scopes from the
+            // same consistent hierarchy snapshot.
+            let Some(project) = auth_state
+                .repo
+                .get_project(project_id)
+                .await
+                .map_err(|err| {
+                    AuthError::Internal(format!("failed to load project for presence: {err}"))
+                })?
+            else {
+                return Ok(PresenceAuthResult::NotFound);
+            };
+
+            let direct = acl
+                .direct_project_role(&project, user_id)
+                .await
+                .map_err(|err| {
+                    AuthError::Internal(format!(
+                        "failed to evaluate direct project ACL for presence: {err}"
+                    ))
+                })?;
+            let inherited = match project.area_id {
+                Some(area_id) => {
+                    acl.effective_area_role(user_id, area_id)
+                        .await
+                        .map_err(|err| {
+                            AuthError::Internal(format!(
+                                "failed to evaluate area ACL for presence: {err}"
+                            ))
+                        })?
+                }
+                None => None,
+            };
+
+            match max_role(direct, inherited) {
+                None => Ok(PresenceAuthResult::NotFound),
+                Some(ShareRole::Viewer) => Ok(PresenceAuthResult::Forbidden),
+                Some(ShareRole::Owner | ShareRole::Editor) => {
+                    let mut scopes = vec![project_scope_key(project.id)];
                     if let Some(area_id) = project.area_id {
                         scopes.push(area_scope_key(area_id));
                     }
@@ -253,6 +307,72 @@ async fn authorize_presence_target(
                 }
             }
         }
+    }
+}
+
+async fn filter_outgoing_event_for_user(
+    auth_state: &AuthState,
+    user_id: UserId,
+    snapshot_revision: u64,
+    event: LiveDeltaEvent,
+) -> Option<LiveDeltaEvent> {
+    match event {
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind,
+            entity_id,
+            editors,
+            revision,
+            server_time_ms,
+        } => {
+            // Enforce snapshot revision floor even when an empty PresenceSnapshot was omitted.
+            if revision <= snapshot_revision {
+                return None;
+            }
+            if editors.is_empty() {
+                return Some(LiveDeltaEvent::PresenceUpdate {
+                    entity_kind,
+                    entity_id,
+                    editors,
+                    revision,
+                    server_time_ms,
+                });
+            }
+            let can_read = match Uuid::parse_str(&entity_id) {
+                Ok(uuid) => {
+                    let entity_ref = match entity_kind {
+                        PresenceEntityKind::Task => EntityRef::Task(TaskId::from_uuid(uuid)),
+                        PresenceEntityKind::Project => {
+                            EntityRef::Project(ProjectId::from_uuid(uuid))
+                        }
+                    };
+                    AclService::new(auth_state.repo.clone())
+                        .can_read(user_id, entity_ref)
+                        .await
+                        .unwrap_or(false)
+                }
+                Err(_) => false,
+            };
+            if can_read {
+                Some(LiveDeltaEvent::PresenceUpdate {
+                    entity_kind,
+                    entity_id,
+                    editors,
+                    revision,
+                    server_time_ms,
+                })
+            } else {
+                // Never forward live editor identities/fields if the subscriber lost read access
+                // (e.g. task moved out of their project); clear any stale indicator instead.
+                Some(LiveDeltaEvent::PresenceUpdate {
+                    entity_kind,
+                    entity_id,
+                    editors: Vec::new(),
+                    revision,
+                    server_time_ms,
+                })
+            }
+        }
+        other => Some(other),
     }
 }
 
@@ -303,24 +423,33 @@ where
     match body.action {
         PresenceHttpAction::Heartbeat => {
             let display_name = resolve_display_name(&auth_state, auth.user_id).await;
-            if hub
-                .upsert_presence(
-                    body.entity_kind,
-                    canonical_id,
-                    auth.user_id,
-                    display_name,
-                    client_id,
-                    field,
-                    scopes,
-                    None,
-                    now_ms,
-                )
-                .is_none()
-            {
-                return Err(AuthError::rate_limited(
-                    5,
-                    "active editing presence lease limit exceeded",
-                ));
+            match hub.upsert_presence(
+                body.entity_kind,
+                canonical_id,
+                auth.user_id,
+                display_name,
+                client_id,
+                field,
+                scopes,
+                None,
+                body.client_seq,
+                now_ms,
+            ) {
+                PresenceUpsertOutcome::Accepted(_)
+                | PresenceUpsertOutcome::Throttled(_)
+                | PresenceUpsertOutcome::StaleSequence => {}
+                PresenceUpsertOutcome::LimitExceeded => {
+                    return Err(AuthError::rate_limited(
+                        5,
+                        "active editing presence lease limit exceeded",
+                    ));
+                }
+                PresenceUpsertOutcome::Invalid => {
+                    return Err(AuthError::bad_request(
+                        "invalid_presence",
+                        "invalid presence payload",
+                    ));
+                }
             }
         }
         PresenceHttpAction::Clear => {
@@ -329,6 +458,7 @@ where
                 &canonical_id,
                 auth.user_id,
                 &client_id,
+                body.client_seq,
                 now_ms,
             );
         }
@@ -571,6 +701,7 @@ async fn handle_ws_client_message(
             entity_id,
             client_id,
             field,
+            client_seq,
         } => {
             let Some(client_id) = sanitize_client_id(&client_id) else {
                 return WsMessageOutcome::Continue;
@@ -595,6 +726,7 @@ async fn handle_ws_client_message(
                 field,
                 scopes,
                 Some(conn_id),
+                client_seq,
                 now_ms,
             );
         }
@@ -602,6 +734,7 @@ async fn handle_ws_client_message(
             entity_kind,
             entity_id,
             client_id,
+            client_seq,
         } => {
             let clean_client_id = client_id.as_deref().and_then(sanitize_client_id);
             if let (Some(kind), Some(raw_id)) = (entity_kind, entity_id) {
@@ -610,7 +743,14 @@ async fn handle_ws_client_message(
                 };
                 let canonical_id = entity_uuid.to_string();
                 if let Some(cid) = clean_client_id {
-                    hub.clear_presence_entry(kind, &canonical_id, user_id, &cid, now_ms);
+                    hub.clear_presence_entry(
+                        kind,
+                        &canonical_id,
+                        user_id,
+                        &cid,
+                        client_seq,
+                        now_ms,
+                    );
                 } else {
                     hub.clear_connection_entity_presence(conn_id, kind, &canonical_id, now_ms);
                 }
@@ -671,7 +811,13 @@ async fn handle_ws_connection(
                 let Some(event) = maybe_event else {
                     break;
                 };
-                let Ok(payload) = serde_json::to_string(&event) else {
+                let Some(filtered) =
+                    filter_outgoing_event_for_user(&auth_state, user_id, snapshot_revision, event)
+                        .await
+                else {
+                    continue;
+                };
+                let Ok(payload) = serde_json::to_string(&filtered) else {
                     continue;
                 };
                 if socket.send(Message::Text(payload.into())).await.is_err() {
@@ -758,6 +904,7 @@ where
     let heartbeat_interval = hub.heartbeat_interval();
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    let user_id = auth.user_id;
     tokio::spawn(async move {
         let mut event_stream = event_stream;
         if !initial_presence.is_empty() {
@@ -789,7 +936,13 @@ where
                     let Some(event) = maybe_event else {
                         break;
                     };
-                    let Ok(sse_event) = Event::default().json_data(&event) else {
+                    let Some(filtered) =
+                        filter_outgoing_event_for_user(&auth_state, user_id, snapshot_revision, event)
+                            .await
+                    else {
+                        continue;
+                    };
+                    let Ok(sse_event) = Event::default().json_data(&filtered) else {
                         continue;
                     };
                     if tx.send(Ok(sse_event)).await.is_err() {
