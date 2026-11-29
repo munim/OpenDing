@@ -680,6 +680,7 @@
     <!-- Quiet 27px Bottom Whisper Token Row (v56) -->
     <div
       class="te-token-row"
+      data-popover-anchor-scope
       data-testid="whisper-meta-row"
       role="group"
       aria-label="Task metadata and schedule"
@@ -859,6 +860,7 @@
               type="button"
               class="te-ghost-btn"
               class:is-open={activePicker === 'effort'}
+              data-popover-anchor-edge="right"
               data-testid="ghost-btn-effort"
               title="Estimate effort (⇧⌘E)"
               aria-label="Estimate effort"
@@ -875,6 +877,7 @@
               type="button"
               class="te-ghost-btn"
               class:is-open={activePicker === 'repeat'}
+              data-popover-anchor-edge="right"
               data-testid="ghost-btn-repeat"
               title="Reminder & repeat (⇧⌘R)"
               aria-label="Reminder & repeat"

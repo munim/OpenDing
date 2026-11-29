@@ -31,6 +31,7 @@
 
   const SWIPE_DISMISS_THRESHOLD = 64;
   const VIEWPORT_MARGIN = 12;
+  const ANCHOR_SCOPE_SELECTOR = '[data-popover-anchor-scope]';
 
   let surfaceEl = $state<HTMLDivElement | null>(null);
   let layerDepth = $state(0);
@@ -41,6 +42,12 @@
   let dragging = $state(false);
   let dragStartY = 0;
   let activePointerId: number | null = null;
+  let retainedAnchor: {
+    trigger: HTMLElement;
+    scope: Element;
+    scopeEdge: 'left' | 'right';
+    relativeRect: DOMRect;
+  } | null = null;
 
   const isSheet = $derived(
     forceMode === 'sheet' || (forceMode === 'auto' && viewport.isMobile),
@@ -58,6 +65,44 @@
     onClose?.();
   }
 
+  function getPopoverAnchorRect(): DOMRect | undefined {
+    const trigger = anchor;
+    if (trigger && (!retainedAnchor || trigger === retainedAnchor.trigger)) {
+      const rect = trigger.getBoundingClientRect();
+      if (rect.width || rect.height) {
+        const scope = retainedAnchor?.scope ?? trigger.closest(ANCHOR_SCOPE_SELECTOR);
+        if (scope) {
+          const scopeEdge = trigger.dataset.popoverAnchorEdge === 'right' ? 'right' : 'left';
+          const scopeRect = scope.getBoundingClientRect();
+          retainedAnchor = {
+            trigger,
+            scope,
+            scopeEdge,
+            relativeRect: new DOMRect(
+              rect.left - scopeRect[scopeEdge],
+              rect.top - scopeRect.top,
+              rect.width,
+              rect.height,
+            ),
+          };
+        }
+        return rect;
+      }
+    }
+
+    // Ghost buttons follow the scope's right edge after a swap, even when it resizes.
+    if (retainedAnchor) {
+      const { scope, scopeEdge, relativeRect } = retainedAnchor;
+      const scopeRect = scope.getBoundingClientRect();
+      return new DOMRect(
+        scopeRect[scopeEdge] + relativeRect.x,
+        scopeRect.top + relativeRect.y,
+        relativeRect.width,
+        relativeRect.height,
+      );
+    }
+  }
+
   function updatePopoverPosition(): void {
     if (!open || isSheet || !surfaceEl || typeof window === 'undefined') return;
 
@@ -67,8 +112,8 @@
     const width = surfaceRect.width || 240;
     const height = surfaceRect.height || 180;
 
-    const anchorRect = anchor?.getBoundingClientRect();
-    if (!anchorRect || (anchorRect.width === 0 && anchorRect.height === 0)) {
+    const anchorRect = getPopoverAnchorRect();
+    if (!anchorRect) {
       posLeft = Math.max(VIEWPORT_MARGIN, Math.round((vw - width) / 2));
       posTop = Math.max(VIEWPORT_MARGIN, Math.round((vh - height) / 2));
       placement = 'bottom';
@@ -134,10 +179,12 @@
   });
 
   $effect(() => {
-    if (!open || isSheet || !surfaceEl) return;
+    if (!open) {
+      retainedAnchor = null;
+      return;
+    }
+    if (isSheet || !surfaceEl) return;
 
-    // Track anchor and viewport width reactively
-    void anchor;
     void viewport.width;
 
     updatePopoverPosition();
@@ -149,6 +196,9 @@
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(onReflow);
       resizeObserver.observe(surfaceEl);
+      const scope = retainedAnchor?.scope ?? anchor?.closest(ANCHOR_SCOPE_SELECTOR);
+      if (scope) resizeObserver.observe(scope);
+      if (anchor && anchor !== scope) resizeObserver.observe(anchor);
     }
 
     window.addEventListener('resize', onReflow, { passive: true });

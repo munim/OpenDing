@@ -301,6 +301,7 @@ describe('TaskRow (v54 spine-aligned)', () => {
 
 describe('TaskEditorCard & 6 Floating Pickers', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     viewport.setForTest(1360);
   });
@@ -558,6 +559,69 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(screen.getByTestId('overflow-move-trash')).toBeInTheDocument();
     await fireEvent.click(screen.getByTestId('overflow-duplicate'));
     expect(callbacks.onDuplicate).toHaveBeenCalledWith('t-1');
+  });
+
+  it.each([
+    {
+      trigger: 'repeat',
+      surfaceId: 'picker-repeat-reminder',
+      select: () =>
+        fireEvent.change(screen.getByTestId('repeat-cadence-select'), { target: { value: 'weekly' } }),
+      update: {
+        repeatTemplate: {
+          id: 'rt-1',
+          title: 'Draft architecture spec',
+          target_kind: 'task',
+          cadence: { unit: 'weekly', interval: 1, weekdays: ['fri'] },
+          mode: 'after_completion',
+          paused: false,
+          stopped_at: null,
+          parent: null,
+        } satisfies RepeatTemplateEntity,
+      },
+    },
+    {
+      trigger: 'effort',
+      surfaceId: 'picker-effort',
+      select: () => fireEvent.click(screen.getByTestId('effort-stop-30')),
+      update: { task: makeTask({ effort_minutes: 30 }) },
+    },
+  ])('keeps the $trigger picker at its opening position until reopened', async ({
+    trigger,
+    surfaceId,
+    select,
+    update,
+  }) => {
+    viewport.setForTest(1360);
+    const ghostId = `ghost-btn-${trigger}`;
+    const chipId = `ed-active-${trigger}`;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.dataset.testid === ghostId) return new DOMRect(650, 160, 28, 27);
+      if (this.dataset.testid === chipId) return new DOMRect(210, 160, 80, 27);
+      return new DOMRect();
+    });
+    const { view, callbacks } = renderEditor();
+
+    await fireEvent.click(screen.getByTestId(ghostId));
+    const surface = screen.getByTestId(surfaceId);
+    expect(surface).toHaveStyle({ left: '438px', top: '193px' });
+
+    await select();
+    await view.rerender(update);
+    expect(screen.queryByTestId(ghostId)).not.toBeInTheDocument();
+    const chip = screen.getByTestId(chipId);
+    expect(surface).toHaveStyle({ left: '438px', top: '193px' });
+
+    await fireEvent.pointerDown(chip);
+    expect(surface).toBeInTheDocument();
+    await fireEvent.pointerDown(document.body);
+    expect(surface).not.toBeInTheDocument();
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    await fireEvent.click(chip);
+    expect(screen.getByTestId(surfaceId)).toHaveStyle({ left: '50px', top: '193px' });
   });
 
   it('supports mouse-free keyboard shortcuts for pickers, scheduling, and redesigned repeat picker', async () => {
