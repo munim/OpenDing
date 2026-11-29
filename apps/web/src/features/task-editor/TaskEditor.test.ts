@@ -1449,20 +1449,21 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(screen.getByTestId('task-editor-presence-banner')).toHaveTextContent('Alice is editing');
     expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
 
-    // Focusing title emits beginEditing with explicit taskId; editing and blurring commits and emits endEditing
+    // Focusing title emits beginEditing with explicit taskId; blurring commits while keeping open-card presence until close/Viewer downgrade
     await fireEvent.focus(titleInput);
     expect(onBeginEditing).toHaveBeenCalledWith('t-pres-1', 'title');
     await fireEvent.input(titleInput, { target: { value: 'Collab task edited' } });
     await fireEvent.blur(titleInput);
     expect(onSaveContent).toHaveBeenCalledWith('t-pres-1', { title: 'Collab task edited' });
-    expect(onEndEditing).toHaveBeenCalledTimes(1);
-    expect(onEndEditing).toHaveBeenCalledWith('t-pres-1');
+    expect(onEndEditing).not.toHaveBeenCalled();
 
-    // Hard Viewer readOnly NEVER renders Edit anyway
+    // Hard Viewer readOnly ends presence and NEVER renders Edit anyway
     await view.rerender({
       readOnly: true,
       editingNotice: 'Alice is editing',
     });
+    expect(onEndEditing).toHaveBeenCalledTimes(1);
+    expect(onEndEditing).toHaveBeenCalledWith('t-pres-1');
     expect(screen.getByTestId('task-editor-presence-banner')).toHaveTextContent('Alice is editing');
     expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
     expect(titleInput).toBeDisabled();
@@ -1543,12 +1544,13 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(titleInput).toBeDisabled();
     expect(screen.getByTestId('presence-edit-anyway')).toBeInTheDocument();
 
-    // Override on taskB, focus title, hide tab -> ends lease; return visible -> reacquires lease!
+    // Override on taskB, focus title, hide tab -> keeps open-card lease across tab switch;
+    // returning visible refreshes heartbeat; pagehide & Escape end lease!
     await fireEvent.click(screen.getByTestId('presence-edit-anyway'));
     await fireEvent.focus(titleInput);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
-    expect(ended).toEqual(['t-live-a', 't-live-b']);
+    expect(ended).toEqual(['t-live-a']);
 
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     document.dispatchEvent(new Event('visibilitychange'));
@@ -1556,7 +1558,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
 
     // Escape close -> emits endEditing for taskB
     await fireEvent.keyDown(screen.getByTestId('task-editor-card'), { key: 'Escape' });
-    expect(ended).toEqual(['t-live-a', 't-live-b', 't-live-b']);
+    expect(ended).toEqual(['t-live-a', 't-live-b']);
 
     clearFieldDraft(makeDraftKey('task', 't-live-a', 'title'));
     clearFieldDraft(makeDraftKey('task', 't-live-b', 'title'));
@@ -1602,7 +1604,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     clearFieldDraft(makeDraftKey('task', taskId, 'title'));
   });
 
-  it('ends lease when tabbing to non-editing Markdown preview and isolates live title edits from untouched recovered notes drafts', async () => {
+  it('keeps open-card lease across window/input blur and tab switch while isolating untouched recovered notes drafts when remote presence arrives', async () => {
     const taskId = 't-field-iso';
     saveFieldDraft(makeDraftKey('task', taskId, 'notes'), 'Recovered untouched notes', 'Saved notes');
     const onSaveContent = vi.fn();
@@ -1624,26 +1626,32 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     const titleInput = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
     const preview = screen.getByTestId('mock-md-preview');
 
-    // Edit title, then blur into non-editing Markdown preview -> saves title AND ends lease!
+    // Edit title, then blur (e.g. moving focus to preview or another browser window) ->
+    // saves title while keeping open-card presence active so a 2nd browser sees "Editing on another device"!
     await fireEvent.input(titleInput, { target: { value: 'Edited title' } });
     await fireEvent.blur(titleInput, { relatedTarget: preview });
     expect(onSaveContent).toHaveBeenCalledWith(taskId, { title: 'Edited title' });
-    expect(ended).toEqual([taskId]);
+    expect(ended).toEqual([]);
 
-    // Later remote presence arrives -> untouched recovered notes draft must NOT bypass soft read-only!
+    // Later remote presence arrives (e.g. 2nd browser clicked Edit anyway) ->
+    // 1st browser stays unlocked (owns open editor), yet hiding must NOT flush untouched recovered notes draft!
     await view.rerender({
       task: makeTask({ id: taskId, title: 'Edited title', notes: 'Saved notes' }),
       editingNotice: 'Alice is editing',
     });
-    expect(titleInput).toBeDisabled();
-    expect(screen.getByTestId('presence-edit-anyway')).toBeInTheDocument();
+    expect(titleInput).not.toBeDisabled();
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
 
-    // Hiding while soft-locked must NOT flush the untouched recovered notes draft
     onSaveContent.mockClear();
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
     expect(onSaveContent).not.toHaveBeenCalled();
+    expect(ended).toEqual([]);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    // Closing or pagehide releases the open-card presence cleanly
+    window.dispatchEvent(new Event('pagehide'));
+    expect(ended).toEqual([taskId]);
 
     view.unmount();
     clearFieldDraft(makeDraftKey('task', taskId, 'title'));

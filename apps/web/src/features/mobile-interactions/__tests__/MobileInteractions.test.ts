@@ -834,17 +834,18 @@ describe('M1-11 Mobile Interactions components', () => {
     expect(titleInput.value).toBe('Editing B');
     expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
 
-    // Hide ends lease; returning visible reacquires lease on focused field
+    // Hide keeps open-card lease across tab/app switch; returning visible refreshes lease;
+    // Done closes and ends editing for taskB
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     document.dispatchEvent(new Event('visibilitychange'));
-    expect(ended).toEqual(['t-mob-pres-a', 't-mob-pres-b']);
+    expect(ended).toEqual(['t-mob-pres-a']);
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     document.dispatchEvent(new Event('visibilitychange'));
     expect(began[began.length - 1]).toEqual({ id: 't-mob-pres-b', field: 'title' });
 
     // Done closes and ends editing for taskB
     await fireEvent.click(screen.getByTestId('inline-task-editor-done'));
-    expect(ended).toEqual(['t-mob-pres-a', 't-mob-pres-b', 't-mob-pres-b']);
+    expect(ended).toEqual(['t-mob-pres-a', 't-mob-pres-b']);
 
     // Hard Viewer readOnly never renders Edit anyway
     await view.rerender({

@@ -165,11 +165,14 @@
   let checklistFocused = $state(false);
   let hasLiveTitleEdit = $state(false);
   let hasLiveNotesEdit = $state(false);
+  let hasOpenEditClaim = $state(false);
   let localSessionExemption = $state(false);
   let editAnywayOverride = $state(false);
   let pendingNotesPreviewHandoff = false;
   let notesPreviewHandoffTimer: ReturnType<typeof setTimeout> | null = null;
   let activePresenceEntityId: string | null = null;
+  let activePresenceField: 'title' | 'notes' | 'checklist' | null = null;
+  let hadOpenEditClaimBeforePageHide = false;
   let titleDraftKey: string | null = null;
   let titleDraftToken: string | null = null;
   let notesDraftKey: string | null = null;
@@ -197,7 +200,7 @@
   });
   const hasAnyTextFocus = $derived(titleFocused || notesFocused || checklistFocused);
   const isLocallyEditing = $derived(
-    hasAnyTextFocus || hasUncommittedLocalEdit || localSessionExemption,
+    hasOpenEditClaim || hasAnyTextFocus || hasUncommittedLocalEdit || localSessionExemption,
   );
   const effectiveTextReadOnly = $derived(
     readOnly || (Boolean(editingNotice) && !editAnywayOverride && !isLocallyEditing),
@@ -214,11 +217,18 @@
     return hasLiveNotesEdit || allowWhenAuthorized;
   }
 
-  function emitBeginEditing(field: 'title' | 'notes' | 'checklist'): void {
+  function emitBeginEditing(
+    field: 'title' | 'notes' | 'checklist',
+    force = false,
+  ): void {
     if (readOnly || effectiveTextReadOnly) return;
     const id = trackedTaskId || task.id;
     if (!id) return;
+    if (!force && activePresenceEntityId === id && activePresenceField === field) {
+      return;
+    }
     activePresenceEntityId = id;
+    activePresenceField = field;
     onBeginEditing?.(id, field);
   }
 
@@ -226,6 +236,7 @@
     if (activePresenceEntityId === null) return;
     const id = activePresenceEntityId;
     activePresenceEntityId = null;
+    activePresenceField = null;
     onEndEditing?.(id);
   }
 
@@ -264,7 +275,9 @@
           pendingNotesPreviewHandoff = false;
           if (!titleFocused && !notesFocused && !checklistFocused) {
             localSessionExemption = false;
-            emitEndEditing();
+            if (!hasOpenEditClaim) {
+              emitEndEditing();
+            }
           }
         }
       }, 150);
@@ -367,6 +380,8 @@
       hasLiveNotesEdit = false;
       checklistFocused = false;
       const incomingNotice = untrack(() => Boolean(editingNotice));
+      hasOpenEditClaim = !currentReadOnly && !incomingNotice;
+      hadOpenEditClaimBeforePageHide = false;
       syncFocusFromDom(currentReadOnly || incomingNotice);
       lastCommittedTitle = incomingTitle;
       lastCommittedNotes = incomingNotes;
@@ -390,12 +405,8 @@
       titleDraftToken = recoveredTitle?.token ?? null;
       notesDraftKey = recoveredNotes?.storageKey ?? null;
       notesDraftToken = recoveredNotes?.token ?? null;
-      if (!currentReadOnly && !incomingNotice) {
-        if (untrack(() => titleFocused)) {
-          emitBeginEditing('title');
-        } else if (untrack(() => notesFocused)) {
-          emitBeginEditing('notes');
-        }
+      if (hasOpenEditClaim) {
+        emitBeginEditing(untrack(() => notesFocused) ? 'notes' : 'title');
       }
       return;
     }
@@ -405,6 +416,8 @@
       titleFocused = false;
       notesFocused = false;
       checklistFocused = false;
+      hasOpenEditClaim = false;
+      hadOpenEditClaimBeforePageHide = false;
       editAnywayOverride = false;
       localSessionExemption = false;
       clearNotesPreviewHandoff();
@@ -673,6 +686,7 @@
   function handleTitleFocus(): void {
     if (effectiveTextReadOnly) return;
     localSessionExemption = false;
+    hasOpenEditClaim = true;
     canceling = false;
     if (notesFocused) {
       notesFocused = false;
@@ -692,7 +706,7 @@
       localSessionExemption = false;
     }
     titleFocused = false;
-    if (!notesFocused && !checklistFocused && !movingToSiblingField) {
+    if (!hasOpenEditClaim && !notesFocused && !checklistFocused && !movingToSiblingField) {
       emitEndEditing();
     }
     if (canceling || !wasAllowedToEdit) return;
@@ -718,6 +732,7 @@
     if (effectiveTextReadOnly) return;
     clearNotesPreviewHandoff();
     localSessionExemption = false;
+    hasOpenEditClaim = true;
     canceling = false;
     if (titleFocused) {
       titleFocused = false;
@@ -746,7 +761,7 @@
       localSessionExemption = false;
     }
     notesFocused = false;
-    if (!titleFocused && !checklistFocused && !movingToSiblingField) {
+    if (!hasOpenEditClaim && !titleFocused && !checklistFocused && !movingToSiblingField) {
       emitEndEditing();
     }
     if (canceling || !wasAllowedToEdit) return;
@@ -773,6 +788,7 @@
   function handleChecklistFocus(): void {
     if (effectiveTextReadOnly) return;
     localSessionExemption = false;
+    hasOpenEditClaim = true;
     checklistFocused = true;
     emitBeginEditing('checklist');
   }
@@ -786,7 +802,7 @@
       localSessionExemption = false;
     }
     checklistFocused = false;
-    if (!titleFocused && !notesFocused && !movingToSiblingField) {
+    if (!hasOpenEditClaim && !titleFocused && !notesFocused && !movingToSiblingField) {
       emitEndEditing();
     }
   }
@@ -818,7 +834,6 @@
     notesFocused = false;
     checklistFocused = false;
     localSessionExemption = false;
-    emitEndEditing();
     const existingInFlight = pendingSavesByTask[pendingTaskKey(currentScope, currentId)];
     if (existingInFlight && !(await existingInFlight)) return;
     if (flushTitleAllowed || flushNotesAllowed) {
@@ -829,6 +844,9 @@
       const inFlight = pendingSavesByTask[pendingTaskKey(currentScope, currentId)];
       if (inFlight && !(await inFlight)) return;
     }
+    hasOpenEditClaim = false;
+    hadOpenEditClaimBeforePageHide = false;
+    emitEndEditing();
     onClose();
   }
 
@@ -848,6 +866,8 @@
     titleFocused = false;
     notesFocused = false;
     checklistFocused = false;
+    hasOpenEditClaim = false;
+    hadOpenEditClaimBeforePageHide = false;
     localSessionExemption = false;
     hasLiveTitleEdit = false;
     hasLiveNotesEdit = false;
@@ -864,33 +884,47 @@
       titleInputEl?.focus();
     }
 
-    const reacquirePresenceIfFocused = (): void => {
-      if (readOnly || effectiveTextReadOnly) return;
+    const reacquirePresenceIfOpen = (): void => {
+      if (readOnly || effectiveTextReadOnly || !hasOpenEditClaim) return;
       if (titleFocused) {
-        emitBeginEditing('title');
+        emitBeginEditing('title', true);
       } else if (notesFocused) {
-        emitBeginEditing('notes');
+        emitBeginEditing('notes', true);
       } else if (checklistFocused) {
-        emitBeginEditing('checklist');
+        emitBeginEditing('checklist', true);
+      } else {
+        emitBeginEditing(activePresenceField ?? 'title', true);
       }
     };
 
     const onVisibilityChange = (): void => {
       if (document.visibilityState === 'hidden') {
         void flushSave();
-        emitEndEditing();
       } else if (document.visibilityState === 'visible') {
-        reacquirePresenceIfFocused();
+        reacquirePresenceIfOpen();
       }
     };
 
     const onPageHide = (): void => {
       void flushSave();
+      hadOpenEditClaimBeforePageHide = hasOpenEditClaim;
+      hasOpenEditClaim = false;
+      titleFocused = false;
+      notesFocused = false;
+      checklistFocused = false;
+      localSessionExemption = false;
       emitEndEditing();
     };
 
-    const onPageShow = (): void => {
-      reacquirePresenceIfFocused();
+    const onPageShow = (event: PageTransitionEvent): void => {
+      if (event.persisted && hadOpenEditClaimBeforePageHide && !readOnly && !editingNotice) {
+        hasOpenEditClaim = true;
+      }
+      hadOpenEditClaimBeforePageHide = false;
+      if (hasOpenEditClaim) {
+        syncFocusFromDom(readOnly || effectiveTextReadOnly);
+      }
+      reacquirePresenceIfOpen();
     };
 
     document.addEventListener('visibilitychange', onVisibilityChange);
