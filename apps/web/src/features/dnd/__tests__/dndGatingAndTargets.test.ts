@@ -19,6 +19,7 @@ import {
   isDragBlockedTarget,
   parseTransferTaskIds,
   prepareTaskDragTransfer,
+  setActiveDragIds,
 } from '../index';
 
 afterEach(() => {
@@ -301,6 +302,28 @@ describe('TaskRow drag-start gating on interactive controls vs row body / grip',
     expect(onDragTaskStart).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['task-editor', 'views'] as const)('blocks dragstart from the Today badge in %s TaskRow', async (kind) => {
+    const onDragTaskStart = vi.fn();
+    const props = {
+      context: { ...baseContext, isToday: true, showTodayStar: true },
+      onDragTaskStart,
+    };
+    if (kind === 'task-editor') {
+      render(EditorTaskRow, { props: { ...props, todayIso: '2026-11-29' } });
+    } else {
+      render(ViewsTaskRow, { props });
+    }
+
+    const badge = screen.getByTestId('today-star-marker');
+    await fireEvent.pointerDown(badge.querySelector('svg') ?? badge);
+    const { dt, store } = makeMockDataTransfer();
+    const event = dispatchDrag(screen.getByTestId('engine-task-row'), 'dragstart', dt);
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(store[DND_MIME_TYPE]).toBeUndefined();
+    expect(onDragTaskStart).not.toHaveBeenCalled();
+  });
+
   it('handles Text node targets safely in isDragBlockedTarget', () => {
     const btn = document.createElement('button');
     const text = document.createTextNode('Click me');
@@ -315,6 +338,24 @@ describe('TaskRow drag-start gating on interactive controls vs row body / grip',
 });
 
 describe('desktopDnd action guards, payload filtering, and Upcoming coexistence', () => {
+  it.each(['Files type', 'file list', 'file item', 'Files and task MIME'] as const)(
+    'rejects explicit file drags identified by %s despite stale task state',
+    (signal) => {
+      setActiveDragIds(['t-stale']);
+      const file = new File(['hello'], 'notes.md', { type: 'text/markdown' });
+      const { dt } = makeMockDataTransfer({
+        types: signal === 'Files and task MIME' ? ['Files', DND_MIME_TYPE]
+          : signal === 'Files type' ? ['Files'] : [],
+        files: signal === 'file list' ? [file] : [],
+        items: signal === 'file item' ? [{ kind: 'file', getAsFile: () => file }] : [],
+        store: signal === 'Files and task MIME' ? { [DND_MIME_TYPE]: 't-stale' } : {},
+      });
+
+      expect.soft(hasTaskDragPayload(dt)).toBe(false);
+      expect(parseTransferTaskIds(dt)).toEqual([]);
+    },
+  );
+
   it('blocks dragstart from interactive children and ignores non-task file drags in dragover/drop', () => {
     const container = document.createElement('div');
     container.innerHTML = `
