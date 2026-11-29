@@ -1628,6 +1628,7 @@ describe('SyncRuntime', () => {
     const now = Date.now();
     ws.sendJson({
       type: 'presence_snapshot',
+      revision: 1,
       server_time_ms: now,
       entries: [
         {
@@ -1655,16 +1656,42 @@ describe('SyncRuntime', () => {
       field: 'notes',
     });
 
-    // WS reconnect (onOpen) automatically re-emits active heartbeat
+    // WS reconnect (onOpen) resets stale remote editors (in case server omits empty snapshot)
+    // while retaining & re-emitting locally active heartbeats!
     ws.open();
+    expect(runtime.presence.getActiveEditors('task', 'task-collab')).toEqual([]);
     expect(ws.sentFrames).toHaveLength(2);
 
-    // Switching back to LocalOnly sends presence_clear and wipes remote presence state
-    await runtime.configureRemote(null);
+    // Switching to another account/server via non-null configureRemote() disconnects old WS
+    // and clears presence across account boundaries.
+    const OTHER_USER_ID = '33333333-3333-4333-8333-333333333333';
+    await runtime.configureRemote({ baseUrl: 'http://other.sync.local', userId: OTHER_USER_ID });
     expect(JSON.parse(ws.sentFrames[2])).toMatchObject({
       type: 'presence_clear',
     });
-    expect(runtime.presence.getActiveEditors('task', 'task-collab')).toEqual([]);
+    expect(ws.readyState).toBe(3); // old socket closed
+    expect(MockWs.instances).toHaveLength(2);
+    expect(MockWs.instances[1].url).toBe('ws://other.sync.local/api/v1/realtime/ws');
+
+    // Dispose then reactivate via configureRemote() re-enables presence cleanly.
+    runtime.dispose();
+    await runtime.configureRemote({ baseUrl: 'http://sync.local', userId: USER_ID });
+    expect(MockWs.instances).toHaveLength(3);
+    const ws3 = MockWs.instances[2];
+    ws3.open();
+    runtime.presence.beginEditing('task', 'task-after-reactivate', 'title');
+    expect(ws3.sentFrames).toHaveLength(1);
+    expect(JSON.parse(ws3.sentFrames[0])).toMatchObject({
+      type: 'presence_heartbeat',
+      entity_id: 'task-after-reactivate',
+    });
+
+    // Switching back to LocalOnly sends presence_clear and wipes remote presence state
+    await runtime.configureRemote(null);
+    expect(JSON.parse(ws3.sentFrames[1])).toMatchObject({
+      type: 'presence_clear',
+    });
+    expect(runtime.presence.getActiveEditors('task', 'task-after-reactivate')).toEqual([]);
 
     runtime.dispose();
   });

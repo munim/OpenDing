@@ -159,6 +159,8 @@ export function parseLiveDeltaEvent(raw: unknown): LiveDeltaEvent | null {
       !isPresenceEntityKind(record.entity_kind) ||
       typeof record.entity_id !== 'string' ||
       !Array.isArray(record.editors) ||
+      typeof record.revision !== 'number' ||
+      !Number.isFinite(record.revision) ||
       typeof record.server_time_ms !== 'number'
     ) {
       return null;
@@ -173,12 +175,18 @@ export function parseLiveDeltaEvent(raw: unknown): LiveDeltaEvent | null {
       entity_kind: record.entity_kind,
       entity_id: record.entity_id,
       editors,
+      revision: record.revision,
       server_time_ms: record.server_time_ms,
     };
   }
 
   if (type === 'presence_snapshot') {
-    if (!Array.isArray(record.entries) || typeof record.server_time_ms !== 'number') {
+    if (
+      !Array.isArray(record.entries) ||
+      typeof record.revision !== 'number' ||
+      !Number.isFinite(record.revision) ||
+      typeof record.server_time_ms !== 'number'
+    ) {
       return null;
     }
     const entries: EditingPresenceRecord[] = [];
@@ -189,6 +197,7 @@ export function parseLiveDeltaEvent(raw: unknown): LiveDeltaEvent | null {
     return {
       type: 'presence_snapshot',
       entries,
+      revision: record.revision,
       server_time_ms: record.server_time_ms,
     };
   }

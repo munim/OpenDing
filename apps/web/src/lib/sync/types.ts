@@ -160,11 +160,13 @@ export type LiveDeltaEvent =
       entity_kind: PresenceEntityKind;
       entity_id: string;
       editors: EditingPresenceRecord[];
+      revision: number;
       server_time_ms: number;
     }
   | {
       type: 'presence_snapshot';
       entries: EditingPresenceRecord[];
+      revision: number;
       server_time_ms: number;
     };
 

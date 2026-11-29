@@ -250,6 +250,7 @@ describe('RealtimeClient', () => {
           entity_kind: 'task',
           entity_id: 'task-1',
           editors: [sampleEditor],
+          revision: 4,
           server_time_ms: 70_000,
         }),
       ),
@@ -258,6 +259,7 @@ describe('RealtimeClient', () => {
       entity_kind: 'task',
       entity_id: 'task-1',
       editors: [sampleEditor],
+      revision: 4,
       server_time_ms: 70_000,
     });
 
@@ -266,14 +268,29 @@ describe('RealtimeClient', () => {
         JSON.stringify({
           type: 'presence_snapshot',
           entries: [sampleEditor],
+          revision: 5,
           server_time_ms: 70_000,
         }),
       ),
     ).toEqual({
       type: 'presence_snapshot',
       entries: [sampleEditor],
+      revision: 5,
       server_time_ms: 70_000,
     });
+
+    // Missing revision is rejected
+    expect(
+      parseLiveDeltaEvent(
+        JSON.stringify({
+          type: 'presence_update',
+          entity_kind: 'task',
+          entity_id: 'task-1',
+          editors: [sampleEditor],
+          server_time_ms: 70_000,
+        }),
+      ),
+    ).toBeNull();
 
     const client = new RealtimeClient({
       WebSocket: FakeWebSocket,

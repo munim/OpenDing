@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -28,6 +28,21 @@ pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Default ephemeral editing presence TTL (30 seconds).
 pub const DEFAULT_PRESENCE_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum active presence leases allowed across all entities for a single user.
+pub const MAX_PRESENCE_LEASES_PER_USER: usize = 64;
+
+/// Maximum active presence leases allowed for a single `(user, entity)` pair.
+pub const MAX_PRESENCE_LEASES_PER_USER_ENTITY: usize = 8;
+
+/// Maximum length in bytes of a presence `client_id`.
+pub const MAX_PRESENCE_CLIENT_ID_LEN: usize = 128;
+
+/// Maximum length in bytes of a presence `field` label.
+pub const MAX_PRESENCE_FIELD_LEN: usize = 64;
+
+/// Maximum throttle window (ms) for suppressing identical duplicate heartbeats.
+const MAX_DUPLICATE_HEARTBEAT_THROTTLE_MS: i64 = 1_000;
 
 /// Maximum number of recent event IDs retained per connection for cross-scope deduplication.
 const DEDUP_WINDOW_SIZE: usize = 1024;
@@ -99,6 +114,8 @@ pub enum LiveDeltaEvent {
         entity_id: String,
         /// Active non-expired editors for this entity.
         editors: Vec<EditingPresenceRecord>,
+        /// Monotonic hub presence revision assigned under the mutation lock to reject stale frames.
+        revision: u64,
         /// Authoritative server wall-clock time (UTC epoch ms).
         server_time_ms: Timestamp,
     },
@@ -106,6 +123,8 @@ pub enum LiveDeltaEvent {
     PresenceSnapshot {
         /// Active non-expired editing presence entries visible to the subscriber.
         entries: Vec<EditingPresenceRecord>,
+        /// Monotonic hub presence revision at the moment the snapshot was captured.
+        revision: u64,
         /// Authoritative server wall-clock time (UTC epoch ms).
         server_time_ms: Timestamp,
     },
@@ -156,11 +175,41 @@ struct PresenceEntityKey {
 #[derive(Debug, Clone)]
 struct StoredPresenceEntry {
     record: EditingPresenceRecord,
-    scopes: Vec<String>,
     connection_id: Option<u64>,
+    last_heartbeat_ms: Timestamp,
 }
 
-type PresenceMap = HashMap<PresenceEntityKey, HashMap<(UserId, String), StoredPresenceEntry>>;
+#[derive(Debug, Default)]
+struct PresenceEntityBucket {
+    scopes: Vec<String>,
+    entries: HashMap<(UserId, String), StoredPresenceEntry>,
+}
+
+#[derive(Debug, Default)]
+struct PresenceState {
+    revision: u64,
+    entities: HashMap<PresenceEntityKey, PresenceEntityBucket>,
+}
+
+impl PresenceState {
+    fn next_revision(&mut self) -> u64 {
+        self.revision = self.revision.saturating_add(1);
+        self.revision
+    }
+
+    fn count_user_leases(&self, user_id: UserId) -> usize {
+        self.entities
+            .values()
+            .map(|bucket| {
+                bucket
+                    .entries
+                    .keys()
+                    .filter(|(uid, _)| *uid == user_id)
+                    .count()
+            })
+            .sum()
+    }
+}
 
 #[derive(Debug, Clone)]
 struct HubEnvelope {
@@ -171,9 +220,10 @@ struct HubEnvelope {
 #[derive(Debug)]
 struct HubInner {
     channels: RwLock<HashMap<String, broadcast::Sender<HubEnvelope>>>,
-    presence: RwLock<PresenceMap>,
+    presence: RwLock<PresenceState>,
     next_event_id: AtomicU64,
     next_connection_id: AtomicU64,
+    sweeper_started: AtomicBool,
     config: RealtimeConfig,
     metrics: RwLock<Option<Arc<crate::observability::MetricsRegistry>>>,
 }
@@ -211,9 +261,10 @@ impl RealtimeHub {
         Self {
             inner: Arc::new(HubInner {
                 channels: RwLock::new(HashMap::new()),
-                presence: RwLock::new(HashMap::new()),
+                presence: RwLock::new(PresenceState::default()),
                 next_event_id: AtomicU64::new(1),
                 next_connection_id: AtomicU64::new(1),
+                sweeper_started: AtomicBool::new(false),
                 config: RealtimeConfig {
                     channel_capacity: capacity,
                     heartbeat_interval,
@@ -487,9 +538,44 @@ impl RealtimeHub {
             .map_or(0, broadcast::Sender::receiver_count)
     }
 
+    fn ensure_presence_sweeper(&self) {
+        if self
+            .inner
+            .sweeper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.inner.sweeper_started.store(false, Ordering::Release);
+            return;
+        };
+
+        let weak = Arc::downgrade(&self.inner);
+        let interval = presence_sweep_interval(self.inner.config.presence_ttl);
+        handle.spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let hub = RealtimeHub { inner };
+                hub.prune_expired_presence(crate::auth::crypto::now_timestamp());
+            }
+        });
+    }
+
     /// Records or renews an ephemeral editing presence lease for `(user_id, client_id)` on
-    /// `(entity_kind, entity_id)`, prunes expired entries, and broadcasts [`LiveDeltaEvent::PresenceUpdate`]
-    /// to the entity's authorized scopes.
+    /// `(entity_kind, entity_id)`, prunes expired entries, invalidates removed scopes when an
+    /// entity moved, enforces per-user/entity lease caps and duplicate-heartbeat throttling,
+    /// and broadcasts [`LiveDeltaEvent::PresenceUpdate`] to the entity's latest authoritative scopes.
+    ///
+    /// Returns `None` if `client_id`/`field` fails validation or per-user/entity lease caps are exceeded.
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_presence(
         &self,
@@ -502,69 +588,165 @@ impl RealtimeHub {
         scopes: Vec<String>,
         connection_id: Option<u64>,
         now_ms: Timestamp,
-    ) -> EditingPresenceRecord {
+    ) -> Option<EditingPresenceRecord> {
+        let client_id = client_id.trim().to_string();
+        if client_id.is_empty() || client_id.len() > MAX_PRESENCE_CLIENT_ID_LEN {
+            return None;
+        }
+        let field = match field {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > MAX_PRESENCE_FIELD_LEN {
+                    return None;
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+
+        let new_scopes = dedup_scopes(scopes);
         let ttl_ms = i64::try_from(self.inner.config.presence_ttl.as_millis())
             .unwrap_or(30_000)
             .max(1);
+        let throttle_ms = (ttl_ms / 4).min(MAX_DUPLICATE_HEARTBEAT_THROTTLE_MS);
         let expires_at_ms = Timestamp::from_millis(now_ms.0.saturating_add(ttl_ms));
-
-        let record = EditingPresenceRecord {
-            entity_kind,
-            entity_id: entity_id.clone(),
-            user_id,
-            display_name,
-            client_id: client_id.clone(),
-            field,
-            expires_at_ms,
-        };
 
         let key = PresenceEntityKey {
             entity_kind,
-            entity_id,
+            entity_id: entity_id.clone(),
         };
 
-        let notifications = {
-            let mut map = self
+        let (result_record, notifications) = {
+            let mut state = self
                 .inner
                 .presence
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            let (mut notices, _) = prune_expired_locked(&mut map, now_ms, Some(&key));
+            let PruneOutcome {
+                mut notices,
+                skipped_key_pruned_scopes: target_pruned_scopes,
+                ..
+            } = prune_expired_locked(&mut state, now_ms, Some(&key));
 
-            let bucket = map.entry(key.clone()).or_default();
-            bucket.insert(
-                (user_id, client_id),
-                StoredPresenceEntry {
-                    record: record.clone(),
-                    scopes: scopes.clone(),
-                    connection_id,
-                },
-            );
+            let lease_key = (user_id, client_id.clone());
+            let is_existing = state
+                .entities
+                .get(&key)
+                .is_some_and(|bucket| bucket.entries.contains_key(&lease_key));
 
-            let broadcast_scopes = collect_entity_scopes(bucket, &scopes);
-            let editors = collect_sorted_editors(bucket);
-            notices.push((
-                broadcast_scopes,
-                LiveDeltaEvent::PresenceUpdate {
-                    entity_kind: key.entity_kind,
-                    entity_id: key.entity_id,
-                    editors,
-                    server_time_ms: now_ms,
-                },
-            ));
-            notices
+            if !is_existing {
+                let entity_user_count = state.entities.get(&key).map_or(0, |bucket| {
+                    bucket
+                        .entries
+                        .keys()
+                        .filter(|(uid, _)| *uid == user_id)
+                        .count()
+                });
+                let total_user_count = state.count_user_leases(user_id);
+                if entity_user_count >= MAX_PRESENCE_LEASES_PER_USER_ENTITY
+                    || total_user_count >= MAX_PRESENCE_LEASES_PER_USER
+                {
+                    if let Some(pruned_scopes) = target_pruned_scopes {
+                        let editors = state
+                            .entities
+                            .get(&key)
+                            .map(|b| collect_sorted_editors(&b.entries))
+                            .unwrap_or_default();
+                        let rev = state.next_revision();
+                        notices.push((
+                            pruned_scopes,
+                            LiveDeltaEvent::PresenceUpdate {
+                                entity_kind: key.entity_kind,
+                                entity_id: key.entity_id,
+                                editors,
+                                revision: rev,
+                                server_time_ms: now_ms,
+                            },
+                        ));
+                    }
+                    (None, notices)
+                } else {
+                    let record = EditingPresenceRecord {
+                        entity_kind,
+                        entity_id,
+                        user_id,
+                        display_name,
+                        client_id,
+                        field,
+                        expires_at_ms,
+                    };
+                    apply_upsert_locked(
+                        &mut state,
+                        key,
+                        lease_key,
+                        record,
+                        new_scopes,
+                        connection_id,
+                        now_ms,
+                        &mut notices,
+                    )
+                }
+            } else {
+                // Existing lease: check if unchanged within throttle window before rewriting/broadcasting.
+                let throttled = state.entities.get(&key).and_then(|bucket| {
+                    let existing = bucket.entries.get(&lease_key)?;
+                    if target_pruned_scopes.is_none()
+                        && bucket.scopes == new_scopes
+                        && existing.record.field == field
+                        && existing.record.display_name == display_name
+                        && existing.connection_id == connection_id
+                        && existing.record.expires_at_ms > now_ms
+                        && now_ms.0.saturating_sub(existing.last_heartbeat_ms.0) < throttle_ms
+                    {
+                        Some(existing.record.clone())
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some(existing_record) = throttled {
+                    (Some(existing_record), notices)
+                } else {
+                    let record = EditingPresenceRecord {
+                        entity_kind,
+                        entity_id,
+                        user_id,
+                        display_name,
+                        client_id,
+                        field,
+                        expires_at_ms,
+                    };
+                    apply_upsert_locked(
+                        &mut state,
+                        key,
+                        lease_key,
+                        record,
+                        new_scopes,
+                        connection_id,
+                        now_ms,
+                        &mut notices,
+                    )
+                }
+            }
         };
+
+        if result_record.is_some() {
+            self.ensure_presence_sweeper();
+        }
 
         for (target_scopes, event) in notifications {
             self.publish_to_scopes(&target_scopes, event);
         }
 
-        record
+        result_record
     }
 
     /// Removes a specific `(user_id, client_id)` presence entry for `(entity_kind, entity_id)`
-    /// and broadcasts [`LiveDeltaEvent::PresenceUpdate`] if it existed.
+    /// and broadcasts [`LiveDeltaEvent::PresenceUpdate`] if it existed or had just expired.
     pub fn clear_presence_entry(
         &self,
         entity_kind: PresenceEntityKind,
@@ -579,36 +761,51 @@ impl RealtimeHub {
         };
 
         let (removed, notifications) = {
-            let mut map = self
+            let mut state = self
                 .inner
                 .presence
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            let (mut notices, _) = prune_expired_locked(&mut map, now_ms, Some(&key));
-            let mut removed_entry = None;
+            let PruneOutcome {
+                mut notices,
+                skipped_key_pruned_scopes: target_pruned_scopes,
+                ..
+            } = prune_expired_locked(&mut state, now_ms, Some(&key));
+            let mut removed_entry = false;
+            let mut notify_scopes: Option<Vec<String>> = target_pruned_scopes;
+            let mut remaining_editors = Vec::new();
 
-            if let Some(bucket) = map.get_mut(&key) {
-                removed_entry = bucket.remove(&(user_id, client_id.to_string()));
-                if let Some(entry) = &removed_entry {
-                    let broadcast_scopes = collect_entity_scopes(bucket, &entry.scopes);
-                    let editors = collect_sorted_editors(bucket);
-                    notices.push((
-                        broadcast_scopes,
-                        LiveDeltaEvent::PresenceUpdate {
-                            entity_kind: key.entity_kind,
-                            entity_id: key.entity_id.clone(),
-                            editors,
-                            server_time_ms: now_ms,
-                        },
-                    ));
+            if let Some(bucket) = state.entities.get_mut(&key) {
+                if bucket
+                    .entries
+                    .remove(&(user_id, client_id.to_string()))
+                    .is_some()
+                {
+                    removed_entry = true;
+                    notify_scopes = Some(bucket.scopes.clone());
                 }
-                if bucket.is_empty() {
-                    map.remove(&key);
+                remaining_editors = collect_sorted_editors(&bucket.entries);
+                if bucket.entries.is_empty() {
+                    state.entities.remove(&key);
                 }
             }
 
-            (removed_entry.is_some(), notices)
+            if let Some(broadcast_scopes) = notify_scopes {
+                let rev = state.next_revision();
+                notices.push((
+                    broadcast_scopes,
+                    LiveDeltaEvent::PresenceUpdate {
+                        entity_kind: key.entity_kind,
+                        entity_id: key.entity_id,
+                        editors: remaining_editors,
+                        revision: rev,
+                        server_time_ms: now_ms,
+                    },
+                ));
+            }
+
+            (removed_entry, notices)
         };
 
         for (target_scopes, event) in notifications {
@@ -619,7 +816,7 @@ impl RealtimeHub {
     }
 
     /// Removes all presence entries claimed by `connection_id` on a single entity and
-    /// broadcasts [`LiveDeltaEvent::PresenceUpdate`] if any entries were removed.
+    /// broadcasts [`LiveDeltaEvent::PresenceUpdate`] if any entries were removed or expired.
     pub fn clear_connection_entity_presence(
         &self,
         connection_id: u64,
@@ -633,42 +830,51 @@ impl RealtimeHub {
         };
 
         let (removed_count, notifications) = {
-            let mut map = self
+            let mut state = self
                 .inner
                 .presence
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            let (mut notices, _) = prune_expired_locked(&mut map, now_ms, Some(&key));
+            let PruneOutcome {
+                mut notices,
+                skipped_key_pruned_scopes: target_pruned_scopes,
+                ..
+            } = prune_expired_locked(&mut state, now_ms, Some(&key));
             let mut removed = 0usize;
+            let mut notify_scopes: Option<Vec<String>> = target_pruned_scopes;
+            let mut remaining_editors = Vec::new();
 
-            if let Some(bucket) = map.get_mut(&key) {
-                let mut extra_scopes = Vec::new();
-                bucket.retain(|_, entry| {
+            if let Some(bucket) = state.entities.get_mut(&key) {
+                bucket.entries.retain(|_, entry| {
                     if entry.connection_id == Some(connection_id) {
                         removed += 1;
-                        extra_scopes.extend(entry.scopes.iter().cloned());
                         false
                     } else {
                         true
                     }
                 });
                 if removed > 0 {
-                    let broadcast_scopes = collect_entity_scopes(bucket, &extra_scopes);
-                    let editors = collect_sorted_editors(bucket);
-                    notices.push((
-                        broadcast_scopes,
-                        LiveDeltaEvent::PresenceUpdate {
-                            entity_kind: key.entity_kind,
-                            entity_id: key.entity_id.clone(),
-                            editors,
-                            server_time_ms: now_ms,
-                        },
-                    ));
+                    notify_scopes = Some(bucket.scopes.clone());
                 }
-                if bucket.is_empty() {
-                    map.remove(&key);
+                remaining_editors = collect_sorted_editors(&bucket.entries);
+                if bucket.entries.is_empty() {
+                    state.entities.remove(&key);
                 }
+            }
+
+            if let Some(broadcast_scopes) = notify_scopes {
+                let rev = state.next_revision();
+                notices.push((
+                    broadcast_scopes,
+                    LiveDeltaEvent::PresenceUpdate {
+                        entity_kind: key.entity_kind,
+                        entity_id: key.entity_id,
+                        editors: remaining_editors,
+                        revision: rev,
+                        server_time_ms: now_ms,
+                    },
+                ));
             }
 
             (removed, notices)
@@ -709,19 +915,24 @@ impl RealtimeHub {
         F: Fn(&StoredPresenceEntry) -> bool,
     {
         let has_candidate = {
-            let map = self
+            let state = self
                 .inner
                 .presence
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.values().any(|bucket| bucket.values().any(&predicate))
+            state.entities.values().any(|bucket| {
+                bucket
+                    .entries
+                    .values()
+                    .any(|entry| entry.record.expires_at_ms <= now_ms || predicate(entry))
+            })
         };
         if !has_candidate {
             return 0;
         }
 
         let (removed_count, notifications) = {
-            let mut map = self
+            let mut state = self
                 .inner
                 .presence
                 .write()
@@ -730,12 +941,12 @@ impl RealtimeHub {
             let mut notices = Vec::new();
             let mut empty_keys = Vec::new();
             let mut total_removed = 0usize;
+            let mut updates_to_emit = Vec::new();
 
-            for (key, bucket) in map.iter_mut() {
+            for (key, bucket) in &mut state.entities {
                 let mut changed = false;
-                let mut extra_scopes = Vec::new();
 
-                bucket.retain(|_, entry| {
+                bucket.entries.retain(|_, entry| {
                     let expired = entry.record.expires_at_ms <= now_ms;
                     let matched = predicate(entry);
                     if expired || matched {
@@ -743,7 +954,6 @@ impl RealtimeHub {
                         if matched {
                             total_removed += 1;
                         }
-                        extra_scopes.extend(entry.scopes.iter().cloned());
                         false
                     } else {
                         true
@@ -751,25 +961,34 @@ impl RealtimeHub {
                 });
 
                 if changed {
-                    let broadcast_scopes = collect_entity_scopes(bucket, &extra_scopes);
-                    let editors = collect_sorted_editors(bucket);
-                    notices.push((
-                        broadcast_scopes,
-                        LiveDeltaEvent::PresenceUpdate {
-                            entity_kind: key.entity_kind,
-                            entity_id: key.entity_id.clone(),
-                            editors,
-                            server_time_ms: now_ms,
-                        },
+                    updates_to_emit.push((
+                        bucket.scopes.clone(),
+                        key.entity_kind,
+                        key.entity_id.clone(),
+                        collect_sorted_editors(&bucket.entries),
                     ));
                 }
-                if bucket.is_empty() {
+                if bucket.entries.is_empty() {
                     empty_keys.push(key.clone());
                 }
             }
 
             for key in empty_keys {
-                map.remove(&key);
+                state.entities.remove(&key);
+            }
+
+            for (scopes, entity_kind, entity_id, editors) in updates_to_emit {
+                let rev = state.next_revision();
+                notices.push((
+                    scopes,
+                    LiveDeltaEvent::PresenceUpdate {
+                        entity_kind,
+                        entity_id,
+                        editors,
+                        revision: rev,
+                        server_time_ms: now_ms,
+                    },
+                ));
             }
 
             (total_removed, notices)
@@ -788,13 +1007,14 @@ impl RealtimeHub {
     /// Returns the number of expired presence entries removed.
     pub fn prune_expired_presence(&self, now_ms: Timestamp) -> usize {
         let has_expired = {
-            let map = self
+            let state = self
                 .inner
                 .presence
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.values().any(|bucket| {
+            state.entities.values().any(|bucket| {
                 bucket
+                    .entries
                     .values()
                     .any(|entry| entry.record.expires_at_ms <= now_ms)
             })
@@ -804,12 +1024,13 @@ impl RealtimeHub {
         }
 
         let (notifications, pruned) = {
-            let mut map = self
+            let mut state = self
                 .inner
                 .presence
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            prune_expired_locked(&mut map, now_ms, None)
+            let outcome = prune_expired_locked(&mut state, now_ms, None);
+            (outcome.notices, outcome.pruned)
         };
 
         for (target_scopes, event) in notifications {
@@ -819,7 +1040,8 @@ impl RealtimeHub {
         pruned
     }
 
-    /// Returns all active non-expired editing presence records visible within `authorized_scopes`.
+    /// Returns all active non-expired editing presence records visible within `authorized_scopes`
+    /// along with the hub's monotonic presence revision at snapshot time.
     ///
     /// Automatically prunes expired presence entries first.
     #[must_use]
@@ -827,28 +1049,31 @@ impl RealtimeHub {
         &self,
         authorized_scopes: &[String],
         now_ms: Timestamp,
-    ) -> Vec<EditingPresenceRecord> {
+    ) -> (Vec<EditingPresenceRecord>, u64) {
         self.prune_expired_presence(now_ms);
-        if authorized_scopes.is_empty() {
-            return Vec::new();
-        }
-
-        let allowed: HashSet<&str> = authorized_scopes.iter().map(String::as_str).collect();
-        let map = self
+        let state = self
             .inner
             .presence
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let revision = state.revision;
 
+        if authorized_scopes.is_empty() {
+            return (Vec::new(), revision);
+        }
+
+        let allowed: HashSet<&str> = authorized_scopes.iter().map(String::as_str).collect();
         let mut entries = Vec::new();
-        for bucket in map.values() {
-            for entry in bucket.values() {
-                if entry.record.expires_at_ms > now_ms
-                    && entry
-                        .scopes
-                        .iter()
-                        .any(|scope| allowed.contains(scope.as_str()))
-                {
+        for bucket in state.entities.values() {
+            if !bucket
+                .scopes
+                .iter()
+                .any(|scope| allowed.contains(scope.as_str()))
+            {
+                continue;
+            }
+            for entry in bucket.entries.values() {
+                if entry.record.expires_at_ms > now_ms {
                     entries.push(entry.record.clone());
                 }
             }
@@ -861,7 +1086,7 @@ impl RealtimeHub {
                 .then_with(|| a.user_id.as_uuid().cmp(&b.user_id.as_uuid()))
                 .then_with(|| a.client_id.cmp(&b.client_id))
         });
-        entries
+        (entries, revision)
     }
 
     /// Returns all active non-expired editors for `(entity_kind, entity_id)`.
@@ -877,36 +1102,127 @@ impl RealtimeHub {
             entity_kind,
             entity_id: entity_id.to_string(),
         };
-        let map = self
+        let state = self
             .inner
             .presence
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.get(&key)
-            .map(collect_sorted_editors)
+        state
+            .entities
+            .get(&key)
+            .map(|bucket| collect_sorted_editors(&bucket.entries))
             .unwrap_or_default()
+    }
+
+    /// Returns the total number of currently tracked presence entries across all entities.
+    #[must_use]
+    pub fn active_presence_count(&self) -> usize {
+        self.inner
+            .presence
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entities
+            .values()
+            .map(|bucket| bucket.entries.len())
+            .sum()
     }
 }
 
-fn collect_entity_scopes(
-    bucket: &HashMap<(UserId, String), StoredPresenceEntry>,
-    extra_scopes: &[String],
-) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut result = Vec::new();
-    for entry in bucket.values() {
-        for scope in &entry.scopes {
-            if seen.insert(scope.clone()) {
-                result.push(scope.clone());
-            }
-        }
-    }
-    for scope in extra_scopes {
+fn presence_sweep_interval(presence_ttl: Duration) -> Duration {
+    (presence_ttl / 2)
+        .max(Duration::from_millis(25))
+        .min(Duration::from_secs(5))
+}
+
+fn dedup_scopes(scopes: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(scopes.len());
+    let mut result = Vec::with_capacity(scopes.len());
+    for scope in scopes {
         if seen.insert(scope.clone()) {
-            result.push(scope.clone());
+            result.push(scope);
         }
     }
     result
+}
+
+type PresenceNotification = (Vec<String>, LiveDeltaEvent);
+
+struct PruneOutcome {
+    notices: Vec<PresenceNotification>,
+    pruned: usize,
+    skipped_key_pruned_scopes: Option<Vec<String>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_upsert_locked(
+    state: &mut PresenceState,
+    key: PresenceEntityKey,
+    lease_key: (UserId, String),
+    record: EditingPresenceRecord,
+    new_scopes: Vec<String>,
+    connection_id: Option<u64>,
+    now_ms: Timestamp,
+    notices: &mut Vec<PresenceNotification>,
+) -> (Option<EditingPresenceRecord>, Vec<PresenceNotification>) {
+    let new_scope_set: HashSet<&str> = new_scopes.iter().map(String::as_str).collect();
+    let removed_scopes: Vec<String> = state
+        .entities
+        .get(&key)
+        .map(|bucket| {
+            bucket
+                .scopes
+                .iter()
+                .filter(|s| !new_scope_set.contains(s.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !removed_scopes.is_empty() {
+        let invalidate_rev = state.next_revision();
+        notices.push((
+            removed_scopes,
+            LiveDeltaEvent::PresenceUpdate {
+                entity_kind: key.entity_kind,
+                entity_id: key.entity_id.clone(),
+                editors: Vec::new(),
+                revision: invalidate_rev,
+                server_time_ms: now_ms,
+            },
+        ));
+    }
+
+    let bucket = state.entities.entry(key.clone()).or_default();
+    if !bucket.scopes.is_empty() && bucket.scopes != new_scopes {
+        // Entity moved across scopes: drop other users' pre-move leases so former collaborators
+        // cannot linger on the destination scope without re-authenticating their write access.
+        let actor_uid = lease_key.0;
+        bucket.entries.retain(|(uid, _), _| *uid == actor_uid);
+    }
+    bucket.scopes = new_scopes.clone();
+    bucket.entries.insert(
+        lease_key,
+        StoredPresenceEntry {
+            record: record.clone(),
+            connection_id,
+            last_heartbeat_ms: now_ms,
+        },
+    );
+
+    let editors = collect_sorted_editors(&bucket.entries);
+    let live_rev = state.next_revision();
+    notices.push((
+        new_scopes,
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind: key.entity_kind,
+            entity_id: key.entity_id,
+            editors,
+            revision: live_rev,
+            server_time_ms: now_ms,
+        },
+    ));
+
+    (Some(record), std::mem::take(notices))
 }
 
 fn collect_sorted_editors(
@@ -924,22 +1240,22 @@ fn collect_sorted_editors(
 }
 
 fn prune_expired_locked(
-    map: &mut PresenceMap,
+    state: &mut PresenceState,
     now_ms: Timestamp,
     skip_notify_key: Option<&PresenceEntityKey>,
-) -> (Vec<(Vec<String>, LiveDeltaEvent)>, usize) {
+) -> PruneOutcome {
     let mut notices = Vec::new();
     let mut empty_keys = Vec::new();
     let mut pruned = 0usize;
+    let mut skipped_key_pruned_scopes: Option<Vec<String>> = None;
+    let mut updates_to_emit = Vec::new();
 
-    for (key, bucket) in map.iter_mut() {
+    for (key, bucket) in &mut state.entities {
         let mut removed_for_entity = 0usize;
-        let mut extra_scopes = Vec::new();
 
-        bucket.retain(|_, entry| {
+        bucket.entries.retain(|_, entry| {
             if entry.record.expires_at_ms <= now_ms {
                 removed_for_entity += 1;
-                extra_scopes.extend(entry.scopes.iter().cloned());
                 false
             } else {
                 true
@@ -948,30 +1264,45 @@ fn prune_expired_locked(
 
         if removed_for_entity > 0 {
             pruned += removed_for_entity;
-            if skip_notify_key != Some(key) {
-                let broadcast_scopes = collect_entity_scopes(bucket, &extra_scopes);
-                let editors = collect_sorted_editors(bucket);
-                notices.push((
-                    broadcast_scopes,
-                    LiveDeltaEvent::PresenceUpdate {
-                        entity_kind: key.entity_kind,
-                        entity_id: key.entity_id.clone(),
-                        editors,
-                        server_time_ms: now_ms,
-                    },
+            if skip_notify_key == Some(key) {
+                skipped_key_pruned_scopes = Some(bucket.scopes.clone());
+            } else {
+                updates_to_emit.push((
+                    bucket.scopes.clone(),
+                    key.entity_kind,
+                    key.entity_id.clone(),
+                    collect_sorted_editors(&bucket.entries),
                 ));
             }
         }
-        if bucket.is_empty() {
+        if bucket.entries.is_empty() {
             empty_keys.push(key.clone());
         }
     }
 
     for key in empty_keys {
-        map.remove(&key);
+        state.entities.remove(&key);
     }
 
-    (notices, pruned)
+    for (scopes, entity_kind, entity_id, editors) in updates_to_emit {
+        let rev = state.next_revision();
+        notices.push((
+            scopes,
+            LiveDeltaEvent::PresenceUpdate {
+                entity_kind,
+                entity_id,
+                editors,
+                revision: rev,
+                server_time_ms: now_ms,
+            },
+        ));
+    }
+
+    PruneOutcome {
+        notices,
+        pruned,
+        skipped_key_pruned_scopes,
+    }
 }
 
 #[derive(Debug)]

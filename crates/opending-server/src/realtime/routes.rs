@@ -1,10 +1,10 @@
 //! Authenticated WebSocket (`/api/v1/realtime/ws`) and Server-Sent Events
 //! (`/api/v1/realtime/sse`) endpoints streaming compact [`LiveDeltaEvent`] frames.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRef, Query, State};
@@ -19,18 +19,16 @@ use opending_core::{ProjectId, ShareRole, TaskId, TaskParent, UserId};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::crypto::now_timestamp;
+use crate::auth::crypto::{now_timestamp, sha256_hex};
 use crate::auth::extractor::{
     SESSION_COOKIE_NAME, extract_cookie_value, resolve_auth_context, validate_csrf_origin,
 };
 use crate::auth::{AuthContext, AuthState, Error as AuthError, Scope};
 use crate::realtime::hub::{
-    EditingPresenceRecord, LiveDeltaEvent, PresenceEntityKind, RealtimeHub, UserEventStream,
+    EditingPresenceRecord, LiveDeltaEvent, MAX_PRESENCE_CLIENT_ID_LEN, MAX_PRESENCE_FIELD_LEN,
+    PresenceEntityKind, RealtimeHub, UserEventStream,
 };
-use crate::sharing::{AclService, area_scope_key, project_scope_key, user_scope_key};
-
-const MAX_CLIENT_ID_LEN: usize = 128;
-const MAX_FIELD_NAME_LEN: usize = 64;
+use crate::sharing::{AclService, EntityRef, area_scope_key, project_scope_key, user_scope_key};
 
 /// Optional query parameters accepted by `/api/v1/realtime/ws` and `/api/v1/realtime/sse`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -93,6 +91,17 @@ enum PresenceAuthResult {
     NotFound,
 }
 
+#[derive(Debug, Clone)]
+enum WsCredential {
+    Pat { token_hash: String },
+    Session { token_hash: String },
+}
+
+enum WsMessageOutcome {
+    Continue,
+    CloseAuthInvalid,
+}
+
 /// Builds the `/api/v1/realtime/*` sub-router parameterized by any state providing
 /// [`AuthState`] and [`RealtimeHub`].
 pub fn realtime_router<S>() -> Router<S>
@@ -107,15 +116,9 @@ where
         .route("/api/v1/realtime/presence", post(presence_handler::<S>))
 }
 
-fn presence_sweep_interval(presence_ttl: Duration) -> Duration {
-    (presence_ttl / 2)
-        .max(Duration::from_millis(25))
-        .min(Duration::from_secs(5))
-}
-
 fn sanitize_client_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_CLIENT_ID_LEN {
+    if trimmed.is_empty() || trimmed.len() > MAX_PRESENCE_CLIENT_ID_LEN {
         None
     } else {
         Some(trimmed.to_string())
@@ -130,7 +133,7 @@ fn sanitize_field(raw: Option<&str>) -> Result<Option<String>, AuthError> {
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.len() > MAX_FIELD_NAME_LEN {
+    if trimmed.len() > MAX_PRESENCE_FIELD_LEN {
         return Err(AuthError::bad_request(
             "invalid_field",
             "presence field exceeds maximum length",
@@ -185,7 +188,7 @@ async fn authorize_presence_target(
                         return Ok(PresenceAuthResult::NotFound);
                     };
 
-                    let mut scopes = vec![user_scope_key(user_id)];
+                    let mut scopes = Vec::new();
                     match task.parent {
                         Some(TaskParent::Project { project_id, .. }) => {
                             scopes.push(project_scope_key(project_id));
@@ -206,7 +209,9 @@ async fn authorize_presence_target(
                         Some(TaskParent::Area(area_id)) => {
                             scopes.push(area_scope_key(area_id));
                         }
-                        None => {}
+                        None => {
+                            scopes.push(user_scope_key(task.created_by));
+                        }
                     }
                     Ok(PresenceAuthResult::Allowed { scopes })
                 }
@@ -240,7 +245,7 @@ async fn authorize_presence_target(
                         return Ok(PresenceAuthResult::NotFound);
                     };
 
-                    let mut scopes = vec![project_scope_key(project_id), user_scope_key(user_id)];
+                    let mut scopes = vec![project_scope_key(project_id)];
                     if let Some(area_id) = project.area_id {
                         scopes.push(area_scope_key(area_id));
                     }
@@ -298,17 +303,25 @@ where
     match body.action {
         PresenceHttpAction::Heartbeat => {
             let display_name = resolve_display_name(&auth_state, auth.user_id).await;
-            hub.upsert_presence(
-                body.entity_kind,
-                canonical_id,
-                auth.user_id,
-                display_name,
-                client_id,
-                field,
-                scopes,
-                None,
-                now_ms,
-            );
+            if hub
+                .upsert_presence(
+                    body.entity_kind,
+                    canonical_id,
+                    auth.user_id,
+                    display_name,
+                    client_id,
+                    field,
+                    scopes,
+                    None,
+                    now_ms,
+                )
+                .is_none()
+            {
+                return Err(AuthError::rate_limited(
+                    5,
+                    "active editing presence lease limit exceeded",
+                ));
+            }
         }
         PresenceHttpAction::Clear => {
             hub.clear_presence_entry(
@@ -328,10 +341,30 @@ async fn authenticate_realtime(
     auth_state: &AuthState,
     headers: &HeaderMap,
     query: &RealtimeQuery,
-) -> Result<AuthContext, AuthError> {
-    let has_session_cookie = extract_cookie_value(headers, SESSION_COOKIE_NAME).is_some();
-    let auth = if headers.contains_key(AUTHORIZATION) || has_session_cookie {
-        resolve_auth_context(auth_state, &Method::GET, headers).await?
+) -> Result<(AuthContext, WsCredential), AuthError> {
+    let session_cookie = extract_cookie_value(headers, SESSION_COOKIE_NAME);
+    let (auth, credential) = if let Some(auth_header) = headers.get(AUTHORIZATION) {
+        let auth = resolve_auth_context(auth_state, &Method::GET, headers).await?;
+        let token = auth_header
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().split_once(' '))
+            .map(|(_, tok)| tok.trim())
+            .unwrap_or_default();
+        (
+            auth,
+            WsCredential::Pat {
+                token_hash: sha256_hex(token.as_bytes()),
+            },
+        )
+    } else if let Some(cookie_token) = session_cookie {
+        let auth = resolve_auth_context(auth_state, &Method::GET, headers).await?;
+        (
+            auth,
+            WsCredential::Session {
+                token_hash: sha256_hex(cookie_token.as_bytes()),
+            },
+        )
     } else if let Some(token) = query
         .token
         .as_deref()
@@ -343,9 +376,21 @@ async fn authenticate_realtime(
             AuthError::unauthorized("invalid_token", "invalid token query parameter")
         })?;
         synthetic.insert(AUTHORIZATION, val);
-        resolve_auth_context(auth_state, &Method::GET, &synthetic).await?
+        let auth = resolve_auth_context(auth_state, &Method::GET, &synthetic).await?;
+        (
+            auth,
+            WsCredential::Pat {
+                token_hash: sha256_hex(token.as_bytes()),
+            },
+        )
     } else {
-        resolve_auth_context(auth_state, &Method::GET, headers).await?
+        let auth = resolve_auth_context(auth_state, &Method::GET, headers).await?;
+        (
+            auth,
+            WsCredential::Pat {
+                token_hash: String::new(),
+            },
+        )
     };
 
     if auth.via_cookie && headers.contains_key(ORIGIN) {
@@ -353,14 +398,46 @@ async fn authenticate_realtime(
     }
 
     auth.require_scope(Scope::Sync)?;
-    Ok(auth)
+    Ok((auth, credential))
+}
+
+async fn revalidate_ws_credential(
+    auth_state: &AuthState,
+    user_id: UserId,
+    credential: &WsCredential,
+) -> bool {
+    let now = now_timestamp();
+    let Ok(Some(user)) = auth_state.repo.get_user_by_id(user_id).await else {
+        return false;
+    };
+    if user.disabled_at.is_some() {
+        return false;
+    }
+
+    match credential {
+        WsCredential::Pat { token_hash } => {
+            let Ok(Some(pat)) = auth_state.repo.get_pat_by_token_hash(token_hash).await else {
+                return false;
+            };
+            pat.user_id == user_id
+                && pat.revoked_at.is_none()
+                && pat.expires_at.is_none_or(|exp| exp > now)
+        }
+        WsCredential::Session { token_hash } => {
+            let Ok(Some(session)) = auth_state.repo.get_session_by_token_hash(token_hash).await
+            else {
+                return false;
+            };
+            session.user_id == user_id && session.revoked_at.is_none() && session.expires_at > now
+        }
+    }
 }
 
 async fn resolve_user_stream_and_presence(
     auth_state: &AuthState,
     hub: &RealtimeHub,
     auth: &AuthContext,
-) -> Result<(UserEventStream, Vec<EditingPresenceRecord>), AuthError> {
+) -> Result<(UserEventStream, Vec<EditingPresenceRecord>, u64), AuthError> {
     let acl = AclService::new(auth_state.repo.clone());
     let scopes = acl
         .resolve_authorized_scopes(auth.user_id)
@@ -369,8 +446,40 @@ async fn resolve_user_stream_and_presence(
             AuthError::Internal(format!("failed to resolve authorized scopes: {err}"))
         })?;
     let stream = hub.subscribe_user_scopes(auth.user_id, scopes.iter().cloned());
-    let initial_presence = hub.snapshot_presence_for_scopes(&scopes, now_timestamp());
-    Ok((stream, initial_presence))
+    let (candidates, revision) = hub.snapshot_presence_for_scopes(&scopes, now_timestamp());
+
+    // Re-check live ACL visibility per candidate entity so moved/deleted/revoked entities
+    // never leak through cached scopes in `PresenceSnapshot`.
+    let mut entity_allowed: HashMap<(PresenceEntityKind, String), bool> = HashMap::new();
+    let mut verified = Vec::with_capacity(candidates.len());
+    for record in candidates {
+        let cache_key = (record.entity_kind, record.entity_id.clone());
+        let allowed = if let Some(&cached) = entity_allowed.get(&cache_key) {
+            cached
+        } else {
+            let can_read = match Uuid::parse_str(&record.entity_id) {
+                Ok(uuid) => {
+                    let entity_ref = match record.entity_kind {
+                        PresenceEntityKind::Task => EntityRef::Task(TaskId::from_uuid(uuid)),
+                        PresenceEntityKind::Project => {
+                            EntityRef::Project(ProjectId::from_uuid(uuid))
+                        }
+                    };
+                    acl.can_read(auth.user_id, entity_ref)
+                        .await
+                        .unwrap_or(false)
+                }
+                Err(_) => false,
+            };
+            entity_allowed.insert(cache_key, can_read);
+            can_read
+        };
+        if allowed {
+            verified.push(record);
+        }
+    }
+
+    Ok((stream, verified, revision))
 }
 
 async fn ws_handler<S>(
@@ -386,8 +495,8 @@ where
 {
     let auth_state = AuthState::from_ref(&state);
     let hub = RealtimeHub::from_ref(&state);
-    let auth = authenticate_realtime(&auth_state, &headers, &query).await?;
-    let (event_stream, initial_presence) =
+    let (auth, credential) = authenticate_realtime(&auth_state, &headers, &query).await?;
+    let (event_stream, initial_presence, snapshot_revision) =
         resolve_user_stream_and_presence(&auth_state, &hub, &auth).await?;
     let display_name = resolve_display_name(&auth_state, auth.user_id).await;
     let user_id = auth.user_id;
@@ -398,9 +507,11 @@ where
             auth_state,
             hub,
             user_id,
+            credential,
             display_name,
             event_stream,
             initial_presence,
+            snapshot_revision,
         )
     }))
 }
@@ -440,13 +551,18 @@ async fn handle_ws_client_message(
     auth_state: &AuthState,
     hub: &RealtimeHub,
     user_id: UserId,
+    credential: &WsCredential,
     display_name: &str,
     conn_id: u64,
     text: &str,
-) {
+) -> WsMessageOutcome {
     let Ok(msg) = serde_json::from_str::<WsClientMessage>(text) else {
-        return;
+        return WsMessageOutcome::Continue;
     };
+
+    if !revalidate_ws_credential(auth_state, user_id, credential).await {
+        return WsMessageOutcome::CloseAuthInvalid;
+    }
 
     let now_ms = now_timestamp();
     match msg {
@@ -457,20 +573,20 @@ async fn handle_ws_client_message(
             field,
         } => {
             let Some(client_id) = sanitize_client_id(&client_id) else {
-                return;
+                return WsMessageOutcome::Continue;
             };
             let Ok(field) = sanitize_field(field.as_deref()) else {
-                return;
+                return WsMessageOutcome::Continue;
             };
             let Ok(entity_uuid) = Uuid::parse_str(entity_id.trim()) else {
-                return;
+                return WsMessageOutcome::Continue;
             };
             let Ok(PresenceAuthResult::Allowed { scopes }) =
                 authorize_presence_target(auth_state, user_id, entity_kind, entity_uuid).await
             else {
-                return;
+                return WsMessageOutcome::Continue;
             };
-            hub.upsert_presence(
+            let _ = hub.upsert_presence(
                 entity_kind,
                 entity_uuid.to_string(),
                 user_id,
@@ -490,7 +606,7 @@ async fn handle_ws_client_message(
             let clean_client_id = client_id.as_deref().and_then(sanitize_client_id);
             if let (Some(kind), Some(raw_id)) = (entity_kind, entity_id) {
                 let Ok(entity_uuid) = Uuid::parse_str(raw_id.trim()) else {
-                    return;
+                    return WsMessageOutcome::Continue;
                 };
                 let canonical_id = entity_uuid.to_string();
                 if let Some(cid) = clean_client_id {
@@ -508,16 +624,21 @@ async fn handle_ws_client_message(
             }
         }
     }
+
+    WsMessageOutcome::Continue
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_connection(
     mut socket: WebSocket,
     auth_state: AuthState,
     hub: RealtimeHub,
     user_id: UserId,
+    credential: WsCredential,
     display_name: String,
     mut event_stream: UserEventStream,
     initial_presence: Vec<EditingPresenceRecord>,
+    snapshot_revision: u64,
 ) {
     let _ws_guard = ActiveWsConnectionGuard::new(hub.metrics());
     let conn_id = hub.allocate_connection_id();
@@ -529,6 +650,7 @@ async fn handle_ws_connection(
     if !initial_presence.is_empty() {
         let snapshot = LiveDeltaEvent::PresenceSnapshot {
             entries: initial_presence,
+            revision: snapshot_revision,
             server_time_ms: now_timestamp(),
         };
         if let Ok(payload) = serde_json::to_string(&snapshot)
@@ -543,10 +665,6 @@ async fn handle_ws_connection(
     // Skip the immediate tick at t=0 so the first heartbeat fires after `heartbeat_interval`.
     heartbeat.tick().await;
 
-    let mut presence_sweep = tokio::time::interval(presence_sweep_interval(hub.presence_ttl()));
-    presence_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    presence_sweep.tick().await;
-
     loop {
         tokio::select! {
             maybe_event = event_stream.next_event() => {
@@ -559,9 +677,6 @@ async fn handle_ws_connection(
                 if socket.send(Message::Text(payload.into())).await.is_err() {
                     break;
                 }
-            }
-            _ = presence_sweep.tick() => {
-                hub.prune_expired_presence(now_timestamp());
             }
             _ = heartbeat.tick() => {
                 let now_ms = now_timestamp();
@@ -597,15 +712,20 @@ async fn handle_ws_connection(
                                 break;
                             }
                         } else {
-                            handle_ws_client_message(
+                            let outcome = handle_ws_client_message(
                                 &auth_state,
                                 &hub,
                                 user_id,
+                                &credential,
                                 &display_name,
                                 conn_id,
                                 &text,
                             )
                             .await;
+                            if matches!(outcome, WsMessageOutcome::CloseAuthInvalid) {
+                                let _ = socket.send(Message::Close(None)).await;
+                                break;
+                            }
                         }
                     }
                     Some(Ok(Message::Binary(_))) => {}
@@ -632,11 +752,10 @@ where
 {
     let auth_state = AuthState::from_ref(&state);
     let hub = RealtimeHub::from_ref(&state);
-    let auth = authenticate_realtime(&auth_state, &headers, &query).await?;
-    let (event_stream, initial_presence) =
+    let (auth, _credential) = authenticate_realtime(&auth_state, &headers, &query).await?;
+    let (event_stream, initial_presence, snapshot_revision) =
         resolve_user_stream_and_presence(&auth_state, &hub, &auth).await?;
     let heartbeat_interval = hub.heartbeat_interval();
-    let sweep_interval = presence_sweep_interval(hub.presence_ttl());
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
@@ -644,6 +763,7 @@ where
         if !initial_presence.is_empty() {
             let snapshot = LiveDeltaEvent::PresenceSnapshot {
                 entries: initial_presence,
+                revision: snapshot_revision,
                 server_time_ms: now_timestamp(),
             };
             if let Ok(sse_event) = Event::default().json_data(&snapshot)
@@ -653,10 +773,6 @@ where
             }
         }
 
-        let mut presence_sweep = tokio::time::interval(sweep_interval);
-        presence_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        presence_sweep.tick().await;
-
         let mut heartbeat_prune = tokio::time::interval(heartbeat_interval);
         heartbeat_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat_prune.tick().await;
@@ -665,9 +781,6 @@ where
             tokio::select! {
                 () = tx.closed() => {
                     break;
-                }
-                _ = presence_sweep.tick() => {
-                    hub.prune_expired_presence(now_timestamp());
                 }
                 _ = heartbeat_prune.tick() => {
                     hub.prune_expired_presence(now_timestamp());

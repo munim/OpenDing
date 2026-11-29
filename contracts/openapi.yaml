@@ -1376,7 +1376,7 @@ components:
             error:
               $ref: '#/components/schemas/ApiError'
         - type: object
-          required: [type, entity_kind, entity_id, editors, server_time_ms]
+          required: [type, entity_kind, entity_id, editors, revision, server_time_ms]
           properties:
             type:
               const: presence_update
@@ -1388,10 +1388,13 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/EditingPresenceRecord'
+            revision:
+              type: integer
+              minimum: 0
             server_time_ms:
               $ref: '#/components/schemas/TimestampMs'
         - type: object
-          required: [type, entries, server_time_ms]
+          required: [type, entries, revision, server_time_ms]
           properties:
             type:
               const: presence_snapshot
@@ -1399,6 +1402,9 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/EditingPresenceRecord'
+            revision:
+              type: integer
+              minimum: 0
             server_time_ms:
               $ref: '#/components/schemas/TimestampMs'
     PresenceEntityKind:

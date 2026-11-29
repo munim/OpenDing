@@ -44,7 +44,9 @@ export function presenceEntityKey(entityKind: PresenceEntityKind, entityId: stri
  * Manages ephemeral soft editing presence for collaborative tasks and projects:
  * - Maintains a reactive map of remote active editors keyed by `task:<id>` / `project:<id>`.
  * - Distinguishes same-user multi-tab / multi-device sessions via `${deviceId}:${tabId}`.
- * - Sends periodic heartbeats over WebSocket with automatic HTTP fallback (`POST /api/v1/realtime/presence`).
+ * - Rejects stale out-of-order frames via monotonic server `revision`.
+ * - Enforces per-entity sequential ordering across WS and HTTP transports so a late HTTP
+ *   heartbeat can never recreate a cleared lease.
  * - Never blocks or locks local-first writes (ADR 0004).
  */
 export class PresenceManager {
@@ -64,6 +66,10 @@ export class PresenceManager {
 
   private readonly fallbackDeviceId: string;
   private readonly activeEdits = new Map<string, ActiveEditTarget>();
+  private readonly entityGeneration = new Map<string, number>();
+  private readonly entityQueue = new Map<string, Promise<void>>();
+  private readonly lastEntityRevision = new Map<string, number>();
+  private lastSnapshotRevision = 0;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private clockOffsetMs = 0;
   private hasServerClock = false;
@@ -95,7 +101,7 @@ export class PresenceManager {
 
   /**
    * Returns active, non-expired remote editors for `(entityKind, entityId)`,
-   * excluding this tab's own `client_id`.
+   * excluding this tab's own `(user_id, client_id)` lease.
    */
   getActiveEditors(entityKind: PresenceEntityKind, entityId: string): EditingPresenceRecord[] {
     const key = presenceEntityKey(entityKind, entityId);
@@ -104,7 +110,7 @@ export class PresenceManager {
     const ownClientId = this.getClientId();
     const serverNow = this.serverNow();
     return list.filter(
-      (rec) => rec.client_id !== ownClientId && rec.expires_at_ms > serverNow,
+      (rec) => !this.isSelfRecord(rec, ownClientId) && rec.expires_at_ms > serverNow,
     );
   }
 
@@ -176,6 +182,7 @@ export class PresenceManager {
       clearInterval(existing.timer);
     }
 
+    const opGen = this.bumpEntityGeneration(key);
     const target: ActiveEditTarget = {
       entityKind,
       entityId,
@@ -188,11 +195,12 @@ export class PresenceManager {
         this.stopTargetTimer(target);
         return;
       }
-      this.sendHeartbeat(target);
+      const latestGen = this.entityGeneration.get(key) ?? opGen;
+      this.enqueueHeartbeat(key, target, latestGen);
     }, this.renewIntervalMs);
 
     this.activeEdits.set(key, target);
-    this.sendHeartbeat(target);
+    this.enqueueHeartbeat(key, target, opGen);
   }
 
   /**
@@ -207,7 +215,8 @@ export class PresenceManager {
         this.stopTargetTimer(existing);
         this.activeEdits.delete(key);
       }
-      this.sendClear(entityKind, entityId);
+      const opGen = this.bumpEntityGeneration(key);
+      this.enqueueClear(key, entityKind, entityId, opGen);
       return;
     }
 
@@ -219,31 +228,50 @@ export class PresenceManager {
     this.activeEdits.clear();
 
     const config = this.getRemoteConfigFn?.() ?? null;
-    if (!config || !this.isOnlineFn()) return;
+    const hasPendingQueue = snapshot.some((t) =>
+      this.entityQueue.has(presenceEntityKey(t.entityKind, t.entityId)),
+    );
 
-    const clientId = this.getClientId();
-    const sentViaWs = this.sendWsJsonFn?.({
-      type: 'presence_clear',
-      client_id: clientId,
-    });
-    if (sentViaWs) return;
+    if (!hasPendingQueue && config && this.isOnlineFn()) {
+      for (const target of snapshot) {
+        this.bumpEntityGeneration(presenceEntityKey(target.entityKind, target.entityId));
+      }
+      const clientId = this.getClientId();
+      const sentViaWs = this.sendWsJsonFn?.({
+        type: 'presence_clear',
+        client_id: clientId,
+      });
+      if (sentViaWs) return;
+
+      for (const target of snapshot) {
+        const key = presenceEntityKey(target.entityKind, target.entityId);
+        const opGen = this.entityGeneration.get(key) ?? 0;
+        this.enqueueEntityOp(key, 'clear', opGen, () =>
+          this.sendHttpPresence(
+            config,
+            {
+              action: 'clear',
+              entity_kind: target.entityKind,
+              entity_id: target.entityId,
+              client_id: clientId,
+            },
+            true,
+          ),
+        );
+      }
+      return;
+    }
 
     for (const target of snapshot) {
-      this.sendHttpPresence(
-        config,
-        {
-          action: 'clear',
-          entity_kind: target.entityKind,
-          entity_id: target.entityId,
-          client_id: clientId,
-        },
-        true,
-      );
+      const key = presenceEntityKey(target.entityKind, target.entityId);
+      const opGen = this.bumpEntityGeneration(key);
+      this.enqueueClear(key, target.entityKind, target.entityId, opGen);
     }
   }
 
   /**
-   * Applies incoming `presence_update` and `presence_snapshot` frames from the realtime stream.
+   * Applies incoming `presence_update` and `presence_snapshot` frames from the realtime stream,
+   * rejecting stale updates whose monotonic `revision` is older than already-applied state.
    */
   handleEvent(event: LiveDeltaEvent): void {
     if (this.destroyed) return;
@@ -258,8 +286,14 @@ export class PresenceManager {
 
     if (event.type === 'presence_update') {
       const key = presenceEntityKey(event.entity_kind, event.entity_id);
+      const prevRev = Math.max(this.lastEntityRevision.get(key) ?? 0, this.lastSnapshotRevision);
+      if (event.revision < prevRev || (event.revision === prevRev && prevRev > 0)) {
+        return;
+      }
+      this.lastEntityRevision.set(key, event.revision);
+
       const filtered = event.editors.filter(
-        (rec) => rec.client_id !== ownClientId && rec.expires_at_ms > serverNow,
+        (rec) => !this.isSelfRecord(rec, ownClientId) && rec.expires_at_ms > serverNow,
       );
       if (filtered.length > 0) {
         this.entriesByKey = {
@@ -275,10 +309,16 @@ export class PresenceManager {
       return;
     }
 
-    // `presence_snapshot`: replace active remote entries map wholesale.
+    // `presence_snapshot`: ignore stale snapshots; otherwise replace active remote entries map.
+    if (event.revision < this.lastSnapshotRevision) {
+      return;
+    }
+    this.lastSnapshotRevision = event.revision;
+    this.lastEntityRevision.clear();
+
     const grouped: Record<string, EditingPresenceRecord[]> = {};
     for (const rec of event.entries) {
-      if (rec.client_id === ownClientId || rec.expires_at_ms <= serverNow) {
+      if (this.isSelfRecord(rec, ownClientId) || rec.expires_at_ms <= serverNow) {
         continue;
       }
       const key = presenceEntityKey(rec.entity_kind, rec.entity_id);
@@ -293,12 +333,27 @@ export class PresenceManager {
   }
 
   /**
+   * Resets cached remote editor state and revision watermarks while preserving locally active
+   * edit sessions. Called on stream reconnect (`onOpen`) so missed clears do not linger when
+   * the server omits an empty `presence_snapshot`.
+   */
+  resetRemoteState(): void {
+    this.stopPruneTimer();
+    this.entriesByKey = {};
+    this.lastEntityRevision.clear();
+    this.lastSnapshotRevision = 0;
+    this.clockOffsetMs = 0;
+    this.hasServerClock = false;
+  }
+
+  /**
    * Re-emits heartbeats for all currently active editing sessions (e.g. after WS/SSE reconnect).
    */
   resendActive(): void {
     if (this.destroyed || this.activeEdits.size === 0) return;
-    for (const target of this.activeEdits.values()) {
-      this.sendHeartbeat(target);
+    for (const [key, target] of this.activeEdits.entries()) {
+      const opGen = this.entityGeneration.get(key) ?? this.bumpEntityGeneration(key);
+      this.enqueueHeartbeat(key, target, opGen);
     }
   }
 
@@ -320,7 +375,7 @@ export class PresenceManager {
     for (const key of keys) {
       const list = this.entriesByKey[key];
       const active = list.filter(
-        (rec) => rec.client_id !== ownClientId && rec.expires_at_ms > serverNow,
+        (rec) => !this.isSelfRecord(rec, ownClientId) && rec.expires_at_ms > serverNow,
       );
       if (active.length !== list.length) {
         changed = true;
@@ -343,14 +398,24 @@ export class PresenceManager {
    * without sending network requests.
    */
   clearAll(): void {
-    for (const target of this.activeEdits.values()) {
+    for (const [key, target] of this.activeEdits.entries()) {
       this.stopTargetTimer(target);
+      this.bumpEntityGeneration(key);
     }
     this.activeEdits.clear();
-    this.stopPruneTimer();
-    this.entriesByKey = {};
-    this.clockOffsetMs = 0;
-    this.hasServerClock = false;
+    for (const key of this.entityQueue.keys()) {
+      this.bumpEntityGeneration(key);
+    }
+    this.resetRemoteState();
+  }
+
+  /**
+   * Re-enables the presence manager after `destroy()` (e.g. when `SyncRuntime.configureRemote()`
+   * reactivates a previously disposed runtime) and clears any prior state.
+   */
+  reset(): void {
+    this.destroyed = false;
+    this.clearAll();
   }
 
   /**
@@ -361,6 +426,21 @@ export class PresenceManager {
     this.endEditing();
     this.destroyed = true;
     this.clearAll();
+  }
+
+  private isSelfRecord(rec: EditingPresenceRecord, ownClientId: string): boolean {
+    if (rec.client_id !== ownClientId) return false;
+    const ownUserId = this.getRemoteConfigFn?.()?.userId?.trim();
+    if (ownUserId) {
+      return rec.user_id === ownUserId;
+    }
+    return true;
+  }
+
+  private bumpEntityGeneration(key: string): number {
+    const next = (this.entityGeneration.get(key) ?? 0) + 1;
+    this.entityGeneration.set(key, next);
+    return next;
   }
 
   private serverNow(): number {
@@ -392,78 +472,150 @@ export class PresenceManager {
     }
   }
 
-  private sendHeartbeat(target: ActiveEditTarget): void {
-    const config = this.getRemoteConfigFn?.() ?? null;
-    if (!config || !this.isOnlineFn()) return;
-
-    const clientId = this.getClientId();
-    const wsPayload: Record<string, unknown> = {
-      type: 'presence_heartbeat',
-      entity_kind: target.entityKind,
-      entity_id: target.entityId,
-      client_id: clientId,
+  /**
+   * Enforces per-entity sequential ordering across WS and HTTP transports:
+   * - Runs synchronously when no async HTTP op is currently in flight for `key`.
+   * - Chains behind any in-flight HTTP promise so a subsequent `clear` always executes
+   *   after an in-flight `heartbeat` completes, and drops superseded `heartbeat` ops whose
+   *   generation has been invalidated by a newer edit or `endEditing`.
+   */
+  private enqueueEntityOp(
+    key: string,
+    kind: 'heartbeat' | 'clear',
+    opGen: number,
+    run: () => Promise<void> | void,
+  ): void {
+    const execute = (): Promise<void> | void => {
+      if (kind === 'heartbeat' && (this.destroyed || this.entityGeneration.get(key) !== opGen)) {
+        return;
+      }
+      return run();
     };
-    if (target.field) {
-      wsPayload.field = target.field;
-    }
 
-    if (this.sendWsJsonFn?.(wsPayload)) {
+    const existing = this.entityQueue.get(key);
+    if (!existing) {
+      const maybePromise = execute();
+      if (maybePromise) {
+        const tracked = maybePromise.finally(() => {
+          if (this.entityQueue.get(key) === tracked) {
+            this.entityQueue.delete(key);
+          }
+        });
+        this.entityQueue.set(key, tracked);
+      }
       return;
     }
 
-    const httpPayload: Record<string, unknown> = {
-      action: 'heartbeat',
-      entity_kind: target.entityKind,
-      entity_id: target.entityId,
-      client_id: clientId,
-    };
-    if (target.field) {
-      httpPayload.field = target.field;
-    }
-    this.sendHttpPresence(config, httpPayload, false);
+    const chained = existing
+      .then(() => execute())
+      .catch(() => {
+        // Presence is ephemeral and best-effort.
+      })
+      .finally(() => {
+        if (this.entityQueue.get(key) === chained) {
+          this.entityQueue.delete(key);
+        }
+      });
+    this.entityQueue.set(key, chained);
   }
 
-  private sendClear(entityKind: PresenceEntityKind, entityId: string): void {
+  private enqueueHeartbeat(key: string, target: ActiveEditTarget, opGen: number): void {
     const config = this.getRemoteConfigFn?.() ?? null;
     if (!config || !this.isOnlineFn()) return;
 
-    const clientId = this.getClientId();
-    const sentViaWs = this.sendWsJsonFn?.({
-      type: 'presence_clear',
-      entity_kind: entityKind,
-      entity_id: entityId,
-      client_id: clientId,
-    });
-    if (sentViaWs) return;
+    this.enqueueEntityOp(key, 'heartbeat', opGen, () => {
+      const activeConfig = this.getRemoteConfigFn?.() ?? null;
+      if (!activeConfig || !this.isOnlineFn()) return;
 
-    this.sendHttpPresence(
-      config,
-      {
-        action: 'clear',
-        entity_kind: entityKind,
-        entity_id: entityId,
+      const clientId = this.getClientId();
+      const wsPayload: Record<string, unknown> = {
+        type: 'presence_heartbeat',
+        entity_kind: target.entityKind,
+        entity_id: target.entityId,
         client_id: clientId,
-      },
-      true,
-    );
+      };
+      if (target.field) {
+        wsPayload.field = target.field;
+      }
+
+      if (this.sendWsJsonFn?.(wsPayload)) {
+        return;
+      }
+
+      const httpPayload: Record<string, unknown> = {
+        action: 'heartbeat',
+        entity_kind: target.entityKind,
+        entity_id: target.entityId,
+        client_id: clientId,
+      };
+      if (target.field) {
+        httpPayload.field = target.field;
+      }
+      return this.sendHttpPresence(activeConfig, httpPayload, false);
+    });
+  }
+
+  private enqueueClear(
+    key: string,
+    entityKind: PresenceEntityKind,
+    entityId: string,
+    opGen: number,
+  ): void {
+    // Capture config at clear time so an in-flight heartbeat followed by account switch / disconnect
+    // still sends its clear against the config that owned the lease.
+    const capturedConfig = this.getRemoteConfigFn?.() ?? null;
+    if (!capturedConfig || !this.isOnlineFn()) return;
+    const capturedClientId = this.getClientId();
+
+    this.enqueueEntityOp(key, 'clear', opGen, () => {
+      if (!this.isOnlineFn()) return;
+      const currentConfig = this.getRemoteConfigFn?.() ?? null;
+      const sameTargetConfig =
+        currentConfig &&
+        currentConfig.baseUrl === capturedConfig.baseUrl &&
+        currentConfig.userId === capturedConfig.userId &&
+        currentConfig.accessToken === capturedConfig.accessToken;
+
+      if (sameTargetConfig) {
+        const sentViaWs = this.sendWsJsonFn?.({
+          type: 'presence_clear',
+          entity_kind: entityKind,
+          entity_id: entityId,
+          client_id: capturedClientId,
+        });
+        if (sentViaWs) return;
+      }
+
+      return this.sendHttpPresence(
+        capturedConfig,
+        {
+          action: 'clear',
+          entity_kind: entityKind,
+          entity_id: entityId,
+          client_id: capturedClientId,
+        },
+        true,
+      );
+    });
   }
 
   private sendHttpPresence(
     config: RemoteSyncConfig,
     payload: Record<string, unknown>,
     keepalive: boolean,
-  ): void {
+  ): Promise<void> {
     const url = `${normalizeBaseUrl(config.baseUrl)}/api/v1/realtime/presence`;
     const serializedBody = JSON.stringify(payload);
 
     if (!this.hasCustomFetch && !config.accessToken?.trim() && hasTauriHttpProxy()) {
-      void fetchViaTauriHttpProxy(url, {
+      return fetchViaTauriHttpProxy(url, {
         method: 'POST',
         body: serializedBody,
-      }).catch(() => {
-        // Presence is ephemeral and best-effort.
-      });
-      return;
+      })
+        .then(() => undefined)
+        .catch(() => {
+          // Presence is ephemeral and best-effort.
+        });
     }
 
     const headers: Record<string, string> = {
@@ -485,8 +637,10 @@ export class PresenceManager {
       init.keepalive = true;
     }
 
-    void Promise.resolve(this.fetchImpl(url, init)).catch(() => {
-      // Presence is ephemeral and best-effort.
-    });
+    return Promise.resolve(this.fetchImpl(url, init))
+      .then(() => undefined)
+      .catch(() => {
+        // Presence is ephemeral and best-effort.
+      });
   }
 }

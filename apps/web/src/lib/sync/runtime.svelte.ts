@@ -137,6 +137,7 @@ export class SyncRuntime {
         this.transport = next;
       },
       onOpen: () => {
+        this.presence.resetRemoteState();
         this.presence.resendActive();
         // Catch up any deltas missed while disconnected.
         if (this.remoteConfig && this.status.kind !== 'auth_expired') {
@@ -326,9 +327,13 @@ export class SyncRuntime {
     const gen = this.configGeneration;
     this.clearTimers();
 
-    if (!config) {
+    if (this.remoteConfig !== null) {
       this.presence.endEditing();
       this.presence.clearAll();
+      this.realtime.disconnect();
+    }
+
+    if (!config) {
       this.remoteConfig = null;
       this.remoteConfigured = false;
       this.bootstrapped = false;
@@ -339,6 +344,7 @@ export class SyncRuntime {
       this.deferredSnapshot = null;
       this.deferredRefreshPending = false;
       this.deferredRemoteCount = 0;
+      this.presence.clearAll();
       this.realtime.disconnect();
       this.detachLifecycleListeners();
       this.status = { kind: 'local_only' };
@@ -346,6 +352,7 @@ export class SyncRuntime {
     }
 
     this.disposed = false;
+    this.presence.reset();
     this.remoteConfig = config;
     this.remoteConfigured = true;
     this.retryAttempt = 0;
