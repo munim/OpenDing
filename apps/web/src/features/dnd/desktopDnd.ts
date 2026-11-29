@@ -125,7 +125,6 @@ function isExplicitFileTransfer(
 ): boolean {
   if (!dataTransfer) return false;
   const types = dataTransfer.types ? Array.from(dataTransfer.types) : [];
-  if (types.includes(DND_MIME_TYPE)) return false;
   if (types.includes('Files')) return true;
   if (dataTransfer.files && dataTransfer.files.length > 0) return true;
   if (

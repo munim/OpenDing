@@ -400,7 +400,12 @@
         {/if}
 
         {#if context.showTodayStar && context.isToday}
-          <span class="te-today-star" data-testid="today-star-marker" title="Planned for Today">
+          <span
+            class="te-today-star"
+            data-testid="today-star-marker"
+            data-no-drag="true"
+            title="Planned for Today"
+          >
             <Icon name="star" size={13} />
           </span>
         {/if}
@@ -408,7 +413,12 @@
         <span class="spine-title">{task.title}</span>
 
         {#if task.notes.trim().length > 0}
-          <span class="te-notes-glyph" data-testid={`notes-glyph-${task.id}`} title="Has notes">
+          <span
+            class="te-notes-glyph"
+            data-testid={`notes-glyph-${task.id}`}
+            data-no-drag="true"
+            title="Has notes"
+          >
             <Icon name="notes" size={12.5} />
           </span>
         {/if}
@@ -505,7 +515,7 @@
             </button>
           {/if}
           {#if context.showStopDate && stopDate}
-            <span class="te-stop-date">
+            <span class="te-stop-date" data-no-drag="true">
               {isCanceled ? 'Canceled' : 'Logged'} · {formatShortDate(stopDate)}
             </span>
           {/if}
@@ -513,6 +523,7 @@
             <span
               class="te-completed-by"
               data-testid={`row-completed-by-${task.id}`}
+              data-no-drag="true"
             >
               · Completed by {completedByLabel}
             </span>

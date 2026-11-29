@@ -149,7 +149,12 @@
         <span class="start-prefix" data-no-drag="true">{formatShortDate(scheduledDate)}</span>
       {/if}
       {#if context.showTodayStar && context.isToday}
-        <span class="today-star" data-testid="today-star-marker" title="Planned for Today">
+        <span
+          class="today-star"
+          data-testid="today-star-marker"
+          data-no-drag="true"
+          title="Planned for Today"
+        >
           <Icon name="star" size={13} />
         </span>
       {/if}
@@ -222,7 +227,7 @@
         {/each}
 
         {#if context.showStopDate && stopDate}
-          <span class="spine-meta-item stop-date">
+          <span class="spine-meta-item stop-date" data-no-drag="true">
             {isCanceled ? 'Canceled' : 'Logged'} · {formatShortDate(stopDate)}
           </span>
         {/if}
