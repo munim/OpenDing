@@ -534,25 +534,157 @@
     titleInputEl?.focus();
     resizeNotes();
 
+    // Defer outside dismissal from pointerdown to click (capture phase) so collapsing
+    // the card never shifts lower sibling rows out from under the pointer before mouseup/click.
+    // Also lock cardEl's rendered height strictly (height + minHeight + maxHeight + overflow)
+    // on eligible outside pointerdown so blurring a notes field (e.g. MarkdownNotes swapping
+    // textarea -> preview on mousedown/blur) can neither shrink nor grow the card before mouseup.
+    let outsidePointerDownEligible: boolean | null = null;
+    let heightUnlockTimer: ReturnType<typeof setTimeout> | null = null;
+    let priorCardBoxStyles: {
+      height: string;
+      minHeight: string;
+      maxHeight: string;
+      overflow: string;
+    } | null = null;
+
+    const clearHeightUnlockTimer = (): void => {
+      if (heightUnlockTimer !== null) {
+        clearTimeout(heightUnlockTimer);
+        heightUnlockTimer = null;
+      }
+    };
+
+    const lockCardHeight = (): void => {
+      clearHeightUnlockTimer();
+      if (!cardEl) return;
+      const height = cardEl.getBoundingClientRect().height;
+      if (height <= 0) return;
+      if (priorCardBoxStyles === null) {
+        priorCardBoxStyles = {
+          height: cardEl.style.height,
+          minHeight: cardEl.style.minHeight,
+          maxHeight: cardEl.style.maxHeight,
+          overflow: cardEl.style.overflow,
+        };
+      }
+      const px = `${height}px`;
+      cardEl.style.height = px;
+      cardEl.style.minHeight = px;
+      cardEl.style.maxHeight = px;
+      cardEl.style.overflow = 'hidden';
+    };
+
+    const unlockCardHeight = (): void => {
+      clearHeightUnlockTimer();
+      if (!cardEl || priorCardBoxStyles === null) {
+        priorCardBoxStyles = null;
+        return;
+      }
+      cardEl.style.height = priorCardBoxStyles.height;
+      cardEl.style.minHeight = priorCardBoxStyles.minHeight;
+      cardEl.style.maxHeight = priorCardBoxStyles.maxHeight;
+      cardEl.style.overflow = priorCardBoxStyles.overflow;
+      priorCardBoxStyles = null;
+    };
+
     const onDocumentPointerDown = (event: PointerEvent): void => {
       if (closed) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
       // When a picker or overflow menu was just closed during capture phase on this same
       // pointerdown (via FloatingSurface's surfaceStack), consume the suppression and keep card open.
       if (suppressOutsideClose) {
         suppressOutsideClose = false;
         clearSuppressTimer();
+        outsidePointerDownEligible = false;
+        unlockCardHeight();
         return;
       }
-      if (activePicker !== null || overflowOpen) return;
+      if (activePicker !== null || overflowOpen) {
+        outsidePointerDownEligible = false;
+        unlockCardHeight();
+        return;
+      }
       const target = event.target;
-      if (target instanceof Node && cardEl?.contains(target)) return;
-      if (isTargetInsideFloatingSurface(target)) return;
+      if (target instanceof Node && cardEl?.contains(target)) {
+        outsidePointerDownEligible = false;
+        unlockCardHeight();
+        return;
+      }
+      if (isTargetInsideFloatingSurface(target)) {
+        outsidePointerDownEligible = false;
+        unlockCardHeight();
+        return;
+      }
+      outsidePointerDownEligible = true;
+      lockCardHeight();
+    };
+
+    const onDocumentPointerUp = (): void => {
+      if (outsidePointerDownEligible !== true) return;
+      // Release the height lock if the pointerup does not lead to a click (e.g. drag outside).
+      clearHeightUnlockTimer();
+      heightUnlockTimer = setTimeout(() => {
+        heightUnlockTimer = null;
+        if (!closed) {
+          unlockCardHeight();
+        }
+      }, 0);
+    };
+
+    const onDocumentPointerCancel = (): void => {
+      outsidePointerDownEligible = null;
+      unlockCardHeight();
+    };
+
+    const onWindowBlur = (): void => {
+      outsidePointerDownEligible = null;
+      unlockCardHeight();
+    };
+
+    const onDocumentClick = (event: MouseEvent): void => {
+      if (closed) return;
+      const wasEligible = outsidePointerDownEligible;
+      outsidePointerDownEligible = null;
+      clearHeightUnlockTimer();
+      if (wasEligible === false) {
+        unlockCardHeight();
+        return;
+      }
+      if (suppressOutsideClose) {
+        suppressOutsideClose = false;
+        clearSuppressTimer();
+        unlockCardHeight();
+        return;
+      }
+      if (activePicker !== null || overflowOpen) {
+        unlockCardHeight();
+        return;
+      }
+      const target = event.target;
+      if (target instanceof Node && cardEl?.contains(target)) {
+        unlockCardHeight();
+        return;
+      }
+      if (isTargetInsideFloatingSurface(target)) {
+        unlockCardHeight();
+        return;
+      }
       void flushAndClose();
     };
 
     document.addEventListener('pointerdown', onDocumentPointerDown);
+    document.addEventListener('pointerup', onDocumentPointerUp);
+    document.addEventListener('pointercancel', onDocumentPointerCancel);
+    document.addEventListener('click', onDocumentClick, true);
+    window.addEventListener('blur', onWindowBlur);
     return () => {
+      unlockCardHeight();
       document.removeEventListener('pointerdown', onDocumentPointerDown);
+      document.removeEventListener('pointerup', onDocumentPointerUp);
+      document.removeEventListener('pointercancel', onDocumentPointerCancel);
+      document.removeEventListener('click', onDocumentClick, true);
+      window.removeEventListener('blur', onWindowBlur);
     };
   });
 
@@ -587,34 +719,36 @@
           if (!readOnly) void onToggleComplete(task.id);
         }}
       >
-        {#if isCompleted}
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 12 12"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="m2.5 6.2 2.3 2.3 4.7-5" />
-          </svg>
-        {:else if isCanceled}
-          <svg
-            width="10"
-            height="10"
-            viewBox="0 0 10 10"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            aria-hidden="true"
-          >
-            <path d="m2.5 2.5 5 5m0-5-5 5" />
-          </svg>
-        {/if}
+        <span class="chk-box" aria-hidden="true">
+          {#if isCompleted}
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 12 12"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m2.5 6.2 2.3 2.3 4.7-5" />
+            </svg>
+          {:else if isCanceled}
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 10 10"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d="m2.5 2.5 5 5m0-5-5 5" />
+            </svg>
+          {/if}
+        </span>
       </button>
 
       <input
@@ -1096,15 +1230,6 @@
     display: flex;
     align-items: center;
     gap: 10px;
-  }
-
-  .te-card-chk:active:not(:disabled) {
-    transform: scale(0.86);
-  }
-
-  .te-card-chk.is-canceled {
-    border-color: var(--muted-faint);
-    color: var(--muted);
   }
 
   .te-card-title {

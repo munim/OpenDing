@@ -3,6 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Area, EngineClient, Project, Task, UserTaskPlan } from '../../lib/engine/client';
 import { viewport } from '../../lib/ui/viewport.svelte';
 import type { HeadingEntity, RepeatTemplateEntity, TagEntity, TaskRowContext } from '../views/model';
+import ViewsTaskRow from '../views/TaskRow.svelte';
+import taskEditorCardSource from './TaskEditorCard.svelte?raw';
+import taskRowSource from './TaskRow.svelte?raw';
 import {
   absorbLiveTitleTokens,
   buildMoveDestinations,
@@ -373,7 +376,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     });
   });
 
-  it('flushes immediately on outside pointerdown and on Esc', async () => {
+  it('flushes immediately on outside click (not pointerdown) and on Esc', async () => {
     vi.useFakeTimers();
     const { callbacks } = renderEditor();
 
@@ -381,12 +384,192 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     await fireEvent.input(titleInput, { target: { value: 'Flushed on outside click' } });
     expect(callbacks.onSaveContent).not.toHaveBeenCalled();
 
+    // Pointerdown outside must NOT collapse the card early (prevents shifting rows below before mouseup/click)
     await fireEvent.pointerDown(document.body);
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    await fireEvent.pointerUp(document.body);
+    await fireEvent.click(document.body);
     expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-1', {
       title: 'Flushed on outside click',
       notes: '',
     });
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes expanded TaskEditorCard and completes sibling task in one click', async () => {
+    vi.useFakeTimers();
+    const { callbacks } = renderEditor();
+
+    const siblingTask = makeTask({ id: 't-2', title: 'Sibling task below editor' });
+    const siblingCtx: TaskRowContext = {
+      task: siblingTask,
+      plan: makePlan({ task_id: 't-2' }),
+      tags: [],
+      isToday: true,
+      isEvening: false,
+      isOverdue: false,
+      showStartPrefix: false,
+      showProjectBadge: false,
+      showTodayStar: false,
+      showStopDate: false,
+    };
+    const onSiblingToggle = vi.fn();
+    render(TaskRowSlotHarness, {
+      props: {
+        context: siblingCtx,
+        todayIso: TODAY,
+        checklistItems: [],
+        onToggleComplete: onSiblingToggle,
+      },
+    });
+
+    const titleInput = screen.getByTestId('task-editor-title');
+    await fireEvent.input(titleInput, { target: { value: 'Edited before sibling check' } });
+
+    const siblingRow = document.querySelector<HTMLElement>('[data-task-id="t-2"]')!;
+    const siblingChk = siblingRow.querySelector<HTMLButtonElement>('button.chk.te-chk')!;
+
+    // Pointerdown on sibling checkbox must NOT close/collapse the open card before mouseup/click lands
+    await fireEvent.pointerDown(siblingChk);
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    // Mouseup + click completes the sibling task AND flushes/closes the expanded card in one click
+    await fireEvent.pointerUp(siblingChk);
+    await fireEvent.click(siblingChk);
+
+    expect(onSiblingToggle).toHaveBeenCalledTimes(1);
+    expect(onSiblingToggle).toHaveBeenCalledWith('t-2');
+    expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-1', {
+      title: 'Edited before sibling check',
+      notes: '',
+    });
+    expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not close TaskEditorCard when pointerdown starts inside card and releases outside', async () => {
+    const { callbacks } = renderEditor();
+    const titleInput = screen.getByTestId('task-editor-title');
+
+    await fireEvent.pointerDown(titleInput);
+    await fireEvent.pointerUp(document.body);
+    await fireEvent.click(document.body);
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    // A subsequent genuine outside click still closes the card once
+    await fireEvent.pointerDown(document.body);
+    await fireEvent.pointerUp(document.body);
+    await fireEvent.click(document.body);
+    expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('locks card rendered height strictly (no shrink or grow) on outside pointerdown through notes blur and restores prior styles', async () => {
+    const { view, callbacks } = renderEditor({
+      task: makeTask({ notes: '- Item 1\n- Item 2\n- Item 3\n- Item 4' }),
+    });
+    const card = view.container.querySelector<HTMLElement>('[data-testid="task-editor-card"]')!;
+    const notesTextarea = screen.getByTestId('task-editor-notes') as HTMLTextAreaElement;
+
+    // Seed prior inline styles to verify clean restoration on release
+    card.style.overflow = 'visible';
+
+    vi.spyOn(card, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 400,
+      bottom: 240,
+      width: 400,
+      height: 240,
+      toJSON: () => ({}),
+    });
+
+    notesTextarea.focus();
+    await fireEvent.pointerDown(document.body);
+    // Simulate blur shrinking or growing a multiline notes widget between mousedown and mouseup
+    await fireEvent.blur(notesTextarea);
+
+    expect(card.style.height).toBe('240px');
+    expect(card.style.minHeight).toBe('240px');
+    expect(card.style.maxHeight).toBe('240px');
+    expect(card.style.overflow).toBe('hidden');
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    // If gesture cancels instead of clicking, height lock releases and restores prior inline styles
+    await fireEvent.pointerCancel(document.body);
+    expect(card.style.height).toBe('');
+    expect(card.style.minHeight).toBe('');
+    expect(card.style.maxHeight).toBe('');
+    expect(card.style.overflow).toBe('visible');
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    // Full outside click keeps card height strictly locked through blur until click triggers close
+    await fireEvent.pointerDown(document.body);
+    await fireEvent.blur(notesTextarea);
+    expect(card.style.height).toBe('240px');
+    expect(card.style.minHeight).toBe('240px');
+    expect(card.style.maxHeight).toBe('240px');
+    expect(card.style.overflow).toBe('hidden');
+
+    await fireEvent.pointerUp(document.body);
+    await fireEvent.click(document.body);
+    expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps checkbox button hit target non-shrinking and animates only inner .chk-box', () => {
+    const { view: cardView } = renderEditor();
+    const cardChk = cardView.container.querySelector<HTMLButtonElement>('button.chk.te-card-chk')!;
+    expect(cardChk.querySelector('.chk-box')).not.toBeNull();
+
+    const rowCtx: TaskRowContext = {
+      task: makeTask({ id: 't-chk-row', title: 'Row checkbox' }),
+      plan: makePlan({ task_id: 't-chk-row' }),
+      tags: [],
+      isToday: true,
+      isEvening: false,
+      isOverdue: false,
+      showStartPrefix: false,
+      showProjectBadge: false,
+      showTodayStar: false,
+      showStopDate: false,
+    };
+    const { container: editorRowContainer } = render(TaskRowSlotHarness, {
+      props: { context: rowCtx, todayIso: TODAY, checklistItems: [] },
+    });
+    const rowChk = editorRowContainer.querySelector<HTMLButtonElement>('button.chk.te-chk')!;
+    expect(rowChk.querySelector('.chk-box')).not.toBeNull();
+
+    const { container: viewsRowContainer } = render(ViewsTaskRow, {
+      props: { context: rowCtx },
+    });
+    const viewsChk = viewsRowContainer.querySelector<HTMLButtonElement>('button.chk')!;
+    expect(viewsChk.querySelector('.chk-box')).not.toBeNull();
+
+    const nodeProcess = (
+      globalThis as {
+        process?: {
+          cwd(): string;
+          getBuiltinModule?(id: string): { readFileSync(path: string, enc: string): string };
+        };
+      }
+    ).process;
+    const baseCss = nodeProcess
+      ?.getBuiltinModule?.('node:fs')
+      .readFileSync(`${nodeProcess.cwd()}/src/styles/base.css`, 'utf8');
+    expect(baseCss).toBeTruthy();
+
+    // Never scale the <button> hit target itself on :active; scale only inner .chk-box
+    expect(baseCss).not.toMatch(/\.chk:active(?::not\(:disabled\))?\s*\{[^}]*transform\s*:/);
+    expect(baseCss).toMatch(/\.chk:active:not\(:disabled\)\s+\.chk-box\s*\{[^}]*transform:\s*scale\(/);
+    expect(baseCss).toMatch(/\.chk::after\s*\{[^}]*inset:\s*-4px;/);
+    // Keep generic button hover specificity below .btn-primary:hover:not(:disabled) via :where()
+    expect(baseCss).toContain('button:hover:not(:disabled):where(:not(.chk))');
+    expect(baseCss).not.toContain('button:hover:not(:disabled):not(.chk)');
+    expect(taskRowSource).not.toMatch(/\.te-chk:active(?::not\(:disabled\))?\s*\{[^}]*transform\s*:/);
+    expect(taskEditorCardSource).not.toMatch(
+      /\.te-card-chk:active(?::not\(:disabled\))?\s*\{[^}]*transform\s*:/,
+    );
   });
 
   it('flushes immediately on Esc when no floating picker is open', async () => {
@@ -433,32 +616,38 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(callbacks.onSetEffort).toHaveBeenCalledWith('t-1', 15);
   });
 
-  it('dismisses only the open floating picker or overflow menu on first outside pointerdown without closing card', async () => {
+  it('dismisses only the open floating picker or overflow menu on first outside click without closing card', async () => {
     const { callbacks } = renderEditor();
 
-    // 1. Open WhenPicker, then pointerdown outside -> closes picker ONLY, card stays open
+    // 1. Open WhenPicker, then click outside -> closes picker ONLY, card stays open
     await fireEvent.click(screen.getByTestId('pill-when'));
     expect(screen.getByTestId('picker-when')).toBeInTheDocument();
 
     await fireEvent.pointerDown(document.body);
+    await fireEvent.pointerUp(document.body);
+    await fireEvent.click(document.body);
     expect(screen.queryByTestId('picker-when')).not.toBeInTheDocument();
     expect(callbacks.onClose).not.toHaveBeenCalled();
 
     // Wait for microtask that clears suppressOutsideClose
     await Promise.resolve();
 
-    // 2. Open overflow menu, then pointerdown outside -> closes menu ONLY, card stays open
+    // 2. Open overflow menu, then click outside -> closes menu ONLY, card stays open
     await fireEvent.click(screen.getByTestId('editor-more-btn'));
     expect(screen.getByTestId('editor-overflow-menu')).toBeInTheDocument();
 
     await fireEvent.pointerDown(document.body);
+    await fireEvent.pointerUp(document.body);
+    await fireEvent.click(document.body);
     expect(screen.queryByTestId('editor-overflow-menu')).not.toBeInTheDocument();
     expect(callbacks.onClose).not.toHaveBeenCalled();
 
     await Promise.resolve();
 
-    // 3. Subsequent outside pointerdown with no surface open closes the card
+    // 3. Subsequent outside click with no surface open closes the card
     await fireEvent.pointerDown(document.body);
+    await fireEvent.pointerUp(document.body);
+    await fireEvent.click(document.body);
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
   });
 

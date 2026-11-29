@@ -121,8 +121,37 @@
   let wasSelectedOnPointerDown = false;
   let dragOriginBlocked = false;
   let isDragSource = false;
+  let rowEl: HTMLLIElement | null = null;
+  let windowDragGuardAttached = false;
+
+  function detachWindowDragGuard(): void {
+    if (!windowDragGuardAttached || typeof window === 'undefined') return;
+    windowDragGuardAttached = false;
+    window.removeEventListener('pointerup', restoreDragOriginGuard, true);
+    window.removeEventListener('pointercancel', restoreDragOriginGuard, true);
+    window.removeEventListener('mouseup', restoreDragOriginGuard, true);
+    window.removeEventListener('blur', restoreDragOriginGuard);
+  }
+
+  function restoreDragOriginGuard(): void {
+    dragOriginBlocked = false;
+    if (rowEl) {
+      rowEl.draggable = !isTrashed && !readOnly;
+    }
+    detachWindowDragGuard();
+  }
+
+  function attachWindowDragGuard(): void {
+    if (windowDragGuardAttached || typeof window === 'undefined') return;
+    windowDragGuardAttached = true;
+    window.addEventListener('pointerup', restoreDragOriginGuard, true);
+    window.addEventListener('pointercancel', restoreDragOriginGuard, true);
+    window.addEventListener('mouseup', restoreDragOriginGuard, true);
+    window.addEventListener('blur', restoreDragOriginGuard);
+  }
 
   onDestroy(() => {
+    detachWindowDragGuard();
     if (isDragSource && getActiveDragIds().includes(task.id)) {
       finishTaskDrag();
     }
@@ -254,16 +283,26 @@
   }
 
   function handlePointerOriginDown(event: PointerEvent | MouseEvent): void {
-    dragOriginBlocked = isDragBlockedTarget(event.target);
+    const blocked = isDragBlockedTarget(event.target);
+    dragOriginBlocked = blocked;
+    const el = rowEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
+    if (el) {
+      el.draggable = !isTrashed && !readOnly && !blocked;
+    }
+    if (blocked) {
+      attachWindowDragGuard();
+    } else {
+      detachWindowDragGuard();
+    }
   }
 
   function clearDragOriginGuard(): void {
-    dragOriginBlocked = false;
+    restoreDragOriginGuard();
   }
 
   function handleDragEnd(): void {
-    dragOriginBlocked = false;
     isDragSource = false;
+    restoreDragOriginGuard();
   }
 
   function handleDragStart(event: DragEvent): void {
@@ -311,6 +350,7 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <li
+  bind:this={rowEl}
   class="te-row-item"
   class:completed={isCompleted}
   class:canceled={isCanceled}
@@ -362,34 +402,36 @@
           onToggleComplete?.(task.id);
         }}
       >
-        {#if isCompleted}
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 12 12"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="m2.5 6.2 2.3 2.3 4.7-5" />
-          </svg>
-        {:else if isCanceled}
-          <svg
-            width="10"
-            height="10"
-            viewBox="0 0 10 10"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            aria-hidden="true"
-          >
-            <path d="m2.5 2.5 5 5m0-5-5 5" />
-          </svg>
-        {/if}
+        <span class="chk-box" aria-hidden="true">
+          {#if isCompleted}
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 12 12"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m2.5 6.2 2.3 2.3 4.7-5" />
+            </svg>
+          {:else if isCanceled}
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 10 10"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d="m2.5 2.5 5 5m0-5-5 5" />
+            </svg>
+          {/if}
+        </span>
       </button>
     </div>
 
@@ -780,20 +822,6 @@
     .te-drag-grip {
       display: none;
     }
-  }
-
-  /* Micro-spring checkbox (scale 0.86 active) */
-  .te-chk:active:not(:disabled) {
-    transform: scale(0.86);
-  }
-
-  .te-chk.is-later {
-    border-style: dashed;
-  }
-
-  .te-chk.is-canceled {
-    border-color: var(--muted-faint);
-    color: var(--muted);
   }
 
   .te-row-item.completed .spine-title {
