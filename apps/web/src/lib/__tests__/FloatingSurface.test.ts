@@ -78,7 +78,10 @@ describe('FloatingSurface', () => {
     expect(screen.queryByTestId('outer-surface')).not.toBeInTheDocument();
   });
 
-  it('tracks its anchor scope on scroll and clamps on resize after its trigger unmounts', async () => {
+  it.each([
+    { edge: 'left', resizedLeft: '668px' },
+    { edge: 'right', resizedLeft: '568px' },
+  ])('tracks the scope’s $edge edge after its trigger unmounts', async ({ edge, resizedLeft }) => {
     vi.stubGlobal('innerWidth', 1360);
     vi.stubGlobal('innerHeight', 880);
     const { container, rerender } = render(FloatingSurface, {
@@ -93,6 +96,7 @@ describe('FloatingSurface', () => {
     let scopeRect = new DOMRect(100, 200, 860, 27);
     scope.getBoundingClientRect = () => scopeRect;
     const trigger = document.createElement('button');
+    trigger.dataset.popoverAnchorEdge = edge;
     trigger.getBoundingClientRect = () => new DOMRect(900, 200, 28, 27);
     scope.append(trigger);
     container.append(scope);
@@ -108,6 +112,11 @@ describe('FloatingSurface', () => {
     scopeRect = new DOMRect(80, 100, 860, 27);
     await fireEvent.scroll(container);
     expect(surface).toHaveStyle({ left: '668px', top: '133px' });
+
+    scopeRect = new DOMRect(80, 100, 760, 27);
+    vi.stubGlobal('innerWidth', 1200);
+    await fireEvent.resize(window);
+    expect(surface).toHaveStyle({ left: resizedLeft, top: '133px' });
 
     vi.stubGlobal('innerWidth', 800);
     await fireEvent.resize(window);

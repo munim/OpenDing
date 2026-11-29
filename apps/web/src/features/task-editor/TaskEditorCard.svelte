@@ -860,6 +860,7 @@
               type="button"
               class="te-ghost-btn"
               class:is-open={activePicker === 'effort'}
+              data-popover-anchor-edge="right"
               data-testid="ghost-btn-effort"
               title="Estimate effort (⇧⌘E)"
               aria-label="Estimate effort"
@@ -876,6 +877,7 @@
               type="button"
               class="te-ghost-btn"
               class:is-open={activePicker === 'repeat'}
+              data-popover-anchor-edge="right"
               data-testid="ghost-btn-repeat"
               title="Reminder & repeat (⇧⌘R)"
               aria-label="Reminder & repeat"

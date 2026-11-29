@@ -41,7 +41,12 @@
   let dragging = $state(false);
   let dragStartY = 0;
   let activePointerId: number | null = null;
-  let retainedAnchor: { trigger: HTMLElement; scope: Element; relativeRect: DOMRect } | null = null;
+  let retainedAnchor: {
+    trigger: HTMLElement;
+    scope: Element;
+    scopeEdge: 'left' | 'right';
+    relativeRect: DOMRect;
+  } | null = null;
 
   const isSheet = $derived(
     forceMode === 'sheet' || (forceMode === 'auto' && viewport.isMobile),
@@ -66,22 +71,34 @@
       if (rect.width || rect.height) {
         const scope = retainedAnchor?.scope ?? trigger.closest('[data-popover-anchor-scope]');
         if (scope) {
-          const { left, top } = scope.getBoundingClientRect();
+          const scopeEdge = trigger.dataset.popoverAnchorEdge === 'right' ? 'right' : 'left';
+          const scopeRect = scope.getBoundingClientRect();
           retainedAnchor = {
             trigger,
             scope,
-            relativeRect: new DOMRect(rect.left - left, rect.top - top, rect.width, rect.height),
+            scopeEdge,
+            relativeRect: new DOMRect(
+              rect.left - scopeRect[scopeEdge],
+              rect.top - scopeRect.top,
+              rect.width,
+              rect.height,
+            ),
           };
         }
         return rect;
       }
     }
 
-    // Follow the stable scope after a trigger swap; dismissal still uses the live anchor.
+    // Ghost buttons follow the scope's right edge after a swap, even when it resizes.
     if (retainedAnchor) {
-      const { scope, relativeRect } = retainedAnchor;
-      const { left, top } = scope.getBoundingClientRect();
-      return new DOMRect(left + relativeRect.x, top + relativeRect.y, relativeRect.width, relativeRect.height);
+      const { scope, scopeEdge, relativeRect } = retainedAnchor;
+      const scopeRect = scope.getBoundingClientRect();
+      return new DOMRect(
+        scopeRect[scopeEdge] + relativeRect.x,
+        scopeRect.top + relativeRect.y,
+        relativeRect.width,
+        relativeRect.height,
+      );
     }
   }
 
