@@ -1212,6 +1212,64 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     clearFieldDraft(makeDraftKey('task', 't-flight', 'title'));
     clearFieldDraft(makeDraftKey('task', 't-flight-2', 'title'));
   });
+
+  it('keeps recovery draft intact on second blur while save is pending and aborts Duplicate/Convert when flush fails', async () => {
+    // 1. Second blur while save is pending must NOT clear the recovery draft prematurely
+    let resolvePending!: (ok: boolean) => void;
+    const pendingSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+    const pendingView = renderEditor({
+      task: makeTask({ id: 't-pend', title: 'Initial', notes: '' }),
+      onSaveContent: pendingSave,
+    });
+    const titleEl = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    await fireEvent.focus(titleEl);
+    await fireEvent.input(titleEl, { target: { value: 'Pending title' } });
+    const firstBlur = fireEvent.blur(titleEl);
+
+    // Focus and blur again while first save is still in flight
+    await fireEvent.focus(titleEl);
+    await fireEvent.blur(titleEl);
+    expect(loadFieldDraft(makeDraftKey('task', 't-pend', 'title'), 'Initial')).toBe(
+      'Pending title',
+    );
+    expect(titleEl.value).toBe('Pending title');
+
+    resolvePending(true);
+    await firstBlur;
+    await vi.waitFor(() =>
+      expect(loadFieldDraft(makeDraftKey('task', 't-pend', 'title'), 'Initial')).toBeNull(),
+    );
+    pendingView.view.unmount();
+
+    // 2. Failed flush aborts Duplicate and Convert to Project
+    const failSave = vi.fn(async () => false);
+    const onDuplicate = vi.fn();
+    const failView = renderEditor({
+      task: makeTask({ id: 't-abort', title: 'Old', notes: '' }),
+      onSaveContent: failSave,
+      onDuplicate,
+    });
+    const abortTitle = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    await fireEvent.focus(abortTitle);
+    await fireEvent.input(abortTitle, { target: { value: 'Failing edit' } });
+
+    await fireEvent.keyDown(screen.getByTestId('task-editor-card'), { key: 'd', metaKey: true });
+    await vi.waitFor(() => expect(failSave).toHaveBeenCalledTimes(1));
+    expect(onDuplicate).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByTestId('editor-more-btn'));
+    await fireEvent.click(screen.getByTestId('overflow-convert-project'));
+    await vi.waitFor(() => expect(failSave).toHaveBeenCalledTimes(2));
+    expect(failView.callbacks.onConvertToProject).not.toHaveBeenCalled();
+    expect(failView.callbacks.onClose).not.toHaveBeenCalled();
+
+    clearFieldDraft(makeDraftKey('task', 't-abort', 'title'));
+  });
 });
 
 describe('TagManagerView', () => {

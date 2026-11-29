@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from 'svelte';
-  import { clearAllFieldDrafts, setDraftScope } from './lib/drafts';
+  import { clearAllFieldDrafts, createScopedSaveQueue, setDraftScope } from './lib/drafts';
   import {
     ChecklistEditor,
     extractChecklistItems,
@@ -424,13 +424,8 @@
     return editable;
   }
 
-  let prevAuthUserId: string | null = null;
   $effect(() => {
     const u = authStore.user;
-    if (prevAuthUserId && !u) {
-      clearAllFieldDrafts();
-    }
-    prevAuthUserId = u?.id ?? null;
     if (u) {
       untrack(() => {
         sharingStore.registerUser({
@@ -1418,24 +1413,39 @@
     return err instanceof Error ? err.message : String(err);
   }
 
-  async function handleProjectNotesChange(notes: string, projectId?: string): Promise<boolean> {
-    const targetId = projectId ?? (activeRoute.kind === 'project' ? activeRoute.id : null);
-    if (!engineClient || !engineReady || !targetId) return false;
-    const targetProject = projectById[targetId];
+  const projectSaveQueue = createScopedSaveQueue();
+
+  function canEditProject(projectId: string): boolean {
+    const targetProject = projectById[projectId];
     if (!targetProject) return false;
-    const isTargetReadOnly =
-      sharingStore.getUserRole('project', targetId, activeUserId, targetProject.area_id) === 'viewer';
-    if (isTargetReadOnly) {
+    return (
+      sharingStore.getUserRole('project', projectId, activeUserId, targetProject.area_id) !==
+      'viewer'
+    );
+  }
+
+  async function executeSaveProjectContent(
+    projectId: string,
+    patch: { title?: string; notes?: string },
+  ): Promise<boolean> {
+    if (!engineClient || !engineReady) return false;
+    const targetProject = projectById[projectId];
+    if (!targetProject) return false;
+    if (!canEditProject(projectId)) {
       toast.show(VIEWER_LOCK_TOAST);
       return false;
     }
-    if (targetProject.notes === notes) return true;
+    const nextTitle =
+      patch.title !== undefined && patch.title !== targetProject.title ? patch.title : null;
+    const nextNotes =
+      patch.notes !== undefined && patch.notes !== targetProject.notes ? patch.notes : null;
+    if (nextTitle === null && nextNotes === null) return true;
     try {
       await engineClient.dispatch({
         type: 'update_project',
-        project_id: targetId,
-        title: null,
-        notes,
+        project_id: projectId,
+        title: nextTitle,
+        notes: nextNotes,
         area_id: 'unchanged',
         planning: null,
         deadline: 'unchanged',
@@ -1444,9 +1454,31 @@
       await refreshSnapshot();
       return true;
     } catch (err) {
-      toast.show(`Notes save failed: ${formatError(err)}`);
+      toast.show(
+        nextTitle !== null
+          ? `Rename failed: ${formatError(err)}`
+          : `Notes save failed: ${formatError(err)}`,
+      );
       throw err;
     }
+  }
+
+  function handleSaveProjectTitle(projectId: string, title: string): Promise<boolean> {
+    return projectSaveQueue.enqueue(projectId, () =>
+      executeSaveProjectContent(projectId, { title }),
+    );
+  }
+
+  function handleSaveProjectNotes(projectId: string, notes: string): Promise<boolean> {
+    return projectSaveQueue.enqueue(projectId, () =>
+      executeSaveProjectContent(projectId, { notes }),
+    );
+  }
+
+  function handleProjectNotesChange(notes: string, projectId?: string): Promise<boolean> {
+    const targetId = projectId ?? (activeRoute.kind === 'project' ? activeRoute.id : null);
+    if (!targetId) return Promise.resolve(false);
+    return handleSaveProjectNotes(targetId, notes);
   }
 
   async function handleMobileProjectAction(action: MobileProjectAction): Promise<void> {
@@ -1753,7 +1785,7 @@
     }
   }
 
-  const taskSaveQueues: Record<string, Promise<unknown>> = {};
+  const taskSaveQueue = createScopedSaveQueue();
 
   async function executeSaveTaskContent(
     taskId: string,
@@ -1801,17 +1833,7 @@
     taskId: string,
     patch: { title?: string; notes?: string },
   ): Promise<boolean> {
-    const prevChain = taskSaveQueues[taskId] ?? Promise.resolve();
-    const nextPromise = prevChain
-      .catch(() => {})
-      .then(() => executeSaveTaskContent(taskId, patch));
-    const tracked = nextPromise.finally(() => {
-      if (taskSaveQueues[taskId] === tracked) {
-        delete taskSaveQueues[taskId];
-      }
-    });
-    taskSaveQueues[taskId] = tracked;
-    return nextPromise;
+    return taskSaveQueue.enqueue(taskId, () => executeSaveTaskContent(taskId, patch));
   }
 
   async function handleEditorSelectWhen(
@@ -4730,6 +4752,9 @@
             userId={activeUserId || undefined}
             {engineClient}
             onMutated={refreshSnapshot}
+            {canEditProject}
+            onSaveProjectTitle={handleSaveProjectTitle}
+            onSaveProjectNotes={handleSaveProjectNotes}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}

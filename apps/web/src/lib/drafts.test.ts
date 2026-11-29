@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearAllFieldDrafts,
   clearFieldDraft,
+  clearFieldDraftByKey,
+  createScopedSaveQueue,
   DRAFT_STORAGE_PREFIX,
   getDraftScope,
   loadFieldDraft,
   loadFieldDraftWithMeta,
   makeDraftKey,
+  resolveFieldDraftKey,
   saveFieldDraft,
   setDraftScope,
 } from './drafts';
@@ -95,12 +98,19 @@ describe('drafts local crash-recovery helper', () => {
     expect(mockStorage.getItem(key)).toBeNull();
   });
 
-  it('clears draft automatically when value returns to baseValue and via clearFieldDraft', () => {
+  it('clears draft automatically when value returns to baseValue with owned token and via clearFieldDraft', () => {
     const key = makeDraftKey('project', 'p-2', 'title');
-    saveFieldDraft(key, 'Edited title', 'Original title');
+    const ownToken = saveFieldDraft(key, 'Edited title', 'Original title');
     expect(mockStorage.getItem(key)).not.toBeNull();
 
-    saveFieldDraft(key, 'Original title', 'Original title');
+    // Returning to base WITHOUT owning a matching token must NOT delete another tab's draft
+    saveFieldDraft(key, 'Original title', 'Original title', null);
+    expect(mockStorage.getItem(key)).not.toBeNull();
+    saveFieldDraft(key, 'Original title', 'Original title', 'wrong-token');
+    expect(mockStorage.getItem(key)).not.toBeNull();
+
+    // Returning to base WITH matching owned token clears the draft
+    saveFieldDraft(key, 'Original title', 'Original title', ownToken);
     expect(mockStorage.getItem(key)).toBeNull();
 
     saveFieldDraft('task:t-3:title', 'Temp', 'Base');
@@ -181,19 +191,80 @@ describe('drafts local crash-recovery helper', () => {
     expect(mockStorage.getItem('unrelated-pref')).toBe('keep-me');
   });
 
-  it('guards clearFieldDraft with revision token so a late save cannot delete a newer draft', () => {
-    const key = makeDraftKey('task', 't-tab', 'title');
-    const staleToken = saveFieldDraft(key, 'Tab A edit', 'Base');
-    const newerToken = saveFieldDraft(key, 'Tab B newer edit', 'Base');
+  it('enforces strict revision token ownership and captured scope key on clear', () => {
+    setDraftScope('user-a');
+    const storageKeyA = resolveFieldDraftKey(makeDraftKey('task', 't-tab', 'title'));
+    const staleToken = saveFieldDraft(storageKeyA, 'Same value', 'Base');
+    const newerToken = saveFieldDraft(storageKeyA, 'Same value', 'Base');
     expect(staleToken).not.toBe(newerToken);
 
-    // Late save from Tab A must NOT wipe Tab B's newer draft
-    clearFieldDraft(key, { expectedToken: staleToken, expectedValue: 'Tab A edit' });
-    const loaded = loadFieldDraftWithMeta(key, 'Base');
-    expect(loaded).toEqual({ value: 'Tab B newer edit', token: newerToken });
+    // Even when stored value is identical, stale token MUST NOT delete the newer draft
+    clearFieldDraftByKey(storageKeyA, staleToken);
+    expect(loadFieldDraftWithMeta(storageKeyA, 'Base')).toEqual({
+      value: 'Same value',
+      token: newerToken,
+      storageKey: storageKeyA,
+    });
 
-    // Matching token clears the draft
-    clearFieldDraft(key, { expectedToken: newerToken, expectedValue: 'Tab B newer edit' });
-    expect(loadFieldDraft(key, 'Base')).toBeNull();
+    // Switching scope while holding captured storageKeyA clears ONLY user-a's draft, not user-b's
+    setDraftScope('user-b');
+    const storageKeyB = resolveFieldDraftKey(makeDraftKey('task', 't-tab', 'title'));
+    const tokenB = saveFieldDraft(storageKeyB, 'User B draft', 'Base');
+
+    clearFieldDraftByKey(storageKeyA, newerToken);
+    expect(mockStorage.getItem(storageKeyA)).toBeNull();
+    expect(loadFieldDraftWithMeta(storageKeyB, 'Base')).toEqual({
+      value: 'User B draft',
+      token: tokenB,
+      storageKey: storageKeyB,
+    });
+  });
+
+  it('createScopedSaveQueue serializes A -> B -> A, aborts on scope change, and never leaks unhandled rejections', async () => {
+    setDraftScope('acct-1');
+    const queue = createScopedSaveQueue();
+    const events: string[] = [];
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    const p1 = queue.enqueue('t-1', async () => {
+      await firstGate;
+      events.push('fail-1');
+      throw new Error('boom');
+    });
+
+    const p2 = queue.enqueue('t-1', async () => {
+      events.push('ok-2');
+      return 'saved';
+    });
+
+    releaseFirst();
+    await expect(p1).rejects.toThrow('boom');
+    await expect(p2).resolves.toBe('saved');
+    expect(events).toEqual(['fail-1', 'ok-2']);
+
+    // Scope change while queued aborts queued save without running under new account
+    let releaseBlock!: () => void;
+    const blockGate = new Promise<void>((r) => {
+      releaseBlock = r;
+    });
+    const pBlock = queue.enqueue('t-2', async () => {
+      await blockGate;
+      return 'first';
+    });
+    const pCrossScope = queue.enqueue('t-2', async () => {
+      events.push('must-not-run');
+      return 'bad';
+    });
+
+    // Wait a microtask so pBlock has started under acct-1 before switching to acct-2
+    await Promise.resolve();
+    setDraftScope('acct-2');
+    releaseBlock();
+    await expect(pBlock).resolves.toBe('first');
+    await expect(pCrossScope).rejects.toThrow(/scope changed/i);
+    expect(events).not.toContain('must-not-run');
   });
 });

@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import {
-    clearFieldDraft,
+    clearFieldDraftByKey,
     loadFieldDraftWithMeta,
     makeDraftKey,
+    resolveFieldDraftKey,
     saveFieldDraft,
   } from '../../lib/drafts';
 
@@ -39,50 +40,56 @@
   let draftNotes = $state('');
   let lastCommittedNotes = $state('');
   let notesFocused = $state(false);
+  let notesDraftKey: string | null = null;
   let notesDraftToken: string | null = null;
-  let inFlightSave: Promise<void> | null = null;
+  let notesPendingSaves = 0;
+  let inFlightSave: Promise<boolean> | null = null;
 
   function commitExplicitNotes(
     targetProjectKey: string,
     targetProjectId: string | undefined,
     nextNotes: string,
     prevBaseline: string,
+    capturedKey: string | null,
     capturedToken: string | null,
-  ): void | Promise<void> {
-    const onSuccess = (): void => {
-      if (targetProjectId) {
-        clearFieldDraft(makeDraftKey('project', targetProjectId, 'notes'), {
-          expectedToken: capturedToken,
-          expectedValue: nextNotes,
-        });
+  ): boolean | Promise<boolean> {
+    notesPendingSaves += 1;
+    const releasePending = (): void => {
+      notesPendingSaves = Math.max(0, notesPendingSaves - 1);
+    };
+    const onSuccess = (): boolean => {
+      releasePending();
+      if (capturedKey && capturedToken) {
+        clearFieldDraftByKey(capturedKey, capturedToken);
         if (trackedProjectKey === targetProjectKey && notesDraftToken === capturedToken) {
+          notesDraftKey = null;
           notesDraftToken = null;
         }
       }
+      return true;
     };
-    const onError = (): void => {
+    const onError = (): boolean => {
+      releasePending();
       if (trackedProjectKey === targetProjectKey && lastCommittedNotes === nextNotes) {
         lastCommittedNotes = prevBaseline;
       }
+      return false;
     };
     try {
       const result = onNotesChange?.(nextNotes, targetProjectId);
       if (result && typeof (result as PromiseLike<boolean | void>).then === 'function') {
         const prevInFlight = inFlightSave;
         const savePromise = Promise.resolve(result).then(
-          (ok) => {
-            if (ok === false) {
-              onError();
-              return;
-            }
-            onSuccess();
-          },
-          () => {
-            onError();
-          },
+          (ok) => (ok === false ? onError() : onSuccess()),
+          () => onError(),
         );
         const tracked = (
-          prevInFlight ? prevInFlight.then(() => savePromise, () => savePromise) : savePromise
+          prevInFlight
+            ? prevInFlight.then(
+                (prevOk) => savePromise.then((currOk) => prevOk && currOk),
+                () => savePromise.then(() => false),
+              )
+            : savePromise
         ).finally(() => {
           if (inFlightSave === tracked) {
             inFlightSave = null;
@@ -92,24 +99,24 @@
         return tracked;
       }
       if (result === false) {
-        onError();
-        return;
+        return onError();
       }
-      onSuccess();
+      return onSuccess();
     } catch {
-      onError();
+      return onError();
     }
   }
 
-  function flushNotesNow(): Promise<void> {
-    if (readOnly) return inFlightSave ?? Promise.resolve();
+  function flushNotesNow(): Promise<boolean> {
+    if (readOnly) return inFlightSave ?? Promise.resolve(true);
     const targetKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
     const targetProjectId = trackedProjectId;
     const nextNotes = draftNotes;
     const prevBaseline = lastCommittedNotes;
     if (nextNotes === prevBaseline) {
-      return inFlightSave ?? Promise.resolve();
+      return inFlightSave ?? Promise.resolve(true);
     }
+    const capturedKey = notesDraftKey;
     const capturedToken = notesDraftToken;
     lastCommittedNotes = nextNotes;
     notes = nextNotes;
@@ -118,9 +125,10 @@
       targetProjectId,
       nextNotes,
       prevBaseline,
+      capturedKey,
       capturedToken,
     );
-    return res ? Promise.resolve(res) : Promise.resolve();
+    return Promise.resolve(res);
   }
 
   $effect(() => {
@@ -137,7 +145,14 @@
         const prevNotes = untrack(() => draftNotes);
         const prevBaseline = untrack(() => lastCommittedNotes);
         if (prevNotes !== prevBaseline) {
-          void commitExplicitNotes(prevKey, prevProjectId, prevNotes, prevBaseline, notesDraftToken);
+          void commitExplicitNotes(
+            prevKey,
+            prevProjectId,
+            prevNotes,
+            prevBaseline,
+            notesDraftKey,
+            notesDraftToken,
+          );
         }
       }
 
@@ -153,6 +168,7 @@
           ? loadFieldDraftWithMeta(makeDraftKey('project', nextProjectId, 'notes'), incomingNotes)
           : null;
       draftNotes = recovered?.value ?? incomingNotes;
+      notesDraftKey = recovered?.storageKey ?? null;
       notesDraftToken = recovered?.token ?? null;
       return;
     }
@@ -162,6 +178,7 @@
       notesFocused = false;
       draftNotes = incomingNotes;
       lastCommittedNotes = incomingNotes;
+      notesDraftKey = null;
       notesDraftToken = null;
       return;
     }
@@ -217,11 +234,11 @@
     const target = event.currentTarget as HTMLTextAreaElement;
     draftNotes = target.value;
     if (trackedProjectId) {
-      notesDraftToken = saveFieldDraft(
+      const storageKey = resolveFieldDraftKey(
         makeDraftKey('project', trackedProjectId, 'notes'),
-        draftNotes,
-        lastCommittedNotes,
       );
+      notesDraftToken = saveFieldDraft(storageKey, draftNotes, lastCommittedNotes, notesDraftToken);
+      notesDraftKey = notesDraftToken ? storageKey : null;
     }
   }
 
@@ -236,15 +253,14 @@
     onEditingChange?.(false);
     if (readOnly) return;
     if (draftNotes === lastCommittedNotes) {
-      // Clean blur: adopt latest remote notes and clear draft.
+      if (notesPendingSaves > 0) return;
+      // Clean blur: adopt latest remote notes and clear owned draft.
       draftNotes = notes;
       lastCommittedNotes = notes;
-      if (trackedProjectId) {
-        clearFieldDraft(makeDraftKey('project', trackedProjectId, 'notes'), {
-          expectedToken: notesDraftToken,
-          expectedValue: notes,
-        });
+      if (notesDraftKey && notesDraftToken) {
+        clearFieldDraftByKey(notesDraftKey, notesDraftToken);
       }
+      notesDraftKey = null;
       notesDraftToken = null;
       return;
     }

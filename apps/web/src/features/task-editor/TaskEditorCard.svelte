@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
   import {
-    clearFieldDraft,
+    clearFieldDraftByKey,
     loadFieldDraftWithMeta,
     makeDraftKey,
+    resolveFieldDraftKey,
     saveFieldDraft,
   } from '../../lib/drafts';
   import type {
@@ -179,9 +180,13 @@
   let lastCommittedNotes = $state('');
   let titleFocused = $state(false);
   let notesFocused = $state(false);
+  let titleDraftKey: string | null = null;
   let titleDraftToken: string | null = null;
+  let notesDraftKey: string | null = null;
   let notesDraftToken: string | null = null;
-  let inFlightSave: Promise<void> | null = null;
+  let titlePendingSaves = 0;
+  let notesPendingSaves = 0;
+  let inFlightSave: Promise<boolean> | null = null;
   let poppedTagNames = $state<string[]>([]);
   let effortPopped = $state(false);
 
@@ -256,7 +261,9 @@
             switchPatch,
             prevCommittedTitle,
             prevCommittedNotes,
+            titleDraftKey,
             titleDraftToken,
+            notesDraftKey,
             notesDraftToken,
           );
         }
@@ -277,7 +284,9 @@
 
       draftTitle = recoveredTitle?.value ?? incomingTitle;
       draftNotes = recoveredNotes?.value ?? incomingNotes;
+      titleDraftKey = recoveredTitle?.storageKey ?? null;
       titleDraftToken = recoveredTitle?.token ?? null;
+      notesDraftKey = recoveredNotes?.storageKey ?? null;
       notesDraftToken = recoveredNotes?.token ?? null;
       return;
     }
@@ -290,7 +299,9 @@
       draftNotes = incomingNotes;
       lastCommittedTitle = incomingTitle;
       lastCommittedNotes = incomingNotes;
+      titleDraftKey = null;
       titleDraftToken = null;
+      notesDraftKey = null;
       notesDraftToken = null;
       return;
     }
@@ -353,58 +364,69 @@
     patch: { title?: string; notes?: string },
     prevCommittedTitle: string,
     prevCommittedNotes: string,
+    capturedTitleKey: string | null,
     capturedTitleToken: string | null,
+    capturedNotesKey: string | null,
     capturedNotesToken: string | null,
-  ): void | Promise<void> {
-    const onSuccess = (): void => {
-      if (patch.title !== undefined) {
-        clearFieldDraft(makeDraftKey('task', targetTaskId, 'title'), {
-          expectedToken: capturedTitleToken,
-          expectedValue: patch.title,
-        });
+  ): boolean | Promise<boolean> {
+    const hasTitle = patch.title !== undefined;
+    const hasNotes = patch.notes !== undefined;
+    if (hasTitle) titlePendingSaves += 1;
+    if (hasNotes) notesPendingSaves += 1;
+
+    const releasePending = (): void => {
+      if (hasTitle) titlePendingSaves = Math.max(0, titlePendingSaves - 1);
+      if (hasNotes) notesPendingSaves = Math.max(0, notesPendingSaves - 1);
+    };
+
+    const onSuccess = (): boolean => {
+      releasePending();
+      if (hasTitle && capturedTitleKey && capturedTitleToken) {
+        clearFieldDraftByKey(capturedTitleKey, capturedTitleToken);
         if (trackedTaskId === targetTaskId && titleDraftToken === capturedTitleToken) {
+          titleDraftKey = null;
           titleDraftToken = null;
         }
       }
-      if (patch.notes !== undefined) {
-        clearFieldDraft(makeDraftKey('task', targetTaskId, 'notes'), {
-          expectedToken: capturedNotesToken,
-          expectedValue: patch.notes,
-        });
+      if (hasNotes && capturedNotesKey && capturedNotesToken) {
+        clearFieldDraftByKey(capturedNotesKey, capturedNotesToken);
         if (trackedTaskId === targetTaskId && notesDraftToken === capturedNotesToken) {
+          notesDraftKey = null;
           notesDraftToken = null;
         }
       }
+      return true;
     };
-    const onError = (): void => {
+
+    const onError = (): boolean => {
+      releasePending();
       // Keep local crash-recovery drafts intact and restore baselines for retry.
       if (trackedTaskId === targetTaskId) {
-        if (patch.title !== undefined && lastCommittedTitle === patch.title) {
+        if (hasTitle && lastCommittedTitle === patch.title) {
           lastCommittedTitle = prevCommittedTitle;
         }
-        if (patch.notes !== undefined && lastCommittedNotes === patch.notes) {
+        if (hasNotes && lastCommittedNotes === patch.notes) {
           lastCommittedNotes = prevCommittedNotes;
         }
       }
+      return false;
     };
+
     try {
       const result = onSaveContent(targetTaskId, patch);
       if (result && typeof (result as PromiseLike<boolean | void>).then === 'function') {
         const prevInFlight = inFlightSave;
         const savePromise = Promise.resolve(result).then(
-          (ok) => {
-            if (ok === false) {
-              onError();
-              return;
-            }
-            onSuccess();
-          },
-          () => {
-            onError();
-          },
+          (ok) => (ok === false ? onError() : onSuccess()),
+          () => onError(),
         );
         const tracked = (
-          prevInFlight ? prevInFlight.then(() => savePromise, () => savePromise) : savePromise
+          prevInFlight
+            ? prevInFlight.then(
+                (prevOk) => savePromise.then((currOk) => prevOk && currOk),
+                () => savePromise.then(() => false),
+              )
+            : savePromise
         ).finally(() => {
           if (inFlightSave === tracked) {
             inFlightSave = null;
@@ -414,23 +436,24 @@
         return tracked;
       }
       if (result === false) {
-        onError();
-        return;
+        return onError();
       }
-      onSuccess();
+      return onSuccess();
     } catch {
-      onError();
+      return onError();
     }
   }
 
-  function commitFields(fields: { title?: boolean; notes?: boolean }): void | Promise<void> {
-    if (readOnly) return;
+  function commitFields(fields: { title?: boolean; notes?: boolean }): boolean | Promise<boolean> {
+    if (readOnly) return true;
     const targetTaskId = trackedTaskId || task.id;
     const capturedRawTitle = draftTitle;
     const capturedRawNotes = draftNotes;
     const prevTitle = lastCommittedTitle;
     const prevNotes = lastCommittedNotes;
+    const capturedTitleKey = titleDraftKey;
     const capturedTitleToken = titleDraftToken;
+    const capturedNotesKey = notesDraftKey;
     const capturedNotesToken = notesDraftToken;
     const patch: { title?: string; notes?: string } = {};
 
@@ -450,7 +473,7 @@
     }
 
     if (patch.title === undefined && patch.notes === undefined) {
-      return;
+      return true;
     }
 
     return commitExplicitPatch(
@@ -458,7 +481,9 @@
       patch,
       prevTitle,
       prevNotes,
+      capturedTitleKey,
       capturedTitleToken,
+      capturedNotesKey,
       capturedNotesToken,
     );
   }
@@ -470,11 +495,16 @@
     return nextTitle !== lastCommittedTitle || draftNotes !== lastCommittedNotes;
   }
 
-  function flushContentNow(): Promise<void> {
+  function flushContentNow(): Promise<boolean> {
     const next = commitFields({ title: true, notes: true });
-    if (next) return Promise.resolve(next);
+    if (next && typeof (next as PromiseLike<boolean>).then === 'function') {
+      return Promise.resolve(next);
+    }
+    if (next === false) {
+      return Promise.resolve(false);
+    }
     if (inFlightSave) return inFlightSave;
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
 
   function handleTitleFocus(): void {
@@ -488,16 +518,17 @@
   async function handleTitleBlur(): Promise<void> {
     titleFocused = false;
     if (readOnly) return;
-    const targetTaskId = trackedTaskId || task.id;
     const trimmed = draftTitle.trim();
     if (!trimmed || trimmed === lastCommittedTitle) {
+      // Never clear recovery draft or overwrite local text while a title save is still pending.
+      if (titlePendingSaves > 0) return;
       // Clean blur (or cleared to empty): adopt latest remote task.title.
       draftTitle = task.title;
       lastCommittedTitle = task.title;
-      clearFieldDraft(makeDraftKey('task', targetTaskId, 'title'), {
-        expectedToken: titleDraftToken,
-        expectedValue: task.title,
-      });
+      if (titleDraftKey && titleDraftToken) {
+        clearFieldDraftByKey(titleDraftKey, titleDraftToken);
+      }
+      titleDraftKey = null;
       titleDraftToken = null;
       return;
     }
@@ -524,15 +555,16 @@
   async function handleNotesBlur(): Promise<void> {
     notesFocused = false;
     if (readOnly) return;
-    const targetTaskId = trackedTaskId || task.id;
     if (draftNotes === lastCommittedNotes) {
+      // Never clear recovery draft or overwrite local text while a notes save is still pending.
+      if (notesPendingSaves > 0) return;
       // Clean blur: adopt latest remote task.notes.
       draftNotes = task.notes;
       lastCommittedNotes = task.notes;
-      clearFieldDraft(makeDraftKey('task', targetTaskId, 'notes'), {
-        expectedToken: notesDraftToken,
-        expectedValue: task.notes,
-      });
+      if (notesDraftKey && notesDraftToken) {
+        clearFieldDraftByKey(notesDraftKey, notesDraftToken);
+      }
+      notesDraftKey = null;
       notesDraftToken = null;
       return;
     }
@@ -593,22 +625,32 @@
       void onSetEffort(task.id, absorbed.absorbedEffortMinutes);
     }
 
-    titleDraftToken = saveFieldDraft(
+    const titleStorageKey = resolveFieldDraftKey(
       makeDraftKey('task', trackedTaskId || task.id, 'title'),
+    );
+    titleDraftToken = saveFieldDraft(
+      titleStorageKey,
       draftTitle,
       lastCommittedTitle,
+      titleDraftToken,
     );
+    titleDraftKey = titleDraftToken ? titleStorageKey : null;
   }
 
   function handleNotesInput(value: string): void {
     if (readOnly) return;
     draftNotes = value;
     resizeNotes();
-    notesDraftToken = saveFieldDraft(
+    const notesStorageKey = resolveFieldDraftKey(
       makeDraftKey('task', trackedTaskId || task.id, 'notes'),
+    );
+    notesDraftToken = saveFieldDraft(
+      notesStorageKey,
       draftNotes,
       lastCommittedNotes,
+      notesDraftToken,
     );
+    notesDraftKey = notesDraftToken ? notesStorageKey : null;
   }
 
   function focusChecklistAdd(): void {
@@ -695,14 +737,18 @@
         event.preventDefault();
         event.stopPropagation();
         const capturedId = task.id;
-        void flushContentNow().then(() => onToggleComplete(capturedId));
+        void flushContentNow().then((ok) => {
+          if (ok) return onToggleComplete(capturedId);
+        });
         return;
       }
       if (key === 'd' && !readOnly) {
         event.preventDefault();
         event.stopPropagation();
         const capturedId = task.id;
-        void flushContentNow().then(() => onDuplicate(capturedId));
+        void flushContentNow().then((ok) => {
+          if (ok) return onDuplicate(capturedId);
+        });
         return;
       }
     }
@@ -711,7 +757,9 @@
       event.preventDefault();
       event.stopPropagation();
       const capturedId = task.id;
-      void flushContentNow().then(() => onToggleCancel(capturedId));
+      void flushContentNow().then((ok) => {
+        if (ok) return onToggleCancel(capturedId);
+      });
       return;
     }
 
@@ -756,8 +804,11 @@
         event.preventDefault();
         event.stopPropagation();
         const capturedId = task.id;
-        void flushContentNow().then(() => onTrash(capturedId));
-        onClose();
+        void flushContentNow().then((ok) => {
+          if (!ok) return;
+          void onTrash(capturedId);
+          onClose();
+        });
         return;
       }
     }
@@ -981,7 +1032,9 @@
           onclick={() => {
             if (readOnly) return;
             const capturedId = task.id;
-            void flushContentNow().then(() => onToggleComplete(capturedId));
+            void flushContentNow().then((ok) => {
+              if (ok) return onToggleComplete(capturedId);
+            });
           }}
         >
           <span class="chk-box" aria-hidden="true">
@@ -1351,12 +1404,16 @@
     onMove={(parent, processing) => {
       const capturedId = task.id;
       if (!hasDirtyContent()) return onMoveTask(capturedId, parent, processing);
-      return flushContentNow().then(() => onMoveTask(capturedId, parent, processing));
+      return flushContentNow().then((ok) => {
+        if (ok) return onMoveTask(capturedId, parent, processing);
+      });
     }}
     onCreateProjectAndMove={(title) => {
       const capturedId = task.id;
       if (!hasDirtyContent()) return onCreateProjectAndMove(capturedId, title);
-      return flushContentNow().then(() => onCreateProjectAndMove(capturedId, title));
+      return flushContentNow().then((ok) => {
+        if (ok) return onCreateProjectAndMove(capturedId, title);
+      });
     }}
     onClose={() => closePicker('move')}
   />
@@ -1410,7 +1467,7 @@
         onclick={async () => {
           const capturedId = task.id;
           overflowOpen = false;
-          await flushContentNow();
+          if (!(await flushContentNow())) return;
           await onDuplicate(capturedId);
         }}
       >
@@ -1428,7 +1485,7 @@
         onclick={async () => {
           const capturedId = task.id;
           overflowOpen = false;
-          await flushContentNow();
+          if (!(await flushContentNow())) return;
           await onConvertToProject(capturedId);
           onClose();
         }}
@@ -1446,7 +1503,7 @@
         onclick={async () => {
           const capturedId = task.id;
           overflowOpen = false;
-          await flushContentNow();
+          if (!(await flushContentNow())) return;
           await onToggleCancel(capturedId);
         }}
       >
@@ -1464,7 +1521,7 @@
         onclick={async () => {
           const capturedId = task.id;
           overflowOpen = false;
-          await flushContentNow();
+          if (!(await flushContentNow())) return;
           await onTrash(capturedId);
           onClose();
         }}

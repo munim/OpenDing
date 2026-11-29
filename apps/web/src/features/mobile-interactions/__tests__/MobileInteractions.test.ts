@@ -652,5 +652,45 @@ describe('M1-11 Mobile Interactions components', () => {
     });
     expect(titleInput.value).toBe('Persisted Title');
     clearFieldDraft(makeDraftKey('task', 't-mob-flight', 'title'));
+    view.unmount();
+
+    // 4. Real pointerdown -> blur -> click on Cancel never triggers a blur-commit
+    const onSaveSeq = vi.fn();
+    const onCloseSeq = vi.fn();
+    const seqView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-cancel-seq', title: 'Original', notes: '' }),
+      onSaveContent: onSaveSeq,
+      onClose: onCloseSeq,
+    });
+    const seqTitle = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    const cancelBtn = screen.getByTestId('inline-task-editor-cancel');
+    await fireEvent.focus(seqTitle);
+    await fireEvent.input(seqTitle, { target: { value: 'Do not commit on cancel' } });
+    await fireEvent.pointerDown(cancelBtn);
+    await fireEvent.blur(seqTitle);
+    await fireEvent.click(cancelBtn);
+    expect(onSaveSeq).not.toHaveBeenCalled();
+    expect(onCloseSeq).toHaveBeenCalledTimes(1);
+    expect(loadFieldDraft(makeDraftKey('task', 't-mob-cancel-seq', 'title'), 'Original')).toBeNull();
+    seqView.unmount();
+
+    // 5. Failed flush aborts Duplicate / Convert in MobileTaskEditor
+    const failMobSave = vi.fn(async () => false);
+    const onMobConvert = vi.fn();
+    const onMobClose = vi.fn();
+    renderMobileEditor({
+      task: makeTask({ id: 't-mob-abort', title: 'Start', notes: '' }),
+      onSaveContent: failMobSave,
+      onConvertToProject: onMobConvert,
+      onClose: onMobClose,
+    });
+    const abortInput = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.input(abortInput, { target: { value: 'Fails to save' } });
+    await fireEvent.click(screen.getByTestId('mob-task-actions-trigger'));
+    await fireEvent.click(screen.getByTestId('mob-act-convert'));
+    await vi.waitFor(() => expect(failMobSave).toHaveBeenCalledTimes(1));
+    expect(onMobConvert).not.toHaveBeenCalled();
+    expect(onMobClose).not.toHaveBeenCalled();
+    clearFieldDraft(makeDraftKey('task', 't-mob-abort', 'title'));
   });
 });

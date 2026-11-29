@@ -578,6 +578,29 @@ describe('ProjectView (v57)', () => {
     });
     expect(dispatched).toHaveLength(0);
 
+    // Same-update demotion + project switch: canEditProject returns false for outgoing projB -> no dispatch!
+    let projBEditable = true;
+    const onSaveProjectNotes = vi.fn(async () => true);
+    await rerender({
+      project: projB,
+      shareRole: 'editor',
+      canEditProject: (pid: string) => (pid === 'p-ro-2' ? projBEditable : true),
+      onSaveProjectNotes,
+    });
+    await fireEvent.click(screen.getByTestId('proj-notes-preview'));
+    const projBNotes = screen.getByTestId('proj-notes-input') as HTMLTextAreaElement;
+    await fireEvent.input(projBNotes, { target: { value: 'Dirty before same-tick demotion' } });
+
+    // Demote projB AND switch directly to editable projA in the same update
+    projBEditable = false;
+    await rerender({
+      project: projA,
+      shareRole: 'editor',
+      canEditProject: (pid: string) => (pid === 'p-ro-2' ? projBEditable : true),
+      onSaveProjectNotes,
+    });
+    expect(onSaveProjectNotes).not.toHaveBeenCalled();
+
     clearFieldDraft(makeDraftKey('project', 'p-ro-1', 'notes'));
     clearFieldDraft(makeDraftKey('project', 'p-ro-2', 'notes'));
   });

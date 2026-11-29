@@ -203,6 +203,7 @@
     anchorStepId: string | null,
     insertedSteps: readonly DraftStep[],
     liveBase: readonly ChecklistItemEntity[],
+    insertAtStartWhenNoAnchor = false,
   ): DraftStep[] {
     const insertedById: Record<string, DraftStep> = {};
     for (const s of insertedSteps) {
@@ -214,6 +215,15 @@
     }
     const ordered: DraftStep[] = [];
     const seen: Record<string, true> = {};
+
+    if (anchorStepId === null && insertAtStartWhenNoAnchor) {
+      for (const ins of insertedSteps) {
+        if (!seen[ins.id]) {
+          ordered.push(ins);
+          seen[ins.id] = true;
+        }
+      }
+    }
 
     for (const remote of liveBase) {
       if (insertedById[remote.id]) continue;
@@ -244,6 +254,16 @@
     return ordered;
   }
 
+  function findNearestPersistedBefore(source: readonly DraftStep[], idx: number): string | null {
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const candidate = source[i];
+      if (candidate && candidate.persisted) {
+        return candidate.id;
+      }
+    }
+    return null;
+  }
+
   async function commitStepText(step: DraftStep, baselineOverride?: string): Promise<void> {
     const capturedTaskId = taskId;
     const capturedStepId = step.id;
@@ -268,7 +288,8 @@
 
     committingIds[capturedStepId] = true;
     try {
-      const liveBaseForOrder = deferredItems;
+      const stepIdx = steps.findIndex((s) => s.id === capturedStepId);
+      const prevPersistedId = stepIdx >= 0 ? findNearestPersistedBefore(steps, stepIdx) : null;
       step.text = trimmed;
       step.completed = capturedCompleted;
       step.updated_at = Date.now();
@@ -285,13 +306,19 @@
         focusedStepBaseline = trimmed;
       }
       if (trackedTaskId === capturedTaskId) {
+        const liveBaseForOrder = deferredItems;
         if (!liveBaseForOrder) {
           emitLocal();
         }
         if (res.dispatched) {
           if (wasNew) {
             const orderSource = liveBaseForOrder
-              ? buildMergedOrderForInsertion(null, [step], liveBaseForOrder)
+              ? buildMergedOrderForInsertion(
+                  prevPersistedId,
+                  [step],
+                  liveBaseForOrder,
+                  prevPersistedId === null,
+                )
               : steps;
             await persistOrder(orderSource, capturedTaskId);
           }
@@ -450,11 +477,10 @@
   async function insertPastedLinesAt(index: number, lines: string[]): Promise<void> {
     if (lines.length === 0) return;
     const capturedTaskId = taskId;
-    const latestBaseItems = deferredItems ?? items;
-    const hadDeferred = deferredItems !== null;
     const now = Date.now();
     const next = [...steps];
     const current = next[index];
+    const prevPersistedId = findNearestPersistedBefore(next, index);
     const insertStart = index + 1;
     let remaining = lines;
 
@@ -505,12 +531,26 @@
     }
 
     if (trackedTaskId === capturedTaskId) {
-      const orderForPersist =
-        created.length > 0
-          ? buildMergedOrderForInsertion(current?.id ?? null, created, latestBaseItems)
-          : hadDeferred
-            ? buildMergedOrderForInsertion(null, [], latestBaseItems)
-            : steps;
+      // Read the CURRENT live items prop AFTER awaiting upserts so concurrent remote
+      // reorders are never overwritten, and include a newly created anchor step.
+      const hadDeferred = deferredItems !== null;
+      const liveBaseAfterAwait = deferredItems ?? items;
+      const anchorInLive = Boolean(
+        current && liveBaseAfterAwait.some((item) => item.id === current.id),
+      );
+      const insertedSteps =
+        current && !anchorInLive && current.text.trim()
+          ? [current, ...created]
+          : created;
+      const anchorId = anchorInLive ? (current?.id ?? null) : prevPersistedId;
+      const insertAtStart = !anchorInLive && prevPersistedId === null;
+      const orderForPersist = buildMergedOrderForInsertion(
+        anchorId,
+        insertedSteps,
+        liveBaseAfterAwait,
+        insertAtStart,
+      );
+
       if (hadDeferred) {
         deferredItems = toEntities(orderForPersist);
       } else {
@@ -533,8 +573,6 @@
     const clean = lines.map((l) => l.trim()).filter(Boolean);
     if (clean.length === 0) return;
     const capturedTaskId = taskId;
-    const latestBaseItems = deferredItems ?? items;
-    const hadDeferred = deferredItems !== null;
     const now = Date.now();
     const created: DraftStep[] = clean.map((text, offset) => ({
       id: generateChecklistId(),
@@ -563,7 +601,9 @@
     }
 
     if (trackedTaskId === capturedTaskId) {
-      const orderForPersist = buildMergedOrderForInsertion(null, created, latestBaseItems);
+      const hadDeferred = deferredItems !== null;
+      const liveBaseAfterAwait = deferredItems ?? items;
+      const orderForPersist = buildMergedOrderForInsertion(null, created, liveBaseAfterAwait);
       if (hadDeferred) {
         deferredItems = toEntities(orderForPersist);
       } else {

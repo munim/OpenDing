@@ -636,4 +636,104 @@ describe('ChecklistEditor', () => {
       });
     });
   });
+
+  it('includes newly created empty anchor step in persisted order and respects concurrent remote reorder during paste await', async () => {
+    let releaseFirstUpsert!: () => void;
+    let upsertCount = 0;
+    const dispatched: DomainAction[] = [];
+    const client = {
+      dispatch: vi.fn((action: DomainAction) => {
+        dispatched.push(action);
+        if ((action as unknown as { type: string }).type === 'upsert_checklist_item') {
+          upsertCount += 1;
+          if (upsertCount === 1) {
+            return new Promise((resolve) => {
+              releaseFirstUpsert = () =>
+                resolve({
+                  op: { meta: { op_id: 'op1', actor_id: 'u1', actor_type: 'human', timestamp_ms: 1 }, action, synced: false },
+                  affected_ids: [],
+                  snapshot_json: '{}',
+                  entity_deltas: {
+                    upserted_entities: [],
+                    deleted_entities: [],
+                    upserted_user_plans: [],
+                    deleted_user_plans: [],
+                    upserted_orders: [],
+                    deleted_order_keys: [],
+                  },
+                });
+            });
+          }
+        }
+        return Promise.resolve({
+          op: { meta: { op_id: 'op', actor_id: 'u1', actor_type: 'human', timestamp_ms: 1 }, action, synced: false },
+          affected_ids: [],
+          snapshot_json: '{}',
+          entity_deltas: {
+            upserted_entities: [],
+            deleted_entities: [],
+            upserted_user_plans: [],
+            deleted_user_plans: [],
+            upserted_orders: [],
+            deleted_order_keys: [],
+          },
+        });
+      }),
+    } as unknown as EngineClient;
+
+    const initial = [
+      makeStep('c1', 'First', false, 't1', 1),
+      makeStep('c2', 'Second', false, 't1', 2),
+    ];
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    // Press Enter on c1 to insert a brand-new empty step right below c1
+    const c1Input = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+    await fireEvent.keyDown(c1Input, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getAllByPlaceholderText('Step…')).toHaveLength(3);
+    });
+
+    const newEmptyInput = screen.getAllByPlaceholderText('Step…')[1] as HTMLInputElement;
+    const newAnchorId = newEmptyInput.dataset.testid!.replace('checklist-step-input-', '');
+
+    // Start multiline paste into the newly created empty step
+    const pastePromise = fireEvent.paste(newEmptyInput, {
+      clipboardData: {
+        getData: () => '- Anchor Line\n- Second Line',
+      },
+    });
+
+    // While first upsert is STILL awaiting, a concurrent remote reorder [c2, c1] arrives!
+    await rerender({
+      taskId: 't1',
+      items: [
+        makeStep('c2', 'Second', false, 't1', 2),
+        makeStep('c1', 'First', false, 't1', 1),
+      ],
+      engineClient: client,
+    });
+
+    releaseFirstUpsert();
+    await pastePromise;
+
+    await waitFor(() => {
+      const reorders = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as Array<{ item_id: string; position: string }>;
+      // All 4 items (c2, c1, newly created anchor, and second pasted line) must be ordered!
+      expect(reorders).toHaveLength(4);
+      expect(reorders.map((r) => r.item_id).slice(0, 3)).toEqual(['c2', 'c1', newAnchorId]);
+    });
+  });
 });

@@ -10,9 +10,14 @@ export interface FieldDraftRecord {
   token: string;
 }
 
-export interface ClearFieldDraftOptions {
-  expectedToken?: string | null;
-  expectedValue?: string;
+export interface LoadedFieldDraft {
+  value: string;
+  token: string;
+  storageKey: string;
+}
+
+export interface ScopedSaveQueue {
+  enqueue<T>(entityId: string, runner: () => Promise<T>): Promise<T>;
 }
 
 const memoryFallback = new Map<string, string>();
@@ -47,7 +52,7 @@ export function makeDraftKey(
   return `${DRAFT_STORAGE_PREFIX}${resolvedScope}:${entity}:${id}:${field}`;
 }
 
-function normalizeDraftKey(key: string): string {
+export function resolveFieldDraftKey(key: string): string {
   return key.startsWith(DRAFT_STORAGE_PREFIX)
     ? key
     : `${DRAFT_STORAGE_PREFIX}${currentDraftScope}:${key}`;
@@ -96,18 +101,12 @@ function removeRawDraft(storageKey: string): void {
   }
 }
 
-export function clearFieldDraft(
-  key: string,
-  expected?: string | ClearFieldDraftOptions,
-): void {
-  const storageKey = normalizeDraftKey(key);
-  if (expected === undefined) {
-    removeRawDraft(storageKey);
-    return;
-  }
-
-  const options: ClearFieldDraftOptions =
-    typeof expected === 'string' ? { expectedToken: expected } : expected;
+/**
+ * Removes a draft at the exact resolved storage key ONLY if its stored revision token
+ * strictly matches `expectedToken` (or if the stored record is corrupt).
+ */
+export function clearFieldDraftByKey(storageKey: string, expectedToken: string | null): void {
+  if (!expectedToken) return;
   const raw = readRawDraft(storageKey);
   if (raw === null) return;
 
@@ -117,18 +116,26 @@ export function clearFieldDraft(
       removeRawDraft(storageKey);
       return;
     }
-    const tokenMatches =
-      Boolean(options.expectedToken) &&
-      typeof parsed.token === 'string' &&
-      parsed.token === options.expectedToken;
-    const valueMatches =
-      options.expectedValue !== undefined && parsed.value === options.expectedValue;
-    if (tokenMatches || valueMatches) {
+    if (typeof parsed.token === 'string' && parsed.token === expectedToken) {
       removeRawDraft(storageKey);
     }
   } catch {
     removeRawDraft(storageKey);
   }
+}
+
+/**
+ * Clears a field draft.
+ * - When `expectedToken` is omitted (`undefined`), removes unconditionally (for explicit cleanup/tests).
+ * - When `expectedToken` is provided, requires strict revision token match (and is a no-op if `null`).
+ */
+export function clearFieldDraft(key: string, expectedToken?: string | null): void {
+  const storageKey = resolveFieldDraftKey(key);
+  if (expectedToken === undefined) {
+    removeRawDraft(storageKey);
+    return;
+  }
+  clearFieldDraftByKey(storageKey, expectedToken);
 }
 
 export function clearAllFieldDrafts(): void {
@@ -156,12 +163,24 @@ export function clearAllFieldDrafts(): void {
   }
 }
 
-export function saveFieldDraft(key: string, value: string, baseValue: string): string | null {
+/**
+ * Saves a local crash-recovery draft and returns its unique revision token.
+ * When `value === baseValue`, only clears an existing draft if `ownToken` is supplied
+ * and strictly matches the stored revision token (never clobbering another tab's draft).
+ */
+export function saveFieldDraft(
+  key: string,
+  value: string,
+  baseValue: string,
+  ownToken?: string | null,
+): string | null {
+  const storageKey = resolveFieldDraftKey(key);
   if (value === baseValue) {
-    clearFieldDraft(key);
+    if (ownToken) {
+      clearFieldDraftByKey(storageKey, ownToken);
+    }
     return null;
   }
-  const storageKey = normalizeDraftKey(key);
   const token = nextDraftToken();
   const record: FieldDraftRecord = {
     value,
@@ -186,8 +205,8 @@ export function saveFieldDraft(key: string, value: string, baseValue: string): s
 export function loadFieldDraftWithMeta(
   key: string,
   persistedValue: string,
-): { value: string; token: string } | null {
-  const storageKey = normalizeDraftKey(key);
+): LoadedFieldDraft | null {
+  const storageKey = resolveFieldDraftKey(key);
   const raw = readRawDraft(storageKey);
   if (raw === null) return null;
 
@@ -204,6 +223,7 @@ export function loadFieldDraftWithMeta(
     return {
       value: parsed.value,
       token: typeof parsed.token === 'string' ? parsed.token : '',
+      storageKey,
     };
   } catch {
     removeRawDraft(storageKey);
@@ -213,4 +233,36 @@ export function loadFieldDraftWithMeta(
 
 export function loadFieldDraft(key: string, persistedValue: string): string | null {
   return loadFieldDraftWithMeta(key, persistedValue)?.value ?? null;
+}
+
+/**
+ * Per-entity serialized save queue bound to the originating draft/account scope.
+ * Uses a non-rejecting queue tail so failed writes never cause unhandled rejections
+ * while callers still observe the exact rejected promise.
+ */
+export function createScopedSaveQueue(): ScopedSaveQueue {
+  const queues: Record<string, Promise<void>> = {};
+  return {
+    enqueue<T>(entityId: string, runner: () => Promise<T>): Promise<T> {
+      const originScope = getDraftScope();
+      const prev = queues[entityId] ?? Promise.resolve();
+      const run = prev.then(() => {
+        if (getDraftScope() !== originScope) {
+          throw new Error('Save aborted: active account scope changed');
+        }
+        return runner();
+      });
+      const tail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      queues[entityId] = tail;
+      void tail.finally(() => {
+        if (queues[entityId] === tail) {
+          delete queues[entityId];
+        }
+      });
+      return run;
+    },
+  };
 }
