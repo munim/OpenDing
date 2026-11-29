@@ -942,7 +942,12 @@
 
   {#each projectHeadings as heading (heading.id)}
     {@const hTasks = projectActiveNow.filter((t) => getTaskHeadingId(t) === heading.id)}
-    <div class="proj-heading-group" data-testid={`project-heading-section-${heading.id}`}>
+    <div
+      class="proj-heading-group"
+      data-heading-id={heading.id}
+      data-heading-readonly={isReadOnly ? '' : undefined}
+      data-testid={`project-heading-section-${heading.id}`}
+    >
       <div class="sec-head proj-sec-head">
         {#if renamingHeadingId === heading.id}
           <form
@@ -994,7 +999,7 @@
       </div>
 
       {#if hTasks.length === 0}
-        <p class="quiet-hint">No active tasks under this heading.</p>
+        <p class="quiet-hint" data-heading-dropzone>No active tasks under this heading.</p>
       {:else}
         <ul class="spine-list">
           {#each hTasks as task (task.id)}
@@ -1684,6 +1689,17 @@
     font-size: 12.5px;
     color: var(--muted);
     margin: 4px 0 8px;
+    box-sizing: border-box;
+    min-height: 32px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    outline: 1px dashed transparent;
+    outline-offset: -1px;
+  }
+
+  .quiet-hint:global(.drop-target-active) {
+    background: var(--accent-soft);
+    outline-color: var(--select-border);
   }
 
   .empty-state {

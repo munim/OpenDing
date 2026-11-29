@@ -128,6 +128,7 @@ describe('ProjectView (v57)', () => {
     const tags: TagEntity[] = [{ id: 'tag1', name: 'web', parent_id: null, shortcut_slot: null }];
     const headings: HeadingEntity[] = [
       { id: 'h1', project_id: 'p1', title: 'Design', archived_at: null },
+      { id: 'h2', project_id: 'p1', title: 'Launch', archived_at: null },
     ];
     const tasks: Task[] = [
       makeTask({
@@ -173,6 +174,12 @@ describe('ProjectView (v57)', () => {
     expect(screen.getByTestId('proj-meta-bar')).toBeInTheDocument();
     expect(screen.getByTestId('proj-tags-pill')).toHaveTextContent('#web');
     expect(screen.getByTestId('proj-effort-sum')).toHaveTextContent('1h 15m');
+
+    const emptyHeading = screen.getByTestId('project-heading-section-h2');
+    expect(emptyHeading).toHaveAttribute('data-heading-id', 'h2');
+    expect(emptyHeading.querySelector('[data-heading-dropzone]')).toHaveTextContent(
+      'No active tasks under this heading.',
+    );
 
     // Notes render live Markdown with zero formatting toolbar
     expect(screen.getByTestId('proj-notes-preview').querySelector('strong')).toHaveTextContent('v1');

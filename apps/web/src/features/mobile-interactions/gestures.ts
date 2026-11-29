@@ -8,8 +8,10 @@
  *   - Deep left (< -116px)    -> Complete & Log
  * - Long-press drag (350ms hold): lifts floating `.touch-drag-ghost` and
  *   places `.magic-drop-line` insertion indicator for reordering or dropping
- *   onto This Evening / Daytime / Upcoming date blocks.
+ *   onto This Evening / Daytime / Upcoming date blocks, or highlights a project heading target.
  */
+
+import { resolveHeadingDropTarget } from '../dnd/desktopDnd';
 
 export const VERTICAL_SCROLL_RATIO = 0.8;
 export const VERTICAL_DISAMBIGUATION_MIN_DY = 6;
@@ -35,6 +37,7 @@ export type DragDropTarget =
   | { kind: 'evening' }
   | { kind: 'daytime' }
   | { kind: 'date'; dateIso: string }
+  | { kind: 'heading'; headingId: string }
   | { kind: 'row'; taskId: string; position: 'before' | 'after' }
   | null;
 
@@ -262,6 +265,15 @@ export function resolveDropTargetAtPoint(
     };
   }
 
+  const heading = resolveHeadingDropTarget(under);
+  if (heading) {
+    return {
+      target: { kind: 'heading', headingId: heading.headingId },
+      rowEl: null,
+      sectionEl: heading.element,
+    };
+  }
+
   if (sectionEl) {
     if (sectionEl.dataset.dropEvening !== undefined) {
       return { target: { kind: 'evening' }, rowEl: null, sectionEl };
@@ -315,7 +327,7 @@ export function startTouchDragDomSession(
     activeDropLine?.remove();
     activeDropLine = null;
     if (activeSectionEl) {
-      activeSectionEl.classList.remove('drop-hover');
+      activeSectionEl.classList.remove('drop-hover', 'drop-target-active');
       activeSectionEl = null;
     }
   }
@@ -340,7 +352,9 @@ export function startTouchDragDomSession(
     }
 
     if (resolved.sectionEl) {
-      resolved.sectionEl.classList.add('drop-hover');
+      resolved.sectionEl.classList.add(
+        resolved.target?.kind === 'heading' ? 'drop-target-active' : 'drop-hover',
+      );
       activeSectionEl = resolved.sectionEl;
       if (resolved.target?.kind === 'evening' && !activeDropLine) {
         const line = doc.createElement('div');

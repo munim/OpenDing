@@ -356,6 +356,63 @@ describe('M1-11 Mobile Interactions components', () => {
     expect(afterDragMove.defaultPrevented).toBe(false);
   });
 
+  it('MobileTaskRow long-press highlights and drops onto an editable empty project heading', async () => {
+    vi.useFakeTimers();
+    const task = makeTask({ id: 't-mob' });
+    const onTouchDrop = vi.fn();
+    const { container } = render(MobileTaskRow, {
+      props: { context: makeContext(task), todayIso: TODAY, onTouchDrop },
+    });
+    const wrap = container.querySelector('.mob-row-wrap')!;
+    const group = document.createElement('div');
+    group.dataset.headingId = 'h-launch';
+    group.setAttribute('data-heading-readonly', '');
+    group.innerHTML = `
+      <div class="sec-head proj-sec-head"><h2>Launch</h2></div>
+      <p class="quiet-hint" data-heading-dropzone>No active tasks under this heading.</p>
+    `;
+    document.body.appendChild(group);
+    const header = group.querySelector('.proj-sec-head')!;
+    const hint = group.querySelector('[data-heading-dropzone]')!;
+    const hitTest = vi.fn().mockReturnValue(wrap);
+    const originalHitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: hitTest });
+    const pointer = { pointerId: 1, pointerType: 'touch', clientX: 120 };
+
+    async function move(target: Element, clientY: number) {
+      hitTest.mockReturnValue(target);
+      await fireEvent.pointerMove(window, { ...pointer, clientY });
+    }
+
+    try {
+      await fireEvent.pointerDown(wrap, { ...pointer, clientY: 100 });
+      vi.advanceTimersByTime(350);
+      expect(screen.getByTestId('touch-drag-ghost')).toBeInTheDocument();
+
+      await move(hint, 280);
+      expect(hint).not.toHaveClass('drop-target-active');
+      group.removeAttribute('data-heading-readonly');
+
+      await move(header.querySelector('h2')!, 240);
+      expect(header).toHaveClass('drop-target-active');
+      await move(hint, 280);
+      expect(header).not.toHaveClass('drop-target-active');
+      expect(hint).toHaveClass('drop-target-active');
+      expect(screen.queryByTestId('magic-drop-line')).not.toBeInTheDocument();
+
+      await fireEvent.pointerUp(window, { ...pointer, clientY: 280 });
+      expect(onTouchDrop).toHaveBeenCalledExactlyOnceWith('t-mob', {
+        kind: 'heading',
+        headingId: 'h-launch',
+      });
+      expect(hint).not.toHaveClass('drop-target-active');
+      expect(screen.queryByTestId('touch-drag-ghost')).not.toBeInTheDocument();
+    } finally {
+      if (originalHitTest) Object.defineProperty(document, 'elementFromPoint', originalHitTest);
+      else Reflect.deleteProperty(document, 'elementFromPoint');
+    }
+  });
+
   it('MobileTaskEditor flushes debounced content before executing Task Actions sheet mutations', async () => {
     const task = makeTask({ id: 't-ed', title: 'Initial title', notes: 'Initial notes' });
     const callOrder: string[] = [];

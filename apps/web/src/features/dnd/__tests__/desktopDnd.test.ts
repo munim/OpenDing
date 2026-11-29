@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import appSource from '../../../App.svelte?raw';
 import type { OrderEntry, Task } from '../../../lib/engine/client';
+import projectViewSource from '../../projects/ProjectView.svelte?raw';
 import Sidebar from '../../sidebar/Sidebar.svelte';
 import {
   clearActiveDragIds,
@@ -319,6 +321,96 @@ describe('desktopDnd helpers & DOM action', () => {
 
     action.destroy();
     container.remove();
+  });
+
+  it('highlights an empty heading header or hint and clears the highlight when the task leaves or drops', () => {
+    const container = document.createElement('div');
+    const hintCopy = 'No active tasks under this heading.';
+    container.innerHTML = `
+      <div data-testid="engine-task-row" data-task-id="t1" draggable="true">Task 1</div>
+      <div class="proj-heading-group" data-heading-id="h1">
+        <div class="sec-head proj-sec-head"><h2>Launch</h2></div>
+        <p class="quiet-hint" data-heading-dropzone>${hintCopy}</p>
+      </div>
+    `;
+    document.body.appendChild(container);
+    const row = container.querySelector('[data-task-id="t1"]')!;
+    const group = container.querySelector('.proj-heading-group')!;
+    const header = group.querySelector('.proj-sec-head')!;
+    const title = header.querySelector('h2')!;
+    const hint = group.querySelector('[data-heading-dropzone]')!;
+    const onDropHeading = vi.fn();
+    const onReorderRow = vi.fn();
+    const action = desktopDnd(container, { getSelectedIds: () => [], onDropHeading, onReorderRow });
+    const taskTransfer = { setData: vi.fn(), types: [DND_MIME_TYPE], dropEffect: 'none' };
+    const fileTransfer = { ...taskTransfer, types: ['Files'] };
+
+    function drag(type: string, target: Element, relatedTarget?: Element, transfer = taskTransfer) {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, relatedTarget });
+      Object.defineProperty(event, 'dataTransfer', { value: transfer });
+      target.dispatchEvent(event);
+      return event;
+    }
+
+    try {
+      expect(hint).not.toHaveClass('drop-target-active');
+      drag('dragstart', row);
+      expect(hint).not.toHaveClass('drop-target-active');
+
+      drag('dragenter', title);
+      drag('dragleave', header, title);
+      expect(header).toHaveClass('drop-target-active');
+
+      expect(drag('dragover', hint).defaultPrevented).toBe(true);
+      expect(taskTransfer.dropEffect).toBe('move');
+      drag('dragleave', title, hint);
+      expect(header).not.toHaveClass('drop-target-active');
+      expect(hint).toHaveClass('drop-target-active');
+      expect(hint.textContent).toBe(hintCopy);
+
+      drag('dragleave', hint, group);
+      expect(hint).not.toHaveClass('drop-target-active');
+
+      group.setAttribute('data-heading-readonly', '');
+      expect(drag('dragover', hint).defaultPrevented).toBe(false);
+      expect(drag('drop', hint).defaultPrevented).toBe(false);
+      group.removeAttribute('data-heading-readonly');
+
+      // File transfers must not use the still-active task IDs as a fallback.
+      drag('dragstart', row);
+      expect(drag('dragover', hint, undefined, fileTransfer).defaultPrevented).toBe(false);
+      expect(drag('drop', hint, undefined, fileTransfer).defaultPrevented).toBe(false);
+      expect(hint).not.toHaveClass('drop-target-active');
+      expect(onDropHeading).not.toHaveBeenCalled();
+
+      drag('dragstart', row);
+      drag('dragover', hint);
+      drag('dragend', row);
+      expect(hint).not.toHaveClass('drop-target-active');
+
+      drag('dragstart', row);
+      drag('dragover', hint);
+      expect(drag('drop', hint).defaultPrevented).toBe(true);
+      expect(onDropHeading).toHaveBeenCalledExactlyOnceWith({ draggedIds: ['t1'], headingId: 'h1' });
+      expect(onReorderRow).not.toHaveBeenCalled();
+      expect(hint).not.toHaveClass('drop-target-active');
+      expect(document.body).not.toHaveClass('is-dragging-task');
+      expect(hint.textContent).toBe(hintCopy);
+    } finally {
+      action.destroy();
+      container.remove();
+    }
+  });
+
+  it('uses paint-only styles for active heading headers and empty hint dropzones', () => {
+    // JSDOM cannot measure geometry; guard the CSS properties changed by the drag class.
+    const headerStyle = appSource.match(
+      /:global\(\.sec-head\.drop-target-active\),\s*:global\(\.proj-sec-head\.drop-target-active\)\s*\{([^}]+)\}/,
+    )?.[1];
+    const hintStyle = projectViewSource.match(/\.quiet-hint:global\(\.drop-target-active\)\s*\{([^}]+)\}/)?.[1];
+
+    expect(headerStyle?.match(/[\w-]+(?=:)/g)).toEqual(['background', 'box-shadow', 'border-radius']);
+    expect(hintStyle?.match(/[\w-]+(?=:)/g)).toEqual(['background', 'outline-color']);
   });
 
   it('transfers multi-selected batch IDs to Sidebar drop targets and resolves heading-section IDs', async () => {
