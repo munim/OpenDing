@@ -79,6 +79,30 @@ export interface DesktopDndOptions {
   onDropHeading?: (payload: HeadingDropPayload) => void | Promise<void>;
 }
 
+export function resolveHeadingDropTarget(
+  target: Element | null,
+  getProjectHeadings?: DesktopDndOptions['getProjectHeadings'],
+): { element: HTMLElement; headingId: string } | null {
+  const element = target?.closest<HTMLElement>(HEADING_DROP_TARGET_SELECTOR);
+  if (!element || element.closest('[data-heading-readonly]')) return null;
+
+  const groupEl = element.closest<HTMLElement>(
+    '[data-heading-id], [data-testid^="project-heading-section-"]',
+  );
+  if (groupEl?.dataset.headingId) return { element, headingId: groupEl.dataset.headingId };
+
+  const testId = groupEl?.dataset.testid;
+  if (testId?.startsWith('project-heading-section-')) {
+    const headingId = testId.slice('project-heading-section-'.length);
+    return headingId ? { element, headingId } : null;
+  }
+
+  const title = element.querySelector('h2.project-heading')?.textContent?.trim();
+  if (!title) return null;
+  const headingId = getProjectHeadings?.().find((heading) => heading.title.trim() === title)?.id;
+  return headingId ? { element, headingId } : null;
+}
+
 let activeDragIds: string[] = [];
 const dragCleanupListeners = new Set<() => void>();
 
@@ -308,25 +332,6 @@ export function desktopDnd(
     dragOriginBlocked = false;
   }
 
-  function findHeadingId(headingTarget: HTMLElement): string | null {
-    const groupEl = headingTarget.closest<HTMLElement>(
-      '[data-heading-id], [data-testid^="project-heading-section-"]',
-    );
-    if (groupEl?.hasAttribute('data-heading-readonly')) return null;
-    if (groupEl?.dataset.headingId) return groupEl.dataset.headingId;
-    const testId = groupEl?.dataset.testid;
-    if (testId && testId.startsWith('project-heading-section-')) {
-      return testId.slice('project-heading-section-'.length);
-    }
-    const titleEl = headingTarget.querySelector<HTMLElement>('h2.project-heading');
-    if (!titleEl) return null;
-    const title = titleEl.textContent?.trim();
-    if (!title) return null;
-    const headings = options.getProjectHeadings?.() ?? [];
-    const match = headings.find((h) => h.title.trim() === title);
-    return match?.id ?? null;
-  }
-
   function collectSiblingTaskIds(rowEl: HTMLElement): string[] {
     const list = rowEl.closest('ul.spine-list');
     const scope = list ?? node;
@@ -409,16 +414,17 @@ export function desktopDnd(
 
     clearRowIndicator();
 
-    const headingTarget = target.closest<HTMLElement>(HEADING_DROP_TARGET_SELECTOR);
-    if (headingTarget && options.onDropHeading && findHeadingId(headingTarget)) {
+    const heading = options.onDropHeading &&
+      resolveHeadingDropTarget(target, options.getProjectHeadings);
+    if (heading) {
       event.preventDefault();
       if (event.dataTransfer) {
         event.dataTransfer.dropEffect = 'move';
       }
-      if (hoveredHeadingEl !== headingTarget) {
+      if (hoveredHeadingEl !== heading.element) {
         clearHeadingIndicator();
-        hoveredHeadingEl = headingTarget;
-        headingTarget.classList.add('drop-target-active');
+        hoveredHeadingEl = heading.element;
+        hoveredHeadingEl.classList.add('drop-target-active');
       }
       return;
     }
@@ -478,15 +484,14 @@ export function desktopDnd(
       }
     }
 
-    const headingTarget = target?.closest<HTMLElement>(HEADING_DROP_TARGET_SELECTOR);
-    if (headingTarget && options.onDropHeading) {
-      const headingId = findHeadingId(headingTarget);
+    const heading = resolveHeadingDropTarget(target, options.getProjectHeadings);
+    if (heading && options.onDropHeading) {
       const draggedIds = parseTransferTaskIds(event.dataTransfer);
-      if (headingId && draggedIds.length > 0) {
+      if (draggedIds.length > 0) {
         event.preventDefault();
         event.stopPropagation();
         finishTaskDrag();
-        void options.onDropHeading({ draggedIds, headingId });
+        void options.onDropHeading({ draggedIds, headingId: heading.headingId });
         return;
       }
     }
