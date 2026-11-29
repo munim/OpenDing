@@ -145,6 +145,7 @@
 
   let cardEl = $state<HTMLDivElement | null>(null);
   let titleInputEl = $state<HTMLTextAreaElement | null>(null);
+  let titleMirrorEl = $state<HTMLSpanElement | null>(null);
   let notesAreaEl = $state<HTMLTextAreaElement | null>(null);
 
   let whenBtnEl = $state<HTMLButtonElement | null>(null);
@@ -376,17 +377,38 @@
     addBtn?.click();
   }
 
+  function isCaretOnLastTitleLine(title: HTMLTextAreaElement): boolean {
+    const caret = title.selectionEnd;
+    if (title.selectionStart !== caret) return false;
+    if (caret === title.value.length) return true;
+
+    const text = titleMirrorEl?.firstChild;
+    if (!text) return false;
+
+    const range = document.createRange();
+    range.setStart(text, caret);
+    range.collapse(true);
+    // At a soft-wrap boundary the range can touch both lines. Leave that ArrowDown to the browser.
+    const caretRect = range.getBoundingClientRect();
+    range.setStart(text, title.value.length);
+    range.collapse(true);
+    const lastLineRect = range.getBoundingClientRect();
+    return caretRect.height > 0 && lastLineRect.height > 0 && caretRect.top === lastLineRect.top;
+  }
+
   function handleTitleKeydown(event: KeyboardEvent): void {
     if (event.key === 'Enter' && !event.isComposing) {
       event.preventDefault();
     }
     if (
       event.key === 'ArrowDown' &&
+      !event.isComposing &&
       !event.shiftKey &&
       !event.metaKey &&
       !event.ctrlKey &&
       !event.altKey
     ) {
+      if (!isCaretOnLastTitleLine(event.currentTarget as HTMLTextAreaElement)) return;
       event.preventDefault();
       focusNotesArea();
     }
@@ -756,7 +778,7 @@
         </button>
       </div>
 
-      <div class="task-title-field te-card-title" data-title={draftTitle}>
+      <div class="task-title-field te-card-title">
         <textarea
           bind:this={titleInputEl}
           rows="1"
@@ -771,6 +793,9 @@
           onkeydown={handleTitleKeydown}
           onblur={() => void flushContentNow()}
         ></textarea>
+        <span class="task-title-mirror" aria-hidden="true" bind:this={titleMirrorEl}>
+          {draftTitle.replace(/\r\n?/g, '\n') + ' '}
+        </span>
       </div>
     </div>
 

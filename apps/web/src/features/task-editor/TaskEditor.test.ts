@@ -368,7 +368,9 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     const titleInput = screen.getByTestId('task-editor-title');
     await fireEvent.input(titleInput, { target: { value: 'Updated title\n quietly' } });
     expect(titleInput).toHaveValue('Updated title quietly');
-    expect(titleInput.parentElement).toHaveAttribute('data-title', 'Updated title quietly');
+    expect(titleInput.parentElement?.querySelector('.task-title-mirror')).toHaveTextContent(
+      'Updated title quietly',
+    );
     expect(callbacks.onSaveContent).not.toHaveBeenCalled();
 
     vi.advanceTimersByTime(250);
@@ -376,6 +378,30 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
       title: 'Updated title quietly',
       notes: '',
     });
+  });
+
+  it.each([
+    { line: 'single line', wrapAt: Infinity, caret: 2, movesToNotes: true },
+    { line: 'earlier visual line', wrapAt: 10, caret: 2, movesToNotes: false },
+    { line: 'last visual line', wrapAt: 10, caret: 15, movesToNotes: true },
+  ])('handles ArrowDown on the $line of the title', async ({ wrapAt, caret, movesToNotes }) => {
+    renderEditor();
+    const title = screen.getByTestId<HTMLTextAreaElement>('task-editor-title');
+    const notes = screen.getByTestId('task-editor-notes');
+    const range = document.createRange();
+    // jsdom does not lay out soft-wrapped text; supply the mirror's visual line positions.
+    Object.defineProperty(range, 'getBoundingClientRect', {
+      value: () => new DOMRect(0, range.startOffset < wrapAt ? 0 : 20, 0, 20),
+    });
+    vi.spyOn(document, 'createRange').mockReturnValue(range);
+
+    title.focus();
+    title.setSelectionRange(caret, caret);
+    const arrowDown = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    await fireEvent(title, arrowDown);
+
+    expect(arrowDown.defaultPrevented).toBe(movesToNotes);
+    expect(movesToNotes ? notes : title).toHaveFocus();
   });
 
   it('flushes immediately on outside click (not pointerdown) and on Esc', async () => {

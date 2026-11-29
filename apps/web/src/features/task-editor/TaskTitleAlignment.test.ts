@@ -16,7 +16,8 @@ const layout = nodeProcess
   .readFileSync(`${nodeProcess.cwd()}/src/styles/layout.css`, 'utf8');
 
 function declarations(source: string, selector: string): string {
-  const rule = new RegExp(`^ *${selector.replaceAll('.', '\\.')} *\\{([^}]*)\\}`, 'gm');
+  const escapedSelector = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rule = new RegExp(`^ *${escapedSelector} *\\{([^}]*)\\}`, 'gm');
   return Array.from(source.matchAll(rule), ([, body]) => body).join('\n');
 }
 
@@ -63,8 +64,8 @@ describe('first-line checkbox alignment', () => {
     ['mobile', mobileEditor, '.mob-ed-top'],
   ])('anchors the %s editor checkbox while its title field grows', (_name, source, selector) => {
     expect(declarations(source, selector)).toContain('align-items: flex-start;');
-    expect(source).toMatch(/class="task-title-field [^"]+" data-title=\{draftTitle\}>\s*<textarea/);
+    expect(source).toMatch(/class="task-title-field [^"]+"(?: data-title=\{draftTitle\})?>\s*<textarea/);
     expect(declarations(layout, '.task-title-field')).toContain('line-height: var(--task-title-line-height);');
-    expect(declarations(layout, '.task-title-field::after')).toContain('content: attr(data-title)');
+    expect(declarations(layout, '.task-title-field[data-title]::after')).toContain('content: attr(data-title)');
   });
 });
