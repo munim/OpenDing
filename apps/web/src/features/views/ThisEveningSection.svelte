@@ -2,6 +2,12 @@
   import type { Snippet } from 'svelte';
   import type { Task } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
+  import {
+    finishTaskDrag,
+    hasTaskDragPayload,
+    onTaskDragCleanup,
+    parseTransferTaskIds,
+  } from '../dnd';
   import { formatEffort, isTaskClosed, type TaskRowContext } from './model';
   import TaskRow from './TaskRow.svelte';
 
@@ -60,8 +66,14 @@
     }
   }
 
+  $effect(() =>
+    onTaskDragCleanup(() => {
+      dragHover = false;
+    }),
+  );
+
   function handleDragOver(event: DragEvent): void {
-    if (!onDropTask) return;
+    if (!onDropTask || !hasTaskDragPayload(event.dataTransfer)) return;
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'move';
@@ -77,22 +89,18 @@
   }
 
   function handleDrop(event: DragEvent): void {
-    if (!onDropTask) return;
+    if (!onDropTask || !hasTaskDragPayload(event.dataTransfer)) return;
     event.preventDefault();
     dragHover = false;
-    const raw =
-      event.dataTransfer?.getData('text/opending-task-id') ||
-      event.dataTransfer?.getData('text/plain') ||
-      '';
-    const ids = raw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const ids = parseTransferTaskIds(event.dataTransfer);
+    finishTaskDrag();
     if (ids.length > 0) {
       onDropTask(ids);
     }
   }
 </script>
+
+<svelte:window ondragend={() => (dragHover = false)} />
 
 <section
   class="evening-section"
@@ -100,6 +108,7 @@
   data-drop-evening="1"
   data-testid="this-evening-section"
   aria-label="This Evening"
+  ondragenter={handleDragOver}
   ondragover={handleDragOver}
   ondragleave={handleDragLeave}
   ondrop={handleDrop}

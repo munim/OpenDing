@@ -3,6 +3,12 @@
   import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
   import {
+    finishTaskDrag,
+    hasTaskDragPayload,
+    onTaskDragCleanup,
+    parseTransferTaskIds,
+  } from '../dnd';
+  import {
     buildPlanMap,
     collectScopeTags,
     forecastTemplateDateInWindow,
@@ -224,8 +230,14 @@
     planningDateIso = null;
   }
 
+  $effect(() =>
+    onTaskDragCleanup(() => {
+      dragOverDate = null;
+    }),
+  );
+
   function handleDragOver(dateIso: string, event: DragEvent): void {
-    if (!onDropOnDate) return;
+    if (!onDropOnDate || !hasTaskDragPayload(event.dataTransfer)) return;
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'move';
@@ -233,29 +245,28 @@
     dragOverDate = dateIso;
   }
 
-  function handleDragLeave(dateIso: string): void {
+  function handleDragLeave(dateIso: string, event: DragEvent): void {
+    const current = event.currentTarget as HTMLElement | null;
+    const related = event.relatedTarget as Node | null;
+    if (current && related && current.contains(related)) return;
     if (dragOverDate === dateIso) {
       dragOverDate = null;
     }
   }
 
   function handleDrop(dateIso: string, event: DragEvent): void {
-    if (!onDropOnDate) return;
+    if (!onDropOnDate || !hasTaskDragPayload(event.dataTransfer)) return;
     event.preventDefault();
     dragOverDate = null;
-    const raw =
-      event.dataTransfer?.getData('text/opending-task-id') ||
-      event.dataTransfer?.getData('text/plain') ||
-      '';
-    const ids = raw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const ids = parseTransferTaskIds(event.dataTransfer);
+    finishTaskDrag();
     if (ids.length > 0) {
       onDropOnDate(dateIso, ids);
     }
   }
 </script>
+
+<svelte:window ondragend={() => (dragOverDate = null)} />
 
 <section class="view-root" data-testid="upcoming-view" aria-label="Upcoming">
   <header class="page-head">
@@ -289,8 +300,9 @@
         data-clear={day.isClear ? 'true' : 'false'}
         role="region"
         aria-label={day.heading}
+        ondragenter={(e) => handleDragOver(day.iso, e)}
         ondragover={(e) => handleDragOver(day.iso, e)}
-        ondragleave={() => handleDragLeave(day.iso)}
+        ondragleave={(e) => handleDragLeave(day.iso, e)}
         ondrop={(e) => handleDrop(day.iso, e)}
       >
         <div class="upcoming-row-head" data-drop-date={day.iso}>

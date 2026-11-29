@@ -153,20 +153,47 @@
     }
   }
 
+  function isFileDrag(event: DragEvent): boolean {
+    const types = event.dataTransfer?.types;
+    if (!types || types.length === 0) return true;
+    return Array.from(types).includes('Files');
+  }
+
+  function extractDroppedFile(dataTransfer: DataTransfer | null): File | null {
+    const direct = dataTransfer?.files?.[0];
+    if (direct) return direct;
+    const items = dataTransfer?.items;
+    if (!items) return null;
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) return file;
+      }
+    }
+    return null;
+  }
+
   function handleDragOver(event: DragEvent): void {
+    if (!isFileDrag(event)) return;
     event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'copy';
+    }
     dragActive = true;
   }
 
   function handleDragLeave(event: DragEvent): void {
-    event.preventDefault();
+    const current = event.currentTarget as HTMLElement | null;
+    const related = event.relatedTarget as Node | null;
+    if (current && related && current.contains(related)) return;
     dragActive = false;
   }
 
   function handleDrop(event: DragEvent): void {
+    if (!isFileDrag(event)) return;
     event.preventDefault();
     dragActive = false;
-    const file = event.dataTransfer?.files?.[0];
+    const file = extractDroppedFile(event.dataTransfer);
     if (file) {
       void ingestFile(file);
     }
@@ -234,6 +261,8 @@
   }
 </script>
 
+<svelte:window ondragend={() => (dragActive = false)} />
+
 <section
   class="wizard-card"
   data-testid="import-wizard"
@@ -257,6 +286,7 @@
     class="dropzone"
     class:drag-active={dragActive}
     data-testid="import-dropzone"
+    ondragenter={handleDragOver}
     ondragover={handleDragOver}
     ondragleave={handleDragLeave}
     ondrop={handleDrop}

@@ -1,6 +1,13 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { onDestroy, type Snippet } from 'svelte';
   import Icon from '../../lib/icons/Icon.svelte';
+  import {
+    DND_MIME_TYPE,
+    finishTaskDrag,
+    getActiveDragIds,
+    isDragBlockedTarget,
+    setActiveDragIds,
+  } from '../dnd';
   import {
     formatShortDate,
     formatTimestampDate,
@@ -31,6 +38,7 @@
   const task = $derived(context.task);
   const isCompleted = $derived(task.lifecycle.status === 'completed');
   const isCanceled = $derived(task.lifecycle.status === 'canceled');
+  const isTrashed = $derived(task.trashed_at !== null);
   const scheduledDate = $derived(getTaskScheduledDate(context.plan));
   const stopDate = $derived.by(() => {
     if (task.lifecycle.status === 'completed' || task.lifecycle.status === 'canceled') {
@@ -39,8 +47,37 @@
     return null;
   });
 
+  let dragOriginBlocked = false;
+  let isDragSource = false;
+
+  onDestroy(() => {
+    if (isDragSource && getActiveDragIds().includes(task.id)) {
+      finishTaskDrag();
+    }
+  });
+
+  function handlePointerOriginDown(event: PointerEvent | MouseEvent): void {
+    dragOriginBlocked = isDragBlockedTarget(event.target);
+  }
+
+  function clearDragOriginGuard(): void {
+    dragOriginBlocked = false;
+  }
+
+  function handleDragEnd(): void {
+    dragOriginBlocked = false;
+    isDragSource = false;
+  }
+
   function handleDragStart(event: DragEvent): void {
-    event.dataTransfer?.setData('text/opending-task-id', task.id);
+    if (isTrashed || dragOriginBlocked || isDragBlockedTarget(event.target)) {
+      dragOriginBlocked = false;
+      event.preventDefault();
+      return;
+    }
+    isDragSource = true;
+    setActiveDragIds([task.id]);
+    event.dataTransfer?.setData(DND_MIME_TYPE, task.id);
     event.dataTransfer?.setData('text/plain', task.id);
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
@@ -49,14 +86,21 @@
   }
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <li
   class="spine-row task-row"
   class:completed={isCompleted}
   class:canceled={isCanceled}
   data-testid="engine-task-row"
   data-task-id={task.id}
-  draggable="true"
+  draggable={!isTrashed}
+  onpointerdowncapture={handlePointerOriginDown}
+  onmousedowncapture={handlePointerOriginDown}
+  onpointerup={clearDragOriginGuard}
+  onmouseup={clearDragOriginGuard}
+  onpointercancel={clearDragOriginGuard}
   ondragstart={handleDragStart}
+  ondragend={handleDragEnd}
 >
   <div class="spine-check">
     <button
@@ -102,10 +146,15 @@
   <div class="spine-content">
     <div class="title-line">
       {#if context.showStartPrefix && scheduledDate}
-        <span class="start-prefix">{formatShortDate(scheduledDate)}</span>
+        <span class="start-prefix" data-no-drag="true">{formatShortDate(scheduledDate)}</span>
       {/if}
       {#if context.showTodayStar && context.isToday}
-        <span class="today-star" data-testid="today-star-marker" title="Planned for Today">
+        <span
+          class="today-star"
+          data-testid="today-star-marker"
+          data-no-drag="true"
+          title="Planned for Today"
+        >
           <Icon name="star" size={13} />
         </span>
       {/if}
@@ -133,27 +182,36 @@
         {/if}
 
         {#if task.deadline}
-          <span class="spine-meta-item" class:overdue-meta={context.isOverdue}>
+          <span
+            class="spine-meta-item"
+            class:overdue-meta={context.isOverdue}
+            data-testid={`views-row-deadline-${task.id}`}
+            data-no-drag="true"
+          >
             <Icon name="flag" size={12.5} />
             <span>{task.deadline}</span>
           </span>
         {/if}
 
         {#if task.effort_minutes}
-          <span class="spine-meta-item">
+          <span
+            class="spine-meta-item"
+            data-testid={`views-row-effort-${task.id}`}
+            data-no-drag="true"
+          >
             <Icon name="clock" size={12.5} />
             <span>{task.effort_minutes}m</span>
           </span>
         {/if}
 
         {#if task.repeat_occurrence}
-          <span class="spine-meta-item" title="Repeating occurrence">
+          <span class="spine-meta-item" data-no-drag="true" title="Repeating occurrence">
             <Icon name="repeat" size={12.5} />
           </span>
         {/if}
 
         {#if task.notes.trim().length > 0}
-          <span class="spine-meta-item" title="Has notes">
+          <span class="spine-meta-item" data-no-drag="true" title="Has notes">
             <Icon name="notes" size={12.5} />
           </span>
         {/if}
@@ -169,7 +227,7 @@
         {/each}
 
         {#if context.showStopDate && stopDate}
-          <span class="spine-meta-item stop-date">
+          <span class="spine-meta-item stop-date" data-no-drag="true">
             {isCanceled ? 'Canceled' : 'Logged'} · {formatShortDate(stopDate)}
           </span>
         {/if}
