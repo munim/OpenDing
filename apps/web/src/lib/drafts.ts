@@ -16,6 +16,12 @@ export interface LoadedFieldDraft {
   storageKey: string;
 }
 
+export interface ListedFieldDraft extends LoadedFieldDraft {
+  suffix: string;
+  baseValue: string;
+  updatedAt: number;
+}
+
 export interface ScopedSaveQueue {
   enqueue<T>(entityId: string, runner: () => Promise<T>, originScope?: string): Promise<T>;
 }
@@ -241,6 +247,52 @@ export function loadFieldDraftWithMeta(
 
 export function loadFieldDraft(key: string, persistedValue: string): string | null {
   return loadFieldDraftWithMeta(key, persistedValue)?.value ?? null;
+}
+
+export function listFieldDraftsByPrefix(prefix: string): ListedFieldDraft[] {
+  const resolvedPrefix = resolveFieldDraftKey(prefix);
+  const matchingKeys: string[] = [];
+  const storage = getBrowserStorage();
+  if (!storage) {
+    for (const k of memoryFallback.keys()) {
+      if (k.startsWith(resolvedPrefix)) matchingKeys.push(k);
+    }
+  } else {
+    try {
+      const len = typeof storage.length === 'number' ? storage.length : 0;
+      for (let i = 0; i < len; i += 1) {
+        const k = typeof storage.key === 'function' ? storage.key(i) : null;
+        if (k && k.startsWith(resolvedPrefix)) matchingKeys.push(k);
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  const results: ListedFieldDraft[] = [];
+  for (const storageKey of matchingKeys) {
+    const raw = readRawDraft(storageKey);
+    if (raw === null) continue;
+    try {
+      const parsed = JSON.parse(raw) as Partial<FieldDraftRecord> | null;
+      if (!parsed || typeof parsed.value !== 'string') {
+        removeRawDraft(storageKey);
+        continue;
+      }
+      results.push({
+        suffix: storageKey.slice(resolvedPrefix.length),
+        value: parsed.value,
+        baseValue: typeof parsed.baseValue === 'string' ? parsed.baseValue : '',
+        updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+        token: typeof parsed.token === 'string' ? parsed.token : '',
+        storageKey,
+      });
+    } catch {
+      removeRawDraft(storageKey);
+    }
+  }
+  results.sort((a, b) => a.updatedAt - b.updatedAt);
+  return results;
 }
 
 /**

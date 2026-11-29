@@ -2788,3 +2788,76 @@ async fn ws_connected_before_project_and_task_creation_receives_live_presence_wi
     let _ = alice_ws2.close(None).await;
     let _ = bob_ws.close(None).await;
 }
+
+#[tokio::test]
+async fn revoked_pat_on_open_ws_and_sse_blocks_outgoing_presence_and_closes_streams() {
+    let server = LiveServer::start(Duration::from_secs(30)).await;
+    let (alice, alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (bob, bob_pat) = server.create_user_with_pat("bob", &["sync"]).await;
+    let project_id = server.seed_shared_project(alice, bob).await;
+
+    // Open both a WS and an SSE stream for Bob while his PAT is valid.
+    let (mut bob_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={bob_pat}")))
+            .await
+            .unwrap();
+    let bob_sse_resp = server
+        .client
+        .get(server.http_url(&format!("/api/v1/realtime/sse?token={bob_pat}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_sse_resp.status(), reqwest::StatusCode::OK);
+    let mut bob_sse = bob_sse_resp.bytes_stream();
+
+    // Revoke Bob's PAT while both streams remain open.
+    let pats = server.repo.list_pats(bob).await.unwrap();
+    assert_eq!(pats.len(), 1);
+    assert!(
+        server
+            .repo
+            .revoke_pat(pats[0].id, now_timestamp())
+            .await
+            .unwrap()
+    );
+
+    // Alice publishes presence on the shared project -> Bob's revoked WS and SSE MUST NOT
+    // receive any PresenceUpdate and MUST close cleanly!
+    let hb_resp = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .bearer_auth(&alice_pat)
+        .json(&serde_json::json!({
+            "action": "heartbeat",
+            "entity_kind": "project",
+            "entity_id": project_id.to_string(),
+            "client_id": "alice:tab1",
+            "field": "notes",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hb_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // WS must close without delivering any PresenceUpdate text frame.
+    let ws_next = timeout(Duration::from_secs(2), bob_ws.next())
+        .await
+        .expect("revoked WS should close promptly");
+    match ws_next {
+        None | Some(Ok(Message::Close(_))) | Some(Err(_)) => {}
+        Some(Ok(other)) => {
+            panic!("revoked WS must close without delivering presence, got {other:?}")
+        }
+    }
+
+    // SSE stream must reach EOF without emitting any presence_update data line.
+    let mut sse_body = String::new();
+    while let Ok(Some(chunk)) = timeout(Duration::from_secs(2), bob_sse.next()).await {
+        let bytes = chunk.unwrap();
+        sse_body.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    assert!(
+        !sse_body.contains("presence_update"),
+        "revoked SSE must not deliver PresenceUpdate, got: {sse_body}"
+    );
+}

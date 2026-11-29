@@ -976,6 +976,12 @@ async fn handle_ws_connection(
                 let Some(event) = maybe_event else {
                     break;
                 };
+                if matches!(&event, LiveDeltaEvent::PresenceUpdate { editors, .. } if !editors.is_empty())
+                    && !revalidate_ws_credential(&auth_state, user_id, &credential).await
+                {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
                 let Some(filtered) = filter_outgoing_event_for_user(
                     &auth_state,
                     user_id,
@@ -1068,7 +1074,7 @@ where
 {
     let auth_state = AuthState::from_ref(&state);
     let hub = RealtimeHub::from_ref(&state);
-    let (auth, _credential) = authenticate_realtime(&auth_state, &headers, &query).await?;
+    let (auth, credential) = authenticate_realtime(&auth_state, &headers, &query).await?;
     let (event_stream, initial_presence, snapshot_revision) =
         resolve_user_stream_and_presence(&auth_state, &hub, &auth).await?;
     let heartbeat_interval = hub.heartbeat_interval();
@@ -1077,6 +1083,7 @@ where
     let user_id = auth.user_id;
     tokio::spawn(async move {
         let mut event_stream = event_stream;
+        let credential = credential;
         let mut shown_entities: HashMap<(PresenceEntityKind, String), (u64, bool)> =
             initial_presence
                 .iter()
@@ -1116,6 +1123,11 @@ where
                     let Some(event) = maybe_event else {
                         break;
                     };
+                    if matches!(&event, LiveDeltaEvent::PresenceUpdate { editors, .. } if !editors.is_empty())
+                        && !revalidate_ws_credential(&auth_state, user_id, &credential).await
+                    {
+                        break;
+                    }
                     let Some(filtered) = filter_outgoing_event_for_user(
                         &auth_state,
                         user_id,

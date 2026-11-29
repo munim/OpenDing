@@ -4,6 +4,7 @@ import {
   clearAllFieldDrafts,
   loadFieldDraft,
   makeChecklistDraftKey,
+  saveFieldDraft,
 } from '../../lib/drafts';
 import type { DomainAction, EngineClient, OrderEntry, Task } from '../../lib/engine/client';
 import ChecklistEditor from './ChecklistEditor.svelte';
@@ -1096,6 +1097,137 @@ describe('ChecklistEditor', () => {
     expect(loadFieldDraft(makeChecklistDraftKey('t-rec', '__new__', 'u-rec'), '')).toBeNull();
 
     recovered.unmount();
+    clearAllFieldDrafts();
+  });
+
+  it('guards hide flush to live edits, deletes erased persisted steps on hide, retains footer draft on failure, recovers inline new steps, and preserves other tabs drafts and baselines on rejection', async () => {
+    // 1. Untouched recovered draft must NOT auto-publish on visibilitychange/pagehide,
+    //    while a locally erased persisted step DOES delete on hide.
+    const { client, dispatched } = makeMockEngine();
+    saveFieldDraft(
+      makeChecklistDraftKey('t-guard', 'c-g1', 'u-g'),
+      'Untouched recovered draft',
+      'Server g1',
+    );
+    const guardView = render(ChecklistEditor, {
+      props: {
+        taskId: 't-guard',
+        draftScope: 'u-g',
+        items: [
+          makeStep('c-g1', 'Server g1', false, 't-guard', 1),
+          makeStep('c-g2', 'Erase me', false, 't-guard', 2),
+        ],
+        engineClient: client,
+      },
+    });
+    const g2Input = screen.getByTestId('checklist-step-input-c-g2') as HTMLInputElement;
+    await fireEvent.focus(g2Input);
+    await fireEvent.input(g2Input, { target: { value: '' } });
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => {
+      expect(dispatched).toContainEqual({
+        type: 'delete_checklist_item',
+        item_id: 'c-g2',
+      });
+    });
+    expect(
+      dispatched.some(
+        (a) =>
+          (a as unknown as { type: string; item_id?: string }).type === 'upsert_checklist_item' &&
+          (a as unknown as { item_id?: string }).item_id === 'c-g1',
+      ),
+    ).toBe(false);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    guardView.unmount();
+
+    // 2. Inline new step (Enter below existing step) survives reload recovery!
+    const { client: inlineClient, dispatched: inlineDispatched } = makeMockEngine();
+    const inline1 = render(ChecklistEditor, {
+      props: {
+        taskId: 't-inline',
+        draftScope: 'u-inline',
+        items: [makeStep('c-in-1', 'Existing', false, 't-inline', 1)],
+        engineClient: inlineClient,
+      },
+    });
+    const in1Input = screen.getByTestId('checklist-step-input-c-in-1') as HTMLInputElement;
+    await fireEvent.focus(in1Input);
+    await fireEvent.keyDown(in1Input, { key: 'Enter' });
+    const allInputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(allInputs).toHaveLength(2);
+    const newInlineInput = allInputs[1]!;
+    await fireEvent.input(newInlineInput, { target: { value: 'Unsaved inline step' } });
+    expect(inlineDispatched).toHaveLength(0);
+    inline1.unmount();
+
+    // Reload -> unsaved inline step is recovered and commits cleanly on blur
+    const inline2 = render(ChecklistEditor, {
+      props: {
+        taskId: 't-inline',
+        draftScope: 'u-inline',
+        items: [makeStep('c-in-1', 'Existing', false, 't-inline', 1)],
+        engineClient: inlineClient,
+      },
+    });
+    const recoveredInputs = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(recoveredInputs).toHaveLength(2);
+    expect(recoveredInputs[1]!.value).toBe('Unsaved inline step');
+    await fireEvent.focus(recoveredInputs[1]!);
+    await fireEvent.blur(recoveredInputs[1]!);
+    await waitFor(() => {
+      expect(
+        inlineDispatched.some(
+          (a) =>
+            (a as unknown as { type: string; text?: string }).type === 'upsert_checklist_item' &&
+            (a as unknown as { text?: string }).text === 'Unsaved inline step',
+        ),
+      ).toBe(true);
+    });
+    inline2.unmount();
+
+    // 3. Rejected footer submit retains footer draft & does not clear it;
+    //    rejected step blur with deferred remote items does NOT advance baseline to rejected text;
+    //    tokenless delete never clobbers another tab's newer draft.
+    const { client: failClient } = makeMockEngine(true);
+    const failView = render(ChecklistEditor, {
+      props: {
+        taskId: 't-fail',
+        draftScope: 'u-fail',
+        items: [makeStep('c-f1', 'Remote v1', false, 't-fail', 1)],
+        engineClient: failClient,
+      },
+    });
+    const failFooter = screen.getByTestId('checklist-add-input') as HTMLInputElement;
+    await fireEvent.input(failFooter, { target: { value: 'Will fail footer' } });
+    await fireEvent.keyDown(failFooter, { key: 'Enter' });
+    await waitFor(() => {
+      expect(loadFieldDraft(makeChecklistDraftKey('t-fail', '__new__', 'u-fail'), '')).toBe(
+        'Will fail footer',
+      );
+    });
+
+    const f1Input = screen.getByTestId('checklist-step-input-c-f1') as HTMLInputElement;
+    await fireEvent.focus(f1Input);
+    await fireEvent.input(f1Input, { target: { value: 'Rejected edit' } });
+    // Remote update arrives while focused (queued as deferredItems)
+    await failView.rerender({
+      taskId: 't-fail',
+      draftScope: 'u-fail',
+      items: [makeStep('c-f1', 'Remote v2', false, 't-fail', 1)],
+      engineClient: failClient,
+    });
+    // Another tab overwrites storage draft token before blur
+    const otherTabKey = makeChecklistDraftKey('t-fail', 'c-f1', 'u-fail');
+    saveFieldDraft(otherTabKey, 'Other tab draft', 'Remote v2');
+    await fireEvent.blur(f1Input);
+    await waitFor(() => {
+      // Other tab's draft is intact, and rejected text did NOT overwrite deferred baseline
+      expect(loadFieldDraft(otherTabKey, 'Remote v2')).toBe('Other tab draft');
+    });
+
+    failView.unmount();
     clearAllFieldDrafts();
   });
 });
