@@ -694,6 +694,55 @@ describe('ProjectView (v57)', () => {
     clearFieldDraft(makeDraftKey('project', 'p-pres-a', 'notes'));
     clearFieldDraft(makeDraftKey('project', 'p-pres-b', 'title'));
   });
+
+  it('commits renamed project title on blur/Enter when remote presence arrives mid-rename and ends lease when tabbing to Markdown preview', async () => {
+    const onSaveProjectTitle = vi.fn(async () => true);
+    const ended: string[] = [];
+    const proj = makeProject({ id: 'p-rename-pres', title: 'Old Title', notes: 'Existing notes' });
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        project: proj,
+        tasks: [],
+        plans: [],
+        projects: [proj],
+        areas: [],
+        tags: [],
+        headings: [],
+        checklistItems: [],
+        orderEntries: [],
+        todayIso: TODAY,
+        userId: 'u1',
+        shareRole: 'editor',
+        editingNotice: null,
+        onSaveProjectTitle,
+        onBeginEditing: vi.fn(),
+        onEndEditing: (id) => ended.push(id),
+      },
+    });
+
+    // Start renaming title -> remote presence arrives mid-rename -> blur into Markdown preview
+    await fireEvent.click(screen.getByTestId('proj-title').querySelector('button')!);
+    const titleInput = screen.getByTestId('proj-title-input') as HTMLInputElement;
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Renamed While Remote Active' } });
+    await rerender({
+      project: proj,
+      editingNotice: 'Alice is editing',
+    });
+
+    const notesPreview = screen.getByTestId('proj-notes-preview');
+    await fireEvent.blur(titleInput, { relatedTarget: notesPreview });
+    await vi.waitFor(() => {
+      expect(onSaveProjectTitle).toHaveBeenCalledWith(
+        'p-rename-pres',
+        'Renamed While Remote Active',
+      );
+    });
+    // Tabbing into non-editing Markdown preview must NOT keep lease alive
+    expect(ended).toEqual(['p-rename-pres']);
+    clearFieldDraft(makeDraftKey('project', 'p-rename-pres', 'title'));
+  });
 });
 
 describe('AreaView', () => {

@@ -241,4 +241,42 @@ describe('MobileProjectNotesPreview', () => {
     });
     expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
   });
+
+  it('reacquires presence lease for incoming project when switching projects reuses the focused textarea', async () => {
+    const began: Array<{ id: string; field?: string }> = [];
+    const ended: string[] = [];
+
+    const { rerender, unmount } = render(MobileProjectNotesPreview, {
+      props: {
+        projectId: 'p-reuse-a',
+        notes: 'Notes A',
+        expanded: true,
+        editingNotice: null,
+        onBeginEditing: (id, field) => began.push({ id, field }),
+        onEndEditing: (id) => ended.push(id),
+      },
+    });
+
+    const editor = screen.getByTestId('mob-proj-notes-editor') as HTMLTextAreaElement;
+    editor.focus();
+    await fireEvent.focus(editor);
+    expect(document.activeElement).toBe(editor);
+    expect(began).toEqual([{ id: 'p-reuse-a', field: 'notes' }]);
+
+    // Switch to writable project B while textarea still holds DOM focus
+    await rerender({
+      projectId: 'p-reuse-b',
+      notes: 'Notes B',
+      expanded: true,
+      editingNotice: null,
+    });
+    expect(ended).toEqual(['p-reuse-a']);
+    expect(began).toEqual([
+      { id: 'p-reuse-a', field: 'notes' },
+      { id: 'p-reuse-b', field: 'notes' },
+    ]);
+
+    unmount();
+    expect(ended).toEqual(['p-reuse-a', 'p-reuse-b']);
+  });
 });

@@ -133,6 +133,9 @@
           notesDraftToken = null;
         }
       }
+      if (trackedProjectKey === targetProjectKey && draftNotes === nextNotes) {
+        hasLiveSessionEdit = false;
+      }
       return true;
     };
     const onError = (): boolean => {
@@ -178,11 +181,13 @@
     }
   }
 
-  function flushNotesNow(): Promise<boolean> {
+  function flushNotesNow(allowWhenAuthorized = false): Promise<boolean> {
     const targetKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
     const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     const saveKey = projectSaveKey(capturedScope, targetKey);
-    if (effectiveTextReadOnly) return pendingSavesByProject[saveKey] ?? Promise.resolve(true);
+    if (readOnly || (effectiveTextReadOnly && !allowWhenAuthorized)) {
+      return pendingSavesByProject[saveKey] ?? Promise.resolve(true);
+    }
     const targetProjectId = trackedProjectId;
     const nextNotes = draftNotes;
     const prevBaseline = lastCommittedNotes;
@@ -234,16 +239,18 @@
         }
       }
 
+      emitEndEditing();
       trackedProjectKey = nextKey;
       trackedDraftScope = currentScope;
       trackedProjectId = nextProjectId;
       trackedReadOnly = currentReadOnly;
       editAnywayOverride = false;
       hasLiveSessionEdit = false;
+      const incomingNotice = untrack(() => Boolean(editingNotice));
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      notesFocused =
-        !(currentReadOnly || untrack(() => Boolean(editingNotice))) &&
-        Boolean(textareaEl && activeEl === textareaEl);
+      const reusedFocus =
+        !currentReadOnly && !incomingNotice && Boolean(textareaEl && activeEl === textareaEl);
+      notesFocused = reusedFocus;
       lastCommittedNotes = incomingNotes;
 
       const recovered =
@@ -256,6 +263,9 @@
       draftNotes = recovered?.value ?? incomingNotes;
       notesDraftKey = recovered?.storageKey ?? null;
       notesDraftToken = recovered?.token ?? null;
+      if (reusedFocus && nextProjectId) {
+        emitBeginEditing();
+      }
       return;
     }
 
@@ -297,9 +307,12 @@
 
   $effect(() => {
     const trackKey = presenceTrackKey;
+    const capturedId = untrack(() => projectId ?? null);
     void trackKey;
     return () => {
-      emitEndEditing();
+      if (capturedId && activePresenceProjectId === capturedId) {
+        emitEndEditing();
+      }
     };
   });
 
@@ -369,15 +382,17 @@
   }
 
   async function handleBlur(): Promise<void> {
+    const wasAllowedToEdit = !effectiveTextReadOnly;
     notesFocused = false;
     onEditingChange?.(false);
     emitEndEditing();
-    if (effectiveTextReadOnly) return;
+    if (!wasAllowedToEdit) return;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
     const activeKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
     if (draftNotes === lastCommittedNotes) {
       if (getPendingCount(activeScope, activeKey) > 0) return;
       // Clean blur: adopt latest remote notes and clear owned draft.
+      hasLiveSessionEdit = false;
       draftNotes = notes;
       lastCommittedNotes = notes;
       if (notesDraftKey && notesDraftToken) {
@@ -387,7 +402,7 @@
       notesDraftToken = null;
       return;
     }
-    await flushNotesNow();
+    await flushNotesNow(wasAllowedToEdit);
   }
 
   onMount(() => {

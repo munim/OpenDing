@@ -19,7 +19,7 @@ import {
   type ChecklistItemEntity,
 } from './model';
 import TagManagerView from './TagManagerView.svelte';
-import TaskEditorCard, { type ChecklistSlotProps } from './TaskEditorCard.svelte';
+import TaskEditorCard, { type ChecklistSlotProps, type NotesSlotProps } from './TaskEditorCard.svelte';
 import TaskRowSlotHarness from './TaskRowSlotHarness.svelte';
 import { TaskUndoStack } from './undo';
 
@@ -321,6 +321,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     editingNotice?: string | null;
     onBeginEditing?: (taskId: string, field?: string) => void;
     onEndEditing?: (taskId: string) => void;
+    notesSlot?: Snippet<[NotesSlotProps]>;
     checklistSlot?: Snippet<[ChecklistSlotProps]>;
     onSaveContent?: (
       taskId: string,
@@ -372,6 +373,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
         ...(overrides.editingNotice !== undefined
           ? { editingNotice: overrides.editingNotice }
           : {}),
+        ...(overrides.notesSlot !== undefined ? { notesSlot: overrides.notesSlot } : {}),
         ...(overrides.checklistSlot !== undefined
           ? { checklistSlot: overrides.checklistSlot }
           : {}),
@@ -1598,6 +1600,54 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
 
     view.unmount();
     clearFieldDraft(makeDraftKey('task', taskId, 'title'));
+  });
+
+  it('ends lease when tabbing to non-editing Markdown preview and isolates live title edits from untouched recovered notes drafts', async () => {
+    const taskId = 't-field-iso';
+    saveFieldDraft(makeDraftKey('task', taskId, 'notes'), 'Recovered untouched notes', 'Saved notes');
+    const onSaveContent = vi.fn();
+    const ended: string[] = [];
+
+    const notesSlot = createRawSnippet<[NotesSlotProps]>(() => ({
+      render: () => `<div role="textbox" tabindex="0" data-testid="mock-md-preview">Preview</div>`,
+    }));
+
+    const { view } = renderEditor({
+      task: makeTask({ id: taskId, title: 'Saved title', notes: 'Saved notes' }),
+      editingNotice: null,
+      notesSlot,
+      onSaveContent,
+      onBeginEditing: vi.fn(),
+      onEndEditing: (id) => ended.push(id),
+    });
+
+    const titleInput = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    const preview = screen.getByTestId('mock-md-preview');
+
+    // Edit title, then blur into non-editing Markdown preview -> saves title AND ends lease!
+    await fireEvent.input(titleInput, { target: { value: 'Edited title' } });
+    await fireEvent.blur(titleInput, { relatedTarget: preview });
+    expect(onSaveContent).toHaveBeenCalledWith(taskId, { title: 'Edited title' });
+    expect(ended).toEqual([taskId]);
+
+    // Later remote presence arrives -> untouched recovered notes draft must NOT bypass soft read-only!
+    await view.rerender({
+      task: makeTask({ id: taskId, title: 'Edited title', notes: 'Saved notes' }),
+      editingNotice: 'Alice is editing',
+    });
+    expect(titleInput).toBeDisabled();
+    expect(screen.getByTestId('presence-edit-anyway')).toBeInTheDocument();
+
+    // Hiding while soft-locked must NOT flush the untouched recovered notes draft
+    onSaveContent.mockClear();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(onSaveContent).not.toHaveBeenCalled();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    view.unmount();
+    clearFieldDraft(makeDraftKey('task', taskId, 'title'));
+    clearFieldDraft(makeDraftKey('task', taskId, 'notes'));
   });
 });
 

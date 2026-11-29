@@ -190,7 +190,8 @@
   let trackedTaskId = $state('');
   let trackedDraftScope = '';
   let trackedReadOnly = false;
-  let trackedSoftLocked = false;
+  let trackedCanFlushTitle = false;
+  let trackedCanFlushNotes = false;
   let draftTitle = $state('');
   let draftNotes = $state('');
   let lastCommittedTitle = $state('');
@@ -198,7 +199,8 @@
   let titleFocused = $state(false);
   let notesFocused = $state(false);
   let checklistFocused = $state(false);
-  let hasLiveSessionEdit = $state(false);
+  let hasLiveTitleEdit = $state(false);
+  let hasLiveNotesEdit = $state(false);
   let localSessionExemption = $state(false);
   let editAnywayOverride = $state(false);
   let activePresenceEntityId: string | null = null;
@@ -218,9 +220,11 @@
   }
 
   const hasUncommittedLocalEdit = $derived.by(() => {
-    if (readOnly || !hasLiveSessionEdit) return false;
+    if (readOnly) return false;
     const currentTitle = draftTitle.trim() || lastCommittedTitle || task.title;
-    return currentTitle !== lastCommittedTitle || draftNotes !== lastCommittedNotes;
+    const titleDirty = hasLiveTitleEdit && currentTitle !== lastCommittedTitle;
+    const notesDirty = hasLiveNotesEdit && draftNotes !== lastCommittedNotes;
+    return titleDirty || notesDirty;
   });
   const hasAnyTextFocus = $derived(titleFocused || notesFocused || checklistFocused);
   const isLocallyEditing = $derived(
@@ -233,6 +237,13 @@
   const isOverrideActive = $derived(
     !readOnly && Boolean(editingNotice) && (editAnywayOverride || isLocallyEditing),
   );
+
+  function canFlushTaskField(field: 'title' | 'notes', allowWhenAuthorized = false): boolean {
+    if (readOnly) return false;
+    if (!editingNotice || editAnywayOverride) return true;
+    if (field === 'title') return hasLiveTitleEdit || allowWhenAuthorized;
+    return hasLiveNotesEdit || allowWhenAuthorized;
+  }
 
   function emitBeginEditing(field: 'title' | 'notes' | 'checklist'): void {
     if (readOnly || effectiveTextReadOnly) return;
@@ -249,26 +260,22 @@
     onEndEditing?.(id);
   }
 
+  function isEditableTextControl(el: Element): boolean {
+    if (el instanceof HTMLTextAreaElement) {
+      return !el.disabled && !el.readOnly;
+    }
+    if (el instanceof HTMLInputElement) {
+      const type = (el.type || 'text').toLowerCase();
+      return type === 'text' && !el.disabled && !el.readOnly;
+    }
+    return false;
+  }
+
   function isTextFieldTarget(target: EventTarget | null | undefined): boolean {
-    if (!(target instanceof Element)) return false;
+    if (!(target instanceof Element) || !isEditableTextControl(target)) return false;
     if (titleInputEl && target === titleInputEl) return true;
-    if (
-      notesWrapEl &&
-      notesWrapEl.contains(target) &&
-      (target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLInputElement ||
-        target.getAttribute('role') === 'textbox')
-    ) {
-      return true;
-    }
-    if (
-      checklistSlotEl &&
-      checklistSlotEl.contains(target) &&
-      target instanceof HTMLInputElement &&
-      target.type === 'text'
-    ) {
-      return true;
-    }
+    if (notesWrapEl && notesWrapEl.contains(target)) return true;
+    if (checklistSlotEl && checklistSlotEl.contains(target)) return true;
     return false;
   }
 
@@ -347,20 +354,21 @@
     if (trackedTaskId !== currentId || scopeChanged) {
       const prevId = untrack(() => trackedTaskId);
       const prevReadOnly = trackedReadOnly;
-      const prevSoftLocked = trackedSoftLocked;
+      const prevCanFlushTitle = trackedCanFlushTitle;
+      const prevCanFlushNotes = trackedCanFlushNotes;
       const prevScope = trackedDraftScope || currentScope;
       // Never flush the outgoing account's draft across an account/scope switch or while soft-locked.
-      if (prevId && !prevReadOnly && !prevSoftLocked && !scopeChanged) {
+      if (prevId && !prevReadOnly && !scopeChanged) {
         const prevTitle = untrack(() => draftTitle);
         const prevNotes = untrack(() => draftNotes);
         const prevCommittedTitle = untrack(() => lastCommittedTitle);
         const prevCommittedNotes = untrack(() => lastCommittedNotes);
         const switchPatch: { title?: string; notes?: string } = {};
         const trimmedPrevTitle = prevTitle.trim();
-        if (trimmedPrevTitle && trimmedPrevTitle !== prevCommittedTitle) {
+        if (prevCanFlushTitle && trimmedPrevTitle && trimmedPrevTitle !== prevCommittedTitle) {
           switchPatch.title = trimmedPrevTitle;
         }
-        if (prevNotes !== prevCommittedNotes) {
+        if (prevCanFlushNotes && prevNotes !== prevCommittedNotes) {
           switchPatch.notes = prevNotes;
         }
         if (switchPatch.title !== undefined || switchPatch.notes !== undefined) {
@@ -378,14 +386,17 @@
         }
       }
 
+      emitEndEditing();
       trackedTaskId = currentId;
       trackedDraftScope = currentScope;
       trackedReadOnly = currentReadOnly;
       editAnywayOverride = false;
       localSessionExemption = false;
-      hasLiveSessionEdit = false;
+      hasLiveTitleEdit = false;
+      hasLiveNotesEdit = false;
       checklistFocused = false;
-      syncFocusFromDom(currentReadOnly || untrack(() => Boolean(editingNotice)));
+      const incomingNotice = untrack(() => Boolean(editingNotice));
+      syncFocusFromDom(currentReadOnly || incomingNotice);
       lastCommittedTitle = incomingTitle;
       lastCommittedNotes = incomingNotes;
 
@@ -408,6 +419,13 @@
       titleDraftToken = recoveredTitle?.token ?? null;
       notesDraftKey = recoveredNotes?.storageKey ?? null;
       notesDraftToken = recoveredNotes?.token ?? null;
+      if (!currentReadOnly && !incomingNotice) {
+        if (untrack(() => titleFocused)) {
+          emitBeginEditing('title');
+        } else if (untrack(() => notesFocused)) {
+          emitBeginEditing('notes');
+        }
+      }
       return;
     }
 
@@ -418,7 +436,8 @@
       checklistFocused = false;
       editAnywayOverride = false;
       localSessionExemption = false;
-      hasLiveSessionEdit = false;
+      hasLiveTitleEdit = false;
+      hasLiveNotesEdit = false;
       emitEndEditing();
       draftTitle = incomingTitle;
       draftNotes = incomingNotes;
@@ -450,7 +469,8 @@
   });
 
   $effect(() => {
-    trackedSoftLocked = effectiveTextReadOnly;
+    trackedCanFlushTitle = canFlushTaskField('title');
+    trackedCanFlushNotes = canFlushTaskField('notes');
   });
 
   $effect(() => {
@@ -464,9 +484,12 @@
 
   $effect(() => {
     const trackKey = presenceTrackKey;
+    const capturedId = untrack(() => task.id);
     void trackKey;
     return () => {
-      emitEndEditing();
+      if (capturedId && activePresenceEntityId === capturedId) {
+        emitEndEditing();
+      }
     };
   });
 
@@ -595,8 +618,11 @@
     }
   }
 
-  function commitFields(fields: { title?: boolean; notes?: boolean }): boolean | Promise<boolean> {
-    if (effectiveTextReadOnly) return true;
+  function commitFields(
+    fields: { title?: boolean; notes?: boolean },
+    allowWhenAuthorized = false,
+  ): boolean | Promise<boolean> {
+    if (readOnly) return true;
     const targetTaskId = trackedTaskId || task.id;
     const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     const capturedRawTitle = draftTitle;
@@ -609,19 +635,21 @@
     const capturedNotesToken = notesDraftToken;
     const patch: { title?: string; notes?: string } = {};
 
-    if (fields.title) {
+    if (fields.title && canFlushTaskField('title', allowWhenAuthorized)) {
       const nextTitle = capturedRawTitle.trim() || prevTitle || task.title;
       if (nextTitle !== prevTitle) {
         patch.title = nextTitle;
         lastCommittedTitle = nextTitle;
       }
+      hasLiveTitleEdit = false;
     }
 
-    if (fields.notes) {
+    if (fields.notes && canFlushTaskField('notes', allowWhenAuthorized)) {
       if (capturedRawNotes !== prevNotes) {
         patch.notes = capturedRawNotes;
         lastCommittedNotes = capturedRawNotes;
       }
+      hasLiveNotesEdit = false;
     }
 
     if (patch.title === undefined && patch.notes === undefined) {
@@ -645,15 +673,17 @@
     const currentId = trackedTaskId || task.id;
     const currentScope = trackedDraftScope || draftScope || getDraftScope();
     if (pendingSavesByTask[pendingTaskKey(currentScope, currentId)] !== undefined) return true;
-    if (effectiveTextReadOnly) return false;
+    if (readOnly) return false;
     const nextTitle = draftTitle.trim() || lastCommittedTitle || task.title;
-    return nextTitle !== lastCommittedTitle || draftNotes !== lastCommittedNotes;
+    const titleDirty = canFlushTaskField('title') && nextTitle !== lastCommittedTitle;
+    const notesDirty = canFlushTaskField('notes') && draftNotes !== lastCommittedNotes;
+    return titleDirty || notesDirty;
   }
 
-  function flushContentNow(): Promise<boolean> {
+  function flushContentNow(allowWhenAuthorized = false): Promise<boolean> {
     const currentId = trackedTaskId || task.id;
     const currentScope = trackedDraftScope || draftScope || getDraftScope();
-    const next = commitFields({ title: true, notes: true });
+    const next = commitFields({ title: true, notes: true }, allowWhenAuthorized);
     if (next && typeof (next as PromiseLike<boolean>).then === 'function') {
       return Promise.resolve(next);
     }
@@ -670,13 +700,14 @@
     localSessionExemption = false;
     if (notesFocused) {
       notesFocused = false;
-      void commitFields({ notes: true });
+      void commitFields({ notes: true }, true);
     }
     titleFocused = true;
     emitBeginEditing('title');
   }
 
   async function handleTitleBlur(event?: FocusEvent): Promise<void> {
+    const wasAllowedToEdit = !effectiveTextReadOnly;
     const movingToSiblingField = isTextFieldTarget(event?.relatedTarget);
     if (movingToSiblingField && editingNotice && !readOnly) {
       localSessionExemption = true;
@@ -687,7 +718,7 @@
     if (!notesFocused && !checklistFocused && !movingToSiblingField) {
       emitEndEditing();
     }
-    if (effectiveTextReadOnly) return;
+    if (!wasAllowedToEdit) return;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
     const activeTaskId = trackedTaskId || task.id;
     const trimmed = draftTitle.trim();
@@ -695,6 +726,7 @@
       // Never clear recovery draft or overwrite local text while a title save is still pending.
       if (hasPendingFieldSave(activeScope, activeTaskId, 'title')) return;
       // Clean blur (or cleared to empty): adopt latest remote task.title.
+      hasLiveTitleEdit = false;
       draftTitle = task.title;
       lastCommittedTitle = task.title;
       if (titleDraftKey && titleDraftToken) {
@@ -704,7 +736,7 @@
       titleDraftToken = null;
       return;
     }
-    await commitFields({ title: true });
+    await commitFields({ title: true }, wasAllowedToEdit);
   }
 
   function handleNotesFocus(): void {
@@ -712,7 +744,7 @@
     localSessionExemption = false;
     if (titleFocused) {
       titleFocused = false;
-      void commitFields({ title: true });
+      void commitFields({ title: true }, true);
     }
     notesFocused = true;
     emitBeginEditing('notes');
@@ -729,6 +761,7 @@
   }
 
   async function handleNotesBlur(nextValue?: string, event?: FocusEvent): Promise<void> {
+    const wasAllowedToEdit = !effectiveTextReadOnly;
     const movingToSiblingField = isTextFieldTarget(event?.relatedTarget);
     if (movingToSiblingField && editingNotice && !readOnly) {
       localSessionExemption = true;
@@ -739,7 +772,7 @@
     if (!titleFocused && !checklistFocused && !movingToSiblingField) {
       emitEndEditing();
     }
-    if (effectiveTextReadOnly) return;
+    if (!wasAllowedToEdit) return;
     if (nextValue !== undefined && nextValue !== draftNotes) {
       handleNotesInput(nextValue);
     }
@@ -749,6 +782,7 @@
       // Never clear recovery draft or overwrite local text while a notes save is still pending.
       if (hasPendingFieldSave(activeScope, activeTaskId, 'notes')) return;
       // Clean blur: adopt latest remote task.notes.
+      hasLiveNotesEdit = false;
       draftNotes = task.notes;
       lastCommittedNotes = task.notes;
       if (notesDraftKey && notesDraftToken) {
@@ -758,7 +792,7 @@
       notesDraftToken = null;
       return;
     }
-    await commitFields({ notes: true });
+    await commitFields({ notes: true }, wasAllowedToEdit);
   }
 
   function handleChecklistFocus(): void {
@@ -784,6 +818,8 @@
   async function flushAndClose(): Promise<void> {
     if (closed) return;
     closed = true;
+    const flushTitleAllowed = canFlushTaskField('title', titleFocused);
+    const flushNotesAllowed = canFlushTaskField('notes', notesFocused);
     activePicker = null;
     overflowOpen = false;
     titleFocused = false;
@@ -791,7 +827,16 @@
     checklistFocused = false;
     localSessionExemption = false;
     emitEndEditing();
-    await flushContentNow();
+    if (flushTitleAllowed || flushNotesAllowed) {
+      await commitFields(
+        { title: flushTitleAllowed, notes: flushNotesAllowed },
+        true,
+      );
+      const currentId = trackedTaskId || task.id;
+      const currentScope = trackedDraftScope || draftScope || getDraftScope();
+      const inFlight = pendingSavesByTask[pendingTaskKey(currentScope, currentId)];
+      if (inFlight) await inFlight;
+    }
     onClose();
   }
 
@@ -821,7 +866,7 @@
 
   function handleTitleInput(event: Event): void {
     if (effectiveTextReadOnly) return;
-    hasLiveSessionEdit = true;
+    hasLiveTitleEdit = true;
     const title = event.currentTarget as HTMLTextAreaElement;
     const absorbed = absorbLiveTitleTokens(readTitleField(title));
     draftTitle = absorbed.title;
@@ -854,7 +899,7 @@
 
   function handleNotesInput(value: string): void {
     if (effectiveTextReadOnly) return;
-    hasLiveSessionEdit = true;
+    hasLiveNotesEdit = true;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
     const activeTaskId = trackedTaskId || task.id;
     const notesPending = hasPendingFieldSave(activeScope, activeTaskId, 'notes');
@@ -1202,9 +1247,7 @@
 
     const onVisibilityChange = (): void => {
       if (document.visibilityState === 'hidden') {
-        if (!effectiveTextReadOnly) {
-          void flushContentNow();
-        }
+        void flushContentNow();
         emitEndEditing();
       } else if (document.visibilityState === 'visible') {
         reacquirePresenceIfFocused();
@@ -1212,9 +1255,7 @@
     };
 
     const onPageHide = (): void => {
-      if (!effectiveTextReadOnly) {
-        void flushContentNow();
-      }
+      void flushContentNow();
       emitEndEditing();
     };
 

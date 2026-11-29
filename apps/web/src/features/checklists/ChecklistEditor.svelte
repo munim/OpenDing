@@ -584,17 +584,17 @@
     steps = steps.filter((s) => s.id !== stepId);
     emitLocal();
 
+    if (shouldFocusAdjacent && focusTargetId && steps.some((s) => s.id === focusTargetId)) {
+      await focusStep(focusTargetId);
+    } else if (wasFocusedStep && !footerFocused) {
+      emitChecklistBlur();
+    }
+
     if (target.persisted) {
       const res = await dispatchDeleteChecklistItem(engineClient, stepId);
       if (res.dispatched) {
         await onMutated?.();
       }
-    }
-
-    if (shouldFocusAdjacent && focusTargetId && steps.some((s) => s.id === focusTargetId)) {
-      await focusStep(focusTargetId);
-    } else if (wasFocusedStep && !footerFocused) {
-      emitChecklistBlur();
     }
   }
 

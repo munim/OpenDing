@@ -912,13 +912,15 @@ describe('ChecklistEditor', () => {
     expect(onBlurStep).toHaveBeenCalledTimes(2);
   });
 
-  it('calls onBlurStep when backspacing away the last focused step', async () => {
+  it('calls onBlurStep when backspacing away the last focused step even if delete mutation rejects', async () => {
+    const { client } = makeMockEngine(true);
     const onFocusStep = vi.fn();
     const onBlurStep = vi.fn();
     render(ChecklistEditor, {
       props: {
         taskId: 't-last-step',
         items: [makeStep('c-only', '', false, 't-last-step', 1)],
+        engineClient: client,
         onFocusStep,
         onBlurStep,
       },

@@ -137,7 +137,8 @@
   let trackedProjectId = $state<string | null>(null);
   let trackedDraftScope = '';
   let trackedReadOnly = false;
-  let trackedSoftLocked = false;
+  let trackedCanFlushTitle = false;
+  let trackedCanFlushNotes = false;
   let editingTitle = $state(false);
   let titleFocused = $state(false);
   let titleInputEl = $state<HTMLInputElement | null>(null);
@@ -147,7 +148,8 @@
   let notesDraft = $state('');
   let notesBaseline = $state('');
   let notesFocused = $state(false);
-  let hasLiveSessionEdit = $state(false);
+  let hasLiveTitleEdit = $state(false);
+  let hasLiveNotesEdit = $state(false);
   let localSessionExemption = $state(false);
   let editAnywayOverride = $state(false);
   let activePresenceEntityId: string | null = null;
@@ -228,10 +230,11 @@
     if (trackedProjectId !== nextId || scopeChanged) {
       const prevId = untrack(() => trackedProjectId);
       const prevReadOnly = trackedReadOnly;
-      const prevSoftLocked = trackedSoftLocked;
+      const prevCanFlushTitle = trackedCanFlushTitle;
+      const prevCanFlushNotes = trackedCanFlushNotes;
       const prevScope = trackedDraftScope || currentScope;
       const canEditPrev =
-        !scopeChanged && prevId && !prevSoftLocked
+        !scopeChanged && prevId
           ? canEditProject
             ? canEditProject(prevId)
             : !prevReadOnly
@@ -239,7 +242,7 @@
       if (prevId && canEditPrev) {
         const prevNotes = untrack(() => notesDraft);
         const prevNotesBase = untrack(() => notesBaseline);
-        if (prevNotes !== prevNotesBase) {
+        if (prevCanFlushNotes && prevNotes !== prevNotesBase) {
           void commitProjectNotes(
             prevId,
             null,
@@ -253,7 +256,7 @@
         const wasEditingTitle = untrack(() => editingTitle);
         const prevTitle = untrack(() => titleDraft).trim();
         const prevTitleBase = untrack(() => titleBaseline);
-        if (wasEditingTitle && prevTitle && prevTitle !== prevTitleBase) {
+        if (prevCanFlushTitle && wasEditingTitle && prevTitle && prevTitle !== prevTitleBase) {
           void commitProjectTitle(
             prevId,
             null,
@@ -275,7 +278,8 @@
       notesFocused = false;
       editAnywayOverride = false;
       localSessionExemption = false;
-      hasLiveSessionEdit = false;
+      hasLiveTitleEdit = false;
+      hasLiveNotesEdit = false;
       addingHeading = false;
       renamingHeadingId = null;
       renameHeadingDraft = '';
@@ -310,7 +314,8 @@
       notesFocused = false;
       editAnywayOverride = false;
       localSessionExemption = false;
-      hasLiveSessionEdit = false;
+      hasLiveTitleEdit = false;
+      hasLiveNotesEdit = false;
       emitEndEditing();
       addingHeading = false;
       renamingHeadingId = null;
@@ -439,9 +444,9 @@
   );
   const isReadOnly = $derived(shareRole === 'viewer');
   const hasUncommittedLocalEdit = $derived.by(() => {
-    if (isReadOnly || !activeProject || !hasLiveSessionEdit) return false;
-    const titleDirty = editingTitle && titleDraft.trim() !== titleBaseline;
-    const notesDirty = notesDraft !== notesBaseline;
+    if (isReadOnly || !activeProject) return false;
+    const titleDirty = hasLiveTitleEdit && editingTitle && titleDraft.trim() !== titleBaseline;
+    const notesDirty = hasLiveNotesEdit && notesDraft !== notesBaseline;
     return titleDirty || notesDirty;
   });
   const hasAnyTextFocus = $derived(titleFocused || notesFocused);
@@ -455,6 +460,12 @@
   const isOverrideActive = $derived(
     !isReadOnly && Boolean(editingNotice) && (editAnywayOverride || isLocallyEditing),
   );
+
+  function canFlushProjectField(field: 'title' | 'notes'): boolean {
+    if (isReadOnly) return false;
+    if (!editingNotice || editAnywayOverride) return true;
+    return field === 'title' ? hasLiveTitleEdit : hasLiveNotesEdit;
+  }
 
   function emitBeginEditing(field: 'title' | 'notes'): void {
     if (isReadOnly || effectiveTextReadOnly) return;
@@ -474,23 +485,27 @@
     onEndEditing?.(id);
   }
 
-  function isTextFieldTarget(target: EventTarget | null | undefined): boolean {
-    if (!(target instanceof Element)) return false;
-    if (titleInputEl && target === titleInputEl) return true;
-    if (
-      notesWrapEl &&
-      notesWrapEl.contains(target) &&
-      (target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLInputElement ||
-        target.getAttribute('role') === 'textbox')
-    ) {
-      return true;
+  function isEditableTextControl(el: Element): boolean {
+    if (el instanceof HTMLTextAreaElement) {
+      return !el.disabled && !el.readOnly;
+    }
+    if (el instanceof HTMLInputElement) {
+      const type = (el.type || 'text').toLowerCase();
+      return type === 'text' && !el.disabled && !el.readOnly;
     }
     return false;
   }
 
+  function isTextFieldTarget(target: EventTarget | null | undefined): boolean {
+    if (!(target instanceof Element) || !isEditableTextControl(target)) return false;
+    if (titleInputEl && target === titleInputEl) return true;
+    if (notesWrapEl && notesWrapEl.contains(target)) return true;
+    return false;
+  }
+
   $effect(() => {
-    trackedSoftLocked = effectiveTextReadOnly;
+    trackedCanFlushTitle = canFlushProjectField('title');
+    trackedCanFlushNotes = canFlushProjectField('notes');
   });
 
   $effect(() => {
@@ -607,6 +622,9 @@
             titleDraftToken = null;
           }
         }
+        if (trackedProjectId === capturedProjectId && titleDraft.trim() === cleanTitle) {
+          hasLiveTitleEdit = false;
+        }
         if (showToast) {
           toast.show(`Renamed project to "${cleanTitle}"`);
         }
@@ -628,6 +646,7 @@
   async function saveTitleEdit(event?: SubmitEvent, blurEvent?: FocusEvent): Promise<void> {
     event?.preventDefault();
     if (!editingTitle) return;
+    const wasAllowedToEdit = !effectiveTextReadOnly;
     const targetProject = activeProject;
     const capturedProjectId = targetProject?.id ?? null;
     const baseline = titleBaseline;
@@ -646,10 +665,11 @@
     if (!notesFocused && !movingToSiblingField) {
       emitEndEditing();
     }
-    if (!targetProject || !capturedProjectId || effectiveTextReadOnly) return;
+    if (!targetProject || !capturedProjectId || !wasAllowedToEdit) return;
     if (!clean || clean === baseline) {
       if (hasPendingProjectSave(capturedScope, capturedProjectId, 'title')) return;
       // Clean blur: adopt latest remote project.title and clear owned draft.
+      hasLiveTitleEdit = false;
       titleDraft = targetProject.title;
       titleBaseline = targetProject.title;
       if (capturedKey && capturedToken) {
@@ -659,6 +679,7 @@
       titleDraftToken = null;
       return;
     }
+    hasLiveTitleEdit = false;
     await commitProjectTitle(
       capturedProjectId,
       targetProject,
@@ -680,7 +701,7 @@
 
   function handleNotesChange(nextNotes: string): void {
     if (effectiveTextReadOnly) return;
-    hasLiveSessionEdit = true;
+    hasLiveNotesEdit = true;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
     const pending = activeProject
       ? hasPendingProjectSave(activeScope, activeProject.id, 'notes')
@@ -742,6 +763,9 @@
             notesDraftToken = null;
           }
         }
+        if (trackedProjectId === capturedProjectId && notesDraft === nextNotes) {
+          hasLiveNotesEdit = false;
+        }
       } else if (trackedProjectId === capturedProjectId && notesBaseline === nextNotes) {
         notesBaseline = prevBaseline;
       }
@@ -758,6 +782,7 @@
   }
 
   async function handleCommitNotes(nextNotes: string, event?: FocusEvent): Promise<void> {
+    const wasAllowedToEdit = !effectiveTextReadOnly;
     const movingToSiblingField = isTextFieldTarget(event?.relatedTarget);
     if (movingToSiblingField && editingNotice && !isReadOnly) {
       localSessionExemption = true;
@@ -770,7 +795,7 @@
     }
     const targetProject = activeProject;
     const capturedProjectId = targetProject?.id ?? null;
-    if (!targetProject || !capturedProjectId || effectiveTextReadOnly) return;
+    if (!targetProject || !capturedProjectId || !wasAllowedToEdit) return;
     const baseline = notesBaseline;
     const capturedKey = notesDraftKey;
     const capturedToken = notesDraftToken;
@@ -778,6 +803,7 @@
     if (nextNotes === baseline) {
       if (hasPendingProjectSave(capturedScope, capturedProjectId, 'notes')) return;
       // Clean blur: adopt latest remote project.notes and clear owned draft.
+      hasLiveNotesEdit = false;
       notesDraft = targetProject.notes;
       notesBaseline = targetProject.notes;
       if (capturedKey && capturedToken) {
@@ -787,6 +813,7 @@
       notesDraftToken = null;
       return;
     }
+    hasLiveNotesEdit = false;
     await commitProjectNotes(
       capturedProjectId,
       targetProject,
@@ -799,11 +826,12 @@
   }
 
   function flushProjectDraftsOnHide(): void {
-    if (effectiveTextReadOnly || !activeProject) return;
+    if (isReadOnly || !activeProject) return;
     const capturedProjectId = activeProject.id;
     const targetProject = activeProject;
     const capturedScope = trackedDraftScope || draftScope || getDraftScope();
-    if (notesDraft !== notesBaseline) {
+    if (canFlushProjectField('notes') && notesDraft !== notesBaseline) {
+      hasLiveNotesEdit = false;
       void commitProjectNotes(
         capturedProjectId,
         targetProject,
@@ -814,9 +842,10 @@
         capturedScope,
       );
     }
-    if (editingTitle) {
+    if (editingTitle && canFlushProjectField('title')) {
       const clean = titleDraft.trim();
       if (clean && clean !== titleBaseline) {
+        hasLiveTitleEdit = false;
         void commitProjectTitle(
           capturedProjectId,
           targetProject,
@@ -1224,7 +1253,7 @@
             onfocus={handleTitleFocus}
             oninput={() => {
               if (activeProject && !effectiveTextReadOnly) {
-                hasLiveSessionEdit = true;
+                hasLiveTitleEdit = true;
                 const activeScope = trackedDraftScope || draftScope || getDraftScope();
                 const storageKey = resolveFieldDraftKey(
                   makeDraftKey('project', activeProject.id, 'title', activeScope),
@@ -1250,7 +1279,9 @@
                 titleDraftToken = null;
                 editingTitle = false;
                 titleFocused = false;
+                hasLiveTitleEdit = false;
                 if (!notesFocused) {
+                  localSessionExemption = false;
                   emitEndEditing();
                 }
                 titleDraft = activeProject?.title ?? '';
