@@ -361,6 +361,7 @@
     Object.fromEntries(allAreas.map((a) => [a.id, a])) as Record<string, Area>,
   );
   const activeUserId = $derived(authStore.user?.id || engineUserId);
+  const presenceUserId = $derived(authStore.user?.id || activeUserId || null);
   const planByTask = $derived(buildPlanMap(allPlans, activeUserId || undefined));
   const sharedResourceKeys = $derived(sharingStore.getSharedResourceKeys(allProjects));
 
@@ -4113,6 +4114,9 @@
     taskId={slot.task.id}
     items={checklistByTask[slot.task.id] ?? []}
     orderEntries={allOrderEntries}
+    readOnly={slot.readOnly ?? false}
+    onFocusStep={slot.onFocusStep}
+    onBlurStep={slot.onBlurStep}
     {engineClient}
     onMutated={refreshSnapshot}
   />
@@ -4127,8 +4131,8 @@
     testId="task-editor-notes"
     onFocus={slot.onFocusNotes}
     onChange={slot.onChangeNotes}
-    onCommit={(next) => {
-      slot.onBlurNotes(next);
+    onCommit={(next, event) => {
+      slot.onBlurNotes(next, event);
     }}
   />
 {/snippet}
@@ -4142,6 +4146,7 @@
     ? sharingStore.resolveDisplayName(ctx.task.completed_by)
     : null}
   {#if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
+    {@const capturedTaskId = ctx.task.id}
     <TaskEditorCard
       task={ctx.task}
       plan={ctx.plan}
@@ -4157,6 +4162,9 @@
       readOnly={taskSharing.readOnly}
       draftScope={activeUserId || 'local'}
       shareMembers={taskSharing.members}
+      editingNotice={syncRuntime.presence.formatEditingNotice('task', capturedTaskId, presenceUserId)}
+      onBeginEditing={(field) => syncRuntime.presence.beginEditing('task', capturedTaskId, field)}
+      onEndEditing={() => syncRuntime.presence.endEditing('task', capturedTaskId)}
       onSelectAssignee={handleEditorSelectAssignee}
       onSaveContent={handleSaveTaskContent}
       onToggleComplete={handleToggleComplete}
@@ -4232,6 +4240,7 @@
   {#if sharingStore.getTaskSharingState(ctx.task, allProjects, activeUserId).isShared}
     {@render defaultTaskRow(ctx)}
   {:else if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
+    {@const capturedTaskId = ctx.task.id}
     <MobileTaskEditor
       task={ctx.task}
       plan={ctx.plan}
@@ -4244,6 +4253,9 @@
       reminder={reminderByTask.get(ctx.task.id)}
       repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
       draftScope={activeUserId || 'local'}
+      editingNotice={syncRuntime.presence.formatEditingNotice('task', capturedTaskId, presenceUserId)}
+      onBeginEditing={(field) => syncRuntime.presence.beginEditing('task', capturedTaskId, field)}
+      onEndEditing={() => syncRuntime.presence.endEditing('task', capturedTaskId)}
       onSaveContent={handleSaveTaskContent}
       onToggleComplete={handleToggleComplete}
       onSelectWhen={handleEditorSelectWhen}
@@ -4463,6 +4475,7 @@
 
         {#if viewport.isMobile}
           {#if !preferencesOpen}
+            {@const mobileProjId = activeMobileProject?.id ?? null}
             <MobileCompactHeader
               bind:headerEl={mobileHeaderEl}
               title={activeTitle}
@@ -4472,6 +4485,15 @@
               totalCount={mobileHeaderStats.total}
               project={activeMobileProject}
               projectReadOnly={activeRouteReadOnly}
+              projectEditingNotice={mobileProjId
+                ? syncRuntime.presence.formatEditingNotice('project', mobileProjId, presenceUserId)
+                : null}
+              onProjectBeginEditing={mobileProjId
+                ? (field) => syncRuntime.presence.beginEditing('project', mobileProjId, field)
+                : undefined}
+              onProjectEndEditing={mobileProjId
+                ? () => syncRuntime.presence.endEditing('project', mobileProjId)
+                : undefined}
               draftScope={activeUserId || 'local'}
               tags={mobileTagItems}
               tagsOpen={mobileShell.tagsStripOpen}
@@ -4764,6 +4786,7 @@
           />
         {:else if activeRoute.kind === 'project'}
           {@const activeProj = projectById[activeRoute.id]}
+          {@const activeProjId = activeProj?.id ?? null}
           <ProjectView
             project={activeProj}
             tasks={viewTasks}
@@ -4777,6 +4800,15 @@
             {todayIso}
             userId={activeUserId || undefined}
             draftScope={activeUserId || 'local'}
+            editingNotice={activeProjId
+              ? syncRuntime.presence.formatEditingNotice('project', activeProjId, presenceUserId)
+              : null}
+            onBeginEditing={activeProjId
+              ? (field) => syncRuntime.presence.beginEditing('project', activeProjId, field)
+              : undefined}
+            onEndEditing={activeProjId
+              ? () => syncRuntime.presence.endEditing('project', activeProjId)
+              : undefined}
             {engineClient}
             onMutated={refreshSnapshot}
             {canEditProject}

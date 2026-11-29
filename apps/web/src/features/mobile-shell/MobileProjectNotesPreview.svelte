@@ -8,6 +8,7 @@
     resolveFieldDraftKey,
     saveFieldDraft,
   } from '../../lib/drafts';
+  import { EditingPresenceBanner } from '../presence';
 
   interface Props {
     projectId?: string;
@@ -16,6 +17,9 @@
     readOnly?: boolean;
     draftScope?: string;
     placeholder?: string;
+    editingNotice?: string | null;
+    onBeginEditing?: (field?: string) => void;
+    onEndEditing?: () => void;
     onNotesChange?: (
       nextNotes: string,
       projectId?: string,
@@ -32,6 +36,9 @@
     readOnly = false,
     draftScope,
     placeholder = 'Write project description or notes…',
+    editingNotice = null,
+    onBeginEditing,
+    onEndEditing,
     onNotesChange,
     onExpandedChange,
     onEditingChange,
@@ -45,13 +52,47 @@
   let draftNotes = $state('');
   let lastCommittedNotes = $state('');
   let notesFocused = $state(false);
+  let editAnywayOverride = $state(false);
+  let presenceEntityKey: string | null = null;
+  let presenceEndFn: (() => void) | null = null;
   let notesDraftKey: string | null = null;
   let notesDraftToken: string | null = null;
   const pendingSavesByFieldKey: Record<string, number> = {};
   const pendingSavesByProject: Record<string, Promise<boolean>> = {};
 
+  function projectSaveKey(scope: string, key: string): string {
+    return `${scope}:${key}`;
+  }
+
   function fieldPendingKey(scope: string, key: string): string {
     return `${scope}:${key}:notes`;
+  }
+
+  const hasUncommittedLocalEdit = $derived(!readOnly && draftNotes !== lastCommittedNotes);
+  const isLocallyEditing = $derived(notesFocused || hasUncommittedLocalEdit);
+  const effectiveTextReadOnly = $derived(
+    readOnly || (Boolean(editingNotice) && !editAnywayOverride && !isLocallyEditing),
+  );
+  const isSoftReadOnly = $derived(!readOnly && Boolean(editingNotice) && !isLocallyEditing);
+  const isOverrideActive = $derived(
+    !readOnly && Boolean(editingNotice) && (editAnywayOverride || isLocallyEditing),
+  );
+
+  function emitBeginEditing(): void {
+    if (readOnly || effectiveTextReadOnly) return;
+    const key = trackedProjectKey ?? (projectId ?? '__anonymous__');
+    if (presenceEntityKey === key) return;
+    presenceEntityKey = key;
+    presenceEndFn = onEndEditing ?? null;
+    onBeginEditing?.('notes');
+  }
+
+  function emitEndEditing(): void {
+    if (presenceEntityKey === null) return;
+    const endFn = presenceEndFn ?? onEndEditing;
+    presenceEntityKey = null;
+    presenceEndFn = null;
+    endFn?.();
   }
 
   function getPendingCount(scope: string, key: string): number {
@@ -105,7 +146,8 @@
           ? onNotesChange?.(nextNotes, targetProjectId, capturedScope)
           : onNotesChange?.(nextNotes, targetProjectId);
       if (result && typeof (result as PromiseLike<boolean | void>).then === 'function') {
-        const prevForProj = pendingSavesByProject[targetProjectKey];
+        const saveKey = projectSaveKey(capturedScope, targetProjectKey);
+        const prevForProj = pendingSavesByProject[saveKey];
         const savePromise = Promise.resolve(result).then(
           (ok) => (ok === false ? onError() : onSuccess()),
           () => onError(),
@@ -118,11 +160,11 @@
               )
             : savePromise
         ).finally(() => {
-          if (pendingSavesByProject[targetProjectKey] === tracked) {
-            delete pendingSavesByProject[targetProjectKey];
+          if (pendingSavesByProject[saveKey] === tracked) {
+            delete pendingSavesByProject[saveKey];
           }
         });
-        pendingSavesByProject[targetProjectKey] = tracked;
+        pendingSavesByProject[saveKey] = tracked;
         return tracked;
       }
       if (result === false) {
@@ -136,13 +178,14 @@
 
   function flushNotesNow(): Promise<boolean> {
     const targetKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
-    if (readOnly) return pendingSavesByProject[targetKey] ?? Promise.resolve(true);
-    const targetProjectId = trackedProjectId;
     const capturedScope = trackedDraftScope || draftScope || getDraftScope();
+    const saveKey = projectSaveKey(capturedScope, targetKey);
+    if (readOnly) return pendingSavesByProject[saveKey] ?? Promise.resolve(true);
+    const targetProjectId = trackedProjectId;
     const nextNotes = draftNotes;
     const prevBaseline = lastCommittedNotes;
     if (nextNotes === prevBaseline) {
-      return pendingSavesByProject[targetKey] ?? Promise.resolve(true);
+      return pendingSavesByProject[saveKey] ?? Promise.resolve(true);
     }
     const capturedKey = notesDraftKey;
     const capturedToken = notesDraftToken;
@@ -192,8 +235,11 @@
       trackedDraftScope = currentScope;
       trackedProjectId = nextProjectId;
       trackedReadOnly = currentReadOnly;
+      editAnywayOverride = false;
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      notesFocused = !currentReadOnly && Boolean(textareaEl && activeEl === textareaEl);
+      notesFocused =
+        !(currentReadOnly || untrack(() => Boolean(editingNotice))) &&
+        Boolean(textareaEl && activeEl === textareaEl);
       lastCommittedNotes = incomingNotes;
 
       const recovered =
@@ -212,6 +258,8 @@
     trackedReadOnly = currentReadOnly;
     if (currentReadOnly) {
       notesFocused = false;
+      editAnywayOverride = false;
+      emitEndEditing();
       draftNotes = incomingNotes;
       lastCommittedNotes = incomingNotes;
       notesDraftKey = null;
@@ -226,6 +274,24 @@
       draftNotes = incomingNotes;
       lastCommittedNotes = incomingNotes;
     }
+  });
+
+  $effect(() => {
+    if (!editingNotice && !notesFocused) {
+      editAnywayOverride = false;
+    }
+  });
+
+  const presenceTrackKey = $derived(
+    `${draftScope ?? getDraftScope()}:${projectId ?? '__anonymous__'}`,
+  );
+
+  $effect(() => {
+    const trackKey = presenceTrackKey;
+    void trackKey;
+    return () => {
+      emitEndEditing();
+    };
   });
 
   $effect(() => {
@@ -246,12 +312,13 @@
     onExpandedChange?.(expanded);
     if (expanded) {
       await tick();
-      if (!readOnly) {
+      if (!effectiveTextReadOnly) {
         textareaEl?.focus();
       }
     } else {
       notesFocused = false;
       onEditingChange?.(false);
+      emitEndEditing();
     }
   }
 
@@ -260,13 +327,13 @@
     expanded = true;
     onExpandedChange?.(true);
     await tick();
-    if (!readOnly) {
+    if (!effectiveTextReadOnly) {
       textareaEl?.focus();
     }
   }
 
   function handleInput(event: Event): void {
-    if (readOnly) return;
+    if (effectiveTextReadOnly) return;
     const target = event.currentTarget as HTMLTextAreaElement;
     const nextValue = target.value;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
@@ -285,14 +352,16 @@
   }
 
   function handleFocus(): void {
-    if (readOnly) return;
+    if (effectiveTextReadOnly) return;
     notesFocused = true;
     onEditingChange?.(true);
+    emitBeginEditing();
   }
 
   async function handleBlur(): Promise<void> {
     notesFocused = false;
     onEditingChange?.(false);
+    emitEndEditing();
     if (readOnly) return;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
     const activeKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
@@ -313,14 +382,18 @@
 
   onMount(() => {
     const onVisibilityChange = (): void => {
-      if (document.visibilityState === 'hidden' && !readOnly) {
-        void flushNotesNow();
+      if (document.visibilityState === 'hidden') {
+        if (!readOnly) {
+          void flushNotesNow();
+        }
+        emitEndEditing();
       }
     };
     const onPageHide = (): void => {
       if (!readOnly) {
         void flushNotesNow();
       }
+      emitEndEditing();
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', onPageHide);
@@ -336,6 +409,22 @@
   class:mob-desc-open={expanded}
   data-testid="mob-proj-notes-wrap"
 >
+  {#if editingNotice}
+    <div class="mob-proj-presence-wrap">
+      <EditingPresenceBanner
+        notice={editingNotice}
+        softReadOnly={isSoftReadOnly}
+        overrideActive={isOverrideActive}
+        onEditAnyway={readOnly
+          ? undefined
+          : () => {
+              editAnywayOverride = true;
+            }}
+        testId="mob-proj-presence-banner"
+      />
+    </div>
+  {/if}
+
   {#if expanded}
     <textarea
       bind:this={textareaEl}
@@ -343,8 +432,8 @@
       data-testid="mob-proj-notes-editor"
       rows="4"
       value={draftNotes}
-      readonly={readOnly}
-      disabled={readOnly}
+      readonly={effectiveTextReadOnly}
+      disabled={effectiveTextReadOnly}
       {placeholder}
       aria-label="Project notes"
       oninput={handleInput}
@@ -393,6 +482,10 @@
     background: var(--card);
     border-color: var(--select-border);
     padding: 10px 12px;
+  }
+
+  .mob-proj-presence-wrap {
+    margin-bottom: 7px;
   }
 
   .proj-notes-preview {

@@ -28,6 +28,9 @@
     items?: ChecklistItemEntity[];
     orderEntries?: readonly OrderEntry[];
     engineClient?: EngineClient | null;
+    readOnly?: boolean;
+    onFocusStep?: () => void;
+    onBlurStep?: (event?: FocusEvent) => void;
     onMutated?: () => void | Promise<void>;
     onChange?: (items: ChecklistItemEntity[]) => void;
   }
@@ -37,6 +40,9 @@
     items = $bindable([]),
     orderEntries = [],
     engineClient = null,
+    readOnly = false,
+    onFocusStep,
+    onBlurStep,
     onMutated,
     onChange,
   }: Props = $props();
@@ -46,6 +52,10 @@
   let newStepText = $state('');
   let focusedStepId = $state<string | null>(null);
   let focusedStepBaseline = '';
+  let footerFocused = $state(false);
+  let addInputEl = $state<HTMLInputElement | null>(null);
+  let checklistPresenceFocused = false;
+  let checklistBlurFn: ((event?: FocusEvent) => void) | null = null;
   let deferredItems: ChecklistItemEntity[] | null = null;
   let dragFromIndex = $state<number | null>(null);
   let dragOverIndex = $state<number | null>(null);
@@ -422,21 +432,66 @@
     }
   }
 
+  function emitChecklistFocus(): void {
+    if (readOnly) return;
+    checklistBlurFn = onBlurStep ?? null;
+    if (!checklistPresenceFocused) {
+      checklistPresenceFocused = true;
+      onFocusStep?.();
+    }
+  }
+
+  function emitChecklistBlur(event?: FocusEvent): void {
+    if (!checklistPresenceFocused) return;
+    const blurFn = checklistBlurFn ?? onBlurStep;
+    checklistPresenceFocused = false;
+    checklistBlurFn = null;
+    blurFn?.(event);
+  }
+
+  const checklistTrackKey = $derived(taskId);
+
+  $effect(() => {
+    const id = checklistTrackKey;
+    void id;
+    return () => {
+      if (checklistPresenceFocused) {
+        emitChecklistBlur();
+      }
+    };
+  });
+
+  $effect(() => {
+    if (readOnly && (focusedStepId !== null || footerFocused || checklistPresenceFocused)) {
+      focusedStepId = null;
+      focusedStepBaseline = '';
+      footerFocused = false;
+      emitChecklistBlur();
+    }
+  });
+
   function handleStepFocus(step: DraftStep): void {
+    if (readOnly) return;
     focusedStepId = step.id;
     focusedStepBaseline = step.text;
+    emitChecklistFocus();
   }
 
   async function handleStepBlur(step: DraftStep, event: FocusEvent): Promise<void> {
     const related = event.relatedTarget;
     const movingWithinChecklist =
-      related instanceof HTMLInputElement && Object.values(inputEls).includes(related);
+      related instanceof HTMLInputElement &&
+      (Object.values(inputEls).includes(related) || related === addInputEl);
     const wasFocused = focusedStepId === step.id;
     const baseline = wasFocused ? focusedStepBaseline : (lastSavedText[step.id] ?? '');
 
     if (wasFocused) {
       focusedStepId = null;
       focusedStepBaseline = '';
+    }
+
+    if (!movingWithinChecklist) {
+      emitChecklistBlur(event);
     }
 
     const trimmed = step.text.trim();
@@ -787,7 +842,24 @@
     void insertPastedLinesAt(index, lines);
   }
 
+  function handleFooterFocus(): void {
+    if (readOnly) return;
+    footerFocused = true;
+    emitChecklistFocus();
+  }
+
+  function handleFooterBlur(event: FocusEvent): void {
+    footerFocused = false;
+    const related = event.relatedTarget;
+    const movingWithinChecklist =
+      related instanceof HTMLInputElement && Object.values(inputEls).includes(related);
+    if (!movingWithinChecklist) {
+      emitChecklistBlur(event);
+    }
+  }
+
   function handleFooterKeyDown(event: KeyboardEvent): void {
+    if (readOnly) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       void appendStepsFromFooter([newStepText]);
@@ -795,6 +867,7 @@
   }
 
   function handleFooterPaste(event: ClipboardEvent): void {
+    if (readOnly) return;
     const raw = event.clipboardData?.getData('text/plain') ?? '';
     if (!raw.includes('\n') && !raw.includes('\r')) return;
     const lines = parsePastedChecklistLines(raw);
@@ -883,11 +956,19 @@
           data-testid={`checklist-step-input-${step.id}`}
           placeholder="Step…"
           aria-label={`Checklist step ${index + 1}`}
+          readonly={readOnly}
+          disabled={readOnly}
           bind:value={step.text}
           onfocus={() => handleStepFocus(step)}
           onblur={(e) => void handleStepBlur(step, e)}
-          onkeydown={(e) => handleStepKeyDown(index, step, e)}
-          onpaste={(e) => handleStepPaste(index, e)}
+          onkeydown={(e) => {
+            if (readOnly) return;
+            handleStepKeyDown(index, step, e);
+          }}
+          onpaste={(e) => {
+            if (readOnly) return;
+            handleStepPaste(index, e);
+          }}
         />
 
         <div class="step-actions">
@@ -927,12 +1008,17 @@
 
   <div class="step-add-row">
     <input
+      bind:this={addInputEl}
       type="text"
       class="step-add-input"
       data-testid="checklist-add-input"
       placeholder="+ Add checklist step…"
       autocomplete="off"
+      readonly={readOnly}
+      disabled={readOnly}
       bind:value={newStepText}
+      onfocus={handleFooterFocus}
+      onblur={handleFooterBlur}
       onkeydown={handleFooterKeyDown}
       onpaste={handleFooterPaste}
       aria-label="Add new checklist step"

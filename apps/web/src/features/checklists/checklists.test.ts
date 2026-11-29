@@ -857,4 +857,58 @@ describe('ChecklistEditor', () => {
       ).toEqual(['One', 'Mid A', 'Mid B', 'Two']);
     });
   });
+
+  it('supports readOnly text lock and emits onFocusStep/onBlurStep without flickering between steps', async () => {
+    const onFocusStep = vi.fn();
+    const onBlurStep = vi.fn();
+    const items = [
+      makeStep('c1', 'First step', false, 't1', 1),
+      makeStep('c2', 'Second step', false, 't1', 2),
+    ];
+
+    const { rerender, unmount } = render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items,
+        readOnly: true,
+        onFocusStep,
+        onBlurStep,
+      },
+    });
+
+    const step1 = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    const step2 = screen.getByTestId('checklist-step-input-c2') as HTMLInputElement;
+    const addInput = screen.getByTestId('checklist-add-input') as HTMLInputElement;
+
+    expect(step1).toBeDisabled();
+    expect(addInput).toBeDisabled();
+    await fireEvent.focus(step1);
+    expect(onFocusStep).not.toHaveBeenCalled();
+
+    // Unlock readOnly -> focus emits once, moving between steps does not blur-flicker, blurring outside emits onBlurStep
+    await rerender({
+      taskId: 't1',
+      items,
+      readOnly: false,
+      onFocusStep,
+      onBlurStep,
+    });
+    expect(step1).not.toBeDisabled();
+    await fireEvent.focus(step1);
+    expect(onFocusStep).toHaveBeenCalledTimes(1);
+
+    await fireEvent.blur(step1, { relatedTarget: step2 });
+    await fireEvent.focus(step2);
+    expect(onBlurStep).not.toHaveBeenCalled();
+    expect(onFocusStep).toHaveBeenCalledTimes(1);
+
+    await fireEvent.blur(step2, { relatedTarget: null });
+    expect(onBlurStep).toHaveBeenCalledTimes(1);
+
+    // Focus add input then unmount -> cleanup emits onBlurStep
+    await fireEvent.focus(addInput);
+    expect(onFocusStep).toHaveBeenCalledTimes(2);
+    unmount();
+    expect(onBlurStep).toHaveBeenCalledTimes(2);
+  });
 });

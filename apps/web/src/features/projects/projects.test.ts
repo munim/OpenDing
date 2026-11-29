@@ -604,6 +604,88 @@ describe('ProjectView (v57)', () => {
     clearFieldDraft(makeDraftKey('project', 'p-ro-1', 'notes'));
     clearFieldDraft(makeDraftKey('project', 'p-ro-2', 'notes'));
   });
+
+  it('supports soft read-only presence banner, Edit anyway unlock, Viewer suppression, mid-edit protection, and project-scoped focus/blur/switch/hide emission', async () => {
+    const began: Array<{ id: string; field?: string }> = [];
+    const ended: string[] = [];
+    const projA = makeProject({ id: 'p-pres-a', title: 'Alpha', notes: 'Alpha notes' });
+    const projB = makeProject({ id: 'p-pres-b', title: 'Beta', notes: 'Beta notes' });
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        project: projA,
+        tasks: [],
+        plans: [],
+        projects: [projA, projB],
+        areas: [],
+        tags: [],
+        headings: [],
+        checklistItems: [],
+        orderEntries: [],
+        todayIso: TODAY,
+        userId: 'u1',
+        shareRole: 'editor',
+        editingNotice: 'Alice is editing',
+        onBeginEditing: (field) => began.push({ id: projA.id, field }),
+        onEndEditing: () => ended.push(projA.id),
+      },
+    });
+
+    expect(screen.getByTestId('project-presence-banner')).toHaveTextContent('Alice is editing');
+    const titleBtn = screen.getByTestId('proj-title').querySelector('button')!;
+    expect(titleBtn).toBeDisabled();
+    expect(screen.getByTestId('proj-notes-preview')).toHaveAttribute('role', 'region');
+    expect(began).toEqual([]);
+
+    // Edit anyway unlocks title and notes
+    await fireEvent.click(screen.getByTestId('presence-edit-anyway'));
+    expect(titleBtn).not.toBeDisabled();
+    expect(screen.getByTestId('proj-notes-preview')).toHaveAttribute('role', 'textbox');
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+
+    // Edit notes -> emits beginEditing('notes'); switch project while editing -> emits endEditing for outgoing projA
+    await fireEvent.click(screen.getByTestId('proj-notes-preview'));
+    const notesInput = screen.getByTestId('proj-notes-input') as HTMLTextAreaElement;
+    await fireEvent.focus(notesInput);
+    expect(began).toEqual([{ id: 'p-pres-a', field: 'notes' }]);
+
+    await rerender({
+      project: projB,
+      editingNotice: null,
+      onBeginEditing: (field) => began.push({ id: projB.id, field }),
+      onEndEditing: () => ended.push(projB.id),
+    });
+    expect(ended).toEqual(['p-pres-a']);
+
+    // Mid-edit remote presence arriving while editing projB title must NOT close or disable input
+    await fireEvent.click(screen.getByTestId('proj-title').querySelector('button')!);
+    const projBTitleInput = screen.getByTestId('proj-title-input') as HTMLInputElement;
+    await fireEvent.input(projBTitleInput, { target: { value: 'Beta Draft' } });
+    await rerender({
+      project: projB,
+      editingNotice: 'Editing on another device',
+      onBeginEditing: (field) => began.push({ id: projB.id, field }),
+      onEndEditing: () => ended.push(projB.id),
+    });
+    expect(screen.getByTestId('proj-title-input')).toHaveValue('Beta Draft');
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+
+    // Hide tab ends presence for projB
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(ended).toEqual(['p-pres-a', 'p-pres-b']);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    // Hard Viewer shareRole never shows Edit anyway
+    await rerender({
+      project: projB,
+      shareRole: 'viewer',
+      editingNotice: 'Alice is editing',
+    });
+    expect(screen.getByTestId('project-presence-banner')).toHaveTextContent('Alice is editing');
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+    clearFieldDraft(makeDraftKey('project', 'p-pres-b', 'title'));
+  });
 });
 
 describe('AreaView', () => {

@@ -13,6 +13,9 @@
     totalCount?: number;
     project?: MobileProjectItem | null;
     projectReadOnly?: boolean;
+    projectEditingNotice?: string | null;
+    onProjectBeginEditing?: (field?: string) => void;
+    onProjectEndEditing?: () => void;
     draftScope?: string;
     tags?: readonly MobileTagItem[];
     tagsOpen?: boolean;
@@ -37,6 +40,9 @@
     totalCount = 0,
     project = null,
     projectReadOnly = false,
+    projectEditingNotice = null,
+    onProjectBeginEditing,
+    onProjectEndEditing,
     draftScope,
     tags = [],
     tagsOpen = false,
@@ -119,6 +125,9 @@
       projectId={project.id}
       notes={project.notes ?? ''}
       readOnly={projectReadOnly}
+      editingNotice={projectEditingNotice}
+      onBeginEditing={onProjectBeginEditing}
+      onEndEditing={onProjectEndEditing}
       {draftScope}
       onNotesChange={onProjectNotesChange}
       {onEditingChange}
