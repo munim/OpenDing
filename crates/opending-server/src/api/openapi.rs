@@ -392,6 +392,32 @@ fn insert_core_paths(paths: &mut serde_json::Map<String, Value>) {
             }
         }),
     );
+    paths.insert(
+        "/api/v1/realtime/presence".into(),
+        json!({
+            "post": {
+                "tags": ["Sync"],
+                "operationId": "updateRealtimePresence",
+                "summary": "Publish or clear ephemeral soft editing presence",
+                "description": "HTTP fallback endpoint (primarily for SSE clients or `keepalive` tab teardown) to heartbeat or clear in-memory editing presence for a Task or Project. Requires Owner or Editor role on the target entity; never locks writes.",
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/RealtimePresenceRequest" }
+                        }
+                    }
+                },
+                "responses": {
+                    "204": { "description": "Ephemeral presence updated or cleared." },
+                    "400": { "$ref": "#/components/responses/BadRequest" },
+                    "401": { "$ref": "#/components/responses/Unauthorized" },
+                    "403": { "$ref": "#/components/responses/Forbidden" },
+                    "404": { "$ref": "#/components/responses/NotFound" }
+                }
+            }
+        }),
+    );
 }
 
 fn insert_domain_paths(paths: &mut serde_json::Map<String, Value>) {
@@ -1235,8 +1261,48 @@ fn insert_core_schemas(schemas: &mut serde_json::Map<String, Value>) {
                 { "type": "object", "required": ["type", "protocol_version", "ops", "cursor"], "properties": { "type": { "const": "op_batch" }, "protocol_version": { "$ref": "#/components/schemas/ProtocolVersion" }, "ops": { "type": "array", "items": { "$ref": "#/components/schemas/ServerOpRecord" } }, "cursor": { "type": "integer", "minimum": 0 } } },
                 { "type": "object", "required": ["type", "protocol_version", "server_time_ms"], "properties": { "type": { "const": "heartbeat" }, "protocol_version": { "$ref": "#/components/schemas/ProtocolVersion" }, "server_time_ms": { "$ref": "#/components/schemas/TimestampMs" } } },
                 { "type": "object", "required": ["type", "protocol_version", "reason"], "properties": { "type": { "const": "resync_required" }, "protocol_version": { "$ref": "#/components/schemas/ProtocolVersion" }, "reason": { "type": "string" } } },
-                { "type": "object", "required": ["type", "protocol_version", "error"], "properties": { "type": { "const": "error" }, "protocol_version": { "$ref": "#/components/schemas/ProtocolVersion" }, "error": { "$ref": "#/components/schemas/ApiError" } } }
+                { "type": "object", "required": ["type", "protocol_version", "error"], "properties": { "type": { "const": "error" }, "protocol_version": { "$ref": "#/components/schemas/ProtocolVersion" }, "error": { "$ref": "#/components/schemas/ApiError" } } },
+                { "type": "object", "required": ["type", "entity_kind", "entity_id", "editors", "revision", "server_time_ms"], "properties": { "type": { "const": "presence_update" }, "entity_kind": { "$ref": "#/components/schemas/PresenceEntityKind" }, "entity_id": { "$ref": "#/components/schemas/Uuid" }, "editors": { "type": "array", "items": { "$ref": "#/components/schemas/EditingPresenceRecord" } }, "revision": { "type": "integer", "minimum": 0 }, "server_time_ms": { "$ref": "#/components/schemas/TimestampMs" } } },
+                { "type": "object", "required": ["type", "entries", "revision", "server_time_ms"], "properties": { "type": { "const": "presence_snapshot" }, "entries": { "type": "array", "items": { "$ref": "#/components/schemas/EditingPresenceRecord" } }, "revision": { "type": "integer", "minimum": 0 }, "server_time_ms": { "$ref": "#/components/schemas/TimestampMs" } } }
             ]
+        }),
+    );
+    schemas.insert(
+        "PresenceEntityKind".into(),
+        json!({
+            "type": "string",
+            "enum": ["task", "project"]
+        }),
+    );
+    schemas.insert(
+        "EditingPresenceRecord".into(),
+        json!({
+            "type": "object",
+            "required": ["entity_kind", "entity_id", "user_id", "display_name", "client_id", "expires_at_ms"],
+            "properties": {
+                "entity_kind": { "$ref": "#/components/schemas/PresenceEntityKind" },
+                "entity_id": { "$ref": "#/components/schemas/Uuid" },
+                "user_id": { "$ref": "#/components/schemas/Uuid" },
+                "display_name": { "type": "string" },
+                "client_id": { "type": "string", "maxLength": 128 },
+                "field": { "type": "string", "maxLength": 64 },
+                "expires_at_ms": { "$ref": "#/components/schemas/TimestampMs" }
+            }
+        }),
+    );
+    schemas.insert(
+        "RealtimePresenceRequest".into(),
+        json!({
+            "type": "object",
+            "required": ["action", "entity_kind", "entity_id", "client_id"],
+            "properties": {
+                "action": { "type": "string", "enum": ["heartbeat", "clear"] },
+                "entity_kind": { "$ref": "#/components/schemas/PresenceEntityKind" },
+                "entity_id": { "$ref": "#/components/schemas/Uuid" },
+                "client_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "field": { "type": "string", "maxLength": 64 },
+                "client_seq": { "type": "integer", "minimum": 0 }
+            }
         }),
     );
 }
