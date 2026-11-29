@@ -1,5 +1,10 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  clearAllFieldDrafts,
+  loadFieldDraft,
+  makeChecklistDraftKey,
+} from '../../lib/drafts';
 import type { DomainAction, EngineClient, OrderEntry, Task } from '../../lib/engine/client';
 import ChecklistEditor from './ChecklistEditor.svelte';
 import InlineChecklistPeek from './InlineChecklistPeek.svelte';
@@ -236,6 +241,9 @@ describe('InlineChecklistPeek & TaskRowWithPeek', () => {
 });
 
 describe('ChecklistEditor', () => {
+  afterEach(() => {
+    clearAllFieldDrafts();
+  });
   it('inserts a step below on Enter and removes empty step on Backspace focusing previous', async () => {
     const { client, dispatched } = makeMockEngine();
     const initial = [makeStep('c1', 'First', false, 't1', 1), makeStep('c2', 'Second', false, 't1', 2)];
@@ -935,5 +943,159 @@ describe('ChecklistEditor', () => {
       expect(screen.queryByTestId('checklist-step-input-c-only')).not.toBeInTheDocument();
       expect(onBlurStep).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('flushes dirty checklist step edits on visibilitychange hidden and pagehide (respecting readOnly)', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const { rerender, unmount } = render(ChecklistEditor, {
+      props: {
+        taskId: 't-hide',
+        draftScope: 'u-hide',
+        items: [makeStep('c-hide-1', 'Initial step', false, 't-hide', 1)],
+        engineClient: client,
+      },
+    });
+
+    const stepInput = screen.getByTestId('checklist-step-input-c-hide-1') as HTMLInputElement;
+    await fireEvent.focus(stepInput);
+    await fireEvent.input(stepInput, { target: { value: 'Flushed on hide' } });
+    expect(dispatched).toHaveLength(0);
+
+    // visibilitychange -> hidden flushes active dirty step immediately
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => {
+      expect(dispatched).toContainEqual({
+        type: 'upsert_checklist_item',
+        item_id: 'c-hide-1',
+        task_id: 't-hide',
+        text: 'Flushed on hide',
+        completed: false,
+      });
+    });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    // Edit again and trigger pagehide -> flushes immediately
+    dispatched.length = 0;
+    await fireEvent.input(stepInput, { target: { value: 'Flushed on pagehide' } });
+    window.dispatchEvent(new Event('pagehide'));
+    await waitFor(() => {
+      expect(dispatched).toContainEqual({
+        type: 'upsert_checklist_item',
+        item_id: 'c-hide-1',
+        task_id: 't-hide',
+        text: 'Flushed on pagehide',
+        completed: false,
+      });
+    });
+
+    // Under readOnly, hide/pagehide never dispatches
+    dispatched.length = 0;
+    await rerender({
+      taskId: 't-hide',
+      draftScope: 'u-hide',
+      items: [makeStep('c-hide-1', 'Flushed on pagehide', false, 't-hide', 1)],
+      readOnly: true,
+      engineClient: client,
+    });
+    window.dispatchEvent(new Event('pagehide'));
+    expect(dispatched).toHaveLength(0);
+
+    unmount();
+    clearAllFieldDrafts();
+  });
+
+  it('persists local-only crash-recovery drafts while typing, restores them on reload without syncing mid-edit, and clears after durable commit', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initialItems = [makeStep('c-rec-1', 'Persisted step', false, 't-rec', 1)];
+
+    // 1. First session: type into step & footer without blurring (simulates crash/reload)
+    const first = render(ChecklistEditor, {
+      props: {
+        taskId: 't-rec',
+        draftScope: 'u-rec',
+        items: initialItems,
+        engineClient: client,
+      },
+    });
+    const stepInput1 = screen.getByTestId('checklist-step-input-c-rec-1') as HTMLInputElement;
+    const footerInput1 = screen.getByTestId('checklist-add-input') as HTMLInputElement;
+
+    await fireEvent.focus(stepInput1);
+    await fireEvent.input(stepInput1, { target: { value: 'Recovered step text' } });
+    await fireEvent.input(footerInput1, { target: { value: 'Unsaved new step' } });
+
+    // Zero engine/sync dispatches mid-edit
+    expect(dispatched).toHaveLength(0);
+    expect(
+      loadFieldDraft(makeChecklistDraftKey('t-rec', 'c-rec-1', 'u-rec'), 'Persisted step'),
+    ).toBe('Recovered step text');
+    expect(loadFieldDraft(makeChecklistDraftKey('t-rec', '__new__', 'u-rec'), '')).toBe(
+      'Unsaved new step',
+    );
+    first.unmount();
+
+    // 2. Reload under readOnly (soft read-only): must NOT auto-save or clear stored draft
+    const locked = render(ChecklistEditor, {
+      props: {
+        taskId: 't-rec',
+        draftScope: 'u-rec',
+        items: initialItems,
+        readOnly: true,
+        engineClient: client,
+      },
+    });
+    expect(dispatched).toHaveLength(0);
+    expect(
+      loadFieldDraft(makeChecklistDraftKey('t-rec', 'c-rec-1', 'u-rec'), 'Persisted step'),
+    ).toBe('Recovered step text');
+    locked.unmount();
+
+    // 3. Reload writable: restores unsaved step & footer drafts without triggering sync
+    const recovered = render(ChecklistEditor, {
+      props: {
+        taskId: 't-rec',
+        draftScope: 'u-rec',
+        items: initialItems,
+        engineClient: client,
+      },
+    });
+    const stepInput2 = screen.getByTestId('checklist-step-input-c-rec-1') as HTMLInputElement;
+    const footerInput2 = screen.getByTestId('checklist-add-input') as HTMLInputElement;
+    expect(stepInput2.value).toBe('Recovered step text');
+    expect(footerInput2.value).toBe('Unsaved new step');
+    expect(dispatched).toHaveLength(0);
+
+    // 4. Blur commits durably and clears stored draft
+    await fireEvent.focus(stepInput2);
+    await fireEvent.blur(stepInput2);
+    await waitFor(() => {
+      expect(dispatched).toContainEqual({
+        type: 'upsert_checklist_item',
+        item_id: 'c-rec-1',
+        task_id: 't-rec',
+        text: 'Recovered step text',
+        completed: false,
+      });
+    });
+    expect(
+      loadFieldDraft(makeChecklistDraftKey('t-rec', 'c-rec-1', 'u-rec'), 'Persisted step'),
+    ).toBeNull();
+
+    // Enter on footer commits and clears footer draft
+    await fireEvent.keyDown(footerInput2, { key: 'Enter' });
+    await waitFor(() => {
+      expect(
+        dispatched.some(
+          (a) =>
+            (a as unknown as { type: string; text?: string }).type === 'upsert_checklist_item' &&
+            (a as unknown as { text?: string }).text === 'Unsaved new step',
+        ),
+      ).toBe(true);
+    });
+    expect(loadFieldDraft(makeChecklistDraftKey('t-rec', '__new__', 'u-rec'), '')).toBeNull();
+
+    recovered.unmount();
+    clearAllFieldDrafts();
   });
 });

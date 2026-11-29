@@ -4114,6 +4114,7 @@
     taskId={slot.task.id}
     items={checklistByTask[slot.task.id] ?? []}
     orderEntries={allOrderEntries}
+    draftScope={activeUserId || 'local'}
     readOnly={slot.readOnly ?? false}
     onFocusStep={slot.onFocusStep}
     onBlurStep={slot.onBlurStep}

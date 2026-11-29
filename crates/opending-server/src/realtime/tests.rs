@@ -2640,3 +2640,151 @@ async fn shown_entities_suppresses_unseen_empty_and_acl_denied_presence_updates(
 
     let _ = bob_ws.close(None).await;
 }
+
+#[tokio::test]
+async fn ws_connected_before_project_and_task_creation_receives_live_presence_without_reconnect() {
+    let server = LiveServer::start(Duration::from_secs(30)).await;
+    let (alice, alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (bob, bob_pat) = server.create_user_with_pat("bob", &["sync"]).await;
+
+    // Connect Alice (device 1 + device 2) and Bob BEFORE any project or task exists.
+    let (mut alice_ws1, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={alice_pat}")))
+            .await
+            .unwrap();
+    let (mut alice_ws2, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={alice_pat}")))
+            .await
+            .unwrap();
+    let (mut bob_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={bob_pat}")))
+            .await
+            .unwrap();
+
+    // Create a new shared project and a new task inside it AFTER the WS sessions connected.
+    let new_project = server.seed_shared_project(alice, bob).await;
+    let new_task = server
+        .seed_task(
+            alice,
+            Some(TaskParent::Project {
+                project_id: new_project,
+                heading_id: None,
+            }),
+            "Brand New Task",
+        )
+        .await;
+
+    // 1. Alice edits the brand-new project -> both Alice device 2 and Bob receive PresenceUpdate
+    //    immediately without reconnecting.
+    alice_ws1
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "presence_heartbeat",
+                "entity_kind": "project",
+                "entity_id": new_project.to_string(),
+                "client_id": "alice:dev1",
+                "field": "notes",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    for ws in [&mut alice_ws2, &mut bob_ws] {
+        match next_ws_delta(ws).await {
+            LiveDeltaEvent::PresenceUpdate {
+                entity_kind,
+                entity_id,
+                editors,
+                ..
+            } => {
+                assert_eq!(entity_kind, PresenceEntityKind::Project);
+                assert_eq!(entity_id, new_project.to_string());
+                assert_eq!(editors.len(), 1);
+                assert_eq!(editors[0].user_id, alice);
+                assert_eq!(editors[0].client_id, "alice:dev1");
+            }
+            other => panic!("expected PresenceUpdate for newly created project, got {other:?}"),
+        }
+    }
+
+    // Clear project presence -> both receive empty editors.
+    alice_ws1
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "presence_clear",
+                "entity_kind": "project",
+                "entity_id": new_project.to_string(),
+                "client_id": "alice:dev1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    for ws in [&mut alice_ws2, &mut bob_ws] {
+        assert!(matches!(
+            next_ws_delta(ws).await,
+            LiveDeltaEvent::PresenceUpdate {
+                entity_kind: PresenceEntityKind::Project,
+                ref entity_id,
+                ref editors,
+                ..
+            } if entity_id == &new_project.to_string() && editors.is_empty()
+        ));
+    }
+
+    // 2. Alice edits the brand-new task inside the new project -> both receive PresenceUpdate,
+    //    and Alice disconnecting clears it cleanly for both.
+    alice_ws1
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "presence_heartbeat",
+                "entity_kind": "task",
+                "entity_id": new_task.to_string(),
+                "client_id": "alice:dev1",
+                "field": "title",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    for ws in [&mut alice_ws2, &mut bob_ws] {
+        match next_ws_delta(ws).await {
+            LiveDeltaEvent::PresenceUpdate {
+                entity_kind,
+                entity_id,
+                editors,
+                ..
+            } => {
+                assert_eq!(entity_kind, PresenceEntityKind::Task);
+                assert_eq!(entity_id, new_task.to_string());
+                assert_eq!(editors.len(), 1);
+                assert_eq!(editors[0].user_id, alice);
+            }
+            other => panic!("expected PresenceUpdate for newly created task, got {other:?}"),
+        }
+    }
+
+    let _ = alice_ws1.close(None).await;
+    drop(alice_ws1);
+
+    for ws in [&mut alice_ws2, &mut bob_ws] {
+        assert!(matches!(
+            next_ws_delta(ws).await,
+            LiveDeltaEvent::PresenceUpdate {
+                entity_kind: PresenceEntityKind::Task,
+                ref entity_id,
+                ref editors,
+                ..
+            } if entity_id == &new_task.to_string() && editors.is_empty()
+        ));
+    }
+
+    let _ = alice_ws2.close(None).await;
+    let _ = bob_ws.close(None).await;
+}

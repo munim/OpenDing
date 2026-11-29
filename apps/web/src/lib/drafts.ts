@@ -1,6 +1,6 @@
 export const DRAFT_STORAGE_PREFIX = 'opending:draft:v1:';
 
-export type DraftEntityKind = 'task' | 'project';
+export type DraftEntityKind = 'task' | 'project' | 'checklist';
 export type DraftFieldKind = 'title' | 'notes';
 
 export interface FieldDraftRecord {
@@ -45,11 +45,19 @@ export function getDraftScope(): string {
 export function makeDraftKey(
   entity: DraftEntityKind,
   id: string,
-  field: DraftFieldKind,
+  field: DraftFieldKind | string,
   scope?: string | null,
 ): string {
   const resolvedScope = scope !== undefined ? normalizeScope(scope) : currentDraftScope;
   return `${DRAFT_STORAGE_PREFIX}${resolvedScope}:${entity}:${id}:${field}`;
+}
+
+export function makeChecklistDraftKey(
+  taskId: string,
+  stepId: string,
+  scope?: string | null,
+): string {
+  return makeDraftKey('checklist', taskId, stepId, scope);
 }
 
 export function resolveFieldDraftKey(key: string): string {

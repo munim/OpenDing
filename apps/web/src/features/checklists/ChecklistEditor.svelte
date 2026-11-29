@@ -1,5 +1,14 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import {
+    clearFieldDraft,
+    clearFieldDraftByKey,
+    getDraftScope,
+    loadFieldDraftWithMeta,
+    makeChecklistDraftKey,
+    resolveFieldDraftKey,
+    saveFieldDraft,
+  } from '../../lib/drafts';
   import type { EngineClient, OrderEntry } from '../../lib/engine/client';
   import {
     buildOrderKeysBetween,
@@ -28,6 +37,7 @@
     items?: ChecklistItemEntity[];
     orderEntries?: readonly OrderEntry[];
     engineClient?: EngineClient | null;
+    draftScope?: string;
     readOnly?: boolean;
     onFocusStep?: () => void;
     onBlurStep?: (event?: FocusEvent) => void;
@@ -40,6 +50,7 @@
     items = $bindable([]),
     orderEntries = [],
     engineClient = null,
+    draftScope,
     readOnly = false,
     onFocusStep,
     onBlurStep,
@@ -48,6 +59,8 @@
   }: Props = $props();
 
   let trackedTaskId = $state('');
+  let trackedDraftScope = '';
+  let trackedReadOnly = false;
   let steps = $state<DraftStep[]>([]);
   let newStepText = $state('');
   let focusedStepId = $state<string | null>(null);
@@ -62,10 +75,50 @@
   const inputEls: Record<string, HTMLInputElement> = {};
   const lastSavedText: Record<string, string> = {};
   const committingIds: Record<string, boolean> = {};
+  const stepDraftKeys: Record<string, string> = {};
+  const stepDraftTokens: Record<string, string> = {};
+  let footerDraftKey: string | null = null;
+  let footerDraftToken: string | null = null;
 
-  function toDrafts(source: readonly ChecklistItemEntity[]): DraftStep[] {
+  function clearStepDraftMeta(stepId: string): void {
+    delete stepDraftKeys[stepId];
+    delete stepDraftTokens[stepId];
+  }
+
+  function clearAllStepDraftMeta(): void {
+    for (const key of Object.keys(stepDraftKeys)) {
+      delete stepDraftKeys[key];
+    }
+    for (const key of Object.keys(stepDraftTokens)) {
+      delete stepDraftTokens[key];
+    }
+    footerDraftKey = null;
+    footerDraftToken = null;
+  }
+
+  function toDrafts(
+    source: readonly ChecklistItemEntity[],
+    currentTaskId: string,
+    scope: string,
+    allowRecover: boolean,
+  ): DraftStep[] {
     return source.map((item) => {
       lastSavedText[item.id] = item.text;
+      if (allowRecover && currentTaskId) {
+        const recovered = loadFieldDraftWithMeta(
+          makeChecklistDraftKey(currentTaskId, item.id, scope),
+          item.text,
+        );
+        if (recovered) {
+          stepDraftKeys[item.id] = recovered.storageKey;
+          stepDraftTokens[item.id] = recovered.token;
+          return {
+            ...item,
+            text: recovered.value,
+            persisted: true,
+          };
+        }
+      }
       return {
         ...item,
         persisted: true,
@@ -95,7 +148,8 @@
     if (deferredItems === null) return;
     const pending = deferredItems;
     deferredItems = null;
-    const incoming = toDrafts(pending);
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const incoming = toDrafts(pending, trackedTaskId || taskId, activeScope, !readOnly);
     if (justCommitted) {
       const target = incoming.find((s) => s.id === justCommitted.id);
       if (target) {
@@ -114,17 +168,53 @@
   $effect(() => {
     const currentTaskId = taskId;
     const incomingItems = items;
+    const currentReadOnly = readOnly;
+    const currentScope = draftScope ?? getDraftScope();
+    const scopeChanged = trackedDraftScope !== '' && trackedDraftScope !== currentScope;
 
-    if (trackedTaskId !== currentTaskId) {
+    if (trackedTaskId !== currentTaskId || scopeChanged) {
       trackedTaskId = currentTaskId;
+      trackedDraftScope = currentScope;
+      trackedReadOnly = currentReadOnly;
       focusedStepId = null;
       focusedStepBaseline = '';
       deferredItems = null;
-      newStepText = '';
+      clearAllStepDraftMeta();
       for (const key of Object.keys(lastSavedText)) {
         delete lastSavedText[key];
       }
-      steps = toDrafts(incomingItems);
+      steps = toDrafts(incomingItems, currentTaskId, currentScope, !currentReadOnly);
+      const recoveredFooter =
+        currentTaskId && !currentReadOnly
+          ? loadFieldDraftWithMeta(makeChecklistDraftKey(currentTaskId, '__new__', currentScope), '')
+          : null;
+      newStepText = recoveredFooter?.value ?? '';
+      footerDraftKey = recoveredFooter?.storageKey ?? null;
+      footerDraftToken = recoveredFooter?.token ?? null;
+      return;
+    }
+
+    const prevReadOnly = trackedReadOnly;
+    trackedReadOnly = currentReadOnly;
+    if (currentReadOnly) {
+      deferredItems = null;
+      steps = toDrafts(incomingItems, currentTaskId, currentScope, false);
+      return;
+    }
+
+    if (prevReadOnly && !currentReadOnly) {
+      steps = toDrafts(incomingItems, currentTaskId, currentScope, true);
+      if (!newStepText.trim() && currentTaskId) {
+        const recoveredFooter = loadFieldDraftWithMeta(
+          makeChecklistDraftKey(currentTaskId, '__new__', currentScope),
+          '',
+        );
+        if (recoveredFooter) {
+          newStepText = recoveredFooter.value;
+          footerDraftKey = recoveredFooter.storageKey;
+          footerDraftToken = recoveredFooter.token;
+        }
+      }
       return;
     }
 
@@ -134,7 +224,7 @@
     }
 
     deferredItems = null;
-    const incoming = toDrafts(incomingItems);
+    const incoming = toDrafts(incomingItems, currentTaskId, currentScope, true);
     const incomingIds = new Set(incoming.map((i) => i.id));
     const unsavedDrafts = untrack(() => steps).filter(
       (s) => !s.persisted && !incomingIds.has(s.id),
@@ -367,15 +457,23 @@
   }
 
   async function commitStepText(step: DraftStep, baselineOverride?: string): Promise<void> {
-    const capturedTaskId = taskId;
+    if (readOnly) return;
+    const capturedTaskId = trackedTaskId || taskId;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     const capturedStepId = step.id;
     const capturedCompleted = resolveLatestCompleted(step);
+    const capturedDraftKey = stepDraftKeys[capturedStepId] ?? null;
+    const capturedDraftToken = stepDraftTokens[capturedStepId] ?? null;
     if (committingIds[capturedStepId]) return;
     const trimmed = step.text.trim();
     if (!trimmed) {
       if (step.persisted) {
         await removeStep(capturedStepId, false);
       } else {
+        if (capturedDraftKey && capturedDraftToken) {
+          clearFieldDraftByKey(capturedDraftKey, capturedDraftToken);
+        }
+        clearStepDraftMeta(capturedStepId);
         // Prune empty unpersisted drafts on blur so prop sync is never blocked
         steps = steps.filter((s) => s.id !== capturedStepId);
       }
@@ -385,6 +483,12 @@
       baselineOverride !== undefined ? baselineOverride : (lastSavedText[capturedStepId] ?? '');
     if (step.persisted && trimmed === baseline) {
       step.text = trimmed;
+      if (capturedDraftKey && capturedDraftToken) {
+        clearFieldDraftByKey(capturedDraftKey, capturedDraftToken);
+        if (stepDraftTokens[capturedStepId] === capturedDraftToken) {
+          clearStepDraftMeta(capturedStepId);
+        }
+      }
       return;
     }
 
@@ -402,8 +506,19 @@
         text: trimmed,
         completed: capturedCompleted,
       });
+      if (res.error) {
+        return;
+      }
       step.persisted = true;
       lastSavedText[capturedStepId] = trimmed;
+      if (capturedDraftKey && capturedDraftToken) {
+        clearFieldDraftByKey(capturedDraftKey, capturedDraftToken);
+        if (trackedTaskId === capturedTaskId && stepDraftTokens[capturedStepId] === capturedDraftToken) {
+          clearStepDraftMeta(capturedStepId);
+        }
+      } else if (capturedTaskId) {
+        clearFieldDraft(makeChecklistDraftKey(capturedTaskId, capturedStepId, capturedScope));
+      }
       if (focusedStepId === capturedStepId) {
         focusedStepBaseline = trimmed;
       }
@@ -431,6 +546,76 @@
       delete committingIds[capturedStepId];
     }
   }
+
+  function handleStepInput(step: DraftStep): void {
+    if (readOnly) return;
+    const activeTaskId = trackedTaskId || taskId;
+    if (!activeTaskId) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const storageKey = resolveFieldDraftKey(
+      makeChecklistDraftKey(activeTaskId, step.id, activeScope),
+    );
+    const base = lastSavedText[step.id] ?? '';
+    const token = saveFieldDraft(storageKey, step.text, base, stepDraftTokens[step.id] ?? null);
+    if (token) {
+      stepDraftKeys[step.id] = storageKey;
+      stepDraftTokens[step.id] = token;
+    } else {
+      clearStepDraftMeta(step.id);
+    }
+  }
+
+  function handleFooterInput(): void {
+    if (readOnly) return;
+    const activeTaskId = trackedTaskId || taskId;
+    if (!activeTaskId) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const storageKey = resolveFieldDraftKey(
+      makeChecklistDraftKey(activeTaskId, '__new__', activeScope),
+    );
+    footerDraftToken = saveFieldDraft(storageKey, newStepText, '', footerDraftToken);
+    footerDraftKey = footerDraftToken ? storageKey : null;
+  }
+
+  function flushDirtyStepsOnHide(): void {
+    if (readOnly) return;
+    const activeId = focusedStepId;
+    if (activeId) {
+      const activeStep = steps.find((s) => s.id === activeId);
+      if (activeStep) {
+        const trimmed = activeStep.text.trim();
+        const baseline = lastSavedText[activeStep.id] ?? '';
+        if (trimmed && (!activeStep.persisted || trimmed !== baseline)) {
+          void commitStepText(activeStep, baseline);
+        }
+      }
+    }
+    for (const step of steps) {
+      if (step.id === activeId) continue;
+      const trimmed = step.text.trim();
+      const baseline = lastSavedText[step.id] ?? '';
+      if (trimmed && (!step.persisted || trimmed !== baseline)) {
+        void commitStepText(step, baseline);
+      }
+    }
+  }
+
+  onMount(() => {
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'hidden') {
+        flushDirtyStepsOnHide();
+      }
+    };
+    const onPageHide = (): void => {
+      flushDirtyStepsOnHide();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  });
 
   function emitChecklistFocus(): void {
     if (readOnly) return;
@@ -473,7 +658,7 @@
   function handleStepFocus(step: DraftStep): void {
     if (readOnly) return;
     focusedStepId = step.id;
-    focusedStepBaseline = step.text;
+    focusedStepBaseline = lastSavedText[step.id] ?? step.text;
     emitChecklistFocus();
   }
 
@@ -506,6 +691,10 @@
     if (step.persisted && trimmed === baseline) {
       // Clean blur: never upsert unchanged step; adopt remote text and deferred order.
       step.text = trimmed;
+      if (stepDraftKeys[step.id] && stepDraftTokens[step.id]) {
+        clearFieldDraftByKey(stepDraftKeys[step.id]!, stepDraftTokens[step.id]!);
+        clearStepDraftMeta(step.id);
+      }
       if (deferredItems !== null) {
         if (movingWithinChecklist) {
           adoptRemoteStepTextInPlace(step.id, deferredItems);
@@ -580,6 +769,15 @@
       focusedStepId = null;
       focusedStepBaseline = '';
     }
+
+    const capturedTaskId = trackedTaskId || taskId;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
+    if (stepDraftKeys[stepId] && stepDraftTokens[stepId]) {
+      clearFieldDraftByKey(stepDraftKeys[stepId]!, stepDraftTokens[stepId]!);
+    } else if (capturedTaskId) {
+      clearFieldDraft(makeChecklistDraftKey(capturedTaskId, stepId, capturedScope));
+    }
+    clearStepDraftMeta(stepId);
 
     steps = steps.filter((s) => s.id !== stepId);
     emitLocal();
@@ -725,7 +923,9 @@
   async function appendStepsFromFooter(lines: string[]): Promise<void> {
     const clean = lines.map((l) => l.trim()).filter(Boolean);
     if (clean.length === 0) return;
-    const capturedTaskId = taskId;
+    const capturedTaskId = trackedTaskId || taskId;
+    const capturedFooterKey = footerDraftKey;
+    const capturedFooterToken = footerDraftToken;
     const now = Date.now();
     const created: DraftStep[] = clean.map((text, offset) => ({
       id: generateChecklistId(),
@@ -739,6 +939,13 @@
 
     steps = [...steps, ...created];
     newStepText = '';
+    if (capturedFooterKey && capturedFooterToken) {
+      clearFieldDraftByKey(capturedFooterKey, capturedFooterToken);
+      if (footerDraftToken === capturedFooterToken) {
+        footerDraftKey = null;
+        footerDraftToken = null;
+      }
+    }
 
     let anyDispatched = false;
     for (const step of created) {
@@ -962,6 +1169,7 @@
           readonly={readOnly}
           disabled={readOnly}
           bind:value={step.text}
+          oninput={() => handleStepInput(step)}
           onfocus={() => handleStepFocus(step)}
           onblur={(e) => void handleStepBlur(step, e)}
           onkeydown={(e) => {
@@ -1020,6 +1228,7 @@
       readonly={readOnly}
       disabled={readOnly}
       bind:value={newStepText}
+      oninput={handleFooterInput}
       onfocus={handleFooterFocus}
       onblur={handleFooterBlur}
       onkeydown={handleFooterKeyDown}
