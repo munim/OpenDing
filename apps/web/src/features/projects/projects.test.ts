@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
+import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../lib/drafts';
 import type {
   Area,
   DomainAction,
@@ -383,6 +384,126 @@ describe('ProjectView (v57)', () => {
     expect(currentSnap.projects[0]?.lifecycle.status).toBe('open');
     expect(currentSnap.tasks[0]?.lifecycle.status).toBe('open');
     expect(currentSnap.tasks[1]?.lifecycle.status).toBe('open');
+  });
+
+  it('protects focused project title, notes, and heading rename from remote updates, recovers notes draft, and flushes on visibilitychange/pagehide & switch', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const project1 = makeProject({
+      id: 'p-sync-1',
+      title: 'Project Alpha',
+      notes: 'Saved notes',
+    });
+    const heading1: HeadingEntity = {
+      id: 'h-sync-1',
+      project_id: 'p-sync-1',
+      title: 'Phase 1',
+      archived_at: null,
+    };
+
+    saveFieldDraft(makeDraftKey('project', 'p-sync-1', 'notes'), 'Recovered proj notes', 'Saved notes');
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        project: project1,
+        tasks: [],
+        plans: [],
+        projects: [project1],
+        areas: [],
+        tags: [],
+        headings: [heading1],
+        checklistItems: [],
+        orderEntries: [],
+        todayIso: TODAY,
+        userId: 'u1',
+        engineClient: client,
+      },
+    });
+
+    // Recovered notes draft is displayed and flushed on visibilitychange hidden
+    expect(screen.getByTestId('proj-notes-preview')).toHaveTextContent('Recovered proj notes');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.waitFor(() => {
+      expect(dispatched).toContainEqual(
+        expect.objectContaining({
+          type: 'update_project',
+          project_id: 'p-sync-1',
+          notes: 'Recovered proj notes',
+        }),
+      );
+      expect(loadFieldDraft(makeDraftKey('project', 'p-sync-1', 'notes'), 'Saved notes')).toBeNull();
+    });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    // Start editing project title; remote update arrives while focused
+    dispatched.length = 0;
+    await fireEvent.click(screen.getByTestId('proj-title').querySelector('button')!);
+    const titleInput = screen.getByTestId('proj-title-input') as HTMLInputElement;
+    expect(titleInput.value).toBe('Project Alpha');
+
+    await rerender({
+      project: makeProject({
+        id: 'p-sync-1',
+        title: 'Project Alpha Remote',
+        notes: 'Recovered proj notes',
+      }),
+    });
+    // Input stays open and untouched while focused
+    expect(screen.getByTestId('proj-title-input')).toHaveValue('Project Alpha');
+
+    // Clean blur adopts remote title without dispatching
+    await fireEvent.blur(titleInput);
+    expect(dispatched).toHaveLength(0);
+    expect(screen.getByTestId('proj-title')).toHaveTextContent('Project Alpha Remote');
+
+    // Start renaming heading; remote snapshot arrives while focused
+    await fireEvent.click(screen.getByTestId('heading-title-h-sync-1'));
+    const headingInput = screen.getByTestId('heading-rename-input-h-sync-1') as HTMLInputElement;
+    await fireEvent.input(headingInput, { target: { value: 'Phase 1 Local' } });
+    await rerender({
+      project: makeProject({
+        id: 'p-sync-1',
+        title: 'Project Alpha Remote',
+        notes: 'Recovered proj notes',
+      }),
+      headings: [{ ...heading1, title: 'Phase 1 Remote' }],
+    });
+    expect(screen.getByTestId('heading-rename-input-h-sync-1')).toHaveValue('Phase 1 Local');
+    await fireEvent.blur(headingInput);
+    expect(dispatched).toContainEqual({
+      type: 'rename_heading',
+      heading_id: 'h-sync-1',
+      title: 'Phase 1 Local',
+    });
+
+    // Edit project notes and switch project.id -> flushes old project notes and resets cleanly
+    dispatched.length = 0;
+    await fireEvent.click(screen.getByTestId('proj-notes-preview'));
+    const notesInput = screen.getByTestId('proj-notes-input') as HTMLTextAreaElement;
+    await fireEvent.input(notesInput, { target: { value: 'Notes before switch' } });
+
+    const project2 = makeProject({ id: 'p-sync-2', title: 'Project Beta', notes: 'Beta notes' });
+    await rerender({
+      project: project2,
+      projects: [project1, project2],
+      headings: [],
+    });
+
+    await vi.waitFor(() => {
+      expect(dispatched).toContainEqual(
+        expect.objectContaining({
+          type: 'update_project',
+          project_id: 'p-sync-1',
+          notes: 'Notes before switch',
+        }),
+      );
+    });
+    expect(screen.getByTestId('proj-title')).toHaveTextContent('Project Beta');
+    expect(screen.getByTestId('proj-notes-preview')).toHaveTextContent('Beta notes');
+
+    clearFieldDraft(makeDraftKey('project', 'p-sync-1', 'notes'));
+    clearFieldDraft(makeDraftKey('project', 'p-sync-1', 'title'));
+    clearFieldDraft(makeDraftKey('project', 'p-sync-2', 'notes'));
   });
 });
 

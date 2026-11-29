@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../lib/drafts';
 import type { Area, EngineClient, Project, Task, UserTaskPlan } from '../../lib/engine/client';
 import { viewport } from '../../lib/ui/viewport.svelte';
 import type { HeadingEntity, RepeatTemplateEntity, TagEntity, TaskRowContext } from '../views/model';
@@ -358,7 +359,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     return { view, task, callbacks };
   }
 
-  it('has ZERO Done or Discard buttons and auto-saves via 250ms debounce', async () => {
+  it('has ZERO Done or Discard buttons, never saves mid-typing, and commits partial patch on blur', async () => {
     vi.useFakeTimers();
     const { callbacks } = renderEditor();
 
@@ -373,11 +374,20 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     );
     expect(callbacks.onSaveContent).not.toHaveBeenCalled();
 
-    vi.advanceTimersByTime(250);
+    // Advancing timers must NOT trigger mid-typing saves; draft is stored locally only
+    vi.advanceTimersByTime(5000);
+    expect(callbacks.onSaveContent).not.toHaveBeenCalled();
+    expect(loadFieldDraft(makeDraftKey('task', 't-1', 'title'), 'Draft architecture spec')).toBe(
+      'Updated title quietly',
+    );
+
+    // Commits partial { title } patch on blur and clears local draft
+    await fireEvent.blur(titleInput);
+    expect(callbacks.onSaveContent).toHaveBeenCalledTimes(1);
     expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-1', {
       title: 'Updated title quietly',
-      notes: '',
     });
+    expect(loadFieldDraft(makeDraftKey('task', 't-1', 'title'), 'Draft architecture spec')).toBeNull();
   });
 
   it.each([
@@ -420,7 +430,6 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     await fireEvent.click(document.body);
     expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-1', {
       title: 'Flushed on outside click',
-      notes: '',
     });
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
   });
@@ -470,7 +479,6 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(onSiblingToggle).toHaveBeenCalledWith('t-2');
     expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-1', {
       title: 'Edited before sibling check',
-      notes: '',
     });
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
   });
@@ -610,7 +618,6 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
 
     expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-1', {
       title: 'Flushed on Escape',
-      notes: '',
     });
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
   });
@@ -959,6 +966,105 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     // Mod+K toggles completion
     await fireEvent.keyDown(card, { key: 'k', metaKey: true });
     expect(callbacks.onToggleComplete).toHaveBeenCalledWith('t-kbd');
+  });
+
+  it('commits partial patches on field switch, restores crash-recovery drafts, and flushes on visibilitychange & pagehide', async () => {
+    const taskId = 't-draft-1';
+    saveFieldDraft(makeDraftKey('task', taskId, 'notes'), 'Recovered notes draft', 'Persisted notes');
+
+    const { callbacks } = renderEditor({
+      task: makeTask({ id: taskId, title: 'Original title', notes: 'Persisted notes' }),
+    });
+
+    const titleInput = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    const notesInput = screen.getByTestId('task-editor-notes') as HTMLTextAreaElement;
+    expect(notesInput.value).toBe('Recovered notes draft');
+
+    // Type in title then switch focus to notes -> flushes partial { title } only
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Title on switch' } });
+    await fireEvent.focus(notesInput);
+    expect(callbacks.onSaveContent).toHaveBeenCalledWith(taskId, { title: 'Title on switch' });
+
+    // Trigger visibilitychange hidden -> flushes dirty recovered notes only
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.waitFor(() => {
+      expect(callbacks.onSaveContent).toHaveBeenCalledWith(taskId, {
+        notes: 'Recovered notes draft',
+      });
+    });
+    expect(loadFieldDraft(makeDraftKey('task', taskId, 'notes'), 'Persisted notes')).toBeNull();
+
+    // Type more notes and trigger pagehide -> flushes dirty notes
+    await fireEvent.input(notesInput, { target: { value: 'Notes before pagehide' } });
+    window.dispatchEvent(new Event('pagehide'));
+    await vi.waitFor(() => {
+      expect(callbacks.onSaveContent).toHaveBeenCalledWith(taskId, {
+        notes: 'Notes before pagehide',
+      });
+    });
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    clearFieldDraft(makeDraftKey('task', taskId, 'title'));
+    clearFieldDraft(makeDraftKey('task', taskId, 'notes'));
+  });
+
+  it('protects focused fields from remote sync overwrites and handles clean vs dirty blur and entity switch', async () => {
+    const taskA = makeTask({ id: 't-sync-a', title: 'Alpha', notes: 'Alpha notes' });
+    const { view, callbacks } = renderEditor({ task: taskA });
+
+    const titleInput = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    const notesInput = screen.getByTestId('task-editor-notes') as HTMLTextAreaElement;
+
+    // Focus title (clean), set caret, and receive remote sync for BOTH title and notes
+    titleInput.focus();
+    await fireEvent.focus(titleInput);
+    titleInput.setSelectionRange(3, 3);
+
+    await view.rerender({
+      task: makeTask({ id: 't-sync-a', title: 'Alpha remote', notes: 'Remote notes' }),
+    });
+
+    // Focused title is protected (caret preserved); unfocused clean notes adopted remote update
+    expect(titleInput.value).toBe('Alpha');
+    expect(titleInput.selectionStart).toBe(3);
+    expect(notesInput.value).toBe('Remote notes');
+
+    // Clean blur on title adopts remote title without calling onSaveContent
+    await fireEvent.blur(titleInput);
+    expect(callbacks.onSaveContent).not.toHaveBeenCalled();
+    expect(titleInput.value).toBe('Alpha remote');
+
+    // Focus notes, edit locally (dirty), receive remote sync, then blur -> commits local edit
+    await fireEvent.focus(notesInput);
+    await fireEvent.input(notesInput, { target: { value: 'Local notes edit' } });
+    await view.rerender({
+      task: makeTask({ id: 't-sync-a', title: 'Alpha remote', notes: 'Concurrent remote notes' }),
+    });
+    expect(notesInput.value).toBe('Local notes edit');
+    await fireEvent.blur(notesInput);
+    expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-sync-a', {
+      notes: 'Local notes edit',
+    });
+
+    // Edit title on taskA and switch directly to taskB -> flushes taskA and loads taskB cleanly
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Alpha before switch' } });
+    saveFieldDraft(makeDraftKey('task', 't-sync-b', 'notes'), 'Recovered B notes', 'Persisted B');
+    await view.rerender({
+      task: makeTask({ id: 't-sync-b', title: 'Beta', notes: 'Persisted B' }),
+    });
+
+    expect(callbacks.onSaveContent).toHaveBeenCalledWith('t-sync-a', {
+      title: 'Alpha before switch',
+    });
+    expect(titleInput.value).toBe('Beta');
+    expect(notesInput.value).toBe('Recovered B notes');
+
+    clearFieldDraft(makeDraftKey('task', 't-sync-a', 'title'));
+    clearFieldDraft(makeDraftKey('task', 't-sync-a', 'notes'));
+    clearFieldDraft(makeDraftKey('task', 't-sync-b', 'notes'));
   });
 });
 

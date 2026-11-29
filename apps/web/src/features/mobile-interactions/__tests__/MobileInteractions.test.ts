@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import type { ComponentProps } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../../lib/drafts';
 import type { Area, Project, Task, UserTaskPlan } from '../../../lib/engine/client';
 import type { TagEntity, TaskRowContext } from '../../views/model';
 import MobileBatchDock from '../MobileBatchDock.svelte';
@@ -469,7 +470,7 @@ describe('M1-11 Mobile Interactions components', () => {
     expect(movesToNotes ? notes : title).toHaveFocus();
   });
 
-  it('MobileTaskEditor flushes debounced content before executing Task Actions sheet mutations', async () => {
+  it('MobileTaskEditor flushes dirty content as partial patch before executing Task Actions sheet mutations', async () => {
     const task = makeTask({ id: 't-ed', title: 'Initial title', notes: 'Initial notes' });
     const callOrder: string[] = [];
     const onSaveContent = vi.fn(async () => {
@@ -494,7 +495,7 @@ describe('M1-11 Mobile Interactions components', () => {
       onToggleCancel,
     });
 
-    // Edit title without blurring (debounced save has not fired yet)
+    // Edit title without blurring (no mid-typing save)
     const input = screen.getByTestId('inline-task-editor-input');
     await fireEvent.input(input, { target: { value: 'Updated before duplicate' } });
     expect(onSaveContent).not.toHaveBeenCalled();
@@ -506,10 +507,67 @@ describe('M1-11 Mobile Interactions components', () => {
     await vi.waitFor(() => {
       expect(onSaveContent).toHaveBeenCalledWith('t-ed', {
         title: 'Updated before duplicate',
-        notes: 'Initial notes',
       });
       expect(onDuplicate).toHaveBeenCalledWith('t-ed');
     });
     expect(callOrder).toEqual(['save', 'duplicate']);
+  });
+
+  it('MobileTaskEditor commits on blur/visibilitychange/pagehide, restores drafts, protects focused fields, and resets on entity switch', async () => {
+    vi.useFakeTimers();
+    const taskId = 't-mob-sync';
+    saveFieldDraft(makeDraftKey('task', taskId, 'notes'), 'Recovered mobile notes', 'Saved notes');
+
+    const onSaveContent = vi.fn();
+    const { rerender } = renderMobileEditor({
+      task: makeTask({ id: taskId, title: 'Mobile title', notes: 'Saved notes' }),
+      onSaveContent,
+    });
+
+    const titleInput = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    const notesInput = screen.getByLabelText('Task notes') as HTMLTextAreaElement;
+    expect(notesInput.value).toBe('Recovered mobile notes');
+
+    // No mid-typing saves even after 5s
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Typing mobile' } });
+    vi.advanceTimersByTime(5000);
+    expect(onSaveContent).not.toHaveBeenCalled();
+
+    // Switching focus to notes flushes partial { title } only
+    await fireEvent.focus(notesInput);
+    expect(onSaveContent).toHaveBeenCalledWith(taskId, { title: 'Typing mobile' });
+
+    // Visibility hidden flushes recovered dirty notes and clears draft
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await Promise.resolve();
+    expect(onSaveContent).toHaveBeenCalledWith(taskId, { notes: 'Recovered mobile notes' });
+    expect(loadFieldDraft(makeDraftKey('task', taskId, 'notes'), 'Saved notes')).toBeNull();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    // Protect focused title from remote overwrite; clean blur adopts remote
+    onSaveContent.mockClear();
+    await fireEvent.focus(titleInput);
+    titleInput.setSelectionRange(4, 4);
+    await rerender({
+      task: makeTask({ id: taskId, title: 'Remote mobile title', notes: 'Recovered mobile notes' }),
+    });
+    expect(titleInput.value).toBe('Typing mobile');
+    expect(titleInput.selectionStart).toBe(4);
+
+    await fireEvent.blur(titleInput);
+    expect(onSaveContent).not.toHaveBeenCalled();
+    expect(titleInput.value).toBe('Remote mobile title');
+
+    // Entity switch resets baselines & drafts
+    await rerender({
+      task: makeTask({ id: 't-mob-next', title: 'Next mobile task', notes: 'Next notes' }),
+    });
+    expect(titleInput.value).toBe('Next mobile task');
+    expect(notesInput.value).toBe('Next notes');
+
+    clearFieldDraft(makeDraftKey('task', taskId, 'title'));
+    clearFieldDraft(makeDraftKey('task', taskId, 'notes'));
   });
 });

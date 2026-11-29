@@ -360,7 +360,10 @@ describe('ChecklistEditor', () => {
       const upserts = dispatched.filter(
         (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
       );
-      expect(upserts).toHaveLength(3); // current + 2 inserted steps
+      expect(upserts).toHaveLength(2); // 2 newly inserted steps only (unchanged c1 is not upserted)
+      expect(
+        upserts.some((a) => (a as unknown as { item_id?: string }).item_id === 'c1'),
+      ).toBe(false);
     });
   });
 
@@ -462,5 +465,110 @@ describe('ChecklistEditor', () => {
       (a) => (a as unknown as { type: string }).type === 'toggle_checklist_item',
     );
     expect(toggles).toHaveLength(3); // 1 checked + 2 unchecked
+  });
+
+  it('protects focused step input value/caret and row order from remote items updates; clean blur adopts remote', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [
+      makeStep('c1', 'Alpha', false, 't1', 1),
+      makeStep('c2', 'Beta', false, 't1', 2),
+    ];
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const c1Input = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+    c1Input.setSelectionRange(2, 2);
+
+    // Remote sync reorders steps and edits c1 text while c1 is focused
+    await rerender({
+      taskId: 't1',
+      items: [
+        makeStep('c2', 'Beta remote', false, 't1', 2),
+        makeStep('c1', 'Alpha remote', false, 't1', 1),
+      ],
+      engineClient: client,
+    });
+
+    const inputsDuringFocus = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(inputsDuringFocus.map((el) => el.value)).toEqual(['Alpha', 'Beta']);
+    expect(c1Input.selectionStart).toBe(2);
+    expect(c1Input.selectionEnd).toBe(2);
+
+    // Clean blur: does not upsert unchanged step, adopts remote text + deferred order
+    await fireEvent.blur(c1Input);
+    expect(dispatched).toHaveLength(0);
+    const inputsAfterBlur = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(inputsAfterBlur.map((el) => el.value)).toEqual(['Beta remote', 'Alpha remote']);
+  });
+
+  it('commits dirty focused step with captured taskId even if taskId switches during await', async () => {
+    let resolveDispatch!: () => void;
+    const dispatched: DomainAction[] = [];
+    const client = {
+      dispatch: vi.fn(
+        (action: DomainAction) =>
+          new Promise((resolve) => {
+            dispatched.push(action);
+            resolveDispatch = () =>
+              resolve({
+                op: { meta: { op_id: 'op1', actor_id: 'u1', actor_type: 'human', timestamp_ms: 1 }, action, synced: false },
+                affected_ids: [],
+                snapshot_json: '{}',
+                entity_deltas: {
+                  upserted_entities: [],
+                  deleted_entities: [],
+                  upserted_user_plans: [],
+                  deleted_user_plans: [],
+                  upserted_orders: [],
+                  deleted_order_keys: [],
+                },
+              });
+          }),
+      ),
+    } as unknown as EngineClient;
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't-old',
+        items: [makeStep('c1', 'Original', false, 't-old', 1)],
+        engineClient: client,
+      },
+    });
+
+    const c1Input = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+    await fireEvent.input(c1Input, { target: { value: 'Edited local' } });
+
+    const blurPromise = fireEvent.blur(c1Input);
+
+    // Switch to another task while dispatch is still in flight
+    await rerender({
+      taskId: 't-new',
+      items: [makeStep('c9', 'New task step', false, 't-new', 1)],
+      engineClient: client,
+    });
+
+    resolveDispatch();
+    await blurPromise;
+
+    expect(dispatched).toEqual([
+      {
+        type: 'upsert_checklist_item',
+        item_id: 'c1',
+        task_id: 't-old',
+        text: 'Edited local',
+        completed: false,
+      },
+    ]);
+    expect(screen.getByTestId('checklist-step-input-c9')).toHaveValue('New task step');
   });
 });

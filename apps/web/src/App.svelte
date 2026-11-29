@@ -1732,18 +1732,22 @@
 
   async function handleSaveTaskContent(
     taskId: string,
-    patch: { title: string; notes: string },
+    patch: { title?: string; notes?: string },
   ): Promise<void> {
     if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const prev = allTasks.find((t) => t.id === taskId);
     if (!prev) return;
-    if (prev.title === patch.title && prev.notes === patch.notes) return;
+    const nextTitle =
+      patch.title !== undefined && patch.title !== prev.title ? patch.title : null;
+    const nextNotes =
+      patch.notes !== undefined && patch.notes !== prev.notes ? patch.notes : null;
+    if (nextTitle === null && nextNotes === null) return;
     try {
       await engineClient.dispatch({
         type: 'update_task_content',
         task_id: taskId,
-        title: patch.title,
-        notes: patch.notes,
+        title: nextTitle,
+        notes: nextNotes,
         assignee_id: 'unchanged',
         source_url: 'unchanged',
       });
@@ -1753,8 +1757,8 @@
           {
             type: 'update_task_content',
             task_id: taskId,
-            title: prev.title,
-            notes: prev.notes,
+            title: nextTitle !== null ? prev.title : null,
+            notes: nextNotes !== null ? prev.notes : null,
             assignee_id: 'unchanged',
             source_url: 'unchanged',
           },
