@@ -680,6 +680,7 @@
     <!-- Quiet 27px Bottom Whisper Token Row (v56) -->
     <div
       class="te-token-row"
+      data-popover-anchor-scope
       data-testid="whisper-meta-row"
       role="group"
       aria-label="Task metadata and schedule"

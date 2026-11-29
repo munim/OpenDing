@@ -1,11 +1,14 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { createRawSnippet } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import FloatingSurface from '../ui/FloatingSurface.svelte';
 import { getSurfaceStackSize } from '../ui/surfaceStack';
 import { viewport } from '../ui/viewport.svelte';
 import FloatingSurfaceHarness from './FloatingSurfaceHarness.svelte';
 
 describe('FloatingSurface', () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     viewport.setForTest(1360);
   });
 
@@ -75,10 +78,46 @@ describe('FloatingSurface', () => {
     expect(screen.queryByTestId('outer-surface')).not.toBeInTheDocument();
   });
 
+  it('tracks its anchor scope on scroll and clamps on resize after its trigger unmounts', async () => {
+    vi.stubGlobal('innerWidth', 1360);
+    vi.stubGlobal('innerHeight', 880);
+    const { container, rerender } = render(FloatingSurface, {
+      props: {
+        align: 'end',
+        forceMode: 'popover',
+        children: createRawSnippet(() => ({ render: () => '<div>Picker</div>' })),
+      },
+    });
+    const scope = document.createElement('div');
+    scope.setAttribute('data-popover-anchor-scope', '');
+    let scopeRect = new DOMRect(100, 200, 860, 27);
+    scope.getBoundingClientRect = () => scopeRect;
+    const trigger = document.createElement('button');
+    trigger.getBoundingClientRect = () => new DOMRect(900, 200, 28, 27);
+    scope.append(trigger);
+    container.append(scope);
+
+    await rerender({ open: true, anchor: trigger });
+    const surface = screen.getByTestId('floating-surface');
+    expect(surface).toHaveStyle({ left: '688px', top: '233px' });
+
+    trigger.remove();
+    await rerender({ anchor: null });
+    expect(surface).toHaveStyle({ left: '688px', top: '233px' });
+
+    scopeRect = new DOMRect(80, 100, 860, 27);
+    await fireEvent.scroll(container);
+    expect(surface).toHaveStyle({ left: '668px', top: '133px' });
+
+    vi.stubGlobal('innerWidth', 800);
+    await fireEvent.resize(window);
+    expect(surface).toHaveStyle({ left: '548px', top: '133px' });
+  });
+
   it('falls back to centered positioning when anchor rect has zero dimensions', async () => {
     viewport.setForTest(1360);
-    Object.defineProperty(window, 'innerWidth', { value: 1360, configurable: true });
-    Object.defineProperty(window, 'innerHeight', { value: 880, configurable: true });
+    vi.stubGlobal('innerWidth', 1360);
+    vi.stubGlobal('innerHeight', 880);
 
     render(FloatingSurfaceHarness);
 
