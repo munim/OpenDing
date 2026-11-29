@@ -80,6 +80,7 @@
   const liveEditedStepIds: Record<string, true> = {};
   let footerDraftKey: string | null = null;
   let footerDraftToken: string | null = null;
+  let submittingFooterKey: string | null = null;
 
   function clearStepDraftMeta(stepId: string): void {
     delete stepDraftKeys[stepId];
@@ -812,6 +813,7 @@
     const idx = steps.findIndex((s) => s.id === stepId);
     if (idx === -1) return false;
     const target = steps[idx]!;
+    const capturedTaskId = trackedTaskId || taskId;
     const focusTargetId =
       idx > 0 ? steps[idx - 1]?.id : steps[idx + 1]?.id;
 
@@ -823,6 +825,7 @@
 
     const capturedDraftKey = stepDraftKeys[stepId] ?? null;
     const capturedDraftToken = stepDraftTokens[stepId] ?? null;
+    const wasLiveEdited = Boolean(liveEditedStepIds[stepId]);
     delete liveEditedStepIds[stepId];
 
     steps = steps.filter((s) => s.id !== stepId);
@@ -837,6 +840,15 @@
     if (target.persisted) {
       const res = await dispatchDeleteChecklistItem(engineClient, stepId);
       if (res.error) {
+        if (trackedTaskId === capturedTaskId && !steps.some((s) => s.id === stepId)) {
+          const restored = [...steps];
+          restored.splice(Math.min(idx, restored.length), 0, target);
+          steps = restored;
+          if (wasLiveEdited) {
+            liveEditedStepIds[stepId] = true;
+          }
+          emitLocal();
+        }
         return false;
       }
       if (capturedDraftKey && capturedDraftToken) {
@@ -886,7 +898,8 @@
 
   async function insertPastedLinesAt(index: number, lines: string[]): Promise<void> {
     if (lines.length === 0) return;
-    const capturedTaskId = taskId;
+    const capturedTaskId = trackedTaskId || taskId;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     const now = Date.now();
     const next = [...steps];
     const current = next[index];
@@ -924,6 +937,19 @@
         (!current.persisted || lastSavedText[current.id] !== current.text.trim()),
     );
     const toPersist = [...(currentDirty && current ? [current] : []), ...created];
+    if (capturedTaskId) {
+      for (const step of toPersist) {
+        const storageKey = resolveFieldDraftKey(
+          makeChecklistDraftKey(capturedTaskId, step.id, capturedScope),
+        );
+        const base = lastSavedText[step.id] ?? '';
+        const token = saveFieldDraft(storageKey, step.text, base, stepDraftTokens[step.id] ?? null);
+        if (token) {
+          stepDraftKeys[step.id] = storageKey;
+          stepDraftTokens[step.id] = token;
+        }
+      }
+    }
     let anyDispatched = false;
     const persistedSet: Record<string, true> = {};
     for (const step of toPersist) {
@@ -977,8 +1003,10 @@
           insertAtStart,
         );
         deferredItems = toEntities(merged);
-      } else {
-        emitLocal();
+      } else if (insertedSteps.length > 0 || (current && persistedSet[current.id])) {
+        const confirmed = toEntities(steps.filter((s) => s.persisted));
+        items = confirmed;
+        onChange?.(confirmed);
       }
       if (anyDispatched && insertedSteps.length > 0) {
         await persistInsertedStepsOrder(
@@ -1006,83 +1034,109 @@
     const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     const capturedFooterKey = footerDraftKey;
     const capturedFooterToken = footerDraftToken;
-    const now = Date.now();
-    const created: DraftStep[] = clean.map((text, offset) => ({
-      id: generateChecklistId(),
-      task_id: capturedTaskId,
-      text,
-      completed: false,
-      created_at: now + offset,
-      updated_at: now + offset,
-      persisted: false,
-    }));
+    const capturedFooterText = newStepText;
+    const submitKey = `${capturedScope}:${capturedTaskId}:${capturedFooterToken ?? clean.join('\n')}`;
+    if (submittingFooterKey === submitKey) return;
+    submittingFooterKey = submitKey;
 
-    steps = [...steps, ...created];
-
-    let anyDispatched = false;
-    let anyError = false;
-    const persistedCreated: DraftStep[] = [];
-    for (const step of created) {
-      const res = await dispatchUpsertChecklistItem(engineClient, {
-        itemId: step.id,
-        taskId: capturedTaskId,
-        text: step.text,
+    try {
+      const now = Date.now();
+      const created: DraftStep[] = clean.map((text, offset) => ({
+        id: generateChecklistId(),
+        task_id: capturedTaskId,
+        text,
         completed: false,
-      });
-      if (res.error) {
-        anyError = true;
-        if (capturedTaskId) {
-          const stepKey = resolveFieldDraftKey(
-            makeChecklistDraftKey(capturedTaskId, step.id, capturedScope),
-          );
-          const tok = saveFieldDraft(stepKey, step.text, '', stepDraftTokens[step.id] ?? null);
-          if (tok) {
-            stepDraftKeys[step.id] = stepKey;
-            stepDraftTokens[step.id] = tok;
+        created_at: now + offset,
+        updated_at: now + offset,
+        persisted: false,
+      }));
+
+      steps = [...steps, ...created];
+
+      let anyDispatched = false;
+      let anyError = false;
+      const persistedCreated: DraftStep[] = [];
+      const failedIds: Record<string, true> = {};
+      for (const step of created) {
+        const res = await dispatchUpsertChecklistItem(engineClient, {
+          itemId: step.id,
+          taskId: capturedTaskId,
+          text: step.text,
+          completed: false,
+        });
+        if (res.error) {
+          anyError = true;
+          failedIds[step.id] = true;
+          if (clean.length > 1 && capturedTaskId) {
+            const stepKey = resolveFieldDraftKey(
+              makeChecklistDraftKey(capturedTaskId, step.id, capturedScope),
+            );
+            const tok = saveFieldDraft(stepKey, step.text, '', stepDraftTokens[step.id] ?? null);
+            if (tok) {
+              stepDraftKeys[step.id] = stepKey;
+              stepDraftTokens[step.id] = tok;
+            }
+          }
+          continue;
+        }
+        step.persisted = true;
+        lastSavedText[step.id] = step.text;
+        persistedCreated.push(step);
+        if (res.dispatched) anyDispatched = true;
+      }
+
+      if (anyError && clean.length === 1 && trackedTaskId === capturedTaskId) {
+        steps = steps.filter((s) => !failedIds[s.id]);
+      }
+
+      if (!anyError) {
+        if (capturedFooterKey && capturedFooterToken) {
+          clearFieldDraftByKey(capturedFooterKey, capturedFooterToken);
+          if (footerDraftToken === capturedFooterToken) {
+            footerDraftKey = null;
+            footerDraftToken = null;
           }
         }
-        continue;
-      }
-      step.persisted = true;
-      lastSavedText[step.id] = step.text;
-      persistedCreated.push(step);
-      if (res.dispatched) anyDispatched = true;
-    }
-
-    if (!anyError) {
-      newStepText = '';
-      if (capturedFooterKey && capturedFooterToken) {
-        clearFieldDraftByKey(capturedFooterKey, capturedFooterToken);
-        if (footerDraftToken === capturedFooterToken) {
-          footerDraftKey = null;
-          footerDraftToken = null;
+        if (
+          trackedTaskId === capturedTaskId &&
+          (trackedDraftScope || draftScope || getDraftScope()) === capturedScope &&
+          footerDraftToken === null &&
+          newStepText === capturedFooterText
+        ) {
+          newStepText = '';
         }
       }
-    }
 
-    if (trackedTaskId === capturedTaskId) {
-      const hadDeferred = deferredItems !== null;
-      const liveBaseAfterAwait = deferredItems ?? items;
-      if (hadDeferred) {
-        if (persistedCreated.length > 0) {
-          const merged = buildMergedOrderForInsertion(null, persistedCreated, liveBaseAfterAwait);
-          deferredItems = toEntities(merged);
+      if (trackedTaskId === capturedTaskId) {
+        const hadDeferred = deferredItems !== null;
+        const liveBaseAfterAwait = deferredItems ?? items;
+        if (hadDeferred) {
+          if (persistedCreated.length > 0) {
+            const merged = buildMergedOrderForInsertion(null, persistedCreated, liveBaseAfterAwait);
+            deferredItems = toEntities(merged);
+          }
+        } else if (persistedCreated.length > 0) {
+          const confirmed = toEntities(steps.filter((s) => s.persisted));
+          items = confirmed;
+          onChange?.(confirmed);
         }
-      } else {
-        emitLocal();
-      }
-      if (anyDispatched && persistedCreated.length > 0) {
-        await persistInsertedStepsOrder(
-          persistedCreated,
-          null,
-          false,
-          liveBaseAfterAwait,
-          capturedTaskId,
-        );
+        if (anyDispatched && persistedCreated.length > 0) {
+          await persistInsertedStepsOrder(
+            persistedCreated,
+            null,
+            false,
+            liveBaseAfterAwait,
+            capturedTaskId,
+          );
+          await onMutated?.();
+        }
+      } else if (anyDispatched) {
         await onMutated?.();
       }
-    } else if (anyDispatched) {
-      await onMutated?.();
+    } finally {
+      if (submittingFooterKey === submitKey) {
+        submittingFooterKey = null;
+      }
     }
   }
 

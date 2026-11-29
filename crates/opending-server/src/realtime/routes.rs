@@ -953,6 +953,10 @@ async fn handle_ws_connection(
         .collect();
 
     if !initial_presence.is_empty() {
+        if !revalidate_ws_credential(&auth_state, user_id, &credential).await {
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
         let snapshot = LiveDeltaEvent::PresenceSnapshot {
             entries: initial_presence,
             revision: snapshot_revision,
@@ -976,7 +980,7 @@ async fn handle_ws_connection(
                 let Some(event) = maybe_event else {
                     break;
                 };
-                if matches!(&event, LiveDeltaEvent::PresenceUpdate { editors, .. } if !editors.is_empty())
+                if matches!(&event, LiveDeltaEvent::PresenceUpdate { .. })
                     && !revalidate_ws_credential(&auth_state, user_id, &credential).await
                 {
                     let _ = socket.send(Message::Close(None)).await;
@@ -1095,6 +1099,9 @@ where
                 })
                 .collect();
         if !initial_presence.is_empty() {
+            if !revalidate_ws_credential(&auth_state, user_id, &credential).await {
+                return;
+            }
             let snapshot = LiveDeltaEvent::PresenceSnapshot {
                 entries: initial_presence,
                 revision: snapshot_revision,
@@ -1123,7 +1130,7 @@ where
                     let Some(event) = maybe_event else {
                         break;
                     };
-                    if matches!(&event, LiveDeltaEvent::PresenceUpdate { editors, .. } if !editors.is_empty())
+                    if matches!(&event, LiveDeltaEvent::PresenceUpdate { .. })
                         && !revalidate_ws_credential(&auth_state, user_id, &credential).await
                     {
                         break;
