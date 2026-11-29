@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
-import { createRawSnippet } from 'svelte';
+import { createRawSnippet, tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import FloatingSurface from '../ui/FloatingSurface.svelte';
 import { getSurfaceStackSize } from '../ui/surfaceStack';
@@ -78,10 +78,7 @@ describe('FloatingSurface', () => {
     expect(screen.queryByTestId('outer-surface')).not.toBeInTheDocument();
   });
 
-  it.each([
-    { edge: 'left', resizedLeft: '668px' },
-    { edge: 'right', resizedLeft: '568px' },
-  ])('tracks the scope’s $edge edge after its trigger unmounts', async ({ edge, resizedLeft }) => {
+  function renderWithScopedAnchor(edge: 'left' | 'right') {
     vi.stubGlobal('innerWidth', 1360);
     vi.stubGlobal('innerHeight', 880);
     const { container, rerender } = render(FloatingSurface, {
@@ -100,6 +97,22 @@ describe('FloatingSurface', () => {
     trigger.getBoundingClientRect = () => new DOMRect(900, 200, 28, 27);
     scope.append(trigger);
     container.append(scope);
+    return {
+      container,
+      rerender,
+      scope,
+      trigger,
+      setScopeRect(rect: DOMRect) {
+        scopeRect = rect;
+      },
+    };
+  }
+
+  it.each([
+    { edge: 'left', resizedLeft: '668px' },
+    { edge: 'right', resizedLeft: '568px' },
+  ] as const)('tracks the scope’s $edge edge after its trigger unmounts', async ({ edge, resizedLeft }) => {
+    const { container, rerender, trigger, setScopeRect } = renderWithScopedAnchor(edge);
 
     await rerender({ open: true, anchor: trigger });
     const surface = screen.getByTestId('floating-surface');
@@ -109,11 +122,11 @@ describe('FloatingSurface', () => {
     await rerender({ anchor: null });
     expect(surface).toHaveStyle({ left: '688px', top: '233px' });
 
-    scopeRect = new DOMRect(80, 100, 860, 27);
+    setScopeRect(new DOMRect(80, 100, 860, 27));
     await fireEvent.scroll(container);
     expect(surface).toHaveStyle({ left: '668px', top: '133px' });
 
-    scopeRect = new DOMRect(80, 100, 760, 27);
+    setScopeRect(new DOMRect(80, 100, 760, 27));
     vi.stubGlobal('innerWidth', 1200);
     await fireEvent.resize(window);
     expect(surface).toHaveStyle({ left: resizedLeft, top: '133px' });
@@ -121,6 +134,52 @@ describe('FloatingSurface', () => {
     vi.stubGlobal('innerWidth', 800);
     await fireEvent.resize(window);
     expect(surface).toHaveStyle({ left: '548px', top: '133px' });
+  });
+
+  it('tracks a retained right edge when only the anchor scope resizes', async () => {
+    const observers = new Set<ScopeResizeObserver>();
+    class ScopeResizeObserver implements ResizeObserver {
+      private readonly targets = new Set<Element>();
+
+      constructor(private readonly callback: ResizeObserverCallback) {
+        observers.add(this);
+      }
+
+      observe(target: Element) {
+        this.targets.add(target);
+      }
+
+      unobserve(target: Element) {
+        this.targets.delete(target);
+      }
+
+      disconnect() {
+        this.targets.clear();
+        observers.delete(this);
+      }
+
+      notify(target: Element) {
+        if (this.targets.has(target)) {
+          const entry = { target, contentRect: target.getBoundingClientRect() } as ResizeObserverEntry;
+          this.callback([entry], this);
+        }
+      }
+    }
+    vi.stubGlobal('ResizeObserver', ScopeResizeObserver);
+    const { rerender, scope, trigger, setScopeRect } = renderWithScopedAnchor('right');
+    await rerender({ open: true, anchor: trigger });
+
+    trigger.remove();
+    await rerender({ anchor: null });
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const surface = screen.getByTestId('floating-surface');
+    expect(surface).toHaveStyle({ left: '688px' });
+
+    setScopeRect(new DOMRect(100, 200, 760, 27));
+    // The row changes size without a viewport resize, scroll, or picker resize.
+    for (const observer of observers) observer.notify(scope);
+    await tick();
+    expect(surface).toHaveStyle({ left: '588px' });
   });
 
   it('falls back to centered positioning when anchor rect has zero dimensions', async () => {
