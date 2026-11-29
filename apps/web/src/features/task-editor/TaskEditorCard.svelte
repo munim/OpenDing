@@ -25,6 +25,7 @@
     formatMoveBreadcrumb,
     formatWhenPillLabel,
     parseRepeatConfig,
+    readTitleField,
     splitDirectAndInheritedTags,
     type ChecklistItemEntity,
     type ReminderEntity,
@@ -143,7 +144,7 @@
   }: Props = $props();
 
   let cardEl = $state<HTMLDivElement | null>(null);
-  let titleInputEl = $state<HTMLInputElement | null>(null);
+  let titleInputEl = $state<HTMLTextAreaElement | null>(null);
   let notesAreaEl = $state<HTMLTextAreaElement | null>(null);
 
   let whenBtnEl = $state<HTMLButtonElement | null>(null);
@@ -312,8 +313,7 @@
 
   function handleTitleInput(event: Event): void {
     if (readOnly) return;
-    const input = event.currentTarget as HTMLInputElement;
-    const raw = input.value;
+    const raw = readTitleField(event.currentTarget as HTMLTextAreaElement);
     const absorbed = absorbLiveTitleTokens(raw);
 
     if (absorbed.absorbedTags.length > 0 || absorbed.absorbedEffortMinutes !== null) {
@@ -377,6 +377,9 @@
   }
 
   function handleTitleKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+    }
     if (
       event.key === 'ArrowDown' &&
       !event.shiftKey &&
@@ -706,66 +709,69 @@
     onkeydown={handleCardKeydown}
   >
     <div class="te-card-head">
-      <button
-        type="button"
-        class="chk te-card-chk"
-        class:checked={isCompleted}
-        class:is-canceled={isCanceled}
-        disabled={readOnly}
-        aria-pressed={isCompleted}
-        aria-label={isCompleted ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
-        title={readOnly ? 'Read-only (Viewer)' : undefined}
-        onclick={() => {
-          if (!readOnly) void onToggleComplete(task.id);
-        }}
-      >
-        <span class="chk-box" aria-hidden="true">
-          {#if isCompleted}
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 12 12"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="m2.5 6.2 2.3 2.3 4.7-5" />
-            </svg>
-          {:else if isCanceled}
-            <svg
-              width="10"
-              height="10"
-              viewBox="0 0 10 10"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              aria-hidden="true"
-            >
-              <path d="m2.5 2.5 5 5m0-5-5 5" />
-            </svg>
-          {/if}
-        </span>
-      </button>
+      <div class="task-title-check">
+        <button
+          type="button"
+          class="chk te-card-chk"
+          class:checked={isCompleted}
+          class:is-canceled={isCanceled}
+          disabled={readOnly}
+          aria-pressed={isCompleted}
+          aria-label={isCompleted ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
+          title={readOnly ? 'Read-only (Viewer)' : undefined}
+          onclick={() => {
+            if (!readOnly) void onToggleComplete(task.id);
+          }}
+        >
+          <span class="chk-box" aria-hidden="true">
+            {#if isCompleted}
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 12 12"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m2.5 6.2 2.3 2.3 4.7-5" />
+              </svg>
+            {:else if isCanceled}
+              <svg
+                width="10"
+                height="10"
+                viewBox="0 0 10 10"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                aria-hidden="true"
+              >
+                <path d="m2.5 2.5 5 5m0-5-5 5" />
+              </svg>
+            {/if}
+          </span>
+        </button>
+      </div>
 
-      <input
-        bind:this={titleInputEl}
-        type="text"
-        class="te-card-title"
-        data-testid="task-editor-title"
-        value={draftTitle}
-        readonly={readOnly}
-        disabled={readOnly}
-        placeholder="New To-Do (type #tag or ~15m)"
-        autocomplete="off"
-        aria-label="Task title"
-        oninput={handleTitleInput}
-        onkeydown={handleTitleKeydown}
-        onblur={() => void flushContentNow()}
-      />
+      <div class="task-title-field te-card-title" data-title={draftTitle}>
+        <textarea
+          bind:this={titleInputEl}
+          rows="1"
+          data-testid="task-editor-title"
+          value={draftTitle}
+          readonly={readOnly}
+          disabled={readOnly}
+          placeholder="New To-Do (type #tag or ~15m)"
+          autocomplete="off"
+          aria-label="Task title"
+          oninput={handleTitleInput}
+          onkeydown={handleTitleKeydown}
+          onblur={() => void flushContentNow()}
+        ></textarea>
+      </div>
     </div>
 
     {#if readOnly}
@@ -1227,25 +1233,17 @@
   }
 
   .te-card-head {
+    --task-title-line-height: 20px;
+    --task-title-padding: 2px;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 10px;
   }
 
   .te-card-title {
-    flex: 1;
-    min-width: 0;
-    border: 0;
-    background: transparent;
-    padding: 2px 0;
     font-size: 15px;
     font-weight: 560;
     color: var(--ink);
-    outline: none;
-  }
-
-  .te-card-title:focus-visible {
-    outline: none;
   }
 
   .te-card-notes-wrap {

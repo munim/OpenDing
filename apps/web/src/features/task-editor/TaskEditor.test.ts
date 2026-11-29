@@ -366,7 +366,9 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(screen.queryByRole('button', { name: /^discard$/i })).not.toBeInTheDocument();
 
     const titleInput = screen.getByTestId('task-editor-title');
-    await fireEvent.input(titleInput, { target: { value: 'Updated title quietly' } });
+    await fireEvent.input(titleInput, { target: { value: 'Updated title\n quietly' } });
+    expect(titleInput).toHaveValue('Updated title quietly');
+    expect(titleInput.parentElement).toHaveAttribute('data-title', 'Updated title quietly');
     expect(callbacks.onSaveContent).not.toHaveBeenCalled();
 
     vi.advanceTimersByTime(250);
@@ -604,7 +606,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
 
   it('absorbs #tag and ~15m live while keeping URLs with #anchor intact and batching multiple tags', async () => {
     const { callbacks } = renderEditor();
-    const titleInput = screen.getByTestId('task-editor-title') as HTMLInputElement;
+    const titleInput = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
 
     await fireEvent.input(titleInput, {
       target: { value: 'Read https://example.com/a#b #focus #urgent ~15m ' },

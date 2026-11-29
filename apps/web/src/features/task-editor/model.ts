@@ -206,6 +206,17 @@ export function extractReminders(
   return out;
 }
 
+/** Preserve single-line input semantics while allowing titles to soft-wrap. */
+export function readTitleField(field: HTMLTextAreaElement): string {
+  const title = field.value.replace(/\n/g, '');
+  if (title !== field.value) {
+    const caret = field.value.slice(0, field.selectionStart).replace(/\n/g, '').length;
+    field.value = title;
+    field.setSelectionRange(caret, caret);
+  }
+  return title;
+}
+
 /**
  * Live title absorption (v35):
  * Absorbs trailing-whitespace-terminated `#tag ` and `~15m ` / `~1h ` / `~1.5h `

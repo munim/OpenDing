@@ -385,7 +385,7 @@
       </span>
     {/if}
 
-    <div class="spine-check">
+    <div class="task-title-check">
       <button
         type="button"
         class="chk te-chk"
@@ -436,14 +436,14 @@
     </div>
 
     <div class="spine-content">
-      <div class="te-title-line">
+      <div class="spine-title-line">
         {#if context.showStartPrefix && scheduledDate}
-          <span class="te-start-prefix" data-no-drag="true">{formatShortDate(scheduledDate)}</span>
+          <span class="spine-title-chip te-start-prefix" data-no-drag="true">{formatShortDate(scheduledDate)}</span>
         {/if}
 
         {#if context.showTodayStar && context.isToday}
           <span
-            class="te-today-star"
+            class="spine-title-chip te-today-star"
             data-testid="today-star-marker"
             data-no-drag="true"
             title="Planned for Today"
@@ -452,96 +452,98 @@
           </span>
         {/if}
 
-        <span class="spine-title">{task.title}</span>
+        <div class="te-title-line">
+          <span class="spine-title">{task.title}</span>
 
-        {#if task.notes.trim().length > 0}
-          <span
-            class="te-notes-glyph"
-            data-testid={`notes-glyph-${task.id}`}
-            data-no-drag="true"
-            title="Has notes"
-          >
-            <Icon name="notes" size={12.5} />
-          </span>
-        {/if}
+          {#if task.notes.trim().length > 0}
+            <span
+              class="spine-title-chip te-notes-glyph"
+              data-testid={`notes-glyph-${task.id}`}
+              data-no-drag="true"
+              title="Has notes"
+            >
+              <Icon name="notes" size={12.5} />
+            </span>
+          {/if}
 
-        {#if checklistTotal > 0}
-          <button
-            type="button"
-            class="te-chk-badge"
-            class:is-open={checklistPeekOpen}
-            data-testid={`inline-chk-btn-${task.id}`}
-            aria-expanded={checklistPeekOpen}
-            title="Toggle inline checklist"
-            onclick={toggleChecklistPeek}
-          >
-            ☑ {checklistDone}/{checklistTotal}
-          </button>
-        {/if}
+          {#if checklistTotal > 0}
+            <button
+              type="button"
+              class="spine-title-chip te-chk-badge"
+              class:is-open={checklistPeekOpen}
+              data-testid={`inline-chk-btn-${task.id}`}
+              aria-expanded={checklistPeekOpen}
+              title="Toggle inline checklist"
+              onclick={toggleChecklistPeek}
+            >
+              ☑ {checklistDone}/{checklistTotal}
+            </button>
+          {/if}
 
-        {#if activeReminder}
-          <span class="te-quiet-chip" data-no-drag="true" title={`Reminder ${activeReminder.time}`}>
-            <Icon name="clock" size={11.5} />
-            <span>{activeReminder.time}</span>
-          </span>
-        {/if}
+          {#if activeReminder}
+            <span class="spine-title-chip te-quiet-chip" data-no-drag="true" title={`Reminder ${activeReminder.time}`}>
+              <Icon name="clock" size={11.5} />
+              <span>{activeReminder.time}</span>
+            </span>
+          {/if}
 
-        {#if hasRepeat}
-          <span class="te-repeat-chip" data-no-drag="true" title="Repeating task">
-            <Icon name="repeat" size={11.5} />
-          </span>
-        {/if}
+          {#if hasRepeat}
+            <span class="spine-title-chip te-repeat-chip" data-no-drag="true" title="Repeating task">
+              <Icon name="repeat" size={11.5} />
+            </span>
+          {/if}
 
-        {#if task.effort_minutes}
-          <span
-            class="te-effort-chip"
-            data-testid={`effort-chip-${task.id}`}
-            data-no-drag="true"
-            title="Estimated effort"
-          >
-            {formatEffort(task.effort_minutes)}
-          </span>
-        {/if}
+          {#if task.effort_minutes}
+            <span
+              class="spine-title-chip te-effort-chip"
+              data-testid={`effort-chip-${task.id}`}
+              data-no-drag="true"
+              title="Estimated effort"
+            >
+              {formatEffort(task.effort_minutes)}
+            </span>
+          {/if}
 
-        {#if isShared && assigneeLabel}
-          <span
-            class="te-assignee-pill"
-            data-testid={`row-assignee-${task.id}`}
-            data-no-drag="true"
-            title={`Assigned to ${assigneeLabel}`}
-          >
-            {assigneeLabel}
-          </span>
-        {/if}
+          {#if isShared && assigneeLabel}
+            <span
+              class="spine-title-chip te-assignee-pill"
+              data-testid={`row-assignee-${task.id}`}
+              data-no-drag="true"
+              title={`Assigned to ${assigneeLabel}`}
+            >
+              <span>{assigneeLabel}</span>
+            </span>
+          {/if}
 
-        {#each splitTags.direct as tag (tag.id)}
-          <button
-            type="button"
-            class="te-tag"
-            data-testid={`row-tag-${cleanTagName(tag.name)}`}
-            onclick={(e) => {
-              e.stopPropagation();
-              onSelectTag?.(cleanTagName(tag.name));
-            }}
-          >
-            <span class="te-hash">#</span>{cleanTagName(tag.name)}
-          </button>
-        {/each}
+          {#each splitTags.direct as tag (tag.id)}
+            <button
+              type="button"
+              class="spine-title-chip te-tag"
+              data-testid={`row-tag-${cleanTagName(tag.name)}`}
+              onclick={(e) => {
+                e.stopPropagation();
+                onSelectTag?.(cleanTagName(tag.name));
+              }}
+            >
+              <span class="te-hash">#</span><span>{cleanTagName(tag.name)}</span>
+            </button>
+          {/each}
 
-        {#each splitTags.inherited as tag (tag.id)}
-          <button
-            type="button"
-            class="te-tag inherited"
-            data-testid={`row-inherited-tag-${cleanTagName(tag.name)}`}
-            title="Inherited from parent list"
-            onclick={(e) => {
-              e.stopPropagation();
-              onSelectTag?.(cleanTagName(tag.name));
-            }}
-          >
-            <span class="te-hash">#</span>{cleanTagName(tag.name)}
-          </button>
-        {/each}
+          {#each splitTags.inherited as tag (tag.id)}
+            <button
+              type="button"
+              class="spine-title-chip te-tag inherited"
+              data-testid={`row-inherited-tag-${cleanTagName(tag.name)}`}
+              title="Inherited from parent list"
+              onclick={(e) => {
+                e.stopPropagation();
+                onSelectTag?.(cleanTagName(tag.name));
+              }}
+            >
+              <span class="te-hash">#</span><span>{cleanTagName(tag.name)}</span>
+            </button>
+          {/each}
+        </div>
       </div>
 
       {#if breadcrumb || (context.showStopDate && stopDate)}
@@ -741,17 +743,13 @@
 
 <style>
   .te-assignee-pill {
-    display: inline-flex;
-    align-items: center;
     padding: 0 6px;
-    height: 19px;
     border-radius: 999px;
     font-size: 11px;
     font-weight: 540;
     color: var(--muted);
     background: var(--input);
     border: 1px solid var(--line);
-    white-space: nowrap;
   }
 
   .te-completed-by {
@@ -785,10 +783,6 @@
   .te-spine-row :global(input),
   .te-spine-row :global(textarea) {
     user-select: text;
-  }
-
-  .te-spine-row :global(.spine-check) {
-    padding-top: 2px;
   }
 
   /* Outer-rail drag grip placed LEFT outside the content spine (v54) */
@@ -838,7 +832,7 @@
   .te-title-line {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: flex-start;
     gap: 6px;
     min-width: 0;
   }
@@ -849,23 +843,16 @@
     color: var(--muted);
     background: var(--line-soft);
     border-radius: 5px;
-    padding: 1px 6px;
-    flex: none;
+    padding: 0 6px;
     font-variant-numeric: tabular-nums;
   }
 
   .te-today-star {
     color: var(--sun);
-    display: inline-flex;
-    align-items: center;
-    flex: none;
   }
 
   .te-notes-glyph {
     color: var(--muted-faint);
-    display: inline-flex;
-    align-items: center;
-    flex: none;
   }
 
   .te-chk-badge {
@@ -876,7 +863,6 @@
     border: 1px solid transparent;
     border-radius: 999px;
     padding: 0 7px;
-    line-height: 18px;
     font-variant-numeric: tabular-nums;
   }
 
@@ -889,8 +875,6 @@
 
   .te-effort-chip,
   .te-quiet-chip {
-    display: inline-flex;
-    align-items: center;
     gap: 3px;
     font-size: 11px;
     font-weight: 550;
@@ -898,13 +882,10 @@
     background: var(--line-soft);
     border-radius: 999px;
     padding: 0 6.5px;
-    line-height: 18px;
     font-variant-numeric: tabular-nums;
   }
 
   .te-repeat-chip {
-    display: inline-flex;
-    align-items: center;
     color: var(--teal);
     background: var(--mint-soft);
     border-radius: 999px;
@@ -912,8 +893,6 @@
   }
 
   .te-tag {
-    display: inline-flex;
-    align-items: center;
     gap: 1px;
     font-size: 11px;
     font-weight: 500;
@@ -921,7 +900,6 @@
     border: 1px solid var(--line);
     background: var(--paper);
     padding: 0 7px;
-    line-height: 17px;
     border-radius: 999px;
   }
 
@@ -941,6 +919,17 @@
 
   .te-hash {
     opacity: 0.5;
+  }
+
+  .te-assignee-pill,
+  .te-tag {
+    max-width: 100%;
+  }
+
+  .te-assignee-pill > span,
+  .te-tag > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .te-sub-line {

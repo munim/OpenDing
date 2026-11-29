@@ -24,6 +24,7 @@
     formatMoveBreadcrumb,
     formatWhenPillLabel,
     parseRepeatConfig,
+    readTitleField,
     splitDirectAndInheritedTags,
   } from '../task-editor/model';
   import DeadlinePicker from '../task-editor/pickers/DeadlinePicker.svelte';
@@ -119,7 +120,7 @@
     checklistSlot,
   }: Props = $props();
 
-  let titleInputEl = $state<HTMLInputElement | null>(null);
+  let titleInputEl = $state<HTMLTextAreaElement | null>(null);
   let activePicker = $state<PickerKind>(null);
   let actionsSheetOpen = $state(false);
 
@@ -211,35 +212,43 @@
 >
   <div class="mob-editor-card" data-testid="inline-task-editor">
     <div class="mob-ed-top">
-      <button
-        type="button"
-        class="chk mob-ed-chk"
-        class:checked={isCompleted}
-        class:canceled={isCanceled}
-        aria-pressed={isCompleted}
-        aria-label={`Toggle "${task.title}"`}
-        onclick={() => void onToggleComplete(task.id)}
-      ></button>
+      <div class="task-title-check">
+        <button
+          type="button"
+          class="chk mob-ed-chk"
+          class:checked={isCompleted}
+          class:canceled={isCanceled}
+          aria-pressed={isCompleted}
+          aria-label={`Toggle "${task.title}"`}
+          onclick={() => void onToggleComplete(task.id)}
+        ></button>
+      </div>
 
-      <input
-        bind:this={titleInputEl}
-        type="text"
-        class="mob-ed-title"
-        data-testid="inline-task-editor-input"
-        aria-label="Edit task title"
-        bind:value={draftTitle}
-        oninput={scheduleSave}
-        onblur={() => void flushSave()}
-        onkeydown={(event) => {
-          if (event.key === 'Enter') {
-            event.preventDefault();
-            void handleDone();
-          } else if (event.key === 'Escape') {
-            event.preventDefault();
-            void handleCancel();
-          }
-        }}
-      />
+      <div class="task-title-field mob-ed-title" data-title={draftTitle}>
+        <textarea
+          bind:this={titleInputEl}
+          rows="1"
+          enterkeyhint="done"
+          data-testid="inline-task-editor-input"
+          aria-label="Edit task title"
+          value={draftTitle}
+          oninput={(event) => {
+            draftTitle = readTitleField(event.currentTarget);
+            scheduleSave();
+          }}
+          onblur={() => void flushSave()}
+          onkeydown={(event) => {
+            if (event.isComposing) return;
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              void handleDone();
+            } else if (event.key === 'Escape') {
+              event.preventDefault();
+              void handleCancel();
+            }
+          }}
+        ></textarea>
+      </div>
     </div>
 
     <div class="mob-ed-notes">
@@ -547,8 +556,10 @@
   }
 
   .mob-ed-top {
+    --task-title-line-height: 22px;
+    --task-title-padding: 4px;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 10px;
   }
 
@@ -588,15 +599,9 @@
   }
 
   .mob-ed-title {
-    flex: 1 1 auto;
-    min-width: 0;
-    border: 0;
-    background: transparent;
-    padding: 4px 0;
     font-size: 16px;
     font-weight: 600;
     color: var(--ink);
-    outline: none;
   }
 
   .mob-ed-notes {
