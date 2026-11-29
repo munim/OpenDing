@@ -4,6 +4,12 @@
   import Icon from '../../lib/icons/Icon.svelte';
   import ProgressPie from '../../lib/ui/ProgressPie.svelte';
   import {
+    finishTaskDrag,
+    hasTaskDragPayload,
+    onTaskDragCleanup,
+    parseTransferTaskIds,
+  } from '../dnd';
+  import {
     buildPlanMap,
     collectScopeTags,
     formatEffort,
@@ -190,8 +196,14 @@
     }
   }
 
+  $effect(() =>
+    onTaskDragCleanup(() => {
+      daytimeDragHover = false;
+    }),
+  );
+
   function handleDaytimeDragOver(event: DragEvent): void {
-    if (!onDropDaytime) return;
+    if (!onDropDaytime || !hasTaskDragPayload(event.dataTransfer)) return;
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'move';
@@ -207,22 +219,18 @@
   }
 
   function handleDaytimeDrop(event: DragEvent): void {
-    if (!onDropDaytime) return;
+    if (!onDropDaytime || !hasTaskDragPayload(event.dataTransfer)) return;
     event.preventDefault();
     daytimeDragHover = false;
-    const raw =
-      event.dataTransfer?.getData('text/opending-task-id') ||
-      event.dataTransfer?.getData('text/plain') ||
-      '';
-    const ids = raw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const ids = parseTransferTaskIds(event.dataTransfer);
+    finishTaskDrag();
     if (ids.length > 0) {
       onDropDaytime(ids);
     }
   }
 </script>
+
+<svelte:window ondragend={() => (daytimeDragHover = false)} />
 
 <section class="view-root" data-testid="today-view" aria-label="Today">
   <header class="page-head">
@@ -328,6 +336,7 @@
     class:drop-hover={daytimeDragHover}
     data-drop-daytime="1"
     data-testid="daytime-zone"
+    ondragenter={handleDaytimeDragOver}
     ondragover={handleDaytimeDragOver}
     ondragleave={handleDaytimeDragLeave}
     ondrop={handleDaytimeDrop}

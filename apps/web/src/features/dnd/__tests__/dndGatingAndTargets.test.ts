@@ -1,0 +1,565 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { flushSync } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Task } from '../../../lib/engine/client';
+import ImportWizard from '../../import-export/ImportWizard.svelte';
+import Sidebar from '../../sidebar/Sidebar.svelte';
+import EditorTaskRow from '../../task-editor/TaskRow.svelte';
+import type { TaskRowContext } from '../../views/model';
+import ViewsTaskRow from '../../views/TaskRow.svelte';
+import TodayView from '../../views/TodayView.svelte';
+import UpcomingView from '../../views/UpcomingView.svelte';
+import {
+  clearActiveDragIds,
+  desktopDnd,
+  DND_MIME_TYPE,
+  finishTaskDrag,
+  getActiveDragIds,
+  hasTaskDragPayload,
+  isDragBlockedTarget,
+  parseTransferTaskIds,
+  prepareTaskDragTransfer,
+} from '../index';
+
+afterEach(() => {
+  cleanup();
+  finishTaskDrag();
+  clearActiveDragIds();
+});
+
+function makeTask(overrides: Partial<Task> & { id: string; title: string }): Task {
+  return {
+    notes: '',
+    processing: 'processed',
+    parent: null,
+    deadline: null,
+    effort_minutes: null,
+    lifecycle: { status: 'open' },
+    logged_at: null,
+    trashed_at: null,
+    assignee_id: null,
+    created_by: 'u1',
+    updated_by: 'u1',
+    completed_by: null,
+    repeat_occurrence: null,
+    source_url: null,
+    tag_ids: [],
+    created_at: 1,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+function makeMockDataTransfer(initial?: {
+  store?: Record<string, string>;
+  types?: string[];
+  files?: File[];
+  items?: Array<{ kind: string; getAsFile: () => File | null }>;
+}) {
+  const store: Record<string, string> = { ...(initial?.store ?? {}) };
+  const typesList = initial?.types;
+  return {
+    store,
+    dt: {
+      setData: (type: string, val: string) => {
+        store[type] = val;
+      },
+      getData: (type: string) => store[type] ?? '',
+      get types() {
+        return typesList ?? Object.keys(store);
+      },
+      files: initial?.files ?? [],
+      items: initial?.items ?? [],
+      effectAllowed: 'uninitialized',
+      dropEffect: 'none',
+    } as unknown as DataTransfer,
+  };
+}
+
+function dispatchDrag(
+  el: EventTarget,
+  type: 'dragstart' | 'dragenter' | 'dragover' | 'dragleave' | 'drop',
+  dt: DataTransfer,
+  extra?: { clientY?: number; relatedTarget?: EventTarget | null },
+): Event {
+  const ev = new MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    clientY: extra?.clientY ?? 0,
+    relatedTarget: extra?.relatedTarget ?? null,
+  });
+  Object.defineProperty(ev, 'dataTransfer', { value: dt });
+  el.dispatchEvent(ev);
+  flushSync();
+  return ev;
+}
+
+describe('TaskRow drag-start gating on interactive controls vs row body / grip', () => {
+  const baseContext: TaskRowContext = {
+    task: makeTask({
+      id: 't1',
+      title: 'Ship release',
+      processing: 'inbox',
+      deadline: '2026-12-01',
+      parent: { project: { project_id: 'p1', heading_id: null } },
+      tag_ids: ['tag-1'],
+    }),
+    plan: undefined,
+    project: {
+      id: 'p1',
+      title: 'Launch',
+      notes: '',
+      area_id: null,
+      planning: 'active',
+      evening_intent: false,
+      deadline: null,
+      lifecycle: { status: 'open' },
+      logged_at: null,
+      trashed_at: null,
+      created_by: 'u1',
+      updated_by: 'u1',
+      tag_ids: [],
+      created_at: 1,
+      updated_at: 1,
+    },
+    area: undefined,
+    tags: [{ id: 'tag-1', name: 'urgent', parent_id: null, shortcut_slot: null }],
+    isToday: false,
+    isEvening: false,
+    isInbox: true,
+    isOverdue: false,
+    showProjectBadge: true,
+    showTodayStar: false,
+    showStartPrefix: false,
+    showStopDate: false,
+  };
+
+  it('starts drag from row body and ⋮⋮ grip, but cancels dragstart originating on interactive controls in task-editor TaskRow', async () => {
+    const onDragTaskStart = vi.fn();
+    render(EditorTaskRow, {
+      props: {
+        context: baseContext,
+        todayIso: '2026-11-29',
+        allTags: baseContext.tags,
+        projects: [baseContext.project!],
+        checklistItems: [
+          { id: 'c1', task_id: 't1', text: 'Step 1', completed: false },
+        ],
+        onScheduleInboxTask: vi.fn(),
+        onDragTaskStart,
+      },
+    });
+
+    const row = screen.getByTestId('engine-task-row');
+    const grip = screen.getByTestId('drag-grip-t1');
+    const title = screen.getByText('Ship release');
+    const checkbox = row.querySelector<HTMLButtonElement>('button.chk')!;
+    const chkBadge = screen.getByTestId('inline-chk-btn-t1');
+    const tagBtn = screen.getByTestId('row-tag-urgent');
+    const breadcrumb = screen.getByTestId('row-breadcrumb-t1');
+    const deadlineBadge = screen.getByTestId('row-deadline-t1');
+    const moreBtn = screen.getByTestId('row-more-btn-t1');
+    const inboxPill = screen.getByTestId('inbox-date-pill-t1');
+
+    // 1. Interactive controls cancel dragstart even when browser sets dragstart target to parent <li>
+    for (const control of [checkbox, chkBadge, tagBtn, breadcrumb, deadlineBadge, moreBtn, inboxPill]) {
+      const { dt, store } = makeMockDataTransfer();
+      await fireEvent.pointerDown(control);
+      const ev = dispatchDrag(row, 'dragstart', dt);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(store[DND_MIME_TYPE]).toBeUndefined();
+      expect(getActiveDragIds()).toEqual([]);
+      expect(onDragTaskStart).not.toHaveBeenCalled();
+    }
+
+    // 2. Also blocks on mousedown-only jitter (e.g. WebKit/legacy mouse sequence)
+    {
+      const { dt } = makeMockDataTransfer();
+      await fireEvent.mouseDown(checkbox);
+      const ev = dispatchDrag(row, 'dragstart', dt);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(onDragTaskStart).not.toHaveBeenCalled();
+    }
+
+    // 3. Inline inbox input also blocks dragging so text selection works
+    await fireEvent.click(inboxPill);
+    const inboxInput = screen.getByTestId('inbox-date-input-t1');
+    {
+      const { dt } = makeMockDataTransfer();
+      await fireEvent.pointerDown(inboxInput);
+      const ev = dispatchDrag(row, 'dragstart', dt);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(onDragTaskStart).not.toHaveBeenCalled();
+    }
+
+    // 4. Dragging from row body (title) starts cleanly
+    {
+      const { dt, store } = makeMockDataTransfer();
+      await fireEvent.pointerDown(title);
+      const ev = dispatchDrag(row, 'dragstart', dt);
+      expect(ev.defaultPrevented).toBe(false);
+      expect(store[DND_MIME_TYPE]).toBe('t1');
+      expect(store['text/plain']).toBe('t1');
+      expect(getActiveDragIds()).toEqual(['t1']);
+      expect(onDragTaskStart).toHaveBeenCalledTimes(1);
+    }
+
+    clearActiveDragIds();
+
+    // 5. Dragging from ⋮⋮ grip starts cleanly
+    {
+      const { dt, store } = makeMockDataTransfer();
+      await fireEvent.pointerDown(grip);
+      const ev = dispatchDrag(row, 'dragstart', dt);
+      expect(ev.defaultPrevented).toBe(false);
+      expect(store[DND_MIME_TYPE]).toBe('t1');
+      expect(getActiveDragIds()).toEqual(['t1']);
+      expect(onDragTaskStart).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('prevents dragstart on readOnly and trashed task rows', () => {
+    const onDragTaskStart = vi.fn();
+    render(EditorTaskRow, {
+      props: {
+        context: baseContext,
+        todayIso: '2026-11-29',
+        readOnly: true,
+        onDragTaskStart,
+      },
+    });
+    const row = screen.getByTestId('engine-task-row');
+    expect(row).toHaveAttribute('draggable', 'false');
+    const { dt } = makeMockDataTransfer();
+    const ev = dispatchDrag(row, 'dragstart', dt);
+    expect(ev.defaultPrevented).toBe(true);
+    expect(onDragTaskStart).not.toHaveBeenCalled();
+  });
+
+  it('gates dragstart on interactive controls while allowing row body drag in views TaskRow', async () => {
+    const onDragTaskStart = vi.fn();
+    render(ViewsTaskRow, {
+      props: {
+        context: baseContext,
+        onDragTaskStart,
+      },
+    });
+
+    const row = screen.getByTestId('engine-task-row');
+    const checkbox = row.querySelector<HTMLButtonElement>('button.chk')!;
+    const parentLink = row.querySelector<HTMLButtonElement>('button.parent-link')!;
+    const tagBtn = row.querySelector<HTMLButtonElement>('button.whisper-tag')!;
+    const title = screen.getByText('Ship release');
+
+    for (const control of [checkbox, parentLink, tagBtn]) {
+      const { dt } = makeMockDataTransfer();
+      await fireEvent.pointerDown(control);
+      const ev = dispatchDrag(row, 'dragstart', dt);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(onDragTaskStart).not.toHaveBeenCalled();
+    }
+
+    const { dt, store } = makeMockDataTransfer();
+    await fireEvent.pointerDown(title);
+    const ev = dispatchDrag(row, 'dragstart', dt);
+    expect(ev.defaultPrevented).toBe(false);
+    expect(store[DND_MIME_TYPE]).toBe('t1');
+    expect(onDragTaskStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles Text node targets safely in isDragBlockedTarget', () => {
+    const btn = document.createElement('button');
+    const text = document.createTextNode('Click me');
+    btn.appendChild(text);
+    expect(isDragBlockedTarget(text)).toBe(true);
+
+    const span = document.createElement('span');
+    const titleText = document.createTextNode('Task title');
+    span.appendChild(titleText);
+    expect(isDragBlockedTarget(titleText)).toBe(false);
+  });
+});
+
+describe('desktopDnd action guards, payload filtering, and Upcoming coexistence', () => {
+  it('blocks dragstart from interactive children and ignores non-task file drags in dragover/drop', () => {
+    const container = document.createElement('div');
+    container.innerHTML = `
+      <ul class="spine-list">
+        <li data-testid="engine-task-row" data-task-id="t1" draggable="true">
+          <span class="te-drag-grip">⋮⋮</span>
+          <button type="button" class="chk"></button>
+          <span class="spine-title">Task 1</span>
+        </li>
+        <li data-testid="engine-task-row" data-task-id="t2" draggable="true">
+          <span class="spine-title">Task 2</span>
+        </li>
+      </ul>
+    `;
+    document.body.appendChild(container);
+
+    const row1 = container.querySelector<HTMLElement>('[data-task-id="t1"]')!;
+    const row2 = container.querySelector<HTMLElement>('[data-task-id="t2"]')!;
+    const chk = row1.querySelector<HTMLButtonElement>('button.chk')!;
+    const onReorderRow = vi.fn();
+
+    const action = desktopDnd(container, {
+      getSelectedIds: () => ['t1'],
+      onReorderRow,
+    });
+
+    // Pointerdown on checkbox cancels dragstart at desktopDnd level too
+    chk.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    const { dt } = makeMockDataTransfer();
+    const blockedStart = dispatchDrag(row1, 'dragstart', dt);
+    expect(blockedStart.defaultPrevented).toBe(true);
+    expect(document.body.classList.contains('is-dragging-task')).toBe(false);
+    expect(row1.classList.contains('dragging')).toBe(false);
+
+    // Non-task file drag over row2 is ignored
+    const { dt: fileDt } = makeMockDataTransfer({ types: ['Files'] });
+    expect(hasTaskDragPayload(fileDt)).toBe(false);
+    const overEv = dispatchDrag(row2, 'dragover', fileDt, { clientY: 10 });
+    expect(overEv.defaultPrevented).toBe(false);
+    expect(row2.classList.contains('drop-above')).toBe(false);
+    expect(row2.classList.contains('drop-below')).toBe(false);
+
+    // Plain-text external drop without task mime type is ignored
+    const { dt: textDt } = makeMockDataTransfer({
+      store: { 'text/plain': 'external text' },
+      types: ['text/plain'],
+    });
+    expect(parseTransferTaskIds(textDt)).toEqual([]);
+    dispatchDrag(row2, 'drop', textDt);
+    expect(onReorderRow).not.toHaveBeenCalled();
+
+    action.destroy();
+    container.remove();
+  });
+
+  it('lets drops onto tasks inside UpcomingView day blocks reach onDropOnDate instead of intercepting as row reorder', () => {
+    const onReorderRow = vi.fn();
+    const onDropOnDate = vi.fn();
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const action = desktopDnd(host, {
+      getSelectedIds: () => ['t-day1'],
+      onReorderRow,
+    });
+
+    render(UpcomingView, {
+      target: host,
+      props: {
+        tasks: [
+          makeTask({ id: 't-day1', title: 'Tomorrow task' }),
+          makeTask({ id: 't-day3', title: 'Day 3 task' }),
+        ],
+        plans: [
+          {
+            user_id: 'u1',
+            task_id: 't-day1',
+            planning: { scheduled: '2026-11-30' },
+            evening_intent: false,
+            today_order: null,
+            updated_at: 1,
+          },
+          {
+            user_id: 'u1',
+            task_id: 't-day3',
+            planning: { scheduled: '2026-12-02' },
+            evening_intent: false,
+            today_order: null,
+            updated_at: 1,
+          },
+        ],
+        projects: [],
+        areas: [],
+        tags: [],
+        todayIso: '2026-11-29',
+        onDropOnDate,
+      },
+    });
+
+    const rowDay1 = host.querySelector<HTMLElement>('[data-task-id="t-day1"]')!;
+    const rowDay3 = host.querySelector<HTMLElement>('[data-task-id="t-day3"]')!;
+    const day3Block = screen.getByTestId('upcoming-day-3');
+
+    const { dt } = makeMockDataTransfer();
+    dispatchDrag(rowDay1, 'dragstart', dt);
+    expect(getActiveDragIds()).toEqual(['t-day1']);
+
+    // Hovering over rowDay3 highlights the day block without adding row drop-above/below bars
+    dispatchDrag(rowDay3, 'dragover', dt);
+    expect(rowDay3.classList.contains('drop-above')).toBe(false);
+    expect(rowDay3.classList.contains('drop-below')).toBe(false);
+    expect(day3Block.classList.contains('drop-hover')).toBe(true);
+
+    // Dragleave into a child inside day3Block does not flicker off drop-hover
+    dispatchDrag(day3Block, 'dragleave', dt, { relatedTarget: rowDay3 });
+    expect(day3Block.classList.contains('drop-hover')).toBe(true);
+
+    // Dropping directly on rowDay3 reaches UpcomingView onDropOnDate (not swallowed by desktopDnd!)
+    dispatchDrag(rowDay3, 'drop', dt);
+    expect(onReorderRow).not.toHaveBeenCalled();
+    expect(onDropOnDate).toHaveBeenCalledWith('2026-12-02', ['t-day1']);
+    expect(day3Block.classList.contains('drop-hover')).toBe(false);
+    expect(getActiveDragIds()).toEqual([]);
+    expect(document.body.classList.contains('is-dragging-task')).toBe(false);
+
+    action.destroy();
+    host.remove();
+  });
+});
+
+describe('Web DnD consumer targets (Sidebar, Today/Evening, ImportWizard)', () => {
+  it('Sidebar falls back to activeDragIds on empty dataTransfer, ignores child dragleave, and clears global drag state on drop', async () => {
+    const onDropTask = vi.fn();
+    render(Sidebar, {
+      props: {
+        activeRoute: { kind: 'inbox' },
+        counts: { inbox: 1, today: 0, upcoming: 0, anytime: 0, someday: 0, logbook: 0, trash: 0 },
+        areas: [],
+        projects: [],
+        tasks: [],
+        onNavigate: vi.fn(),
+        onOpenQuickFind: vi.fn(),
+        onCreateProject: vi.fn(),
+        onCreateArea: vi.fn(),
+        onToggleTheme: vi.fn(),
+        onOpenManageTags: vi.fn(),
+        onOpenShortcuts: vi.fn(),
+        onOpenPreferences: vi.fn(),
+        onDropTask,
+      },
+    });
+
+    const todayBtn = screen.getByTestId('nav-today');
+    const labelChild = todayBtn.querySelector('.label')!;
+
+    // Ignore non-task file drag
+    const { dt: fileDt } = makeMockDataTransfer({ types: ['Files'] });
+    dispatchDrag(todayBtn, 'dragover', fileDt);
+    expect(todayBtn.classList.contains('drop-target-active')).toBe(false);
+
+    // Simulate WebKit drag where activeDragIds holds payload even if drop dataTransfer.getData() returns ''
+    const { dt: startDt } = makeMockDataTransfer();
+    const startEv = new Event('dragstart', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(startEv, 'dataTransfer', { value: startDt });
+    prepareTaskDragTransfer('t1', ['t1', 't2'], startEv);
+    document.body.classList.add('is-dragging-task');
+
+    const { dt: emptyDropDt } = makeMockDataTransfer();
+    dispatchDrag(todayBtn, 'dragover', emptyDropDt);
+    expect(todayBtn.classList.contains('drop-target-active')).toBe(true);
+
+    // Moving cursor onto child label keeps highlight active
+    dispatchDrag(todayBtn, 'dragleave', emptyDropDt, { relatedTarget: labelChild });
+    expect(todayBtn.classList.contains('drop-target-active')).toBe(true);
+
+    // Drop reads fallback activeDragIds and cleans up global dragging state even without dragend
+    dispatchDrag(todayBtn, 'drop', emptyDropDt);
+    expect(onDropTask).toHaveBeenCalledWith({ kind: 'today' }, ['t1', 't2']);
+    expect(todayBtn.classList.contains('drop-target-active')).toBe(false);
+    expect(getActiveDragIds()).toEqual([]);
+    expect(document.body.classList.contains('is-dragging-task')).toBe(false);
+  });
+
+  it('TodayView daytime and This Evening zones support fallback drag payload and clear hover on task-drag cleanup', () => {
+    const onDropDaytime = vi.fn();
+    const onDropEvening = vi.fn();
+
+    render(TodayView, {
+      props: {
+        tasks: [makeTask({ id: 't-day', title: 'Morning focus' })],
+        plans: [
+          {
+            user_id: 'u1',
+            task_id: 't-day',
+            planning: { scheduled: '2026-11-29' },
+            evening_intent: false,
+            today_order: null,
+            updated_at: 1,
+          },
+        ],
+        projects: [],
+        areas: [],
+        tags: [],
+        todayIso: '2026-11-29',
+        onDropDaytime,
+        onDropEvening,
+      },
+    });
+
+    const daytimeZone = screen.getByTestId('daytime-zone');
+    const eveningSection = screen.getByTestId('this-evening-section');
+
+    const { dt: startDt } = makeMockDataTransfer();
+    const startEv = new Event('dragstart', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(startEv, 'dataTransfer', { value: startDt });
+    prepareTaskDragTransfer('t-day', [], startEv);
+
+    const { dt: emptyDt } = makeMockDataTransfer();
+    dispatchDrag(eveningSection, 'dragover', emptyDt);
+    expect(eveningSection.classList.contains('drop-hover')).toBe(true);
+
+    // Simulating a capture-phase row drop cleanup resets section hover immediately
+    finishTaskDrag();
+    flushSync();
+    expect(eveningSection.classList.contains('drop-hover')).toBe(false);
+
+    // Dropping on evening section uses activeDragIds fallback
+    prepareTaskDragTransfer('t-day', [], startEv);
+    dispatchDrag(eveningSection, 'drop', emptyDt);
+    expect(onDropEvening).toHaveBeenCalledWith(['t-day']);
+    expect(getActiveDragIds()).toEqual([]);
+
+    // Dropping on daytime zone works too
+    prepareTaskDragTransfer('t-eve', [], startEv);
+    dispatchDrag(daytimeZone, 'dragover', emptyDt);
+    expect(daytimeZone.classList.contains('drop-hover')).toBe(true);
+    dispatchDrag(daytimeZone, 'drop', emptyDt);
+    expect(onDropDaytime).toHaveBeenCalledWith(['t-eve']);
+    expect(daytimeZone.classList.contains('drop-hover')).toBe(false);
+  });
+
+  it('ImportWizard sets copy dropEffect, preserves drag-active across children, ignores task drags, and supports dataTransfer.items fallback', async () => {
+    render(ImportWizard, {
+      props: {
+        engineClient: null,
+        todayIso: '2026-11-29',
+        onImported: vi.fn(),
+        isAuthenticated: false,
+      },
+    });
+
+    const dropzone = screen.getByTestId('import-dropzone');
+    const copyChild = dropzone.querySelector('.dropzone-copy')!;
+
+    // Task drag should NOT activate file import dropzone
+    const { dt: taskDt } = makeMockDataTransfer({ types: [DND_MIME_TYPE, 'text/plain'] });
+    const taskOver = dispatchDrag(dropzone, 'dragover', taskDt);
+    expect(taskOver.defaultPrevented).toBe(false);
+    expect(dropzone.classList.contains('drag-active')).toBe(false);
+
+    // File drag activates dropzone with copy dropEffect and survives dragleave onto child
+    const md = '- [ ] Imported item\n';
+    const file = new File([md], 'tasks.md', { type: 'text/markdown' });
+    Object.defineProperty(file, 'text', { value: async () => md });
+    const { dt: fileDt } = makeMockDataTransfer({
+      types: ['Files'],
+      items: [{ kind: 'file', getAsFile: () => file }],
+    });
+    const fileOver = dispatchDrag(dropzone, 'dragover', fileDt);
+    expect(fileOver.defaultPrevented).toBe(true);
+    expect(fileDt.dropEffect).toBe('copy');
+    expect(dropzone.classList.contains('drag-active')).toBe(true);
+
+    dispatchDrag(dropzone, 'dragleave', fileDt, { relatedTarget: copyChild });
+    expect(dropzone.classList.contains('drag-active')).toBe(true);
+
+    // Dropping with dataTransfer.items fallback (empty files array) ingests the file
+    dispatchDrag(dropzone, 'drop', fileDt);
+    expect(dropzone.classList.contains('drag-active')).toBe(false);
+    expect(await screen.findByText(/Selected: tasks\.md/)).toBeInTheDocument();
+  });
+});

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Icon from '../../lib/icons/Icon.svelte';
+  import { DND_MIME_TYPE, isDragBlockedTarget, setActiveDragIds } from '../dnd';
   import {
     formatShortDate,
     formatTimestampDate,
@@ -31,6 +32,7 @@
   const task = $derived(context.task);
   const isCompleted = $derived(task.lifecycle.status === 'completed');
   const isCanceled = $derived(task.lifecycle.status === 'canceled');
+  const isTrashed = $derived(task.trashed_at !== null);
   const scheduledDate = $derived(getTaskScheduledDate(context.plan));
   const stopDate = $derived.by(() => {
     if (task.lifecycle.status === 'completed' || task.lifecycle.status === 'canceled') {
@@ -39,8 +41,24 @@
     return null;
   });
 
+  let dragOriginBlocked = false;
+
+  function handlePointerOriginDown(event: PointerEvent | MouseEvent): void {
+    dragOriginBlocked = isDragBlockedTarget(event.target);
+  }
+
+  function clearDragOriginGuard(): void {
+    dragOriginBlocked = false;
+  }
+
   function handleDragStart(event: DragEvent): void {
-    event.dataTransfer?.setData('text/opending-task-id', task.id);
+    if (isTrashed || dragOriginBlocked || isDragBlockedTarget(event.target)) {
+      dragOriginBlocked = false;
+      event.preventDefault();
+      return;
+    }
+    setActiveDragIds([task.id]);
+    event.dataTransfer?.setData(DND_MIME_TYPE, task.id);
     event.dataTransfer?.setData('text/plain', task.id);
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
@@ -49,14 +67,21 @@
   }
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <li
   class="spine-row task-row"
   class:completed={isCompleted}
   class:canceled={isCanceled}
   data-testid="engine-task-row"
   data-task-id={task.id}
-  draggable="true"
+  draggable={!isTrashed}
+  onpointerdowncapture={handlePointerOriginDown}
+  onmousedowncapture={handlePointerOriginDown}
+  onpointerup={clearDragOriginGuard}
+  onmouseup={clearDragOriginGuard}
+  onpointercancel={clearDragOriginGuard}
   ondragstart={handleDragStart}
+  ondragend={clearDragOriginGuard}
 >
   <div class="spine-check">
     <button

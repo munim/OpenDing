@@ -4,6 +4,56 @@ import type { AppRoute } from '../views/router.svelte';
 
 export const DND_MIME_TYPE = 'text/opending-task-id';
 
+/**
+ * Interactive descendants inside a draggable task row that must never initiate
+ * a row drag on click or minor pointer jitter (while row body and `.te-drag-grip`
+ * remain draggable).
+ */
+export const DRAG_BLOCKED_SELECTOR = [
+  'button',
+  'input',
+  'textarea',
+  'select',
+  'option',
+  'label',
+  'a',
+  'form',
+  '.chk',
+  '.te-chk-badge',
+  '.te-dl-flag',
+  '.te-tag',
+  '.whisper-tag',
+  '.te-breadcrumb',
+  '.parent-link',
+  '.te-inbox-pill',
+  '.te-checklist-peek-slot',
+  '[role="button"]',
+  '[role="checkbox"]',
+  '[role="link"]',
+  '[role="textbox"]',
+  '[role="switch"]',
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+  '[data-no-drag="true"]',
+].join(', ');
+
+function toElement(target: EventTarget | null): Element | null {
+  if (!target || typeof target !== 'object') return null;
+  if ('closest' in target && typeof target.closest === 'function') {
+    return target as Element;
+  }
+  if ('parentElement' in target) {
+    return (target as Node).parentElement;
+  }
+  return null;
+}
+
+export function isDragBlockedTarget(target: EventTarget | null): boolean {
+  const el = toElement(target);
+  if (!el) return false;
+  return Boolean(el.closest(DRAG_BLOCKED_SELECTOR));
+}
+
 export type DropEdge = 'above' | 'below';
 export type TodayDropZone = 'daytime' | 'evening' | null;
 
@@ -28,6 +78,7 @@ export interface DesktopDndOptions {
 }
 
 let activeDragIds: string[] = [];
+const dragCleanupListeners = new Set<() => void>();
 
 export function getActiveDragIds(): readonly string[] {
   return activeDragIds;
@@ -39,6 +90,48 @@ export function setActiveDragIds(ids: readonly string[]): void {
 
 export function clearActiveDragIds(): void {
   activeDragIds = [];
+}
+
+export function onTaskDragCleanup(listener: () => void): () => void {
+  dragCleanupListeners.add(listener);
+  return () => {
+    dragCleanupListeners.delete(listener);
+  };
+}
+
+/**
+ * Clears active drag state, global dragging visuals, and any drop-zone hover
+ * highlights. Needed on drop as well as `dragend` because unmounting a moved
+ * dragged row causes browsers/WebViews to skip `dragend`.
+ */
+export function finishTaskDrag(): void {
+  clearActiveDragIds();
+  if (typeof document !== 'undefined') {
+    document.body.classList.remove('is-dragging-task');
+    document
+      .querySelectorAll<HTMLElement>('[data-testid="engine-task-row"].dragging')
+      .forEach((el) => el.classList.remove('dragging'));
+  }
+  for (const listener of dragCleanupListeners) {
+    listener();
+  }
+}
+
+export function hasTaskDragPayload(
+  dataTransfer: Pick<DataTransfer, 'types' | 'getData'> | null | undefined,
+): boolean {
+  if (activeDragIds.length > 0) return true;
+  if (!dataTransfer) return false;
+  const types = dataTransfer.types;
+  if (types && types.length > 0) {
+    return Array.from(types).includes(DND_MIME_TYPE);
+  }
+  if (typeof dataTransfer.getData === 'function') {
+    return Boolean(
+      dataTransfer.getData(DND_MIME_TYPE) || dataTransfer.getData('text/plain'),
+    );
+  }
+  return false;
 }
 
 /**
@@ -57,13 +150,21 @@ export function resolveDragTaskIds(
 }
 
 export function parseTransferTaskIds(
-  dataTransfer: Pick<DataTransfer, 'getData'> | null | undefined,
+  dataTransfer: Pick<DataTransfer, 'getData' | 'types'> | null | undefined,
   fallbackIds: readonly string[] = activeDragIds,
 ): string[] {
-  const raw =
-    dataTransfer?.getData(DND_MIME_TYPE) ||
-    dataTransfer?.getData('text/plain') ||
-    '';
+  const customRaw = dataTransfer?.getData?.(DND_MIME_TYPE) || '';
+  const hasCustomType = Boolean(
+    dataTransfer?.types && Array.from(dataTransfer.types).includes(DND_MIME_TYPE),
+  );
+  const hasOtherExplicitTypes = Boolean(
+    dataTransfer?.types && dataTransfer.types.length > 0 && !hasCustomType,
+  );
+  const plainRaw =
+    !customRaw && (!hasOtherExplicitTypes || fallbackIds.length > 0)
+      ? dataTransfer?.getData?.('text/plain') || ''
+      : '';
+  const raw = customRaw || plainRaw;
   const parsed = raw
     .split(',')
     .map((s) => s.trim())
@@ -139,6 +240,7 @@ export function desktopDnd(
   let hoveredRowEl: HTMLElement | null = null;
   let hoveredEdge: DropEdge | null = null;
   let hoveredHeadingEl: HTMLElement | null = null;
+  let dragOriginBlocked = false;
 
   function clearRowIndicator(): void {
     if (hoveredRowEl) {
@@ -167,6 +269,14 @@ export function desktopDnd(
     }
   }
 
+  function handlePointerDownCapture(event: PointerEvent | MouseEvent): void {
+    dragOriginBlocked = isDragBlockedTarget(event.target);
+  }
+
+  function clearPointerOriginGuard(): void {
+    dragOriginBlocked = false;
+  }
+
   function findHeadingId(secHead: HTMLElement): string | null {
     const groupEl = secHead.closest<HTMLElement>('[data-testid^="project-heading-section-"]');
     const testId = groupEl?.dataset.testid;
@@ -191,10 +301,20 @@ export function desktopDnd(
   }
 
   function handleDragStart(event: DragEvent): void {
-    const target = event.target as HTMLElement | null;
+    if (event.defaultPrevented) {
+      dragOriginBlocked = false;
+      return;
+    }
+    const target = toElement(event.target);
     const rowEl = target?.closest<HTMLElement>('[data-testid="engine-task-row"]');
     const taskId = rowEl?.dataset.taskId;
-    if (!taskId) return;
+    if (!taskId || rowEl.getAttribute('draggable') === 'false') return;
+
+    if (dragOriginBlocked || isDragBlockedTarget(event.target)) {
+      dragOriginBlocked = false;
+      event.preventDefault();
+      return;
+    }
 
     const ids = prepareTaskDragTransfer(taskId, options.getSelectedIds(), event);
     if (typeof document !== 'undefined') {
@@ -211,11 +331,24 @@ export function desktopDnd(
   }
 
   function handleDragOver(event: DragEvent): void {
-    const target = event.target as HTMLElement | null;
+    if (!hasTaskDragPayload(event.dataTransfer)) {
+      clearRowIndicator();
+      clearHeadingIndicator();
+      return;
+    }
+
+    const target = toElement(event.target);
     if (!target) return;
 
     const rowEl = target.closest<HTMLElement>('[data-testid="engine-task-row"]');
     if (rowEl && rowEl.dataset.taskId) {
+      // Upcoming day blocks accept whole-day rescheduling drops rather than intra-day row reordering.
+      if (rowEl.closest('.up-day-block')) {
+        clearRowIndicator();
+        clearHeadingIndicator();
+        return;
+      }
+
       clearHeadingIndicator();
       const targetId = rowEl.dataset.taskId;
       if (activeDragIds.includes(targetId)) {
@@ -266,10 +399,16 @@ export function desktopDnd(
   }
 
   function handleDrop(event: DragEvent): void {
-    const target = event.target as HTMLElement | null;
+    if (!hasTaskDragPayload(event.dataTransfer)) {
+      clearRowIndicator();
+      clearHeadingIndicator();
+      return;
+    }
+
+    const target = toElement(event.target);
     const rowEl = target?.closest<HTMLElement>('[data-testid="engine-task-row"]') ?? null;
 
-    if (rowEl && rowEl.dataset.taskId) {
+    if (rowEl && rowEl.dataset.taskId && !rowEl.closest('.up-day-block')) {
       const draggedIds = parseTransferTaskIds(event.dataTransfer);
       const targetTaskId = rowEl.dataset.taskId;
       const edge =
@@ -288,8 +427,7 @@ export function desktopDnd(
             ? 'daytime'
             : null;
 
-        clearDraggingVisuals();
-        clearActiveDragIds();
+        finishTaskDrag();
         void options.onReorderRow({
           draggedIds,
           targetTaskId,
@@ -308,31 +446,45 @@ export function desktopDnd(
       if (headingId && draggedIds.length > 0) {
         event.preventDefault();
         event.stopPropagation();
-        clearDraggingVisuals();
-        clearActiveDragIds();
+        finishTaskDrag();
         void options.onDropHeading({ draggedIds, headingId });
         return;
       }
     }
 
     // Non-row/non-heading drop (e.g. empty Daytime zone, This Evening section, Upcoming day block):
-    // clean up row indicators without stopping propagation so the inner container handles it.
-    clearDraggingVisuals();
+    // clean up row indicators without stopping propagation or clearing activeDragIds yet so the inner container handles it.
+    clearRowIndicator();
+    clearHeadingIndicator();
   }
 
   function handleDragEnd(): void {
-    clearDraggingVisuals();
-    clearActiveDragIds();
+    dragOriginBlocked = false;
+    finishTaskDrag();
   }
 
+  function handleWindowDrop(): void {
+    dragOriginBlocked = false;
+    finishTaskDrag();
+  }
+
+  const unregisterCleanup = onTaskDragCleanup(clearDraggingVisuals);
+
+  node.addEventListener('pointerdown', handlePointerDownCapture, { capture: true });
+  node.addEventListener('mousedown', handlePointerDownCapture, { capture: true });
   node.addEventListener('dragstart', handleDragStart);
+  node.addEventListener('dragenter', handleDragOver);
   node.addEventListener('dragover', handleDragOver);
   node.addEventListener('dragleave', handleDragLeave);
   // Capture phase ensures row-to-row reorder intercepts drops BEFORE inner
-  // daytime-zone / this-evening-section / upcoming-day bubble handlers fire.
+  // daytime-zone / this-evening-section bubble handlers fire (while allowing Upcoming day blocks through).
   node.addEventListener('drop', handleDrop, { capture: true });
   if (typeof window !== 'undefined') {
     window.addEventListener('dragend', handleDragEnd);
+    window.addEventListener('drop', handleWindowDrop);
+    window.addEventListener('pointerup', clearPointerOriginGuard);
+    window.addEventListener('mouseup', clearPointerOriginGuard);
+    window.addEventListener('pointercancel', clearPointerOriginGuard);
   }
 
   return {
@@ -340,13 +492,21 @@ export function desktopDnd(
       options = next;
     },
     destroy() {
+      unregisterCleanup();
       clearDraggingVisuals();
+      node.removeEventListener('pointerdown', handlePointerDownCapture, { capture: true });
+      node.removeEventListener('mousedown', handlePointerDownCapture, { capture: true });
       node.removeEventListener('dragstart', handleDragStart);
+      node.removeEventListener('dragenter', handleDragOver);
       node.removeEventListener('dragover', handleDragOver);
       node.removeEventListener('dragleave', handleDragLeave);
       node.removeEventListener('drop', handleDrop, { capture: true });
       if (typeof window !== 'undefined') {
         window.removeEventListener('dragend', handleDragEnd);
+        window.removeEventListener('drop', handleWindowDrop);
+        window.removeEventListener('pointerup', clearPointerOriginGuard);
+        window.removeEventListener('mouseup', clearPointerOriginGuard);
+        window.removeEventListener('pointercancel', clearPointerOriginGuard);
       }
     },
   };

@@ -6,6 +6,12 @@
   import ProgressPie from '../../lib/ui/ProgressPie.svelte';
   import { theme } from '../../lib/ui/theme.svelte';
   import {
+    finishTaskDrag,
+    hasTaskDragPayload,
+    onTaskDragCleanup,
+    parseTransferTaskIds,
+  } from '../dnd';
+  import {
     computeProjectProgress,
     isProjectActive,
   } from '../views/model';
@@ -108,6 +114,12 @@
     };
   }
 
+  $effect(() =>
+    onTaskDragCleanup(() => {
+      dragOverKey = null;
+    }),
+  );
+
   function dropTargetKey(target: SidebarDropTarget): string {
     if (target.kind === 'area') return `area:${target.id}`;
     if (target.kind === 'project') return `project:${target.id}`;
@@ -115,7 +127,7 @@
   }
 
   function handleDragOver(target: SidebarDropTarget, event: DragEvent): void {
-    if (!onDropTask) return;
+    if (!onDropTask || !hasTaskDragPayload(event.dataTransfer)) return;
     event.preventDefault();
     if (event.dataTransfer) {
       event.dataTransfer.dropEffect = 'move';
@@ -123,24 +135,21 @@
     dragOverKey = dropTargetKey(target);
   }
 
-  function handleDragLeave(target: SidebarDropTarget): void {
+  function handleDragLeave(target: SidebarDropTarget, event: DragEvent): void {
+    const current = event.currentTarget as HTMLElement | null;
+    const related = event.relatedTarget as Node | null;
+    if (current && related && current.contains(related)) return;
     if (dragOverKey === dropTargetKey(target)) {
       dragOverKey = null;
     }
   }
 
   function handleDrop(target: SidebarDropTarget, event: DragEvent): void {
-    if (!onDropTask) return;
+    if (!onDropTask || !hasTaskDragPayload(event.dataTransfer)) return;
     event.preventDefault();
     dragOverKey = null;
-    const raw =
-      event.dataTransfer?.getData('text/opending-task-id') ||
-      event.dataTransfer?.getData('text/plain') ||
-      '';
-    const ids = raw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const ids = parseTransferTaskIds(event.dataTransfer);
+    finishTaskDrag();
     if (ids.length > 0) {
       onDropTask(target, ids);
     }
@@ -164,6 +173,8 @@
     creatorOpen = false;
   }
 </script>
+
+<svelte:window ondragend={() => (dragOverKey = null)} />
 
 <aside aria-label="OpenDing navigation" data-testid="sidebar">
   <div class="rail-top">
@@ -196,8 +207,9 @@
           data-drop-target={key}
           aria-current={activeKey === item.kind ? 'page' : undefined}
           onclick={() => onNavigate({ kind: item.kind })}
+          ondragenter={(e) => handleDragOver(target, e)}
           ondragover={(e) => handleDragOver(target, e)}
-          ondragleave={() => handleDragLeave(target)}
+          ondragleave={(e) => handleDragLeave(target, e)}
           ondrop={(e) => handleDrop(target, e)}
         >
           <span class={`nav-ico tone-${item.iconTone ?? 'default'}`}>
@@ -231,8 +243,9 @@
       data-drop-target="logbook"
       aria-current={activeKey === 'logbook' ? 'page' : undefined}
       onclick={() => onNavigate({ kind: 'logbook' })}
+      ondragenter={(e) => handleDragOver({ kind: 'logbook' }, e)}
       ondragover={(e) => handleDragOver({ kind: 'logbook' }, e)}
-      ondragleave={() => handleDragLeave({ kind: 'logbook' })}
+      ondragleave={(e) => handleDragLeave({ kind: 'logbook' }, e)}
       ondrop={(e) => handleDrop({ kind: 'logbook' }, e)}
     >
       <span class="nav-ico tone-logbook">
@@ -258,8 +271,9 @@
         data-drop-target={key}
         aria-current={activeKey === key ? 'page' : undefined}
         onclick={() => onNavigate({ kind: 'project', id: project.id })}
+        ondragenter={(e) => handleDragOver(target, e)}
         ondragover={(e) => handleDragOver(target, e)}
-        ondragleave={() => handleDragLeave(target)}
+        ondragleave={(e) => handleDragLeave(target, e)}
         ondrop={(e) => handleDrop(target, e)}
       >
         <ProgressPie value={prog.ratio} size={16} />
@@ -290,8 +304,9 @@
           class:active={activeKey === areaKey}
           class:drop-target-active={dragOverKey === areaKey}
           data-drop-target={areaKey}
+          ondragenter={(e) => handleDragOver(areaTarget, e)}
           ondragover={(e) => handleDragOver(areaTarget, e)}
-          ondragleave={() => handleDragLeave(areaTarget)}
+          ondragleave={(e) => handleDragLeave(areaTarget, e)}
           ondrop={(e) => handleDrop(areaTarget, e)}
           role="group"
         >
@@ -356,8 +371,9 @@
                 data-drop-target={pKey}
                 aria-current={activeKey === pKey ? 'page' : undefined}
                 onclick={() => onNavigate({ kind: 'project', id: project.id })}
+                ondragenter={(e) => handleDragOver(pTarget, e)}
                 ondragover={(e) => handleDragOver(pTarget, e)}
-                ondragleave={() => handleDragLeave(pTarget)}
+                ondragleave={(e) => handleDragLeave(pTarget, e)}
                 ondrop={(e) => handleDrop(pTarget, e)}
               >
                 <ProgressPie value={prog.ratio} size={15.5} />
@@ -392,8 +408,9 @@
         data-drop-target="trash"
         aria-current={activeKey === 'trash' ? 'page' : undefined}
         onclick={() => onNavigate({ kind: 'trash' })}
+        ondragenter={(e) => handleDragOver({ kind: 'trash' }, e)}
         ondragover={(e) => handleDragOver({ kind: 'trash' }, e)}
-        ondragleave={() => handleDragLeave({ kind: 'trash' })}
+        ondragleave={(e) => handleDragLeave({ kind: 'trash' }, e)}
         ondrop={(e) => handleDrop({ kind: 'trash' }, e)}
       >
         <span class="nav-ico tone-trash">

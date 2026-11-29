@@ -7,6 +7,7 @@
     Task,
   } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
+  import { DND_MIME_TYPE, isDragBlockedTarget, setActiveDragIds } from '../dnd';
   import {
     formatEffort,
     formatShortDate,
@@ -112,6 +113,7 @@
   let inboxNlInput = $state('');
   let pointerDownSeen = false;
   let wasSelectedOnPointerDown = false;
+  let dragOriginBlocked = false;
 
   const task = $derived(context.task);
   const isCompleted = $derived(task.lifecycle.status === 'completed');
@@ -238,9 +240,22 @@
     }
   }
 
+  function handlePointerOriginDown(event: PointerEvent | MouseEvent): void {
+    dragOriginBlocked = isDragBlockedTarget(event.target);
+  }
+
+  function clearDragOriginGuard(): void {
+    dragOriginBlocked = false;
+  }
+
   function handleDragStart(event: DragEvent): void {
-    if (isTrashed || readOnly) return;
-    event.dataTransfer?.setData('text/opending-task-id', task.id);
+    if (isTrashed || readOnly || dragOriginBlocked || isDragBlockedTarget(event.target)) {
+      dragOriginBlocked = false;
+      event.preventDefault();
+      return;
+    }
+    setActiveDragIds([task.id]);
+    event.dataTransfer?.setData(DND_MIME_TYPE, task.id);
     event.dataTransfer?.setData('text/plain', task.id);
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
@@ -286,12 +301,18 @@
   data-selected={isSelected ? 'true' : 'false'}
   draggable={!isTrashed && !readOnly}
   tabindex="0"
+  onpointerdowncapture={handlePointerOriginDown}
+  onmousedowncapture={handlePointerOriginDown}
   onpointerdown={handleRowPointerDown}
+  onpointerup={clearDragOriginGuard}
+  onmouseup={clearDragOriginGuard}
+  onpointercancel={clearDragOriginGuard}
   onclick={handleRowClick}
   ondblclick={handleRowDblClick}
   onfocus={() => onSelect?.(task.id, 'focus')}
   onkeydown={handleRowKeydown}
   ondragstart={handleDragStart}
+  ondragend={clearDragOriginGuard}
 >
   <div class="spine-row te-spine-row">
     {#if !isTrashed && !readOnly}
