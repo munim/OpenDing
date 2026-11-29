@@ -1,7 +1,7 @@
 //! Authenticated WebSocket (`/api/v1/realtime/ws`) and Server-Sent Events
 //! (`/api/v1/realtime/sse`) endpoints streaming compact [`LiveDeltaEvent`] frames.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -314,7 +314,7 @@ async fn filter_outgoing_event_for_user(
     auth_state: &AuthState,
     user_id: UserId,
     snapshot_revision: u64,
-    shown_entities: &mut HashSet<(PresenceEntityKind, String)>,
+    shown_entities: &mut HashMap<(PresenceEntityKind, String), (u64, bool)>,
     event: LiveDeltaEvent,
 ) -> Option<LiveDeltaEvent> {
     match event {
@@ -325,15 +325,26 @@ async fn filter_outgoing_event_for_user(
             revision,
             server_time_ms,
         } => {
-            // Enforce snapshot revision floor even when an empty PresenceSnapshot was omitted.
-            if revision <= snapshot_revision {
+            let entity_key = (entity_kind, entity_id.clone());
+            // Enforce both snapshot revision floor and per-entity max seen revision BEFORE
+            // mutating visibility state so out-of-order stale clears never erase newer visibility.
+            let min_rev = shown_entities
+                .get(&entity_key)
+                .map_or(snapshot_revision, |&(max_seen, _)| {
+                    max_seen.max(snapshot_revision)
+                });
+            if revision <= min_rev {
                 return None;
             }
-            let entity_key = (entity_kind, entity_id.clone());
+
             if editors.is_empty() {
+                let was_shown = shown_entities
+                    .get(&entity_key)
+                    .is_some_and(|&(_, shown)| shown);
+                shown_entities.insert(entity_key, (revision, false));
                 // Only emit an empty clear update if this connection previously displayed an active
                 // editor for this entity; otherwise drop silently so unseen UUIDs/timing never leak.
-                if shown_entities.remove(&entity_key) {
+                if was_shown {
                     return Some(LiveDeltaEvent::PresenceUpdate {
                         entity_kind,
                         entity_id,
@@ -360,7 +371,7 @@ async fn filter_outgoing_event_for_user(
                 Err(_) => false,
             };
             if can_read {
-                shown_entities.insert(entity_key);
+                shown_entities.insert(entity_key, (revision, true));
                 Some(LiveDeltaEvent::PresenceUpdate {
                     entity_kind,
                     entity_id,
@@ -368,18 +379,24 @@ async fn filter_outgoing_event_for_user(
                     revision,
                     server_time_ms,
                 })
-            } else if shown_entities.remove(&entity_key) {
-                // Clear a previously displayed indicator without disclosing live editors.
-                Some(LiveDeltaEvent::PresenceUpdate {
-                    entity_kind,
-                    entity_id,
-                    editors: Vec::new(),
-                    revision,
-                    server_time_ms,
-                })
             } else {
-                // Subscriber never saw this entity on this connection and lacks read access -> drop silently.
-                None
+                let was_shown = shown_entities
+                    .get(&entity_key)
+                    .is_some_and(|&(_, shown)| shown);
+                shown_entities.insert(entity_key, (revision, false));
+                if was_shown {
+                    // Clear a previously displayed indicator without disclosing live editors.
+                    Some(LiveDeltaEvent::PresenceUpdate {
+                        entity_kind,
+                        entity_id,
+                        editors: Vec::new(),
+                        revision,
+                        server_time_ms,
+                    })
+                } else {
+                    // Subscriber never saw this entity on this connection and lacks read access -> drop silently.
+                    None
+                }
             }
         }
         other => Some(other),
@@ -819,7 +836,7 @@ async fn handle_ws_client_message(
                         client_seq,
                         now_ms,
                     );
-                } else {
+                } else if hub.check_mutation_rate_limit(user_id, now_ms) {
                     hub.clear_connection_entity_presence(conn_id, kind, &canonical_id, now_ms);
                 }
             } else {
@@ -856,9 +873,14 @@ async fn handle_ws_connection(
         conn_id,
     };
 
-    let mut shown_entities: HashSet<(PresenceEntityKind, String)> = initial_presence
+    let mut shown_entities: HashMap<(PresenceEntityKind, String), (u64, bool)> = initial_presence
         .iter()
-        .map(|rec| (rec.entity_kind, rec.entity_id.clone()))
+        .map(|rec| {
+            (
+                (rec.entity_kind, rec.entity_id.clone()),
+                (snapshot_revision, true),
+            )
+        })
         .collect();
 
     if !initial_presence.is_empty() {
@@ -986,10 +1008,16 @@ where
     let user_id = auth.user_id;
     tokio::spawn(async move {
         let mut event_stream = event_stream;
-        let mut shown_entities: HashSet<(PresenceEntityKind, String)> = initial_presence
-            .iter()
-            .map(|rec| (rec.entity_kind, rec.entity_id.clone()))
-            .collect();
+        let mut shown_entities: HashMap<(PresenceEntityKind, String), (u64, bool)> =
+            initial_presence
+                .iter()
+                .map(|rec| {
+                    (
+                        (rec.entity_kind, rec.entity_id.clone()),
+                        (snapshot_revision, true),
+                    )
+                })
+                .collect();
         if !initial_presence.is_empty() {
             let snapshot = LiveDeltaEvent::PresenceSnapshot {
                 entries: initial_presence,

@@ -2568,5 +2568,75 @@ async fn shown_entities_suppresses_unseen_empty_and_acl_denied_presence_updates(
         "unseen empty and ACL-denied PresenceUpdate frames must be dropped silently"
     );
 
+    // 3. Out-of-order stale empty clear (`rev=200`) after a newer visible update (`rev=201`)
+    //    MUST be dropped BEFORE erasing visibility, so the later real clear (`rev=202`) delivers!
+    let visible_task = server
+        .seed_task(
+            alice,
+            Some(TaskParent::Project {
+                project_id: project_a,
+                heading_id: None,
+            }),
+            "Visible Task",
+        )
+        .await;
+    server.state.realtime.publish(
+        &project_scope_key(project_a),
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind: PresenceEntityKind::Task,
+            entity_id: visible_task.to_string(),
+            editors: vec![crate::realtime::EditingPresenceRecord {
+                entity_kind: PresenceEntityKind::Task,
+                entity_id: visible_task.to_string(),
+                user_id: alice,
+                display_name: "alice".to_string(),
+                client_id: "alice:t1".to_string(),
+                field: None,
+                expires_at_ms: Timestamp::from_millis(now.0 + 30_000),
+            }],
+            revision: 201,
+            server_time_ms: now,
+        },
+    );
+    assert!(matches!(
+        next_ws_delta(&mut bob_ws).await,
+        LiveDeltaEvent::PresenceUpdate {
+            revision: 201,
+            ref editors,
+            ..
+        } if editors.len() == 1
+    ));
+
+    // Stale clear rev=200 arrives late -> dropped without erasing visibility!
+    server.state.realtime.publish(
+        &project_scope_key(project_a),
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind: PresenceEntityKind::Task,
+            entity_id: visible_task.to_string(),
+            editors: Vec::new(),
+            revision: 200,
+            server_time_ms: now,
+        },
+    );
+    // Real clear rev=202 arrives -> MUST be forwarded!
+    server.state.realtime.publish(
+        &project_scope_key(project_a),
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind: PresenceEntityKind::Task,
+            entity_id: visible_task.to_string(),
+            editors: Vec::new(),
+            revision: 202,
+            server_time_ms: now,
+        },
+    );
+    assert!(matches!(
+        next_ws_delta(&mut bob_ws).await,
+        LiveDeltaEvent::PresenceUpdate {
+            revision: 202,
+            ref editors,
+            ..
+        } if editors.is_empty()
+    ));
+
     let _ = bob_ws.close(None).await;
 }

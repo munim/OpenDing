@@ -512,6 +512,20 @@ impl RealtimeHub {
             .is_user_rate_limited(user_id, now_ms, limit)
     }
 
+    /// Consumes one presence mutation token for `user_id` without scanning expiry state.
+    /// Returns `true` if allowed, or `false` if the per-user per-second rate limit is exceeded.
+    pub fn check_mutation_rate_limit(&self, user_id: UserId, now_ms: Timestamp) -> bool {
+        let limit = self.inner.config.presence_user_rate_limit_per_sec;
+        if limit == 0 {
+            return true;
+        }
+        self.inner
+            .presence
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .consume_user_rate_limit(user_id, now_ms, limit)
+    }
+
     /// Subscribes to a single scope key, creating the broadcast channel on demand.
     ///
     /// Dropping the returned [`ScopeSubscription`] automatically prunes the scope
