@@ -315,10 +315,16 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     plan?: UserTaskPlan;
     repeatTemplate?: RepeatTemplateEntity;
     debounceMs?: number;
+    readOnly?: boolean;
+    onSaveContent?: (
+      taskId: string,
+      patch: { title?: string; notes?: string },
+    ) => boolean | void | Promise<boolean | void>;
+    onDuplicate?: (taskId: string) => void | Promise<void>;
   } = {}) {
     const task = overrides.task ?? makeTask();
     const callbacks = {
-      onSaveContent: vi.fn(),
+      onSaveContent: overrides.onSaveContent ?? vi.fn(),
       onToggleComplete: vi.fn(),
       onSelectWhen: vi.fn(),
       onClearWhen: vi.fn(),
@@ -333,7 +339,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
       onSaveRepeat: vi.fn(),
       onPauseRepeat: vi.fn(),
       onStopRepeat: vi.fn(),
-      onDuplicate: vi.fn(),
+      onDuplicate: overrides.onDuplicate ?? vi.fn(),
       onConvertToProject: vi.fn(),
       onToggleCancel: vi.fn(),
       onTrash: vi.fn(),
@@ -352,6 +358,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
         headings: SAMPLE_HEADINGS,
         repeatTemplate: overrides.repeatTemplate,
         debounceMs: overrides.debounceMs ?? 250,
+        readOnly: overrides.readOnly ?? false,
         ...callbacks,
       },
     });
@@ -1065,6 +1072,145 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     clearFieldDraft(makeDraftKey('task', 't-sync-a', 'title'));
     clearFieldDraft(makeDraftKey('task', 't-sync-a', 'notes'));
     clearFieldDraft(makeDraftKey('task', 't-sync-b', 'notes'));
+  });
+
+  it('preserves draft on failed save, awaits in-flight blur save before actions, handles A -> B -> A, preserves focus across switch, and resets on Viewer downgrade', async () => {
+    // 1. Failed save (rejection and explicit false) preserves crash-recovery draft and allows retry
+    const failTask = makeTask({ id: 't-fail-1', title: 'Alpha', notes: '' });
+    let mode: 'reject' | 'false' | 'ok' = 'reject';
+    const failSave = vi.fn(async () => {
+      if (mode === 'reject') throw new Error('network error');
+      if (mode === 'false') return false;
+      return true;
+    });
+    const first = renderEditor({ task: failTask, onSaveContent: failSave });
+    const failTitle = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    await fireEvent.focus(failTitle);
+    await fireEvent.input(failTitle, { target: { value: 'Unsaved edit' } });
+    await fireEvent.blur(failTitle);
+    await vi.waitFor(() => expect(failSave).toHaveBeenCalledTimes(1));
+    expect(loadFieldDraft(makeDraftKey('task', 't-fail-1', 'title'), 'Alpha')).toBe('Unsaved edit');
+
+    mode = 'false';
+    await fireEvent.focus(failTitle);
+    await fireEvent.blur(failTitle);
+    await vi.waitFor(() => expect(failSave).toHaveBeenCalledTimes(2));
+    expect(loadFieldDraft(makeDraftKey('task', 't-fail-1', 'title'), 'Alpha')).toBe('Unsaved edit');
+
+    mode = 'ok';
+    await fireEvent.focus(failTitle);
+    await fireEvent.blur(failTitle);
+    await vi.waitFor(() =>
+      expect(loadFieldDraft(makeDraftKey('task', 't-fail-1', 'title'), 'Alpha')).toBeNull(),
+    );
+    first.view.unmount();
+
+    // 2. In-flight blur save is awaited before Duplicate executes, AND A -> B -> A commits both B and A
+    const order: string[] = [];
+    let resolveFirstSave!: () => void;
+    let persistedTitle = 'A';
+    let saveChain = Promise.resolve();
+    const serializedSave = vi.fn((_id: string, patch: { title?: string }) => {
+      const next = saveChain.then(async () => {
+        if (patch.title === 'B') {
+          await new Promise<void>((r) => {
+            resolveFirstSave = r;
+          });
+        }
+        if (patch.title !== undefined && patch.title !== persistedTitle) {
+          persistedTitle = patch.title;
+          order.push(`save:${patch.title}`);
+        }
+        return true;
+      });
+      saveChain = next.then(
+        () => {},
+        () => {},
+      );
+      return next;
+    });
+    const onDuplicate = vi.fn(() => {
+      order.push(`duplicate:${persistedTitle}`);
+    });
+    const second = renderEditor({
+      task: makeTask({ id: 't-flight', title: 'A', notes: '' }),
+      onSaveContent: serializedSave,
+      onDuplicate,
+    });
+    const titleEl = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    await fireEvent.focus(titleEl);
+    await fireEvent.input(titleEl, { target: { value: 'B' } });
+    const blurB = fireEvent.blur(titleEl);
+
+    // Trigger Cmd+D Duplicate while blur save for B is STILL in flight
+    await fireEvent.keyDown(screen.getByTestId('task-editor-card'), { key: 'd', metaKey: true });
+    expect(onDuplicate).not.toHaveBeenCalled();
+
+    resolveFirstSave();
+    await blurB;
+    await vi.waitFor(() => expect(onDuplicate).toHaveBeenCalledTimes(1));
+    expect(order).toEqual(['save:B', 'duplicate:B']);
+
+    // Now test A -> B -> A while B -> C is still in flight
+    order.length = 0;
+    let resolveCSave!: () => void;
+    serializedSave.mockImplementation((_id: string, patch: { title?: string }) => {
+      const next = saveChain.then(async () => {
+        if (patch.title === 'C') {
+          await new Promise<void>((r) => {
+            resolveCSave = r;
+          });
+        }
+        if (patch.title !== undefined && patch.title !== persistedTitle) {
+          persistedTitle = patch.title;
+          order.push(`save:${patch.title}`);
+        }
+        return true;
+      });
+      saveChain = next.then(
+        () => {},
+        () => {},
+      );
+      return next;
+    });
+
+    await fireEvent.focus(titleEl);
+    await fireEvent.input(titleEl, { target: { value: 'C' } });
+    const blurC = fireEvent.blur(titleEl);
+
+    await fireEvent.focus(titleEl);
+    await fireEvent.input(titleEl, { target: { value: 'B' } });
+    const blurBackToB = fireEvent.blur(titleEl);
+
+    resolveCSave();
+    await blurC;
+    await blurBackToB;
+    expect(order).toEqual(['save:C', 'save:B']);
+    expect(persistedTitle).toBe('B');
+
+    // 3. Task switch while title textarea stays focused preserves focus protection on new task
+    titleEl.focus();
+    await second.view.rerender({
+      task: makeTask({ id: 't-flight-2', title: 'New Task', notes: '' }),
+    });
+    expect(document.activeElement).toBe(titleEl);
+    titleEl.setSelectionRange(3, 3);
+    await second.view.rerender({
+      task: makeTask({ id: 't-flight-2', title: 'Remote Overwrite', notes: '' }),
+    });
+    expect(titleEl.value).toBe('New Task');
+    expect(titleEl.selectionStart).toBe(3);
+
+    // 4. Same-task Viewer downgrade (readOnly: false -> true) resets dirty text to persisted value
+    await fireEvent.input(titleEl, { target: { value: 'Dirty before viewer downgrade' } });
+    await second.view.rerender({
+      task: makeTask({ id: 't-flight-2', title: 'Remote Overwrite', notes: '' }),
+      readOnly: true,
+    });
+    expect(titleEl.value).toBe('Remote Overwrite');
+
+    clearFieldDraft(makeDraftKey('task', 't-flight', 'title'));
+    clearFieldDraft(makeDraftKey('task', 't-flight-2', 'title'));
   });
 });
 

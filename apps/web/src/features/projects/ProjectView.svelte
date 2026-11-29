@@ -1,6 +1,11 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from 'svelte';
-  import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../lib/drafts';
+  import {
+    clearFieldDraft,
+    loadFieldDraftWithMeta,
+    makeDraftKey,
+    saveFieldDraft,
+  } from '../../lib/drafts';
   import type {
     Area,
     EngineClient,
@@ -105,6 +110,7 @@
 
   // Inline UI states (zero modal <dialog>)
   let trackedProjectId = $state<string | null>(null);
+  let trackedReadOnly = false;
   let editingTitle = $state(false);
   let titleFocused = $state(false);
   let titleDraft = $state('');
@@ -112,6 +118,8 @@
   let notesDraft = $state('');
   let notesBaseline = $state('');
   let notesFocused = $state(false);
+  let titleDraftToken: string | null = null;
+  let notesDraftToken: string | null = null;
 
   let planMenuOpen = $state(false);
   let planAnchor = $state<HTMLElement | null>(null);
@@ -149,25 +157,27 @@
     const nextId = project?.id ?? null;
     const incomingTitle = project?.title ?? '';
     const incomingNotes = project?.notes ?? '';
+    const nextReadOnly = isReadOnly;
 
     if (trackedProjectId !== nextId) {
       const prevId = untrack(() => trackedProjectId);
-      const prevReadOnly = untrack(() => isReadOnly);
+      const prevReadOnly = trackedReadOnly;
       if (prevId && !prevReadOnly) {
         const prevNotes = untrack(() => notesDraft);
         const prevNotesBase = untrack(() => notesBaseline);
         if (prevNotes !== prevNotesBase) {
-          void commitProjectNotes(prevId, null, prevNotes, prevNotesBase);
+          void commitProjectNotes(prevId, null, prevNotes, prevNotesBase, notesDraftToken);
         }
         const wasEditingTitle = untrack(() => editingTitle);
         const prevTitle = untrack(() => titleDraft).trim();
         const prevTitleBase = untrack(() => titleBaseline);
         if (wasEditingTitle && prevTitle && prevTitle !== prevTitleBase) {
-          void commitProjectTitle(prevId, null, prevTitle, prevTitleBase, false);
+          void commitProjectTitle(prevId, null, prevTitle, prevTitleBase, titleDraftToken, false);
         }
       }
 
       trackedProjectId = nextId;
+      trackedReadOnly = nextReadOnly;
       editingTitle = false;
       titleFocused = false;
       notesFocused = false;
@@ -182,12 +192,32 @@
 
       titleBaseline = incomingTitle;
       titleDraft = incomingTitle;
+      titleDraftToken = null;
       notesBaseline = incomingNotes;
       const recoveredNotes =
-        nextId && !isReadOnly
-          ? loadFieldDraft(makeDraftKey('project', nextId, 'notes'), incomingNotes)
+        nextId && !nextReadOnly
+          ? loadFieldDraftWithMeta(makeDraftKey('project', nextId, 'notes'), incomingNotes)
           : null;
-      notesDraft = recoveredNotes ?? incomingNotes;
+      notesDraft = recoveredNotes?.value ?? incomingNotes;
+      notesDraftToken = recoveredNotes?.token ?? null;
+      return;
+    }
+
+    trackedReadOnly = nextReadOnly;
+    if (nextReadOnly) {
+      editingTitle = false;
+      titleFocused = false;
+      notesFocused = false;
+      addingHeading = false;
+      renamingHeadingId = null;
+      renameHeadingDraft = '';
+      renameHeadingBaseline = '';
+      titleDraft = incomingTitle;
+      titleBaseline = incomingTitle;
+      notesDraft = incomingNotes;
+      notesBaseline = incomingNotes;
+      titleDraftToken = null;
+      notesDraftToken = null;
       return;
     }
 
@@ -331,11 +361,12 @@
   function startTitleEdit(): void {
     if (!activeProject || isReadOnly) return;
     titleBaseline = activeProject.title;
-    const recovered = loadFieldDraft(
+    const recovered = loadFieldDraftWithMeta(
       makeDraftKey('project', activeProject.id, 'title'),
       activeProject.title,
     );
-    titleDraft = recovered ?? activeProject.title;
+    titleDraft = recovered?.value ?? activeProject.title;
+    titleDraftToken = recovered?.token ?? null;
     editingTitle = true;
     titleFocused = true;
   }
@@ -345,6 +376,7 @@
     targetProject: Project | null,
     cleanTitle: string,
     prevBaseline: string,
+    capturedToken: string | null,
     showToast = true,
   ): Promise<void> {
     if (trackedProjectId === capturedProjectId) {
@@ -355,10 +387,14 @@
         projectId: capturedProjectId,
         title: cleanTitle,
       });
-      if (trackedProjectId !== capturedProjectId || titleDraft.trim() === cleanTitle) {
-        clearFieldDraft(makeDraftKey('project', capturedProjectId, 'title'));
-      }
       if (dispatched) {
+        clearFieldDraft(makeDraftKey('project', capturedProjectId, 'title'), {
+          expectedToken: capturedToken,
+          expectedValue: cleanTitle,
+        });
+        if (trackedProjectId === capturedProjectId && titleDraftToken === capturedToken) {
+          titleDraftToken = null;
+        }
         await onMutated?.();
       } else if (targetProject && trackedProjectId === capturedProjectId) {
         localProjectOverride = { ...targetProject, title: cleanTitle };
@@ -380,6 +416,7 @@
     const targetProject = activeProject;
     const capturedProjectId = targetProject?.id ?? null;
     const baseline = titleBaseline;
+    const capturedToken = titleDraftToken;
     const clean = titleDraft.trim();
     editingTitle = false;
     titleFocused = false;
@@ -388,10 +425,14 @@
       // Clean blur: adopt latest remote project.title and clear draft.
       titleDraft = targetProject.title;
       titleBaseline = targetProject.title;
-      clearFieldDraft(makeDraftKey('project', capturedProjectId, 'title'));
+      clearFieldDraft(makeDraftKey('project', capturedProjectId, 'title'), {
+        expectedToken: capturedToken,
+        expectedValue: targetProject.title,
+      });
+      titleDraftToken = null;
       return;
     }
-    await commitProjectTitle(capturedProjectId, targetProject, clean, baseline, true);
+    await commitProjectTitle(capturedProjectId, targetProject, clean, baseline, capturedToken, true);
   }
 
   function handleNotesFocus(): void {
@@ -401,7 +442,11 @@
   function handleNotesChange(nextNotes: string): void {
     notesDraft = nextNotes;
     if (activeProject && !isReadOnly) {
-      saveFieldDraft(makeDraftKey('project', activeProject.id, 'notes'), nextNotes, notesBaseline);
+      notesDraftToken = saveFieldDraft(
+        makeDraftKey('project', activeProject.id, 'notes'),
+        nextNotes,
+        notesBaseline,
+      );
     }
   }
 
@@ -410,6 +455,7 @@
     targetProject: Project | null,
     nextNotes: string,
     prevBaseline: string,
+    capturedToken: string | null,
   ): Promise<void> {
     if (trackedProjectId === capturedProjectId) {
       notesBaseline = nextNotes;
@@ -420,10 +466,14 @@
         projectId: capturedProjectId,
         notes: nextNotes,
       });
-      if (trackedProjectId !== capturedProjectId || notesDraft === nextNotes) {
-        clearFieldDraft(makeDraftKey('project', capturedProjectId, 'notes'));
-      }
       if (dispatched) {
+        clearFieldDraft(makeDraftKey('project', capturedProjectId, 'notes'), {
+          expectedToken: capturedToken,
+          expectedValue: nextNotes,
+        });
+        if (trackedProjectId === capturedProjectId && notesDraftToken === capturedToken) {
+          notesDraftToken = null;
+        }
         await onMutated?.();
       } else if (targetProject && trackedProjectId === capturedProjectId) {
         localProjectOverride = { ...targetProject, notes: nextNotes };
@@ -442,14 +492,19 @@
     const capturedProjectId = targetProject?.id ?? null;
     if (!targetProject || !capturedProjectId || isReadOnly) return;
     const baseline = notesBaseline;
+    const capturedToken = notesDraftToken;
     if (nextNotes === baseline) {
       // Clean blur: adopt latest remote project.notes and clear draft.
       notesDraft = targetProject.notes;
       notesBaseline = targetProject.notes;
-      clearFieldDraft(makeDraftKey('project', capturedProjectId, 'notes'));
+      clearFieldDraft(makeDraftKey('project', capturedProjectId, 'notes'), {
+        expectedToken: capturedToken,
+        expectedValue: targetProject.notes,
+      });
+      notesDraftToken = null;
       return;
     }
-    await commitProjectNotes(capturedProjectId, targetProject, nextNotes, baseline);
+    await commitProjectNotes(capturedProjectId, targetProject, nextNotes, baseline, capturedToken);
   }
 
   function flushProjectDraftsOnHide(): void {
@@ -457,12 +512,25 @@
     const capturedProjectId = activeProject.id;
     const targetProject = activeProject;
     if (notesDraft !== notesBaseline) {
-      void commitProjectNotes(capturedProjectId, targetProject, notesDraft, notesBaseline);
+      void commitProjectNotes(
+        capturedProjectId,
+        targetProject,
+        notesDraft,
+        notesBaseline,
+        notesDraftToken,
+      );
     }
     if (editingTitle) {
       const clean = titleDraft.trim();
       if (clean && clean !== titleBaseline) {
-        void commitProjectTitle(capturedProjectId, targetProject, clean, titleBaseline, false);
+        void commitProjectTitle(
+          capturedProjectId,
+          targetProject,
+          clean,
+          titleBaseline,
+          titleDraftToken,
+          false,
+        );
       }
     }
   }
@@ -842,7 +910,7 @@
             onfocus={() => (titleFocused = true)}
             oninput={() => {
               if (activeProject && !isReadOnly) {
-                saveFieldDraft(
+                titleDraftToken = saveFieldDraft(
                   makeDraftKey('project', activeProject.id, 'title'),
                   titleDraft,
                   titleBaseline,
@@ -854,8 +922,12 @@
               if (e.key === 'Escape') {
                 e.stopPropagation();
                 if (activeProject) {
-                  clearFieldDraft(makeDraftKey('project', activeProject.id, 'title'));
+                  clearFieldDraft(makeDraftKey('project', activeProject.id, 'title'), {
+                    expectedToken: titleDraftToken,
+                    expectedValue: titleDraft,
+                  });
                 }
+                titleDraftToken = null;
                 editingTitle = false;
                 titleFocused = false;
                 titleDraft = activeProject?.title ?? '';

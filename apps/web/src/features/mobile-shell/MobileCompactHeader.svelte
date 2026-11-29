@@ -12,6 +12,7 @@
     completedCount?: number;
     totalCount?: number;
     project?: MobileProjectItem | null;
+    projectReadOnly?: boolean;
     tags?: readonly MobileTagItem[];
     tagsOpen?: boolean;
     activeTag?: string | null;
@@ -19,7 +20,10 @@
     headerEl?: HTMLElement | null;
     onOpenSchedule?: (anchor: HTMLElement | null) => void;
     onSelectTag?: (tagId: string | null) => void;
-    onProjectNotesChange?: (notes: string) => void;
+    onProjectNotesChange?: (
+      notes: string,
+      projectId?: string,
+    ) => boolean | void | Promise<boolean | void>;
     onEditingChange?: (editing: boolean) => void;
   }
 
@@ -30,6 +34,7 @@
     completedCount = 0,
     totalCount = 0,
     project = null,
+    projectReadOnly = false,
     tags = [],
     tagsOpen = false,
     activeTag = null,
@@ -108,7 +113,9 @@
     </div>
 
     <MobileProjectNotesPreview
+      projectId={project.id}
       notes={project.notes ?? ''}
+      readOnly={projectReadOnly}
       onNotesChange={onProjectNotesChange}
       {onEditingChange}
     />

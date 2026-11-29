@@ -571,4 +571,69 @@ describe('ChecklistEditor', () => {
     ]);
     expect(screen.getByTestId('checklist-step-input-c9')).toHaveValue('New task step');
   });
+
+  it('preserves live remote completed flag on dirty text blur and preserves deferred remote order on multiline paste', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [
+      makeStep('c1', 'First', false, 't1', 1),
+      makeStep('c2', 'Second', false, 't1', 2),
+    ];
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const c1Input = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+
+    // Remote sync checks c1 AND reorders [c2, c1] while c1 is focused
+    await rerender({
+      taskId: 't1',
+      items: [
+        makeStep('c2', 'Second', false, 't1', 2),
+        makeStep('c1', 'First', true, 't1', 1),
+      ],
+      engineClient: client,
+    });
+
+    // Multiline paste into c1 must compute order keys against remote [c2, c1] order
+    await fireEvent.paste(c1Input, {
+      clipboardData: {
+        getData: () => '- Pasted A\n- Pasted B',
+      },
+    });
+
+    await waitFor(() => {
+      const reorders = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as Array<{ item_id: string; position: string }>;
+      expect(reorders).toHaveLength(4);
+      // Remote order c2 before c1 is preserved, with pasted steps placed after c1
+      expect(reorders[0]?.item_id).toBe('c2');
+      expect(reorders[1]?.item_id).toBe('c1');
+      expect(reorders[0]!.position < reorders[1]!.position).toBe(true);
+    });
+
+    // Dirty text blur on c1 must preserve live remote completed: true
+    dispatched.length = 0;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+    await fireEvent.input(c1Input, { target: { value: 'First edited' } });
+    await fireEvent.blur(c1Input);
+
+    await waitFor(() => {
+      expect(dispatched).toContainEqual({
+        type: 'upsert_checklist_item',
+        item_id: 'c1',
+        task_id: 't1',
+        text: 'First edited',
+        completed: true,
+      });
+    });
+  });
 });

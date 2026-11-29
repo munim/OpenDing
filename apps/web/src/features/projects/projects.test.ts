@@ -505,6 +505,82 @@ describe('ProjectView (v57)', () => {
     clearFieldDraft(makeDraftKey('project', 'p-sync-1', 'title'));
     clearFieldDraft(makeDraftKey('project', 'p-sync-2', 'notes'));
   });
+
+  it('uses outgoing project readOnly permission on project switch, resets drafts on Viewer downgrade, and preserves draft on failed save', async () => {
+    let failDispatch = false;
+    const dispatched: DomainAction[] = [];
+    const client = {
+      dispatch: vi.fn(async (action: DomainAction) => {
+        if (failDispatch) throw new Error('disk full');
+        dispatched.push(action);
+        return {
+          op: { meta: { op_id: 'op1', actor_id: 'u1', actor_type: 'human', timestamp_ms: 1 }, action, synced: false },
+          affected_ids: [],
+          snapshot_json: '{}',
+          entity_deltas: {
+            upserted_entities: [],
+            deleted_entities: [],
+            upserted_user_plans: [],
+            deleted_user_plans: [],
+            upserted_orders: [],
+            deleted_order_keys: [],
+          },
+        };
+      }),
+      exportJson: vi.fn(async () => '{}'),
+    } as unknown as EngineClient;
+
+    const projA = makeProject({ id: 'p-ro-1', title: 'Project One', notes: 'Persisted One' });
+    const projB = makeProject({ id: 'p-ro-2', title: 'Project Two', notes: 'Persisted Two' });
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        project: projA,
+        tasks: [],
+        plans: [],
+        projects: [projA, projB],
+        areas: [],
+        tags: [],
+        headings: [],
+        checklistItems: [],
+        orderEntries: [],
+        todayIso: TODAY,
+        userId: 'u1',
+        engineClient: client,
+        shareRole: 'editor',
+      },
+    });
+
+    // Failed notes save keeps local crash-recovery draft intact
+    failDispatch = true;
+    await fireEvent.click(screen.getByTestId('proj-notes-preview'));
+    const notesInput = screen.getByTestId('proj-notes-input') as HTMLTextAreaElement;
+    await fireEvent.input(notesInput, { target: { value: 'Unsaved local notes' } });
+    await fireEvent.blur(notesInput);
+    await vi.waitFor(() => expect(client.dispatch).toHaveBeenCalledTimes(1));
+    expect(loadFieldDraft(makeDraftKey('project', 'p-ro-1', 'notes'), 'Persisted One')).toBe(
+      'Unsaved local notes',
+    );
+
+    // Same-project downgrade to Viewer resets displayed notes back to persisted value
+    failDispatch = false;
+    await rerender({
+      project: projA,
+      shareRole: 'viewer',
+    });
+    expect(screen.getByTestId('proj-notes-preview')).toHaveTextContent('Persisted One');
+
+    // Switching from Viewer projA to editable projB must NOT dispatch any write for outgoing Viewer projA
+    dispatched.length = 0;
+    await rerender({
+      project: projB,
+      shareRole: 'editor',
+    });
+    expect(dispatched).toHaveLength(0);
+
+    clearFieldDraft(makeDraftKey('project', 'p-ro-1', 'notes'));
+    clearFieldDraft(makeDraftKey('project', 'p-ro-2', 'notes'));
+  });
 });
 
 describe('AreaView', () => {

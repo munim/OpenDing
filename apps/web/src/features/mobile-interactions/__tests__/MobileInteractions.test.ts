@@ -570,4 +570,87 @@ describe('M1-11 Mobile Interactions components', () => {
     clearFieldDraft(makeDraftKey('task', taskId, 'title'));
     clearFieldDraft(makeDraftKey('task', taskId, 'notes'));
   });
+
+  it('MobileTaskEditor commits on Escape, discards only uncommitted input on Cancel, awaits in-flight save before actions, and resets on Viewer downgrade', async () => {
+    // 1. Escape commits dirty edits and closes
+    const onSaveEsc = vi.fn();
+    const onCloseEsc = vi.fn();
+    const escView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-esc', title: 'Original', notes: '' }),
+      onSaveContent: onSaveEsc,
+      onClose: onCloseEsc,
+    });
+    const escTitle = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    await fireEvent.input(escTitle, { target: { value: 'Committed on Escape' } });
+    await fireEvent.keyDown(escTitle, { key: 'Escape' });
+    await vi.waitFor(() => {
+      expect(onSaveEsc).toHaveBeenCalledWith('t-mob-esc', { title: 'Committed on Escape' });
+      expect(onCloseEsc).toHaveBeenCalledTimes(1);
+    });
+    escView.unmount();
+
+    // 2. Cancel discards ONLY uncommitted local input without overwriting remote updates
+    const onSaveCancel = vi.fn();
+    const onCloseCancel = vi.fn();
+    const cancelView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-cancel', title: 'Start', notes: 'Initial notes' }),
+      onSaveContent: onSaveCancel,
+      onClose: onCloseCancel,
+    });
+    const cancelTitle = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    // Remote update arrives while clean
+    await cancelView.rerender({
+      task: makeTask({ id: 't-mob-cancel', title: 'Remote Title', notes: 'Remote Notes' }),
+    });
+    await fireEvent.input(cancelTitle, { target: { value: 'Uncommitted typing' } });
+    await fireEvent.click(screen.getByTestId('inline-task-editor-cancel'));
+    expect(onSaveCancel).not.toHaveBeenCalled();
+    expect(onCloseCancel).toHaveBeenCalledTimes(1);
+    expect(loadFieldDraft(makeDraftKey('task', 't-mob-cancel', 'title'), 'Remote Title')).toBeNull();
+    cancelView.unmount();
+
+    // 3. In-flight blur save is awaited before Duplicate, and Viewer downgrade resets dirty draft
+    const callOrder: string[] = [];
+    let releaseSave!: () => void;
+    const slowSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          releaseSave = () => {
+            callOrder.push('save-done');
+            resolve(true);
+          };
+        }),
+    );
+    const onDuplicate = vi.fn(() => {
+      callOrder.push('duplicate');
+    });
+    const view = renderMobileEditor({
+      task: makeTask({ id: 't-mob-flight', title: 'Old', notes: '' }),
+      onSaveContent: slowSave,
+      onDuplicate,
+    });
+    const titleInput = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'New' } });
+    const blurP = fireEvent.blur(titleInput);
+
+    await fireEvent.click(screen.getByTestId('mob-task-actions-trigger'));
+    await fireEvent.click(screen.getByTestId('mob-act-duplicate'));
+    expect(onDuplicate).not.toHaveBeenCalled();
+
+    releaseSave();
+    await blurP;
+    await vi.waitFor(() => expect(onDuplicate).toHaveBeenCalledWith('t-mob-flight'));
+    expect(callOrder).toEqual(['save-done', 'duplicate']);
+
+    // Viewer downgrade resets dirty text to persisted value
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Dirty before viewer' } });
+    await view.rerender({
+      task: makeTask({ id: 't-mob-flight', title: 'Persisted Title', notes: '' }),
+      readOnly: true,
+    });
+    expect(titleInput.value).toBe('Persisted Title');
+    clearFieldDraft(makeDraftKey('task', 't-mob-flight', 'title'));
+  });
 });

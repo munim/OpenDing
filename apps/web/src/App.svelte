@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from 'svelte';
+  import { clearAllFieldDrafts, setDraftScope } from './lib/drafts';
   import {
     ChecklistEditor,
     extractChecklistItems,
@@ -423,8 +424,13 @@
     return editable;
   }
 
+  let prevAuthUserId: string | null = null;
   $effect(() => {
     const u = authStore.user;
+    if (prevAuthUserId && !u) {
+      clearAllFieldDrafts();
+    }
+    prevAuthUserId = u?.id ?? null;
     if (u) {
       untrack(() => {
         sharingStore.registerUser({
@@ -435,6 +441,10 @@
         });
       });
     }
+  });
+
+  $effect(() => {
+    setDraftScope(activeUserId || 'local');
   });
 
   $effect(() => {
@@ -1234,6 +1244,7 @@
   }
 
   async function handleWipeLocalCache(): Promise<void> {
+    clearAllFieldDrafts();
     if (!engineClient || !engineReady) return;
     await engineClient.importJson(JSON.stringify(createEmptySnapshot()));
     sharingStore.clear();
@@ -1407,12 +1418,22 @@
     return err instanceof Error ? err.message : String(err);
   }
 
-  async function handleProjectNotesChange(notes: string): Promise<void> {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || activeRouteReadOnly) return;
+  async function handleProjectNotesChange(notes: string, projectId?: string): Promise<boolean> {
+    const targetId = projectId ?? (activeRoute.kind === 'project' ? activeRoute.id : null);
+    if (!engineClient || !engineReady || !targetId) return false;
+    const targetProject = projectById[targetId];
+    if (!targetProject) return false;
+    const isTargetReadOnly =
+      sharingStore.getUserRole('project', targetId, activeUserId, targetProject.area_id) === 'viewer';
+    if (isTargetReadOnly) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return false;
+    }
+    if (targetProject.notes === notes) return true;
     try {
       await engineClient.dispatch({
         type: 'update_project',
-        project_id: activeRoute.id,
+        project_id: targetId,
         title: null,
         notes,
         area_id: 'unchanged',
@@ -1421,8 +1442,10 @@
         evening_intent: null,
       });
       await refreshSnapshot();
+      return true;
     } catch (err) {
       toast.show(`Notes save failed: ${formatError(err)}`);
+      throw err;
     }
   }
 
@@ -1730,18 +1753,20 @@
     }
   }
 
-  async function handleSaveTaskContent(
+  const taskSaveQueues: Record<string, Promise<unknown>> = {};
+
+  async function executeSaveTaskContent(
     taskId: string,
     patch: { title?: string; notes?: string },
-  ): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
+  ): Promise<boolean> {
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return false;
     const prev = allTasks.find((t) => t.id === taskId);
-    if (!prev) return;
+    if (!prev) return false;
     const nextTitle =
       patch.title !== undefined && patch.title !== prev.title ? patch.title : null;
     const nextNotes =
       patch.notes !== undefined && patch.notes !== prev.notes ? patch.notes : null;
-    if (nextTitle === null && nextNotes === null) return;
+    if (nextTitle === null && nextNotes === null) return true;
     try {
       await engineClient.dispatch({
         type: 'update_task_content',
@@ -1765,9 +1790,28 @@
         ],
       });
       await refreshSnapshot();
+      return true;
     } catch (err) {
       toast.show(`Save failed: ${formatError(err)}`);
+      throw err;
     }
+  }
+
+  function handleSaveTaskContent(
+    taskId: string,
+    patch: { title?: string; notes?: string },
+  ): Promise<boolean> {
+    const prevChain = taskSaveQueues[taskId] ?? Promise.resolve();
+    const nextPromise = prevChain
+      .catch(() => {})
+      .then(() => executeSaveTaskContent(taskId, patch));
+    const tracked = nextPromise.finally(() => {
+      if (taskSaveQueues[taskId] === tracked) {
+        delete taskSaveQueues[taskId];
+      }
+    });
+    taskSaveQueues[taskId] = tracked;
+    return nextPromise;
   }
 
   async function handleEditorSelectWhen(
@@ -4381,6 +4425,7 @@
               completedCount={mobileHeaderStats.completed}
               totalCount={mobileHeaderStats.total}
               project={activeMobileProject}
+              projectReadOnly={activeRouteReadOnly}
               tags={mobileTagItems}
               tagsOpen={mobileShell.tagsStripOpen}
               activeTag={mobileShell.activeTag}
@@ -4390,7 +4435,7 @@
                 cancelEditingTask();
                 mobileShell.selectTag(tag);
               }}
-              onProjectNotesChange={(notes) => void handleProjectNotesChange(notes)}
+              onProjectNotesChange={(notes, projectId) => handleProjectNotesChange(notes, projectId)}
               onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
             />
 
