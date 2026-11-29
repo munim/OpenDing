@@ -366,7 +366,11 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(screen.queryByRole('button', { name: /^discard$/i })).not.toBeInTheDocument();
 
     const titleInput = screen.getByTestId('task-editor-title');
-    await fireEvent.input(titleInput, { target: { value: 'Updated title quietly' } });
+    await fireEvent.input(titleInput, { target: { value: 'Updated title\n quietly' } });
+    expect(titleInput).toHaveValue('Updated title quietly');
+    expect(titleInput.parentElement?.querySelector('.task-title-mirror')).toHaveTextContent(
+      'Updated title quietly',
+    );
     expect(callbacks.onSaveContent).not.toHaveBeenCalled();
 
     vi.advanceTimersByTime(250);
@@ -374,6 +378,30 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
       title: 'Updated title quietly',
       notes: '',
     });
+  });
+
+  it.each([
+    { line: 'single line', wrapAt: Infinity, caret: 2, movesToNotes: true },
+    { line: 'earlier visual line', wrapAt: 10, caret: 2, movesToNotes: false },
+    { line: 'last visual line', wrapAt: 10, caret: 15, movesToNotes: true },
+  ])('handles ArrowDown on the $line of the title', async ({ wrapAt, caret, movesToNotes }) => {
+    renderEditor();
+    const title = screen.getByTestId<HTMLTextAreaElement>('task-editor-title');
+    const notes = screen.getByTestId('task-editor-notes');
+    const range = document.createRange();
+    // jsdom does not lay out soft-wrapped text; supply the mirror's visual line positions.
+    Object.defineProperty(range, 'getBoundingClientRect', {
+      value: () => new DOMRect(0, range.startOffset < wrapAt ? 0 : 20, 0, 20),
+    });
+    vi.spyOn(document, 'createRange').mockReturnValue(range);
+
+    title.focus();
+    title.setSelectionRange(caret, caret);
+    const arrowDown = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    await fireEvent(title, arrowDown);
+
+    expect(arrowDown.defaultPrevented).toBe(movesToNotes);
+    expect(movesToNotes ? notes : title).toHaveFocus();
   });
 
   it('flushes immediately on outside click (not pointerdown) and on Esc', async () => {
@@ -604,7 +632,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
 
   it('absorbs #tag and ~15m live while keeping URLs with #anchor intact and batching multiple tags', async () => {
     const { callbacks } = renderEditor();
-    const titleInput = screen.getByTestId('task-editor-title') as HTMLInputElement;
+    const titleInput = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
 
     await fireEvent.input(titleInput, {
       target: { value: 'Read https://example.com/a#b #focus #urgent ~15m ' },
@@ -614,6 +642,40 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(callbacks.onCreateAndAttachTags).toHaveBeenCalledTimes(1);
     expect(callbacks.onCreateAndAttachTags).toHaveBeenCalledWith('t-1', ['focus', 'urgent']);
     expect(callbacks.onSetEffort).toHaveBeenCalledWith('t-1', 15);
+  });
+
+  it('removes a pasted tag before an unchanged title and lets ArrowDown focus Notes', async () => {
+    const { task, callbacks } = renderEditor({ task: makeTask({ title: 'Plan' }) });
+    const title = screen.getByTestId<HTMLTextAreaElement>('task-editor-title');
+
+    title.focus();
+    title.value = '#focus Plan';
+    title.setSelectionRange(7, 7);
+    await fireEvent.input(title, { inputType: 'insertFromPaste' });
+    await fireEvent.keyDown(title, { key: 'ArrowDown' });
+
+    expect(title).toHaveValue('Plan');
+    expect(callbacks.onCreateAndAttachTags).toHaveBeenCalledWith(task.id, ['focus']);
+    expect(screen.getByTestId('task-editor-notes')).toHaveFocus();
+  });
+
+  it.each([
+    { value: 'Longer title', caret: 7 },
+    { value: 'Plot', caret: 2 },
+  ])('leaves ArrowDown to the browser when the title mirror is stale ($value)', async ({ value, caret }) => {
+    renderEditor({ task: makeTask({ title: 'Plan' }) });
+    const title = screen.getByTestId<HTMLTextAreaElement>('task-editor-title');
+    title.focus();
+    title.value = value;
+    title.setSelectionRange(caret, caret);
+    const createRange = vi.spyOn(document, 'createRange');
+
+    const arrowDown = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    await fireEvent(title, arrowDown);
+
+    expect(createRange).not.toHaveBeenCalled();
+    expect(arrowDown.defaultPrevented).toBe(false);
+    expect(title).toHaveFocus();
   });
 
   it('dismisses only the open floating picker or overflow menu on first outside click without closing card', async () => {

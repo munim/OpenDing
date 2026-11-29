@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import type { ComponentProps } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Area, Project, Task, UserTaskPlan } from '../../../lib/engine/client';
 import type { TagEntity, TaskRowContext } from '../../views/model';
@@ -57,6 +58,37 @@ function makeContext(task: Task, plan?: UserTaskPlan): TaskRowContext {
     isToday: true,
     showProjectBadge: false,
   };
+}
+
+function renderMobileEditor(overrides: Partial<ComponentProps<typeof MobileTaskEditor>> = {}) {
+  return render(MobileTaskEditor, {
+    props: {
+      task: makeTask(),
+      todayIso: TODAY,
+      allTags: [],
+      projects: [],
+      areas: [],
+      headings: [],
+      onSaveContent: vi.fn(),
+      onToggleComplete: vi.fn(),
+      onSelectWhen: vi.fn(),
+      onClearWhen: vi.fn(),
+      onSelectDeadline: vi.fn(),
+      onMoveTask: vi.fn(),
+      onCreateProjectAndMove: vi.fn(),
+      onToggleTag: vi.fn(),
+      onCreateAndAttachTag: vi.fn(),
+      onSetEffort: vi.fn(),
+      onSetReminder: vi.fn(),
+      onSaveRepeat: vi.fn(),
+      onDuplicate: vi.fn(),
+      onConvertToProject: vi.fn(),
+      onToggleCancel: vi.fn(),
+      onTrash: vi.fn(),
+      onClose: vi.fn(),
+      ...overrides,
+    },
+  });
 }
 
 describe('M1-11 Mobile Interactions components', () => {
@@ -413,6 +445,30 @@ describe('M1-11 Mobile Interactions components', () => {
     }
   });
 
+  it.each([
+    { line: 'single line', wrapAt: Infinity, caret: 2, movesToNotes: true },
+    { line: 'earlier wrapped line', wrapAt: 10, caret: 2, movesToNotes: false },
+    { line: 'last wrapped line', wrapAt: 10, caret: 15, movesToNotes: true },
+  ])('handles mobile title ArrowDown on the $line', async ({ wrapAt, caret, movesToNotes }) => {
+    renderMobileEditor();
+    const title = screen.getByTestId<HTMLTextAreaElement>('inline-task-editor-input');
+    const notes = screen.getByRole('textbox', { name: 'Task notes' });
+    const range = document.createRange();
+    // jsdom does not lay out soft-wrapped text; supply the mirror's visual line positions.
+    Object.defineProperty(range, 'getBoundingClientRect', {
+      value: () => new DOMRect(0, range.startOffset < wrapAt ? 0 : 22, 0, 22),
+    });
+    vi.spyOn(document, 'createRange').mockReturnValue(range);
+
+    title.focus();
+    title.setSelectionRange(caret, caret);
+    const arrowDown = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    await fireEvent(title, arrowDown);
+
+    expect(arrowDown.defaultPrevented).toBe(movesToNotes);
+    expect(movesToNotes ? notes : title).toHaveFocus();
+  });
+
   it('MobileTaskEditor flushes debounced content before executing Task Actions sheet mutations', async () => {
     const task = makeTask({ id: 't-ed', title: 'Initial title', notes: 'Initial notes' });
     const callOrder: string[] = [];
@@ -429,33 +485,13 @@ describe('M1-11 Mobile Interactions components', () => {
       callOrder.push('cancel');
     });
 
-    render(MobileTaskEditor, {
-      props: {
-        task,
-        todayIso: TODAY,
-        allTags: [],
-        projects: [],
-        areas: [],
-        headings: [],
-        debounceMs: 5000,
-        onSaveContent,
-        onToggleComplete: vi.fn(),
-        onSelectWhen: vi.fn(),
-        onClearWhen: vi.fn(),
-        onSelectDeadline: vi.fn(),
-        onMoveTask: vi.fn(),
-        onCreateProjectAndMove: vi.fn(),
-        onToggleTag: vi.fn(),
-        onCreateAndAttachTag: vi.fn(),
-        onSetEffort: vi.fn(),
-        onSetReminder: vi.fn(),
-        onSaveRepeat: vi.fn(),
-        onDuplicate,
-        onConvertToProject,
-        onToggleCancel,
-        onTrash: vi.fn(),
-        onClose: vi.fn(),
-      },
+    renderMobileEditor({
+      task,
+      debounceMs: 5000,
+      onSaveContent,
+      onDuplicate,
+      onConvertToProject,
+      onToggleCancel,
     });
 
     // Edit title without blurring (debounced save has not fired yet)

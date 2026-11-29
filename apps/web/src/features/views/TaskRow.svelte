@@ -142,7 +142,7 @@
   ondragstart={handleDragStart}
   ondragend={handleDragEnd}
 >
-  <div class="spine-check">
+  <div class="task-title-check">
     <button
       type="button"
       class="chk"
@@ -186,13 +186,13 @@
   </div>
 
   <div class="spine-content">
-    <div class="title-line">
+    <div class="spine-title-line">
       {#if context.showStartPrefix && scheduledDate}
-        <span class="start-prefix" data-no-drag="true">{formatShortDate(scheduledDate)}</span>
+        <span class="spine-title-chip start-prefix" data-no-drag="true">{formatShortDate(scheduledDate)}</span>
       {/if}
       {#if context.showTodayStar && context.isToday}
         <span
-          class="today-star"
+          class="spine-title-chip today-star"
           data-testid="today-star-marker"
           data-no-drag="true"
           title="Planned for Today"
@@ -285,19 +285,8 @@
 </li>
 
 <style>
-  .title-line {
-    display: flex;
-    align-items: baseline;
-    gap: 6px;
-    min-width: 0;
-  }
-
   .today-star {
     color: var(--sun);
-    display: inline-flex;
-    align-items: center;
-    flex: none;
-    transform: translateY(1px);
   }
 
   .start-prefix {
@@ -306,8 +295,7 @@
     color: var(--muted);
     background: var(--line-soft);
     border-radius: 5px;
-    padding: 1px 6px;
-    flex: none;
+    padding: 0 6px;
     font-variant-numeric: tabular-nums;
   }
 

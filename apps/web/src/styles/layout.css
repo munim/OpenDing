@@ -300,6 +300,7 @@ main {
 }
 
 .spine-row {
+  --task-title-line-height: 20px;
   display: grid;
   grid-template-columns: var(--spine-col) minmax(0, 1fr) auto;
   align-items: start;
@@ -313,11 +314,12 @@ main {
   background: var(--row-hover);
 }
 
-.spine-check {
+/* Give the checkbox its own first-line box, independent of title wrapping and metadata. */
+.task-title-check {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
-  padding-top: 1px;
+  flex: none;
+  block-size: calc(var(--task-title-line-height) + 2 * var(--task-title-padding, 0px));
 }
 
 .spine-content {
@@ -327,12 +329,60 @@ main {
   gap: 3px;
 }
 
-.spine-title {
+.spine-title-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   font-size: 14.5px;
+  line-height: var(--task-title-line-height);
+}
+
+.spine-title {
+  min-width: 0;
   font-weight: 500;
   color: var(--ink);
-  line-height: 1.38;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* Center metadata in the first line without letting it change the line box. */
+.spine-title-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  block-size: 18px;
+  margin-block-start: calc((var(--task-title-line-height) - 18px) / 2);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.task-title-field {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  line-height: var(--task-title-line-height);
+}
+
+.task-title-field > textarea,
+.task-title-mirror {
+  grid-area: 1 / 1;
+  min-width: 0;
+  padding: var(--task-title-padding) 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The mirror sizes the editor and exposes the title's visual lines for keyboard navigation. */
+.task-title-mirror {
+  visibility: hidden;
+}
+
+.task-title-field > textarea {
+  border: 0;
+  background: transparent;
+  resize: none;
+  overflow: hidden;
+  outline: none;
 }
 
 .spine-row.completed .spine-title {

@@ -206,6 +206,72 @@ export function extractReminders(
   return out;
 }
 
+/** Preserve single-line input semantics while allowing titles to soft-wrap. */
+export function readTitleField(field: HTMLTextAreaElement): string {
+  const title = field.value.replace(/\n/g, '');
+  if (title !== field.value) {
+    const caret = field.value.slice(0, field.selectionStart).replace(/\n/g, '').length;
+    field.value = title;
+    field.setSelectionRange(caret, caret);
+  }
+  return title;
+}
+
+export function titleMirrorText(title: string): string {
+  return title.replace(/\r\n?/g, '\n') + ' ';
+}
+
+function isCaretOnLastTitleLine(title: HTMLTextAreaElement, mirror: HTMLSpanElement | null): boolean {
+  const { value, selectionEnd: caret } = title;
+  if (title.selectionStart !== caret) return false;
+  if (caret === value.length) return true;
+
+  const text = mirror?.firstChild;
+  // Measure only when the mirror matches the field and its extra sizing space.
+  if (!(text instanceof Text) || text.data !== titleMirrorText(value)) return false;
+
+  const range = document.createRange();
+  range.setStart(text, caret);
+  range.collapse(true);
+  // At a soft-wrap boundary the range can touch both lines. Leave that ArrowDown to the browser.
+  const caretRect = range.getBoundingClientRect();
+  range.setStart(text, value.length);
+  range.collapse(true);
+  const lastLineRect = range.getBoundingClientRect();
+  return caretRect.height > 0 && lastLineRect.height > 0 && caretRect.top === lastLineRect.top;
+}
+
+export function handleTitleArrowDown(
+  event: KeyboardEvent & { currentTarget: HTMLTextAreaElement },
+  mirror: HTMLSpanElement | null,
+  notes: HTMLElement | null,
+): void {
+  if (
+    event.key !== 'ArrowDown' ||
+    event.isComposing ||
+    event.shiftKey ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.altKey ||
+    !isCaretOnLastTitleLine(event.currentTarget, mirror)
+  ) {
+    return;
+  }
+
+  const editor = notes?.querySelector<HTMLElement>('textarea:not(:disabled), [contenteditable="true"]');
+  if (editor) {
+    event.preventDefault();
+    editor.focus();
+    return;
+  }
+
+  // The Markdown notes preview opens its textarea through its click handler.
+  const preview = notes?.querySelector<HTMLElement>('[role="textbox"], [role="button"], button');
+  if (!preview) return;
+  event.preventDefault();
+  preview.click();
+}
+
 /**
  * Live title absorption (v35):
  * Absorbs trailing-whitespace-terminated `#tag ` and `~15m ` / `~1h ` / `~1.5h `

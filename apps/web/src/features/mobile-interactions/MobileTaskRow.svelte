@@ -445,7 +445,7 @@
         }
       }}
     >
-      <div class="mob-check-col">
+      <div class="task-title-check">
         {#if selectMode}
           <button
             type="button"
@@ -695,6 +695,7 @@
   }
 
   .mob-row-surface {
+    --task-title-line-height: 21px;
     position: relative;
     z-index: 1;
     display: grid;
@@ -719,13 +720,6 @@
   .mob-task-item.focused .mob-row-surface {
     background: var(--accent-soft);
     box-shadow: inset 0 0 0 1px var(--select-border);
-  }
-
-  .mob-check-col {
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    padding-top: 1px;
   }
 
   /* 21x21px mobile checkbox with -10px expanded invisible touch target (v44) */
@@ -795,7 +789,7 @@
 
   .mob-title-line {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 6px;
     min-width: 0;
   }
@@ -803,6 +797,7 @@
   .mob-overdue-dot {
     width: 7px;
     height: 7px;
+    margin-block-start: calc((var(--task-title-line-height) - 7px) / 2);
     border-radius: 999px;
     background: var(--danger);
     flex: none;
@@ -811,7 +806,7 @@
   .mob-title {
     font-size: 15px;
     font-weight: 500;
-    line-height: 1.38;
+    line-height: var(--task-title-line-height);
     color: var(--ink);
     word-break: break-word;
     flex: 1 1 auto;
