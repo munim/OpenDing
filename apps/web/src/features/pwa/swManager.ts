@@ -10,6 +10,7 @@ export interface ServiceWorkerRegistrationLike {
   installing: ServiceWorkerLike | null;
   active: ServiceWorkerLike | null;
   update?: () => Promise<void>;
+  unregister?: () => Promise<boolean>;
   addEventListener(type: 'updatefound', listener: () => void): void;
   removeEventListener?(type: 'updatefound', listener: () => void): void;
 }
@@ -17,8 +18,20 @@ export interface ServiceWorkerRegistrationLike {
 export interface ServiceWorkerContainerLike {
   controller: ServiceWorkerLike | null;
   register(scriptURL: string, options?: RegistrationOptions): Promise<ServiceWorkerRegistrationLike>;
+  getRegistrations?: () => Promise<readonly ServiceWorkerRegistrationLike[]>;
   addEventListener(type: 'controllerchange', listener: () => void): void;
   removeEventListener?(type: 'controllerchange', listener: () => void): void;
+}
+
+export interface CacheStorageLike {
+  keys(): Promise<readonly string[]>;
+  delete(cacheName: string): Promise<boolean>;
+}
+
+export interface UnregisterSwOptions {
+  serviceWorkerContainer?: ServiceWorkerContainerLike | null;
+  cacheStorage?: CacheStorageLike | null;
+  cachePrefix?: string;
 }
 
 export interface RegisterSwOptions {
@@ -49,6 +62,65 @@ function defaultReload(): void {
   if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
     window.location.reload();
   }
+}
+
+function defaultCacheStorage(): CacheStorageLike | null {
+  if (typeof globalThis === 'undefined' || !('caches' in globalThis) || !globalThis.caches) {
+    return null;
+  }
+  return globalThis.caches as unknown as CacheStorageLike;
+}
+
+export async function unregisterServiceWorkers(
+  options: UnregisterSwOptions = {},
+): Promise<{ unregisteredCount: number; deletedCaches: number }> {
+  const container =
+    options.serviceWorkerContainer !== undefined
+      ? options.serviceWorkerContainer
+      : defaultServiceWorkerContainer();
+  const cacheStorage =
+    options.cacheStorage !== undefined ? options.cacheStorage : defaultCacheStorage();
+  const cachePrefix = options.cachePrefix ?? 'opending-shell-';
+
+  let unregisteredCount = 0;
+  if (container?.getRegistrations) {
+    try {
+      const registrations = await container.getRegistrations();
+      for (const reg of registrations) {
+        try {
+          if (await reg.unregister?.()) {
+            unregisteredCount += 1;
+          }
+        } catch {
+          // Ignore per-registration unregister errors
+        }
+      }
+    } catch {
+      // Ignore environments where getRegistrations is restricted
+    }
+  }
+
+  let deletedCaches = 0;
+  if (cacheStorage) {
+    try {
+      const keys = await cacheStorage.keys();
+      for (const key of keys) {
+        if (key.startsWith(cachePrefix)) {
+          try {
+            if (await cacheStorage.delete(key)) {
+              deletedCaches += 1;
+            }
+          } catch {
+            // Ignore per-cache delete failures
+          }
+        }
+      }
+    } catch {
+      // Ignore environments where CacheStorage is restricted
+    }
+  }
+
+  return { unregisteredCount, deletedCaches };
 }
 
 export async function registerServiceWorker(

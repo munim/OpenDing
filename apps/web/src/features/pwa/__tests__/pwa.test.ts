@@ -5,11 +5,17 @@ import {
   pwaStore,
   registerServiceWorker,
   StorageQuotaBanner,
+  unregisterServiceWorkers,
   wrapEngineWithQuotaMonitor,
+  type CacheStorageLike,
   type ServiceWorkerContainerLike,
   type ServiceWorkerLike,
   type ServiceWorkerRegistrationLike,
 } from '..';
+import {
+  buildDevCleanupServiceWorkerSource,
+  buildServiceWorkerSource,
+} from '../swSource';
 import { createEmptySnapshot, type EngineClient } from '../../../lib/engine';
 import { StorageQuotaError } from '../../../lib/storage/indexeddb';
 
@@ -259,5 +265,61 @@ describe('PWA Service Worker lifecycle & QuotaExceeded recovery', () => {
     window.dispatchEvent(new Event('online'));
     expect(pwaStore.isOffline).toBe(false);
     stop();
+  });
+
+  it('unregisters stale dev Service Workers and deletes only opending-shell-* caches', async () => {
+    const unregisterA = vi.fn().mockResolvedValue(true);
+    const unregisterB = vi.fn().mockResolvedValue(true);
+    const regA: ServiceWorkerRegistrationLike = {
+      waiting: null,
+      installing: null,
+      active: null,
+      unregister: unregisterA,
+      addEventListener: vi.fn(),
+    };
+    const regB: ServiceWorkerRegistrationLike = {
+      waiting: null,
+      installing: null,
+      active: null,
+      unregister: unregisterB,
+      addEventListener: vi.fn(),
+    };
+    const container: ServiceWorkerContainerLike = {
+      controller: null,
+      register: vi.fn(),
+      getRegistrations: vi.fn().mockResolvedValue([regA, regB]),
+      addEventListener: vi.fn(),
+    };
+    const deletedKeys: string[] = [];
+    const cacheStorage: CacheStorageLike = {
+      keys: vi.fn().mockResolvedValue(['opending-shell-dev', 'opending-shell-old', 'other-cache']),
+      delete: vi.fn().mockImplementation(async (key: string) => {
+        deletedKeys.push(key);
+        return true;
+      }),
+    };
+
+    const result = await unregisterServiceWorkers({
+      serviceWorkerContainer: container,
+      cacheStorage,
+    });
+
+    expect(result).toEqual({ unregisteredCount: 2, deletedCaches: 2 });
+    expect(unregisterA).toHaveBeenCalledTimes(1);
+    expect(unregisterB).toHaveBeenCalledTimes(1);
+    expect(deletedKeys).toEqual(['opending-shell-dev', 'opending-shell-old']);
+  });
+
+  it('generates a self-cleaning dev Service Worker with no fetch handler and bypasses Vite dev routes in prod SW', () => {
+    const devSw = buildDevCleanupServiceWorkerSource();
+    expect(devSw).toContain('self.skipWaiting()');
+    expect(devSw).toContain('self.registration.unregister()');
+    expect(devSw).toContain("key.startsWith(CACHE_PREFIX)");
+    expect(devSw).not.toContain("addEventListener('fetch'");
+
+    const prodSw = buildServiceWorkerSource('v-prod', ['/']);
+    expect(prodSw).toContain("url.pathname.startsWith('/@vite/')");
+    expect(prodSw).toContain("url.pathname.startsWith('/src/')");
+    expect(prodSw).toContain("url.pathname.startsWith('/node_modules/')");
   });
 });

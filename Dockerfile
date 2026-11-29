@@ -4,12 +4,12 @@ ARG BUILDPLATFORM
 # ==============================================================================
 # Stage 0: Node.js 22 runtime binaries (host architecture, for Stage 1)
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS node-base
+FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS node-base
 
 # ==============================================================================
 # Stage 1: Web UI & WASM builder (runs on host architecture — output is arch-independent)
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS web-builder
+FROM --platform=$BUILDPLATFORM rust:1-trixie AS web-builder
 
 ARG WASM_PACK_VERSION=0.13.1
 ARG PNPM_VERSION=12

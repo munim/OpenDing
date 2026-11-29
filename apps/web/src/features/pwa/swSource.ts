@@ -1,3 +1,46 @@
+export function buildDevCleanupServiceWorkerSource(): string {
+  return `// Development cleanup Service Worker: never cache Vite dev modules.
+// Clears stale opending-shell-* caches and unregisters itself so browsers
+// always load live /@vite/client (with the current HMR token) and source modules.
+const CACHE_PREFIX = 'opending-shell-';
+
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    (async () => {
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(
+          keys
+            .filter((key) => key.startsWith(CACHE_PREFIX))
+            .map((key) => caches.delete(key)),
+        );
+      }
+      await self.registration.unregister();
+      const clientList = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      await Promise.all(
+        clientList.map(async (client) => {
+          if ('navigate' in client) {
+            try {
+              await client.navigate(client.url);
+            } catch {
+              // Ignore navigation errors on closed or restricted clients
+            }
+          }
+        }),
+      );
+    })(),
+  );
+});
+`;
+}
+
 export function buildServiceWorkerSource(
   version: string,
   precacheUrls: readonly string[],
@@ -84,6 +127,15 @@ function shouldBypassCache(url, request) {
   if (url.pathname === '/sw.js' || url.pathname === '/sw-precache.json') return true;
   if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return true;
   if (url.pathname === '/ws' || url.pathname.startsWith('/ws/')) return true;
+  if (
+    url.pathname.startsWith('/@vite/') ||
+    url.pathname.startsWith('/@fs/') ||
+    url.pathname.startsWith('/@id/') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/node_modules/')
+  ) {
+    return true;
+  }
   const upgrade = request.headers && request.headers.get('upgrade');
   if (upgrade && upgrade.toLowerCase() === 'websocket') return true;
   return false;
