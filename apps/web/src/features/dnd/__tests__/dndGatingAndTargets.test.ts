@@ -324,6 +324,53 @@ describe('TaskRow drag-start gating on interactive controls vs row body / grip',
     expect(onDragTaskStart).not.toHaveBeenCalled();
   });
 
+  it.each(['task-editor', 'views'] as const)(
+    'never hijacks checkbox clicks with 1-2px pointer jitter and toggles completion cleanly in %s TaskRow',
+    async (kind) => {
+      const onDragTaskStart = vi.fn();
+      const onToggleComplete = vi.fn();
+      const props = {
+        context: baseContext,
+        onDragTaskStart,
+        onToggleComplete,
+      };
+      if (kind === 'task-editor') {
+        render(EditorTaskRow, { props: { ...props, todayIso: '2026-11-29' } });
+      } else {
+        render(ViewsTaskRow, { props });
+      }
+
+      const row = screen.getByTestId('engine-task-row') as HTMLLIElement;
+      const checkbox = row.querySelector<HTMLButtonElement>('button.chk')!;
+      const title = screen.getByText('Ship release');
+
+      // Pointerdown on checkbox immediately disarms row draggable and blocks any dragstart from jitter
+      await fireEvent.pointerDown(checkbox, { clientX: 20, clientY: 20 });
+      expect(row.draggable).toBe(false);
+
+      await fireEvent.pointerMove(checkbox, { clientX: 22, clientY: 21 });
+      const { dt: blockedDt } = makeMockDataTransfer();
+      const blockedDrag = dispatchDrag(row, 'dragstart', blockedDt);
+      expect(blockedDrag.defaultPrevented).toBe(true);
+      expect(onDragTaskStart).not.toHaveBeenCalled();
+
+      await fireEvent.pointerUp(checkbox, { clientX: 22, clientY: 21 });
+      await fireEvent.click(checkbox);
+      expect(onToggleComplete).toHaveBeenCalledTimes(1);
+      expect(onToggleComplete).toHaveBeenCalledWith('t1');
+      expect(row.draggable).toBe(true);
+
+      // Subsequent drag from row title still works cleanly
+      const { dt: bodyDt, store } = makeMockDataTransfer();
+      await fireEvent.pointerDown(title);
+      expect(row.draggable).toBe(true);
+      const bodyDrag = dispatchDrag(row, 'dragstart', bodyDt);
+      expect(bodyDrag.defaultPrevented).toBe(false);
+      expect(store[DND_MIME_TYPE]).toBe('t1');
+      expect(onDragTaskStart).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('handles Text node targets safely in isDragBlockedTarget', () => {
     const btn = document.createElement('button');
     const text = document.createTextNode('Click me');

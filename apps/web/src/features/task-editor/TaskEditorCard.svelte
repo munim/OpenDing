@@ -534,10 +534,48 @@
     titleInputEl?.focus();
     resizeNotes();
 
+    // Defer outside dismissal from pointerdown to click (capture phase) so collapsing
+    // the card never shifts lower sibling rows out from under the pointer before mouseup/click.
+    // Track pointerdown origin so dragging text out of the card or closing a FloatingSurface
+    // picker on outside pointerdown never accidentally closes the card.
+    let outsidePointerDownEligible: boolean | null = null;
+
     const onDocumentPointerDown = (event: PointerEvent): void => {
       if (closed) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
       // When a picker or overflow menu was just closed during capture phase on this same
       // pointerdown (via FloatingSurface's surfaceStack), consume the suppression and keep card open.
+      if (suppressOutsideClose) {
+        suppressOutsideClose = false;
+        clearSuppressTimer();
+        outsidePointerDownEligible = false;
+        return;
+      }
+      if (activePicker !== null || overflowOpen) {
+        outsidePointerDownEligible = false;
+        return;
+      }
+      const target = event.target;
+      if (target instanceof Node && cardEl?.contains(target)) {
+        outsidePointerDownEligible = false;
+        return;
+      }
+      if (isTargetInsideFloatingSurface(target)) {
+        outsidePointerDownEligible = false;
+        return;
+      }
+      outsidePointerDownEligible = true;
+    };
+
+    const onDocumentPointerCancel = (): void => {
+      outsidePointerDownEligible = null;
+    };
+
+    const onDocumentClick = (event: MouseEvent): void => {
+      if (closed) return;
+      const wasEligible = outsidePointerDownEligible;
+      outsidePointerDownEligible = null;
+      if (wasEligible === false) return;
       if (suppressOutsideClose) {
         suppressOutsideClose = false;
         clearSuppressTimer();
@@ -551,8 +589,12 @@
     };
 
     document.addEventListener('pointerdown', onDocumentPointerDown);
+    document.addEventListener('pointercancel', onDocumentPointerCancel);
+    document.addEventListener('click', onDocumentClick, true);
     return () => {
       document.removeEventListener('pointerdown', onDocumentPointerDown);
+      document.removeEventListener('pointercancel', onDocumentPointerCancel);
+      document.removeEventListener('click', onDocumentClick, true);
     };
   });
 
@@ -587,34 +629,36 @@
           if (!readOnly) void onToggleComplete(task.id);
         }}
       >
-        {#if isCompleted}
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 12 12"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="m2.5 6.2 2.3 2.3 4.7-5" />
-          </svg>
-        {:else if isCanceled}
-          <svg
-            width="10"
-            height="10"
-            viewBox="0 0 10 10"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            aria-hidden="true"
-          >
-            <path d="m2.5 2.5 5 5m0-5-5 5" />
-          </svg>
-        {/if}
+        <span class="chk-box" aria-hidden="true">
+          {#if isCompleted}
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 12 12"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m2.5 6.2 2.3 2.3 4.7-5" />
+            </svg>
+          {:else if isCanceled}
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 10 10"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d="m2.5 2.5 5 5m0-5-5 5" />
+            </svg>
+          {/if}
+        </span>
       </button>
 
       <input
@@ -1096,15 +1140,6 @@
     display: flex;
     align-items: center;
     gap: 10px;
-  }
-
-  .te-card-chk:active:not(:disabled) {
-    transform: scale(0.86);
-  }
-
-  .te-card-chk.is-canceled {
-    border-color: var(--muted-faint);
-    color: var(--muted);
   }
 
   .te-card-title {

@@ -57,16 +57,26 @@
   });
 
   function handlePointerOriginDown(event: PointerEvent | MouseEvent): void {
-    dragOriginBlocked = isDragBlockedTarget(event.target);
+    const blocked = isDragBlockedTarget(event.target);
+    dragOriginBlocked = blocked;
+    if (event.currentTarget instanceof HTMLElement) {
+      event.currentTarget.draggable = !isTrashed && !blocked;
+    }
   }
 
-  function clearDragOriginGuard(): void {
+  function clearDragOriginGuard(event: Event): void {
     dragOriginBlocked = false;
+    if (event.currentTarget instanceof HTMLElement) {
+      event.currentTarget.draggable = !isTrashed;
+    }
   }
 
-  function handleDragEnd(): void {
+  function handleDragEnd(event: DragEvent): void {
     dragOriginBlocked = false;
     isDragSource = false;
+    if (event.currentTarget instanceof HTMLElement) {
+      event.currentTarget.draggable = !isTrashed;
+    }
   }
 
   function handleDragStart(event: DragEvent): void {
@@ -112,34 +122,36 @@
       aria-label={isCompleted ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
       onclick={() => onToggleComplete?.(task.id)}
     >
-      {#if isCompleted}
-        <svg
-          width="12"
-          height="12"
-          viewBox="0 0 12 12"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <path d="m2.5 6.2 2.3 2.3 4.7-5" />
-        </svg>
-      {:else if isCanceled}
-        <svg
-          width="10"
-          height="10"
-          viewBox="0 0 10 10"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.8"
-          stroke-linecap="round"
-          aria-hidden="true"
-        >
-          <path d="m2.5 2.5 5 5m0-5-5 5" />
-        </svg>
-      {/if}
+      <span class="chk-box" aria-hidden="true">
+        {#if isCompleted}
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m2.5 6.2 2.3 2.3 4.7-5" />
+          </svg>
+        {:else if isCanceled}
+          <svg
+            width="10"
+            height="10"
+            viewBox="0 0 10 10"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path d="m2.5 2.5 5 5m0-5-5 5" />
+          </svg>
+        {/if}
+      </span>
     </button>
   </div>
 
@@ -303,11 +315,6 @@
 
   .stop-date {
     color: var(--muted-faint);
-  }
-
-  .chk.is-canceled {
-    border-color: var(--muted-faint);
-    color: var(--muted);
   }
 
   .task-row.canceled .spine-title {
