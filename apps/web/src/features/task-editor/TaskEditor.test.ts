@@ -644,6 +644,40 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(callbacks.onSetEffort).toHaveBeenCalledWith('t-1', 15);
   });
 
+  it('removes a pasted tag before an unchanged title and lets ArrowDown focus Notes', async () => {
+    const { task, callbacks } = renderEditor({ task: makeTask({ title: 'Plan' }) });
+    const title = screen.getByTestId<HTMLTextAreaElement>('task-editor-title');
+
+    title.focus();
+    title.value = '#focus Plan';
+    title.setSelectionRange(7, 7);
+    await fireEvent.input(title, { inputType: 'insertFromPaste' });
+    await fireEvent.keyDown(title, { key: 'ArrowDown' });
+
+    expect(title).toHaveValue('Plan');
+    expect(callbacks.onCreateAndAttachTags).toHaveBeenCalledWith(task.id, ['focus']);
+    expect(screen.getByTestId('task-editor-notes')).toHaveFocus();
+  });
+
+  it.each([
+    { value: 'Longer title', caret: 7 },
+    { value: 'Plot', caret: 2 },
+  ])('leaves ArrowDown to the browser when the title mirror is stale ($value)', async ({ value, caret }) => {
+    renderEditor({ task: makeTask({ title: 'Plan' }) });
+    const title = screen.getByTestId<HTMLTextAreaElement>('task-editor-title');
+    title.focus();
+    title.value = value;
+    title.setSelectionRange(caret, caret);
+    const createRange = vi.spyOn(document, 'createRange');
+
+    const arrowDown = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    await fireEvent(title, arrowDown);
+
+    expect(createRange).not.toHaveBeenCalled();
+    expect(arrowDown.defaultPrevented).toBe(false);
+    expect(title).toHaveFocus();
+  });
+
   it('dismisses only the open floating picker or overflow menu on first outside click without closing card', async () => {
     const { callbacks } = renderEditor();
 

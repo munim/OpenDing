@@ -314,27 +314,23 @@
 
   function handleTitleInput(event: Event): void {
     if (readOnly) return;
-    const raw = readTitleField(event.currentTarget as HTMLTextAreaElement);
-    const absorbed = absorbLiveTitleTokens(raw);
+    const title = event.currentTarget as HTMLTextAreaElement;
+    const absorbed = absorbLiveTitleTokens(readTitleField(title));
+    draftTitle = absorbed.title;
+    if (title.value !== draftTitle) title.value = draftTitle;
 
-    if (absorbed.absorbedTags.length > 0 || absorbed.absorbedEffortMinutes !== null) {
-      draftTitle = absorbed.title;
-
-      if (absorbed.absorbedTags.length > 0) {
-        for (const tagName of absorbed.absorbedTags) {
-          if (!poppedTagNames.includes(tagName.toLowerCase())) {
-            poppedTagNames = [...poppedTagNames, tagName.toLowerCase()];
-          }
+    if (absorbed.absorbedTags.length > 0) {
+      for (const tagName of absorbed.absorbedTags) {
+        if (!poppedTagNames.includes(tagName.toLowerCase())) {
+          poppedTagNames = [...poppedTagNames, tagName.toLowerCase()];
         }
-        void attachAbsorbedTags(absorbed.absorbedTags);
       }
+      void attachAbsorbedTags(absorbed.absorbedTags);
+    }
 
-      if (absorbed.absorbedEffortMinutes !== null) {
-        effortPopped = true;
-        void onSetEffort(task.id, absorbed.absorbedEffortMinutes);
-      }
-    } else {
-      draftTitle = raw;
+    if (absorbed.absorbedEffortMinutes !== null) {
+      effortPopped = true;
+      void onSetEffort(task.id, absorbed.absorbedEffortMinutes);
     }
 
     scheduleDebouncedSave();
@@ -378,19 +374,20 @@
   }
 
   function isCaretOnLastTitleLine(title: HTMLTextAreaElement): boolean {
-    const caret = title.selectionEnd;
+    const { value, selectionEnd: caret } = title;
     if (title.selectionStart !== caret) return false;
-    if (caret === title.value.length) return true;
+    if (caret === value.length) return true;
 
     const text = titleMirrorEl?.firstChild;
-    if (!text) return false;
+    // Measure only when the mirror matches the field and its extra sizing space.
+    if (!(text instanceof Text) || text.data !== value + ' ') return false;
 
     const range = document.createRange();
     range.setStart(text, caret);
     range.collapse(true);
     // At a soft-wrap boundary the range can touch both lines. Leave that ArrowDown to the browser.
     const caretRect = range.getBoundingClientRect();
-    range.setStart(text, title.value.length);
+    range.setStart(text, value.length);
     range.collapse(true);
     const lastLineRect = range.getBoundingClientRect();
     return caretRect.height > 0 && lastLineRect.height > 0 && caretRect.top === lastLineRect.top;
