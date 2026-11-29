@@ -579,9 +579,7 @@ fn collect_entity_deltas(
             StateMutation::DeleteUserTaskPlan { user_id, task_id } => {
                 let key = (*user_id, *task_id);
                 push_affected(task_id.to_string());
-                if !workspace.user_task_plans.contains_key(&key)
-                    && seen_deleted_plans.insert(key)
-                {
+                if !workspace.user_task_plans.contains_key(&key) && seen_deleted_plans.insert(key) {
                     deltas.deleted_user_plans.push(UserPlanKey {
                         user_id: *user_id,
                         task_id: *task_id,
@@ -694,8 +692,7 @@ fn collect_entity_deltas(
             StateMutation::DeleteTag(id) => {
                 let id_str = id.to_string();
                 push_affected(id_str.clone());
-                if !workspace.tags.contains_key(id)
-                    && seen_deleted.insert(("tag", id_str.clone()))
+                if !workspace.tags.contains_key(id) && seen_deleted.insert(("tag", id_str.clone()))
                 {
                     deltas.deleted_entities.push(EntityKey {
                         kind: "tag".to_string(),

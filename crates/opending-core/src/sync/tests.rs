@@ -2978,7 +2978,10 @@ fn same_actor_sequential_keystrokes_never_self_conflict_in_any_order() {
         assert!(!res.note_had_conflict);
     }
     assert_eq!(rev.workspace.tasks[&task_id].notes, "");
-    assert_eq!(rev.workspace.tasks[&task_id].notes, fwd.workspace.tasks[&task_id].notes);
+    assert_eq!(
+        rev.workspace.tasks[&task_id].notes,
+        fwd.workspace.tasks[&task_id].notes
+    );
 }
 
 #[test]
@@ -3085,11 +3088,22 @@ fn concurrent_create_after_creator_update_converges_independently_of_order() {
     );
 
     let mut order_1 = SyncState::new();
-    let _ = apply_remote_ops(&mut order_1, &[create_a.clone(), update_a.clone(), create_b.clone()], ctx);
+    let _ = apply_remote_ops(
+        &mut order_1,
+        &[create_a.clone(), update_a.clone(), create_b.clone()],
+        ctx,
+    );
 
     let mut order_2 = SyncState::new();
     let _ = apply_remote_ops(&mut order_2, &[create_a, create_b, update_a], ctx);
 
-    assert_eq!(order_1.workspace.tasks[&task_id].notes, order_2.workspace.tasks[&task_id].notes);
-    assert!(!order_1.workspace.tasks[&task_id].notes.contains("Initial draft A"));
+    assert_eq!(
+        order_1.workspace.tasks[&task_id].notes,
+        order_2.workspace.tasks[&task_id].notes
+    );
+    assert!(
+        !order_1.workspace.tasks[&task_id]
+            .notes
+            .contains("Initial draft A")
+    );
 }
