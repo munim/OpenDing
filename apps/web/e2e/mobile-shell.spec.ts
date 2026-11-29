@@ -188,17 +188,20 @@ test.describe('M1-10 Mobile Shell', () => {
     // 5. Tab bar auto-hides during task editing and restores on Done, Cancel, and switching views
     const editBtn = page.getByTestId('mobile-edit-task').first();
     await editBtn.click();
+    await editBtn.click();
     await expect(page.getByTestId('inline-task-editor')).toBeVisible();
     await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await page.getByTestId('inline-task-editor-done').click();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
 
     await page.getByTestId('mobile-edit-task').first().click();
+    await page.getByTestId('mobile-edit-task').first().click();
     await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await page.getByTestId('inline-task-editor-cancel').click();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
 
     // Switching view via topbar drawer while editing restores tabbar cleanly
+    await page.getByTestId('mobile-edit-task').first().click();
     await page.getByTestId('mobile-edit-task').first().click();
     await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await page.getByTestId('mobile-menu').click();

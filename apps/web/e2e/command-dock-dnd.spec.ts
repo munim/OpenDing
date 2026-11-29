@@ -47,7 +47,7 @@ test('desktop Command Palette (⌘K v59), Continue Search Deep Search, type-to-s
     .getByTestId('today-flat-list')
     .getByTestId('engine-task-row')
     .filter({ hasText: 'Prepare launch brief' });
-  await briefRow.click();
+  await briefRow.dblclick();
   const card = page.getByTestId('task-editor-card');
   await expect(card).toBeVisible();
   await card.getByTestId('task-editor-notes-input').fill('Calibrate quantum telemetry beacon');

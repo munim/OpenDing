@@ -436,7 +436,12 @@ test.describe('Live multi-user sync E2E against real opending-server', () => {
       const aliceSharedRow = alicePage
         .getByTestId('engine-task-row')
         .filter({ hasText: 'Shared launch checklist' });
-      await aliceSharedRow.click();
+      if (isPhone) {
+        await aliceSharedRow.click();
+        await aliceSharedRow.click();
+      } else {
+        await aliceSharedRow.dblclick();
+      }
       if (isPhone) {
         await alicePage.getByTestId('mob-pill-when').click();
         await alicePage.getByTestId('when-preset-today').click();

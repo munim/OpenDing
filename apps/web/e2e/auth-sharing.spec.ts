@@ -601,7 +601,12 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
   await expect(taskRow).toBeVisible();
 
   // Personal/unshared task has ZERO assignee pill when opened
-  await taskRow.click();
+  if (isPhone) {
+    await taskRow.click();
+    await taskRow.click();
+  } else {
+    await taskRow.dblclick();
+  }
   await expect(page.getByTestId('pill-assignee')).toHaveCount(0);
 
   // Schedule "Draft launch spec" into Alice's Today
@@ -637,7 +642,12 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
 
   // Assign "Draft launch spec" to @bob
   const sharedTaskRow = page.getByTestId('engine-task-row').filter({ hasText: 'Draft launch spec' });
-  await sharedTaskRow.click();
+  if (isPhone) {
+    await sharedTaskRow.click();
+    await sharedTaskRow.click();
+  } else {
+    await sharedTaskRow.dblclick();
+  }
   await expect(page.getByTestId('pill-assignee')).toBeVisible();
   await page.getByTestId('pill-assignee').click();
   await page.getByTestId(`assignee-opt-${BOB.id}`).click();
@@ -680,7 +690,12 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
   await expectZeroOverflow(page);
 
   const bobTaskRow = page.getByTestId('engine-task-row').filter({ hasText: 'Draft launch spec' });
-  await bobTaskRow.click();
+  if (isPhone) {
+    await bobTaskRow.click();
+    await bobTaskRow.click();
+  } else {
+    await bobTaskRow.dblclick();
+  }
   await expect(page.getByTestId('editor-viewer-lock')).toContainText('Read-only (Viewer)');
   await expect(page.getByTestId('task-editor-title')).toBeDisabled();
   await expect(page.getByTestId('pill-assignee')).toBeDisabled();

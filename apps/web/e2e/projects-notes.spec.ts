@@ -166,7 +166,7 @@ for (const themeId of THEMES) {
     expect(taskId).toBeTruthy();
 
     // Open TaskEditorCard to add initial checklist steps via ChecklistEditor
-    await firstTaskRow.click();
+    await firstTaskRow.dblclick();
     const editorCard = page.getByTestId('task-editor-card');
     await expect(editorCard).toBeVisible();
     await expect(page.getByTestId(`checklist-editor-${taskId}`)).toBeVisible();

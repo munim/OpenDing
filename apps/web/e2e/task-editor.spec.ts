@@ -62,9 +62,13 @@ test('desktop spine alignment, 27px pill row, non-stretching floating pickers, a
   expect(alignment[0]!.gripLeft).toBeLessThan(alignment[0]!.chkLeft);
   expect(Math.abs(alignment[0]!.dlRight - alignment[1]!.dlRight)).toBeLessThanOrEqual(1);
 
-  // 2. Click first row to expand auto-saving inline TaskEditorCard
+  // 2. Single-click selects first row without expanding; double-click expands auto-saving inline TaskEditorCard
   await rows.first().click();
+  await expect(rows.first()).toHaveAttribute('data-selected', 'true');
   const card = page.getByTestId('task-editor-card');
+  await expect(card).toHaveCount(0);
+
+  await rows.first().dblclick();
   await expect(card).toBeVisible();
 
   // Zero Done or Discard buttons
@@ -170,7 +174,7 @@ test('layered outside-click dismisses open floating picker without closing TaskE
   await page.getByTestId('quick-capture-submit').click();
 
   const row = page.getByTestId('today-flat-list').getByTestId('engine-task-row').first();
-  await row.click();
+  await row.dblclick();
   const card = page.getByTestId('task-editor-card');
   await expect(card).toBeVisible();
 
@@ -226,7 +230,7 @@ test('multi-tag URL absorption, When/Deadline independence, all floating pickers
   await expect(rows).toHaveCount(2);
 
   // Open Task A and verify multi-tag live absorption + URL #anchor safety
-  await rows.filter({ hasText: 'Task A' }).click();
+  await rows.filter({ hasText: 'Task A' }).dblclick();
   const card = page.getByTestId('task-editor-card');
   await expect(card).toBeVisible();
 
@@ -268,7 +272,7 @@ test('multi-tag URL absorption, When/Deadline independence, all floating pickers
   await expect(card).toBeHidden();
 
   // Open Task B and clear When -> moves to Anytime while preserving its Deadline
-  await rows.filter({ hasText: 'Task B' }).click();
+  await rows.filter({ hasText: 'Task B' }).dblclick();
   await expect(card).toBeVisible();
   await card.getByTestId('pill-when').click();
   await page.getByTestId('when-clear-btn').click();

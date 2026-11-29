@@ -176,9 +176,13 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
     expect(rowMetrics.titleFontSize).toBe(15);
     expect(rowMetrics.dragGrips).toBe(0);
 
-    // 1-tap anywhere on row opens calm full-width inline editor & auto-hides tabbar
+    // 1st tap selects/highlights row without opening; 2nd tap opens calm full-width inline editor & auto-hides tabbar
     await alphaRow.locator('.mob-title').click();
+    await expect(alphaRow).toHaveAttribute('data-focused', 'true');
     const editor = page.getByTestId('inline-task-editor');
+    await expect(editor).toHaveCount(0);
+
+    await alphaRow.locator('.mob-title').click();
     await expect(editor).toBeVisible();
     await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
     await assertZeroOverflow(page, 'Mobile inline editor');

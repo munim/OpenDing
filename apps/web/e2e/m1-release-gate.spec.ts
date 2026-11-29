@@ -300,6 +300,7 @@ test.describe('Milestone 1 Exit Gate', () => {
       .first();
     if (isPhone) {
       await pipelineRow.getByText('Verify export pipeline').click();
+      await pipelineRow.getByText('Verify export pipeline').click();
       await expect(page.getByTestId('inline-task-editor')).toBeVisible();
     } else {
       await pipelineRow.dblclick();
