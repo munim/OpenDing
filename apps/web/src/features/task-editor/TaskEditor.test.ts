@@ -463,6 +463,48 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('locks card minHeight on outside pointerdown so blurring a tall notes field cannot shift lower rows before click', async () => {
+    const { view, callbacks } = renderEditor({
+      task: makeTask({ notes: 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5' }),
+    });
+    const card = view.container.querySelector<HTMLElement>('[data-testid="task-editor-card"]')!;
+    const notesTextarea = screen.getByTestId('task-editor-notes') as HTMLTextAreaElement;
+
+    vi.spyOn(card, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 400,
+      bottom: 240,
+      width: 400,
+      height: 240,
+      toJSON: () => ({}),
+    });
+
+    notesTextarea.focus();
+    await fireEvent.pointerDown(document.body);
+    // Simulate blur shrinking a multiline notes widget between mousedown and mouseup
+    await fireEvent.blur(notesTextarea);
+
+    expect(card.style.minHeight).toBe('240px');
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    // If gesture cancels instead of clicking, height lock releases cleanly
+    await fireEvent.pointerCancel(document.body);
+    expect(card.style.minHeight).toBe('');
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+
+    // Full outside click keeps card height locked through blur until click triggers close
+    await fireEvent.pointerDown(document.body);
+    await fireEvent.blur(notesTextarea);
+    expect(card.style.minHeight).toBe('240px');
+
+    await fireEvent.pointerUp(document.body);
+    await fireEvent.click(document.body);
+    expect(callbacks.onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps checkbox button hit target non-shrinking and animates only inner .chk-box', () => {
     const { view: cardView } = renderEditor();
     const cardChk = cardView.container.querySelector<HTMLButtonElement>('button.chk.te-card-chk')!;
@@ -509,6 +551,9 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(baseCss).not.toMatch(/\.chk:active(?::not\(:disabled\))?\s*\{[^}]*transform\s*:/);
     expect(baseCss).toMatch(/\.chk:active:not\(:disabled\)\s+\.chk-box\s*\{[^}]*transform:\s*scale\(/);
     expect(baseCss).toMatch(/\.chk::after\s*\{[^}]*inset:\s*-4px;/);
+    // Keep generic button hover specificity below .btn-primary:hover:not(:disabled) via :where()
+    expect(baseCss).toContain('button:hover:not(:disabled):where(:not(.chk))');
+    expect(baseCss).not.toContain('button:hover:not(:disabled):not(.chk)');
     expect(taskRowSource).not.toMatch(/\.te-chk:active(?::not\(:disabled\))?\s*\{[^}]*transform\s*:/);
     expect(taskEditorCardSource).not.toMatch(
       /\.te-card-chk:active(?::not\(:disabled\))?\s*\{[^}]*transform\s*:/,

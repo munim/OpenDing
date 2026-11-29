@@ -371,6 +371,47 @@ describe('TaskRow drag-start gating on interactive controls vs row body / grip',
     },
   );
 
+  it.each(['task-editor', 'views'] as const)(
+    'restores row draggable via window pointerup, pointercancel, and blur when press ends outside %s TaskRow',
+    async (kind) => {
+      const props = { context: baseContext };
+      const view =
+        kind === 'task-editor'
+          ? render(EditorTaskRow, { props: { ...props, todayIso: '2026-11-29' } })
+          : render(ViewsTaskRow, { props });
+
+      const row = screen.getByTestId('engine-task-row') as HTMLLIElement;
+      const checkbox = row.querySelector<HTMLButtonElement>('button.chk')!;
+
+      // 1. Pointerdown on checkbox -> release outside row on window
+      await fireEvent.pointerDown(checkbox);
+      expect(row.draggable).toBe(false);
+      window.dispatchEvent(new Event('pointerup'));
+      expect(row.draggable).toBe(true);
+
+      // 2. Pointerdown on checkbox -> pointercancel on window
+      await fireEvent.pointerDown(checkbox);
+      expect(row.draggable).toBe(false);
+      window.dispatchEvent(new Event('pointercancel'));
+      expect(row.draggable).toBe(true);
+
+      // 3. Pointerdown on checkbox -> window loses focus (blur)
+      await fireEvent.pointerDown(checkbox);
+      expect(row.draggable).toBe(false);
+      window.dispatchEvent(new Event('blur'));
+      expect(row.draggable).toBe(true);
+
+      // 4. Unmount mid-press cleanly tears down window listeners without throwing
+      await fireEvent.pointerDown(checkbox);
+      expect(row.draggable).toBe(false);
+      view.unmount();
+      expect(() => {
+        window.dispatchEvent(new Event('pointerup'));
+        window.dispatchEvent(new Event('blur'));
+      }).not.toThrow();
+    },
+  );
+
   it('handles Text node targets safely in isDragBlockedTarget', () => {
     const btn = document.createElement('button');
     const text = document.createTextNode('Click me');

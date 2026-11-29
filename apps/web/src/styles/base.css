@@ -54,7 +54,7 @@ button {
     transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-button:hover:not(:disabled):not(.chk) {
+button:hover:not(:disabled):where(:not(.chk)) {
   background: var(--row-hover);
 }
 

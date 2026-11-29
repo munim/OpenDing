@@ -121,8 +121,37 @@
   let wasSelectedOnPointerDown = false;
   let dragOriginBlocked = false;
   let isDragSource = false;
+  let rowEl: HTMLLIElement | null = null;
+  let windowDragGuardAttached = false;
+
+  function detachWindowDragGuard(): void {
+    if (!windowDragGuardAttached || typeof window === 'undefined') return;
+    windowDragGuardAttached = false;
+    window.removeEventListener('pointerup', restoreDragOriginGuard, true);
+    window.removeEventListener('pointercancel', restoreDragOriginGuard, true);
+    window.removeEventListener('mouseup', restoreDragOriginGuard, true);
+    window.removeEventListener('blur', restoreDragOriginGuard);
+  }
+
+  function restoreDragOriginGuard(): void {
+    dragOriginBlocked = false;
+    if (rowEl) {
+      rowEl.draggable = !isTrashed && !readOnly;
+    }
+    detachWindowDragGuard();
+  }
+
+  function attachWindowDragGuard(): void {
+    if (windowDragGuardAttached || typeof window === 'undefined') return;
+    windowDragGuardAttached = true;
+    window.addEventListener('pointerup', restoreDragOriginGuard, true);
+    window.addEventListener('pointercancel', restoreDragOriginGuard, true);
+    window.addEventListener('mouseup', restoreDragOriginGuard, true);
+    window.addEventListener('blur', restoreDragOriginGuard);
+  }
 
   onDestroy(() => {
+    detachWindowDragGuard();
     if (isDragSource && getActiveDragIds().includes(task.id)) {
       finishTaskDrag();
     }
@@ -256,24 +285,24 @@
   function handlePointerOriginDown(event: PointerEvent | MouseEvent): void {
     const blocked = isDragBlockedTarget(event.target);
     dragOriginBlocked = blocked;
-    if (event.currentTarget instanceof HTMLElement) {
-      event.currentTarget.draggable = !isTrashed && !readOnly && !blocked;
+    const el = rowEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
+    if (el) {
+      el.draggable = !isTrashed && !readOnly && !blocked;
+    }
+    if (blocked) {
+      attachWindowDragGuard();
+    } else {
+      detachWindowDragGuard();
     }
   }
 
-  function clearDragOriginGuard(event: Event): void {
-    dragOriginBlocked = false;
-    if (event.currentTarget instanceof HTMLElement) {
-      event.currentTarget.draggable = !isTrashed && !readOnly;
-    }
+  function clearDragOriginGuard(): void {
+    restoreDragOriginGuard();
   }
 
-  function handleDragEnd(event: DragEvent): void {
-    dragOriginBlocked = false;
+  function handleDragEnd(): void {
     isDragSource = false;
-    if (event.currentTarget instanceof HTMLElement) {
-      event.currentTarget.draggable = !isTrashed && !readOnly;
-    }
+    restoreDragOriginGuard();
   }
 
   function handleDragStart(event: DragEvent): void {
@@ -321,6 +350,7 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <li
+  bind:this={rowEl}
   class="te-row-item"
   class:completed={isCompleted}
   class:canceled={isCanceled}

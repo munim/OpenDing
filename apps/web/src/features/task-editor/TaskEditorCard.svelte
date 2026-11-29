@@ -536,9 +536,34 @@
 
     // Defer outside dismissal from pointerdown to click (capture phase) so collapsing
     // the card never shifts lower sibling rows out from under the pointer before mouseup/click.
-    // Track pointerdown origin so dragging text out of the card or closing a FloatingSurface
-    // picker on outside pointerdown never accidentally closes the card.
+    // Also lock cardEl minHeight on eligible outside pointerdown so blurring a tall notes field
+    // (e.g. MarkdownNotes swapping textarea -> preview on mousedown/blur) cannot shrink the card
+    // before mouseup/click lands on a lower row.
     let outsidePointerDownEligible: boolean | null = null;
+    let heightUnlockTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearHeightUnlockTimer = (): void => {
+      if (heightUnlockTimer !== null) {
+        clearTimeout(heightUnlockTimer);
+        heightUnlockTimer = null;
+      }
+    };
+
+    const lockCardHeight = (): void => {
+      clearHeightUnlockTimer();
+      if (!cardEl) return;
+      const height = cardEl.getBoundingClientRect().height;
+      if (height > 0) {
+        cardEl.style.minHeight = `${height}px`;
+      }
+    };
+
+    const unlockCardHeight = (): void => {
+      clearHeightUnlockTimer();
+      if (cardEl) {
+        cardEl.style.minHeight = '';
+      }
+    };
 
     const onDocumentPointerDown = (event: PointerEvent): void => {
       if (closed) return;
@@ -549,52 +574,94 @@
         suppressOutsideClose = false;
         clearSuppressTimer();
         outsidePointerDownEligible = false;
+        unlockCardHeight();
         return;
       }
       if (activePicker !== null || overflowOpen) {
         outsidePointerDownEligible = false;
+        unlockCardHeight();
         return;
       }
       const target = event.target;
       if (target instanceof Node && cardEl?.contains(target)) {
         outsidePointerDownEligible = false;
+        unlockCardHeight();
         return;
       }
       if (isTargetInsideFloatingSurface(target)) {
         outsidePointerDownEligible = false;
+        unlockCardHeight();
         return;
       }
       outsidePointerDownEligible = true;
+      lockCardHeight();
+    };
+
+    const onDocumentPointerUp = (): void => {
+      if (outsidePointerDownEligible !== true) return;
+      // Release the height lock if the pointerup does not lead to a click (e.g. drag outside).
+      clearHeightUnlockTimer();
+      heightUnlockTimer = setTimeout(() => {
+        heightUnlockTimer = null;
+        if (!closed) {
+          unlockCardHeight();
+        }
+      }, 0);
     };
 
     const onDocumentPointerCancel = (): void => {
       outsidePointerDownEligible = null;
+      unlockCardHeight();
+    };
+
+    const onWindowBlur = (): void => {
+      outsidePointerDownEligible = null;
+      unlockCardHeight();
     };
 
     const onDocumentClick = (event: MouseEvent): void => {
       if (closed) return;
       const wasEligible = outsidePointerDownEligible;
       outsidePointerDownEligible = null;
-      if (wasEligible === false) return;
+      clearHeightUnlockTimer();
+      if (wasEligible === false) {
+        unlockCardHeight();
+        return;
+      }
       if (suppressOutsideClose) {
         suppressOutsideClose = false;
         clearSuppressTimer();
+        unlockCardHeight();
         return;
       }
-      if (activePicker !== null || overflowOpen) return;
+      if (activePicker !== null || overflowOpen) {
+        unlockCardHeight();
+        return;
+      }
       const target = event.target;
-      if (target instanceof Node && cardEl?.contains(target)) return;
-      if (isTargetInsideFloatingSurface(target)) return;
+      if (target instanceof Node && cardEl?.contains(target)) {
+        unlockCardHeight();
+        return;
+      }
+      if (isTargetInsideFloatingSurface(target)) {
+        unlockCardHeight();
+        return;
+      }
       void flushAndClose();
     };
 
     document.addEventListener('pointerdown', onDocumentPointerDown);
+    document.addEventListener('pointerup', onDocumentPointerUp);
     document.addEventListener('pointercancel', onDocumentPointerCancel);
     document.addEventListener('click', onDocumentClick, true);
+    window.addEventListener('blur', onWindowBlur);
     return () => {
+      unlockCardHeight();
       document.removeEventListener('pointerdown', onDocumentPointerDown);
+      document.removeEventListener('pointerup', onDocumentPointerUp);
       document.removeEventListener('pointercancel', onDocumentPointerCancel);
       document.removeEventListener('click', onDocumentClick, true);
+      window.removeEventListener('blur', onWindowBlur);
     };
   });
 
