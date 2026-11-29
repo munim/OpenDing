@@ -73,11 +73,21 @@ impl NoteMergeState {
     /// Records a concurrent note revision at `stamp` and returns the deterministically
     /// converged [`NoteMergeResult`].
     ///
-    /// Because revisions are stored in a `BTreeMap` ordered by [`FieldStamp`], applying
-    /// the same set of concurrent note edits in any permutation always converges to
-    /// byte-identical Markdown output.
+    /// Keeps only the highest [`FieldStamp`] per `actor_id` so sequential edits from the
+    /// same actor (e.g., keystroke-by-keystroke autosaves, edits, or deletions) cleanly
+    /// supersede that actor's own earlier revisions without ever self-conflicting, while
+    /// concurrent edits from distinct actors still merge commutatively in canonical
+    /// [`FieldStamp`] order regardless of arrival permutation.
     pub fn record_edit(&mut self, stamp: FieldStamp, new_note: String) -> NoteMergeResult {
-        self.revisions.insert(stamp, new_note);
+        let has_newer_same_actor = self
+            .revisions
+            .keys()
+            .any(|existing| existing.actor_id == stamp.actor_id && *existing > stamp);
+        if !has_newer_same_actor {
+            self.revisions
+                .retain(|existing, _| !(existing.actor_id == stamp.actor_id && *existing < stamp));
+            self.revisions.insert(stamp, new_note);
+        }
         let result = self.resolve();
         self.had_conflict = result.had_conflict;
         result
@@ -95,9 +105,17 @@ impl NoteMergeState {
         if !self.base_note.is_empty() {
             let original = std::mem::take(&mut self.base_note);
             self.base_hash = note_hash("");
-            self.revisions
-                .entry(initial_create_stamp)
-                .or_insert(original);
+            let has_same_or_newer = self.revisions.keys().any(|existing| {
+                existing.actor_id == initial_create_stamp.actor_id
+                    && *existing >= initial_create_stamp
+            });
+            if !has_same_or_newer {
+                self.revisions.retain(|existing, _| {
+                    !(existing.actor_id == initial_create_stamp.actor_id
+                        && *existing < initial_create_stamp)
+                });
+                self.revisions.insert(initial_create_stamp, original);
+            }
         } else if self.revisions.is_empty() {
             self.revisions.entry(initial_create_stamp).or_default();
         }
@@ -182,7 +200,7 @@ pub fn merge_notes_3way(base: &str, ours: &str, theirs: &str) -> NoteMergeResult
     let ours_hunks = diff_hunks(&base_lines, &ours_lines);
     let theirs_hunks = diff_hunks(&base_lines, &theirs_lines);
 
-    let mut out: Vec<&str> = Vec::with_capacity(ours_lines.len().max(theirs_lines.len()) + 8);
+    let mut out: Vec<String> = Vec::with_capacity(ours_lines.len().max(theirs_lines.len()) + 8);
     let mut base_pos = 0usize;
     let mut i = 0usize;
     let mut j = 0usize;
@@ -191,27 +209,35 @@ pub fn merge_notes_3way(base: &str, ours: &str, theirs: &str) -> NoteMergeResult
     while i < ours_hunks.len() || j < theirs_hunks.len() {
         match (ours_hunks.get(i), theirs_hunks.get(j)) {
             (Some(o), None) => {
-                out.extend_from_slice(&base_lines[base_pos..o.base_start]);
-                out.extend_from_slice(&o.replacement);
+                out.extend(base_lines[base_pos..o.base_start].iter().map(|s| (*s).to_string()));
+                out.extend(o.replacement.iter().map(|s| (*s).to_string()));
                 base_pos = o.base_end;
                 i += 1;
             }
             (None, Some(t)) => {
-                out.extend_from_slice(&base_lines[base_pos..t.base_start]);
-                out.extend_from_slice(&t.replacement);
+                out.extend(base_lines[base_pos..t.base_start].iter().map(|s| (*s).to_string()));
+                out.extend(t.replacement.iter().map(|s| (*s).to_string()));
                 base_pos = t.base_end;
                 j += 1;
             }
             (Some(o), Some(t)) => {
                 if !hunks_overlap(o, t) {
                     if hunk_precedes(o, t) {
-                        out.extend_from_slice(&base_lines[base_pos..o.base_start]);
-                        out.extend_from_slice(&o.replacement);
+                        out.extend(
+                            base_lines[base_pos..o.base_start]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                        );
+                        out.extend(o.replacement.iter().map(|s| (*s).to_string()));
                         base_pos = o.base_end;
                         i += 1;
                     } else {
-                        out.extend_from_slice(&base_lines[base_pos..t.base_start]);
-                        out.extend_from_slice(&t.replacement);
+                        out.extend(
+                            base_lines[base_pos..t.base_start]
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                        );
+                        out.extend(t.replacement.iter().map(|s| (*s).to_string()));
                         base_pos = t.base_end;
                         j += 1;
                     }
@@ -245,7 +271,12 @@ pub fn merge_notes_3way(base: &str, ours: &str, theirs: &str) -> NoteMergeResult
                         }
                     }
 
-                    out.extend_from_slice(&base_lines[base_pos..cluster_start]);
+                    out.extend(
+                        base_lines[base_pos..cluster_start]
+                            .iter()
+                            .map(|s| (*s).to_string()),
+                    );
+                    let base_chunk = &base_lines[cluster_start..cluster_end];
                     let ours_chunk = apply_hunks_to_span(
                         &base_lines,
                         cluster_start,
@@ -260,7 +291,11 @@ pub fn merge_notes_3way(base: &str, ours: &str, theirs: &str) -> NoteMergeResult
                     );
 
                     if ours_chunk == theirs_chunk {
-                        out.extend_from_slice(&ours_chunk);
+                        out.extend(ours_chunk.iter().map(|s| (*s).to_string()));
+                    } else if let Some(auto_resolved) =
+                        try_auto_resolve_overlap(base_chunk, &ours_chunk, &theirs_chunk)
+                    {
+                        out.extend(auto_resolved);
                     } else {
                         had_conflict = true;
                         // Sort chunks lexicographically so merge(base, A, B) == merge(base, B, A).
@@ -269,11 +304,11 @@ pub fn merge_notes_3way(base: &str, ours: &str, theirs: &str) -> NoteMergeResult
                         } else {
                             (&theirs_chunk, &ours_chunk)
                         };
-                        out.push(CONFLICT_START_MARKER);
-                        out.extend_from_slice(first);
-                        out.push(CONFLICT_SEPARATOR_MARKER);
-                        out.extend_from_slice(second);
-                        out.push(CONFLICT_END_MARKER);
+                        out.push(CONFLICT_START_MARKER.to_string());
+                        out.extend(first.iter().map(|s| (*s).to_string()));
+                        out.push(CONFLICT_SEPARATOR_MARKER.to_string());
+                        out.extend(second.iter().map(|s| (*s).to_string()));
+                        out.push(CONFLICT_END_MARKER.to_string());
                     }
 
                     base_pos = cluster_end;
@@ -286,13 +321,216 @@ pub fn merge_notes_3way(base: &str, ours: &str, theirs: &str) -> NoteMergeResult
     }
 
     if base_pos < base_lines.len() {
-        out.extend_from_slice(&base_lines[base_pos..]);
+        out.extend(base_lines[base_pos..].iter().map(|s| (*s).to_string()));
     }
 
     NoteMergeResult {
         merged: out.join("\n"),
         had_conflict,
     }
+}
+
+/// Attempts deterministic, commutative, zero-data-loss auto-resolution for an overlapping
+/// 3-way hunk cluster before falling back to explicit conflict markers.
+fn try_auto_resolve_overlap(
+    base_chunk: &[&str],
+    ours_chunk: &[&str],
+    theirs_chunk: &[&str],
+) -> Option<Vec<String>> {
+    // Never silently discard a deletion vs edit conflict.
+    if ours_chunk.is_empty() || theirs_chunk.is_empty() {
+        return None;
+    }
+
+    // 1. Strict line-slice superset: one edit cleanly incorporates all lines of the other.
+    if contains_contiguous_slice(theirs_chunk, ours_chunk) {
+        return Some(theirs_chunk.iter().map(|s| (*s).to_string()).collect());
+    }
+    if contains_contiguous_slice(ours_chunk, theirs_chunk) {
+        return Some(ours_chunk.iter().map(|s| (*s).to_string()).collect());
+    }
+
+    // 2. Single-line overlapping edit: try strict text superset (e.g. prefix extension or
+    //    manual conflict resolution) and commutative word-level 3-way merge.
+    if ours_chunk.len() == 1 && theirs_chunk.len() == 1 {
+        let ours_line = ours_chunk[0];
+        let theirs_line = theirs_chunk[0];
+        let base_line = if base_chunk.len() == 1 {
+            Some(base_chunk[0]).filter(|line| !line.is_empty())
+        } else {
+            None
+        };
+        if is_safe_single_line_superset(base_line, ours_line, theirs_line) {
+            return Some(vec![theirs_line.to_string()]);
+        }
+        if is_safe_single_line_superset(base_line, theirs_line, ours_line) {
+            return Some(vec![ours_line.to_string()]);
+        }
+        if base_chunk.len() == 1
+            && let Some(merged_line) = merge_line_words_3way(base_chunk[0], ours_line, theirs_line)
+        {
+            return Some(vec![merged_line]);
+        }
+    }
+
+    // 3. Concurrent pure insertions of Markdown list/checklist items at the same anchor:
+    //    keep all unique items in deterministic sorted order with zero data loss.
+    if base_chunk.is_empty()
+        && is_markdown_list_chunk(ours_chunk)
+        && is_markdown_list_chunk(theirs_chunk)
+    {
+        let (first, second) = if ours_chunk <= theirs_chunk {
+            (ours_chunk, theirs_chunk)
+        } else {
+            (theirs_chunk, ours_chunk)
+        };
+        let mut combined: Vec<String> = first.iter().map(|s| (*s).to_string()).collect();
+        for line in second {
+            if !combined.iter().any(|existing| existing == line) {
+                combined.push((*line).to_string());
+            }
+        }
+        return Some(combined);
+    }
+
+    None
+}
+
+fn is_safe_single_line_superset(base_line: Option<&str>, shorter: &str, longer: &str) -> bool {
+    let trimmed = shorter.trim();
+    if trimmed.is_empty() || !longer.contains(shorter) {
+        return false;
+    }
+    if let Some(base) = base_line {
+        // Avoid silently dropping single-char edits or partial deletions of `base`.
+        if trimmed.chars().count() < 2 || base.contains(shorter) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_contiguous_slice(haystack: &[&str], needle: &[&str]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn is_markdown_list_chunk(lines: &[&str]) -> bool {
+    let mut saw_item = false;
+    for line in lines {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_bullet = trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.starts_with("+ ");
+        let is_numbered = trimmed
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+            > 0
+            && trimmed
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with(". ");
+        if !is_bullet && !is_numbered {
+            return false;
+        }
+        saw_item = true;
+    }
+    saw_item
+}
+
+/// Tokenizes a single line into alternating whitespace and non-whitespace tokens
+/// (bijective with `.concat()`).
+fn split_word_tokens(line: &str) -> Vec<&str> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+    let mut tokens = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        let is_ws = ch.is_whitespace();
+        let mut end = start + ch.len_utf8();
+        while let Some(&(idx, next_ch)) = chars.peek() {
+            if next_ch.is_whitespace() == is_ws {
+                end = idx + next_ch.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        tokens.push(&line[start..end]);
+    }
+    tokens
+}
+
+/// Performs a commutative word/token-level 3-way merge on a single line.
+/// Returns `Some(merged)` only when all token-level edits are non-overlapping or identical.
+fn merge_line_words_3way(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let base_toks = split_word_tokens(base);
+    let ours_toks = split_word_tokens(ours);
+    let theirs_toks = split_word_tokens(theirs);
+
+    let ours_hunks = diff_hunks(&base_toks, &ours_toks);
+    let theirs_hunks = diff_hunks(&base_toks, &theirs_toks);
+
+    let mut out: Vec<&str> = Vec::with_capacity(ours_toks.len().max(theirs_toks.len()) + 4);
+    let mut base_pos = 0usize;
+    let mut i = 0usize;
+    let mut j = 0usize;
+
+    while i < ours_hunks.len() || j < theirs_hunks.len() {
+        match (ours_hunks.get(i), theirs_hunks.get(j)) {
+            (Some(o), None) => {
+                out.extend_from_slice(&base_toks[base_pos..o.base_start]);
+                out.extend_from_slice(&o.replacement);
+                base_pos = o.base_end;
+                i += 1;
+            }
+            (None, Some(t)) => {
+                out.extend_from_slice(&base_toks[base_pos..t.base_start]);
+                out.extend_from_slice(&t.replacement);
+                base_pos = t.base_end;
+                j += 1;
+            }
+            (Some(o), Some(t)) => {
+                if !hunks_overlap(o, t) {
+                    if hunk_precedes(o, t) {
+                        out.extend_from_slice(&base_toks[base_pos..o.base_start]);
+                        out.extend_from_slice(&o.replacement);
+                        base_pos = o.base_end;
+                        i += 1;
+                    } else {
+                        out.extend_from_slice(&base_toks[base_pos..t.base_start]);
+                        out.extend_from_slice(&t.replacement);
+                        base_pos = t.base_end;
+                        j += 1;
+                    }
+                } else if o.base_start == t.base_start
+                    && o.base_end == t.base_end
+                    && o.replacement == t.replacement
+                {
+                    out.extend_from_slice(&base_toks[base_pos..o.base_start]);
+                    out.extend_from_slice(&o.replacement);
+                    base_pos = o.base_end;
+                    i += 1;
+                    j += 1;
+                } else {
+                    return None;
+                }
+            }
+            (None, None) => break,
+        }
+    }
+
+    if base_pos < base_toks.len() {
+        out.extend_from_slice(&base_toks[base_pos..]);
+    }
+
+    Some(out.concat())
 }
 
 /// Splits text into lines bijectively with respect to `.join("\n")`:

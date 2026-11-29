@@ -761,7 +761,11 @@ fn property_500_randomized_permutations_converge_idempotently_without_note_loss(
         let mut note_tokens: Vec<String> = Vec::new();
 
         for idx in 0..op_count {
-            let actor = actors[rng.next_usize(actors.len())];
+            let actor = match idx {
+                0 => actors[0],
+                1 => actors[1],
+                _ => actors[rng.next_usize(actors.len())],
+            };
             let user = UserId::from_uuid(actor.as_uuid());
             let op_id = OpId::from_uuid(rng.next_uuid());
             // Deliberately introduce timestamp ties as well as distinct timestamps.
@@ -2908,4 +2912,184 @@ fn qa_concurrent_upsert_repeat_template_converges_created_by() {
     let mut ba = SyncState::new();
     let _ = apply_remote_ops(&mut ba, &[op_b, op_a], ctx);
     assert_eq!(ab.workspace, ba.workspace);
+}
+
+#[test]
+fn same_actor_sequential_keystrokes_never_self_conflict_in_any_order() {
+    let actor = ActorId::from_uuid(Uuid::from_u128(9901));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(9902));
+    let ctx = SyncApplyContext::default();
+
+    let create = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9910)),
+        actor,
+        ActorType::Human,
+        1_000,
+        1,
+        DomainAction::CreateTask {
+            task_id,
+            title: "Notes task".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Inbox,
+            parent: None,
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+    );
+
+    let keystrokes = ["a", "as", "asf", "asfd", "rewritten cleanly", ""];
+    let mut updates = Vec::new();
+    for (idx, text) in keystrokes.iter().enumerate() {
+        updates.push(make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9911 + idx as u128)),
+            actor,
+            ActorType::Human,
+            1_100 + (idx as i64) * 250,
+            (idx + 2) as u64,
+            DomainAction::UpdateTaskContent {
+                task_id,
+                title: None,
+                notes: Some((*text).to_string()),
+                assignee_id: FieldPatch::Unchanged,
+                source_url: FieldPatch::Unchanged,
+            },
+        ));
+    }
+
+    // Forward order: every single keystroke must converge cleanly with zero conflicts.
+    let mut fwd = SyncState::new();
+    let _ = apply_remote_op(&mut fwd, &create, ctx);
+    for (idx, op) in updates.iter().enumerate() {
+        let res = apply_remote_op(&mut fwd, op, ctx);
+        assert_eq!(res.status, PushOpStatus::Applied);
+        assert!(!res.note_had_conflict, "keystroke {idx} must not conflict");
+        assert_eq!(fwd.workspace.tasks[&task_id].notes, keystrokes[idx]);
+    }
+
+    // Reverse arrival order (after CreateTask): must converge to the latest edit with zero conflicts.
+    let mut rev = SyncState::new();
+    let _ = apply_remote_op(&mut rev, &create, ctx);
+    for op in updates.iter().rev() {
+        let res = apply_remote_op(&mut rev, op, ctx);
+        assert_eq!(res.status, PushOpStatus::Applied);
+        assert!(!res.note_had_conflict);
+    }
+    assert_eq!(rev.workspace.tasks[&task_id].notes, "");
+    assert_eq!(rev.workspace.tasks[&task_id].notes, fwd.workspace.tasks[&task_id].notes);
+}
+
+#[test]
+fn merge_notes_3way_auto_resolves_word_edits_extensions_and_markdown_lists() {
+    // 1. Non-overlapping inline word edits on the same line auto-resolve commutatively.
+    let base = "Buy milk and eggs";
+    let ours = "Buy oat milk and eggs";
+    let theirs = "Buy milk and organic eggs";
+    let ab = merge_notes_3way(base, ours, theirs);
+    let ba = merge_notes_3way(base, theirs, ours);
+    assert_eq!(ab, ba);
+    assert!(!ab.had_conflict);
+    assert_eq!(ab.merged, "Buy oat milk and organic eggs");
+
+    // 2. Strict prefix/superset edits auto-resolve cleanly without conflict markers.
+    let ext_ab = merge_notes_3way("", "as", "asfd");
+    let ext_ba = merge_notes_3way("", "asfd", "as");
+    assert_eq!(ext_ab, ext_ba);
+    assert!(!ext_ab.had_conflict);
+    assert_eq!(ext_ab.merged, "asfd");
+
+    // 3. Manual resolution incorporating the other edit auto-resolves cleanly.
+    let res_ab = merge_notes_3way("Shared", "Alice + Bob", "Bob");
+    let res_ba = merge_notes_3way("Shared", "Bob", "Alice + Bob");
+    assert_eq!(res_ab, res_ba);
+    assert!(!res_ab.had_conflict);
+    assert_eq!(res_ab.merged, "Alice + Bob");
+
+    // 4. Concurrent Markdown bullet appends at the same point auto-resolve cleanly.
+    let list_base = "# Shopping\n- Bread";
+    let list_a = "# Shopping\n- Bread\n- Apples";
+    let list_b = "# Shopping\n- Bread\n- Coffee";
+    let l_ab = merge_notes_3way(list_base, list_a, list_b);
+    let l_ba = merge_notes_3way(list_base, list_b, list_a);
+    assert_eq!(l_ab, l_ba);
+    assert!(!l_ab.had_conflict);
+    assert_eq!(l_ab.merged, "# Shopping\n- Bread\n- Apples\n- Coffee");
+
+    // 5. Partial deletions or single-char edits on a non-empty base must NOT be silently dropped.
+    let partial_del = merge_notes_3way("foo bar baz", "foo", "foo bar qux");
+    assert!(partial_del.had_conflict);
+    let single_char = merge_notes_3way("hello", "a", "apple");
+    assert!(single_char.had_conflict);
+}
+
+#[test]
+fn concurrent_create_after_creator_update_converges_independently_of_order() {
+    let actor_a = ActorId::from_uuid(Uuid::from_u128(9921));
+    let actor_b = ActorId::from_uuid(Uuid::from_u128(9922));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(9923));
+    let ctx = SyncApplyContext::default();
+
+    let create_a = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9931)),
+        actor_a,
+        ActorType::Human,
+        1_000,
+        1,
+        DomainAction::CreateTask {
+            task_id,
+            title: "Task".to_string(),
+            notes: "Initial draft A".to_string(),
+            processing: ProcessingState::Inbox,
+            parent: None,
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+    );
+    let update_a = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9932)),
+        actor_a,
+        ActorType::Human,
+        2_000,
+        2,
+        DomainAction::UpdateTaskContent {
+            task_id,
+            title: None,
+            notes: Some("Final note A".to_string()),
+            assignee_id: FieldPatch::Unchanged,
+            source_url: FieldPatch::Unchanged,
+        },
+    );
+    let create_b = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9933)),
+        actor_b,
+        ActorType::Human,
+        1_500,
+        1,
+        DomainAction::CreateTask {
+            task_id,
+            title: "Task".to_string(),
+            notes: "Draft B".to_string(),
+            processing: ProcessingState::Inbox,
+            parent: None,
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+    );
+
+    let mut order_1 = SyncState::new();
+    let _ = apply_remote_ops(&mut order_1, &[create_a.clone(), update_a.clone(), create_b.clone()], ctx);
+
+    let mut order_2 = SyncState::new();
+    let _ = apply_remote_ops(&mut order_2, &[create_a, create_b, update_a], ctx);
+
+    assert_eq!(order_1.workspace.tasks[&task_id].notes, order_2.workspace.tasks[&task_id].notes);
+    assert!(!order_1.workspace.tasks[&task_id].notes.contains("Initial draft A"));
 }
