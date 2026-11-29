@@ -117,6 +117,22 @@ export interface SyncSnapshotResponse {
   server_time_ms: number;
 }
 
+export type PresenceEntityKind = 'task' | 'project';
+
+/**
+ * Ephemeral soft editing presence record matching
+ * `opending_server::realtime::hub::EditingPresenceRecord`.
+ */
+export interface EditingPresenceRecord {
+  entity_kind: PresenceEntityKind;
+  entity_id: string;
+  user_id: string;
+  display_name: string;
+  client_id: string;
+  field?: string;
+  expires_at_ms: number;
+}
+
 /**
  * Compact live delta frame matching `opending_server::realtime::hub::LiveDeltaEvent`.
  */
@@ -138,6 +154,20 @@ export type LiveDeltaEvent =
   | {
       type: 'resync_required';
       reason: string;
+    }
+  | {
+      type: 'presence_update';
+      entity_kind: PresenceEntityKind;
+      entity_id: string;
+      editors: EditingPresenceRecord[];
+      revision: number;
+      server_time_ms: number;
+    }
+  | {
+      type: 'presence_snapshot';
+      entries: EditingPresenceRecord[];
+      revision: number;
+      server_time_ms: number;
     };
 
 export type SyncState =

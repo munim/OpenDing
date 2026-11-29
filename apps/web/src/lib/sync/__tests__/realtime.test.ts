@@ -16,11 +16,16 @@ class FakeWebSocket implements WebSocketLike {
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
   onclose: ((event: CloseEvent) => void) | null = null;
+  sent: string[] = [];
   closed = false;
 
   constructor(url: string) {
     this.url = url;
     FakeWebSocket.instances.push(this);
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
   }
 
   triggerOpen(): void {
@@ -225,5 +230,88 @@ describe('RealtimeClient', () => {
     expect(client.getState()).toBe('websocket');
 
     client.disconnect();
+  });
+
+  it('parses presence_update and presence_snapshot frames and supports sendJson over open WS', () => {
+    const sampleEditor = {
+      entity_kind: 'task',
+      entity_id: 'task-1',
+      user_id: 'user-1',
+      display_name: 'Alice',
+      client_id: 'dev-1:tab-1',
+      field: 'title',
+      expires_at_ms: 99_999,
+    };
+
+    expect(
+      parseLiveDeltaEvent(
+        JSON.stringify({
+          type: 'presence_update',
+          entity_kind: 'task',
+          entity_id: 'task-1',
+          editors: [sampleEditor],
+          revision: 4,
+          server_time_ms: 70_000,
+        }),
+      ),
+    ).toEqual({
+      type: 'presence_update',
+      entity_kind: 'task',
+      entity_id: 'task-1',
+      editors: [sampleEditor],
+      revision: 4,
+      server_time_ms: 70_000,
+    });
+
+    expect(
+      parseLiveDeltaEvent(
+        JSON.stringify({
+          type: 'presence_snapshot',
+          entries: [sampleEditor],
+          revision: 5,
+          server_time_ms: 70_000,
+        }),
+      ),
+    ).toEqual({
+      type: 'presence_snapshot',
+      entries: [sampleEditor],
+      revision: 5,
+      server_time_ms: 70_000,
+    });
+
+    // Missing revision is rejected
+    expect(
+      parseLiveDeltaEvent(
+        JSON.stringify({
+          type: 'presence_update',
+          entity_kind: 'task',
+          entity_id: 'task-1',
+          editors: [sampleEditor],
+          server_time_ms: 70_000,
+        }),
+      ),
+    ).toBeNull();
+
+    const client = new RealtimeClient({
+      WebSocket: FakeWebSocket,
+      EventSource: FakeEventSource,
+      onEvent: () => undefined,
+    });
+
+    // Disconnected -> sendJson returns false
+    expect(client.sendJson({ type: 'presence_heartbeat' })).toBe(false);
+
+    client.connect({ baseUrl: 'http://127.0.0.1:4180' });
+    // Still connecting -> sendJson returns false
+    expect(client.sendJson({ type: 'presence_heartbeat' })).toBe(false);
+
+    FakeWebSocket.instances[0].triggerOpen();
+    expect(client.sendJson({ type: 'presence_heartbeat', entity_kind: 'task' })).toBe(true);
+    expect(FakeWebSocket.instances[0].sent).toEqual([
+      JSON.stringify({ type: 'presence_heartbeat', entity_kind: 'task' }),
+    ]);
+
+    client.disconnect();
+    expect(client.sendJson({ type: 'presence_clear' })).toBe(false);
   });
 });
