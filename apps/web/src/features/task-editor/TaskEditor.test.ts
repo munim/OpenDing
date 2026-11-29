@@ -463,12 +463,15 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(callbacks.onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('locks card minHeight on outside pointerdown so blurring a tall notes field cannot shift lower rows before click', async () => {
+  it('locks card rendered height strictly (no shrink or grow) on outside pointerdown through notes blur and restores prior styles', async () => {
     const { view, callbacks } = renderEditor({
-      task: makeTask({ notes: 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5' }),
+      task: makeTask({ notes: '- Item 1\n- Item 2\n- Item 3\n- Item 4' }),
     });
     const card = view.container.querySelector<HTMLElement>('[data-testid="task-editor-card"]')!;
     const notesTextarea = screen.getByTestId('task-editor-notes') as HTMLTextAreaElement;
+
+    // Seed prior inline styles to verify clean restoration on release
+    card.style.overflow = 'visible';
 
     vi.spyOn(card, 'getBoundingClientRect').mockReturnValue({
       x: 0,
@@ -484,21 +487,30 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
 
     notesTextarea.focus();
     await fireEvent.pointerDown(document.body);
-    // Simulate blur shrinking a multiline notes widget between mousedown and mouseup
+    // Simulate blur shrinking or growing a multiline notes widget between mousedown and mouseup
     await fireEvent.blur(notesTextarea);
 
+    expect(card.style.height).toBe('240px');
     expect(card.style.minHeight).toBe('240px');
+    expect(card.style.maxHeight).toBe('240px');
+    expect(card.style.overflow).toBe('hidden');
     expect(callbacks.onClose).not.toHaveBeenCalled();
 
-    // If gesture cancels instead of clicking, height lock releases cleanly
+    // If gesture cancels instead of clicking, height lock releases and restores prior inline styles
     await fireEvent.pointerCancel(document.body);
+    expect(card.style.height).toBe('');
     expect(card.style.minHeight).toBe('');
+    expect(card.style.maxHeight).toBe('');
+    expect(card.style.overflow).toBe('visible');
     expect(callbacks.onClose).not.toHaveBeenCalled();
 
-    // Full outside click keeps card height locked through blur until click triggers close
+    // Full outside click keeps card height strictly locked through blur until click triggers close
     await fireEvent.pointerDown(document.body);
     await fireEvent.blur(notesTextarea);
+    expect(card.style.height).toBe('240px');
     expect(card.style.minHeight).toBe('240px');
+    expect(card.style.maxHeight).toBe('240px');
+    expect(card.style.overflow).toBe('hidden');
 
     await fireEvent.pointerUp(document.body);
     await fireEvent.click(document.body);

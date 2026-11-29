@@ -536,11 +536,17 @@
 
     // Defer outside dismissal from pointerdown to click (capture phase) so collapsing
     // the card never shifts lower sibling rows out from under the pointer before mouseup/click.
-    // Also lock cardEl minHeight on eligible outside pointerdown so blurring a tall notes field
-    // (e.g. MarkdownNotes swapping textarea -> preview on mousedown/blur) cannot shrink the card
-    // before mouseup/click lands on a lower row.
+    // Also lock cardEl's rendered height strictly (height + minHeight + maxHeight + overflow)
+    // on eligible outside pointerdown so blurring a notes field (e.g. MarkdownNotes swapping
+    // textarea -> preview on mousedown/blur) can neither shrink nor grow the card before mouseup.
     let outsidePointerDownEligible: boolean | null = null;
     let heightUnlockTimer: ReturnType<typeof setTimeout> | null = null;
+    let priorCardBoxStyles: {
+      height: string;
+      minHeight: string;
+      maxHeight: string;
+      overflow: string;
+    } | null = null;
 
     const clearHeightUnlockTimer = (): void => {
       if (heightUnlockTimer !== null) {
@@ -553,16 +559,33 @@
       clearHeightUnlockTimer();
       if (!cardEl) return;
       const height = cardEl.getBoundingClientRect().height;
-      if (height > 0) {
-        cardEl.style.minHeight = `${height}px`;
+      if (height <= 0) return;
+      if (priorCardBoxStyles === null) {
+        priorCardBoxStyles = {
+          height: cardEl.style.height,
+          minHeight: cardEl.style.minHeight,
+          maxHeight: cardEl.style.maxHeight,
+          overflow: cardEl.style.overflow,
+        };
       }
+      const px = `${height}px`;
+      cardEl.style.height = px;
+      cardEl.style.minHeight = px;
+      cardEl.style.maxHeight = px;
+      cardEl.style.overflow = 'hidden';
     };
 
     const unlockCardHeight = (): void => {
       clearHeightUnlockTimer();
-      if (cardEl) {
-        cardEl.style.minHeight = '';
+      if (!cardEl || priorCardBoxStyles === null) {
+        priorCardBoxStyles = null;
+        return;
       }
+      cardEl.style.height = priorCardBoxStyles.height;
+      cardEl.style.minHeight = priorCardBoxStyles.minHeight;
+      cardEl.style.maxHeight = priorCardBoxStyles.maxHeight;
+      cardEl.style.overflow = priorCardBoxStyles.overflow;
+      priorCardBoxStyles = null;
     };
 
     const onDocumentPointerDown = (event: PointerEvent): void => {
