@@ -6,8 +6,8 @@
 use objc2::MainThreadMarker;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSFloatingWindowLevel, NSRunningApplication, NSWindow,
-    NSWindowCollectionBehavior, NSWorkspace,
+    NSApplication, NSApplicationActivationOptions, NSFloatingWindowLevel, NSRunningApplication,
+    NSWindow, NSWindowCollectionBehavior, NSWorkspace,
 };
 use tauri::WebviewWindow;
 
@@ -53,7 +53,48 @@ pub fn configure_hud_window(window: &WebviewWindow) -> Result<(), String> {
             ns_window.setCollectionBehavior(hud_collection_behavior());
             ns_window.setLevel(NSFloatingWindowLevel);
             ns_window.setHidesOnDeactivate(false);
+            ns_window.setHasShadow(false);
         }
+    });
+
+    Ok(())
+}
+
+/// Reveals and focuses ONLY the `quick-entry` HUD window without raising OpenDing's `main` window.
+///
+/// Uses `NSRunningApplication::currentApplication().activateWithOptions(ActivateIgnoringOtherApps)`
+/// WITHOUT `ActivateAllWindows` so macOS delivers keyboard input to the floating HUD while leaving
+/// the user's previous application and OpenDing's main window in their existing Z-order.
+pub fn show_and_focus_hud(window: &WebviewWindow) -> Result<(), String> {
+    window
+        .show()
+        .map_err(|err| format!("failed to show quick-entry window: {err}"))?;
+
+    let raw_ns_window = window
+        .ns_window()
+        .map_err(|err| format!("failed to obtain NSWindow handle: {err}"))?;
+    if raw_ns_window.is_null() {
+        return Err("NSWindow handle was null".to_string());
+    }
+
+    autoreleasepool(|_| {
+        // SAFETY: Called on the macOS AppKit main thread with a valid Tauri-owned `NSWindow`.
+        unsafe {
+            let ns_window = &*(raw_ns_window.cast::<NSWindow>());
+            ns_window.setCollectionBehavior(hud_collection_behavior());
+            ns_window.setLevel(NSFloatingWindowLevel);
+            ns_window.setHidesOnDeactivate(false);
+            ns_window.setHasShadow(false);
+            ns_window.orderFrontRegardless();
+            ns_window.makeKeyAndOrderFront(None);
+        }
+
+        // Activate ONLY the key HUD window without `ActivateAllWindows` so the main app window
+        // stays behind the user's current workspace.
+        let current_app = NSRunningApplication::currentApplication();
+        #[allow(deprecated)]
+        let _ = current_app
+            .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
     });
 
     Ok(())
@@ -90,6 +131,13 @@ pub fn restore_app_handle(handle: &PreviousAppHandle) -> bool {
         let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
             return false;
         };
+
+        // On macOS 14+, explicitly yield activation cooperatively to the previous app before
+        // activating it so focus returns reliably even when OpenDing's HUD was just key.
+        if let Some(mtm) = MainThreadMarker::new() {
+            let ns_app = NSApplication::sharedApplication(mtm);
+            ns_app.yieldActivationToApplication(&app);
+        }
 
         #[allow(deprecated)]
         app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)

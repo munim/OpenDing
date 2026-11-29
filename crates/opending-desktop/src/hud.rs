@@ -438,6 +438,12 @@ pub trait HudWindowDriver {
     fn emit_reset(&self, payload: &QuickEntryResetPayload) -> Result<(), String>;
     /// Captures the previously active external OS application handle.
     fn capture_previous_app(&self) -> Option<PreviousAppHandle>;
+    /// Returns `true` when OpenDing's own `main` window already has OS focus.
+    fn is_main_focused(&self) -> bool {
+        false
+    }
+    /// Clears any cached global previous-app handle without activating another application.
+    fn clear_previous_app(&self) {}
     /// Restores OS focus to the previously active external OS application handle.
     fn restore_previous_app(&self, handle: Option<&PreviousAppHandle>) -> bool;
 }
@@ -592,6 +598,10 @@ impl HudController {
         let was_visible = self.visible.swap(false, Ordering::AcqRel);
         self.sub_picker_open.store(false, Ordering::Release);
 
+        // Inspect `main` focus BEFORE hiding the HUD so macOS AppKit promoting `main` to key
+        // window as a side effect of hiding the HUD does not suppress external-app restoration.
+        let main_already_focused = driver.is_main_focused();
+
         let previous = self
             .previous_app
             .lock()
@@ -610,7 +620,9 @@ impl HudController {
             return Err(err);
         }
 
-        if was_visible || previous.is_some() {
+        if main_already_focused {
+            driver.clear_previous_app();
+        } else if was_visible || previous.is_some() {
             let _ = driver.restore_previous_app(previous.as_ref());
         }
         Ok(())
@@ -728,13 +740,7 @@ impl HudWindowDriver for TauriHudDriver<'_> {
 
     fn show_and_focus_hud(&self) -> Result<(), String> {
         let window = self.hud_window()?;
-        window
-            .show()
-            .map_err(|err| format!("failed to show quick-entry window: {err}"))?;
-        window
-            .set_focus()
-            .map_err(|err| format!("failed to focus quick-entry window: {err}"))?;
-        Ok(())
+        window_platform::show_and_focus_hud(&window)
     }
 
     fn hide_hud(&self) -> Result<(), String> {
@@ -755,6 +761,17 @@ impl HudWindowDriver for TauriHudDriver<'_> {
 
     fn capture_previous_app(&self) -> Option<PreviousAppHandle> {
         window_platform::capture_previous_app()
+    }
+
+    fn is_main_focused(&self) -> bool {
+        self.app
+            .get_webview_window("main")
+            .and_then(|win| win.is_focused().ok())
+            .unwrap_or(false)
+    }
+
+    fn clear_previous_app(&self) {
+        window_platform::store_previous_app(None);
     }
 
     fn restore_previous_app(&self, handle: Option<&PreviousAppHandle>) -> bool {
@@ -780,6 +797,7 @@ pub fn prewarm_quick_entry(app: &App) -> tauri::Result<()> {
             .inner_size(HUD_WIDTH, HUD_DEFAULT_HEIGHT)
             .decorations(false)
             .transparent(true)
+            .shadow(false)
             .always_on_top(true)
             .skip_taskbar(true)
             .visible(false)
@@ -1333,5 +1351,84 @@ mod tests {
         assert_eq!(pos_frac.x, 1920 + 875);
         // HUD physical height at 1.5x is 480px; upper third => (1440 - 480)/3 = 320px
         assert_eq!(pos_frac.y, 320);
+    }
+
+    #[test]
+    fn hud_controller_checks_main_focus_before_hide_to_avoid_macos_promotion_race() {
+        struct MainPromotionDriver {
+            main_focused: AtomicBool,
+            promote_main_on_hide: bool,
+            restore_count: AtomicUsize,
+            clear_count: AtomicUsize,
+        }
+
+        impl HudWindowDriver for MainPromotionDriver {
+            fn active_physical_monitor_and_cursor(
+                &self,
+            ) -> (Option<PhysicalMonitorRect>, Option<ScreenPoint>) {
+                (None, None)
+            }
+            fn should_position(&self) -> bool {
+                false
+            }
+            fn set_physical_position(&self, _position: PhysicalHudPosition) -> Result<(), String> {
+                Ok(())
+            }
+            fn set_size(&self, _width: f64, _height: f64) -> Result<(), String> {
+                Ok(())
+            }
+            fn show_and_focus_hud(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn hide_hud(&self) -> Result<(), String> {
+                if self.promote_main_on_hide {
+                    self.main_focused.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            fn emit_reset(&self, _payload: &QuickEntryResetPayload) -> Result<(), String> {
+                Ok(())
+            }
+            fn capture_previous_app(&self) -> Option<PreviousAppHandle> {
+                Some(PreviousAppHandle::synthetic(55))
+            }
+            fn is_main_focused(&self) -> bool {
+                self.main_focused.load(Ordering::SeqCst)
+            }
+            fn clear_previous_app(&self) {
+                self.clear_count.fetch_add(1, Ordering::SeqCst);
+            }
+            fn restore_previous_app(&self, handle: Option<&PreviousAppHandle>) -> bool {
+                self.restore_count.fetch_add(1, Ordering::SeqCst);
+                handle == Some(&PreviousAppHandle::synthetic(55))
+            }
+        }
+
+        // Case 1: main is NOT focused before hide, but OS promotes main during hide_hud() ->
+        // must still restore the previous external app.
+        let controller = HudController::new();
+        let driver = MainPromotionDriver {
+            main_focused: AtomicBool::new(false),
+            promote_main_on_hide: true,
+            restore_count: AtomicUsize::new(0),
+            clear_count: AtomicUsize::new(0),
+        };
+        let _ = controller.show_with_driver(&driver, None).unwrap();
+        controller.hide_with_driver(&driver).unwrap();
+        assert_eq!(driver.restore_count.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.clear_count.load(Ordering::SeqCst), 0);
+
+        // Case 2: user explicitly focused main BEFORE hide -> must NOT yank focus away.
+        let controller2 = HudController::new();
+        let driver2 = MainPromotionDriver {
+            main_focused: AtomicBool::new(true),
+            promote_main_on_hide: false,
+            restore_count: AtomicUsize::new(0),
+            clear_count: AtomicUsize::new(0),
+        };
+        let _ = controller2.show_with_driver(&driver2, None).unwrap();
+        controller2.hide_with_driver(&driver2).unwrap();
+        assert_eq!(driver2.restore_count.load(Ordering::SeqCst), 0);
+        assert_eq!(driver2.clear_count.load(Ordering::SeqCst), 1);
     }
 }

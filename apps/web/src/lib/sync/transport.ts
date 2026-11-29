@@ -1,3 +1,4 @@
+import { fetchViaTauriHttpProxy, hasTauriHttpProxy } from '../engine/tauri-http-proxy';
 import {
   DEFAULT_CLIENT_PULL_LIMIT,
   type ApiErrorBody,
@@ -134,8 +135,10 @@ async function handleResponse<T>(response: Response): Promise<T> {
 
 export class SyncHttpTransport {
   private readonly fetchImpl: FetchLike;
+  private readonly hasCustomFetch: boolean;
 
   constructor(options: SyncHttpTransportOptions = {}) {
+    this.hasCustomFetch = Boolean(options.fetch);
     this.fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   }
 
@@ -145,16 +148,29 @@ export class SyncHttpTransport {
     init: { method: 'GET' | 'POST'; body?: unknown },
   ): Promise<T> {
     const url = `${normalizeBaseUrl(config.baseUrl)}${path}`;
+    const serializedBody = init.body !== undefined ? JSON.stringify(init.body) : undefined;
+
     let response: Response;
     try {
-      response = await this.fetchImpl(url, {
-        method: init.method,
-        headers: buildHeaders(config, init.body !== undefined),
-        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-        credentials: config.credentials ?? 'include',
-      });
+      if (!this.hasCustomFetch && !config.accessToken?.trim() && hasTauriHttpProxy()) {
+        const proxied = await fetchViaTauriHttpProxy(url, {
+          method: init.method,
+          body: serializedBody,
+        });
+        if (!proxied) {
+          throw new Error('Tauri HTTP proxy unavailable');
+        }
+        response = proxied;
+      } else {
+        response = await this.fetchImpl(url, {
+          method: init.method,
+          headers: buildHeaders(config, init.body !== undefined),
+          body: serializedBody,
+          credentials: config.credentials ?? 'include',
+        });
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Network request failed';
+      const msg = err instanceof Error ? err.message : String(err || 'Network request failed');
       throw new SyncNetworkError(msg, err);
     }
 

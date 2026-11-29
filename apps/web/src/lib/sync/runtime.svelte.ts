@@ -343,8 +343,13 @@ export class SyncRuntime {
     this.bootstrapped = this.cursor > 0;
     this.attachLifecycleListeners();
 
-    // Optional local-only task merge on fresh sign-in (`cursor === 0`).
-    if (config.mergeLocalOnSignIn && this.cursor === 0 && this.rawEngine) {
+    // Optional local-only task merge on fresh sign-in (`cursor === 0` with empty outbox).
+    if (
+      config.mergeLocalOnSignIn &&
+      this.cursor === 0 &&
+      this.pendingOps === 0 &&
+      this.rawEngine
+    ) {
       try {
         const localJson = await this.rawEngine.exportJson();
         if (this.isStale(gen, config)) return;

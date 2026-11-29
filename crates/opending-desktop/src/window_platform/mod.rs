@@ -261,6 +261,24 @@ pub fn configure_hud_window(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
+/// Shows and focuses ONLY the `quick-entry` HUD window without raising the `main` app window.
+pub fn show_and_focus_hud(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::show_and_focus_hud(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window
+            .show()
+            .map_err(|err| format!("failed to show quick-entry window: {err}"))?;
+        window
+            .set_focus()
+            .map_err(|err| format!("failed to focus quick-entry window: {err}"))?;
+        Ok(())
+    }
+}
+
 /// Captures the currently active external OS application handle and saves it for later restoration.
 #[must_use]
 pub fn capture_previous_app() -> Option<PreviousAppHandle> {

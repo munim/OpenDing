@@ -452,6 +452,7 @@ pub fn run() {
             commands::quick_entry_hide,
             commands::quick_entry_resize,
             commands::quick_entry_set_picker_open,
+            commands::auth_http_request,
             deep_link::take_pending_deep_link,
             hotkey::hotkey_get_status,
             hotkey::hotkey_update_binding,
