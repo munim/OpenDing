@@ -777,4 +777,83 @@ describe('M1-11 Mobile Interactions components', () => {
     await vi.waitFor(() => expect(onDuplicate).toHaveBeenCalledWith('t-mob-b'));
     clearFieldDraft(makeDraftKey('task', 't-mob-a', 'title'));
   });
+
+  it('MobileTaskEditor supports soft read-only presence, recovered draft lock, Edit anyway override, mid-edit protection, visibility restore, Viewer lock, and entity-scoped presence lifecycle', async () => {
+    const began: Array<{ id: string; field?: string }> = [];
+    const ended: string[] = [];
+    const taskA = makeTask({ id: 't-mob-pres-a', title: 'Mob A', notes: 'Notes A' });
+    const taskB = makeTask({ id: 't-mob-pres-b', title: 'Mob B', notes: '' });
+    saveFieldDraft(makeDraftKey('task', taskA.id, 'title'), 'Recovered Mob A', 'Mob A');
+    const onSaveContent = vi.fn();
+
+    const view = renderMobileEditor({
+      task: taskA,
+      editingNotice: 'Editing on another device',
+      onSaveContent,
+      onBeginEditing: (id, field) => began.push({ id, field }),
+      onEndEditing: (id) => ended.push(id),
+    });
+
+    const titleInput = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    const notesInput = screen.getByLabelText('Task notes') as HTMLTextAreaElement;
+    expect(screen.getByTestId('mobile-task-editor-presence-banner')).toHaveTextContent(
+      'Editing on another device',
+    );
+    // Recovered draft stays soft-locked until Edit anyway
+    expect(titleInput.value).toBe('Recovered Mob A');
+    expect(titleInput).toBeDisabled();
+    expect(notesInput).toBeDisabled();
+    expect(screen.getByTestId('mob-pill-when')).not.toBeDisabled();
+    expect(began).toEqual([]);
+    expect(onSaveContent).not.toHaveBeenCalled();
+
+    // Unlock via Edit anyway
+    await fireEvent.click(screen.getByTestId('presence-edit-anyway'));
+    expect(titleInput).not.toBeDisabled();
+    expect(notesInput).not.toBeDisabled();
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+
+    await fireEvent.focus(titleInput);
+    expect(began).toEqual([{ id: 't-mob-pres-a', field: 'title' }]);
+
+    // Switching to taskB without blurring ends presence for outgoing taskA via shared callback
+    await view.rerender({
+      task: taskB,
+      editingNotice: null,
+    });
+    expect(ended).toEqual(['t-mob-pres-a']);
+
+    // Mid-edit remote presence arrives on taskB -> must NOT yank focus or disable input
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Editing B' } });
+    await view.rerender({
+      task: taskB,
+      editingNotice: 'Alice is editing',
+    });
+    expect(titleInput).not.toBeDisabled();
+    expect(titleInput.value).toBe('Editing B');
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+
+    // Hide ends lease; returning visible reacquires lease on focused field
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(ended).toEqual(['t-mob-pres-a', 't-mob-pres-b']);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(began[began.length - 1]).toEqual({ id: 't-mob-pres-b', field: 'title' });
+
+    // Done closes and ends editing for taskB
+    await fireEvent.click(screen.getByTestId('inline-task-editor-done'));
+    expect(ended).toEqual(['t-mob-pres-a', 't-mob-pres-b', 't-mob-pres-b']);
+
+    // Hard Viewer readOnly never renders Edit anyway
+    await view.rerender({
+      task: taskB,
+      readOnly: true,
+      editingNotice: 'Alice is editing',
+    });
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+    clearFieldDraft(makeDraftKey('task', taskA.id, 'title'));
+    clearFieldDraft(makeDraftKey('task', taskB.id, 'title'));
+  });
 });

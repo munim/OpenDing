@@ -8,6 +8,7 @@
     resolveFieldDraftKey,
     saveFieldDraft,
   } from '../../lib/drafts';
+  import { EditingPresenceBanner } from '../presence';
 
   interface Props {
     projectId?: string;
@@ -16,6 +17,9 @@
     readOnly?: boolean;
     draftScope?: string;
     placeholder?: string;
+    editingNotice?: string | null;
+    onBeginEditing?: (projectId: string, field?: string) => void;
+    onEndEditing?: (projectId: string) => void;
     onNotesChange?: (
       nextNotes: string,
       projectId?: string,
@@ -32,6 +36,9 @@
     readOnly = false,
     draftScope,
     placeholder = 'Write project description or notes…',
+    editingNotice = null,
+    onBeginEditing,
+    onEndEditing,
     onNotesChange,
     onExpandedChange,
     onEditingChange,
@@ -42,16 +49,62 @@
   let trackedDraftScope = '';
   let trackedProjectId: string | undefined = undefined;
   let trackedReadOnly = false;
+  let trackedSoftLocked = false;
   let draftNotes = $state('');
   let lastCommittedNotes = $state('');
   let notesFocused = $state(false);
+  let hasLiveSessionEdit = $state(false);
+  let editAnywayOverride = $state(false);
+  let activePresenceProjectId: string | null = null;
+  let activePresenceTrackKey: string | null = null;
+  let presenceLeaseGen = 0;
+  let activeLeaseGen = 0;
   let notesDraftKey: string | null = null;
   let notesDraftToken: string | null = null;
   const pendingSavesByFieldKey: Record<string, number> = {};
   const pendingSavesByProject: Record<string, Promise<boolean>> = {};
 
+  function projectSaveKey(scope: string, key: string): string {
+    return `${scope}:${key}`;
+  }
+
   function fieldPendingKey(scope: string, key: string): string {
     return `${scope}:${key}:notes`;
+  }
+
+  const hasUncommittedLocalEdit = $derived(
+    !readOnly && hasLiveSessionEdit && draftNotes !== lastCommittedNotes,
+  );
+  const isLocallyEditing = $derived(notesFocused || hasUncommittedLocalEdit);
+  const effectiveTextReadOnly = $derived(
+    readOnly || (Boolean(editingNotice) && !editAnywayOverride && !isLocallyEditing),
+  );
+  const isSoftReadOnly = $derived(!readOnly && Boolean(editingNotice) && !isLocallyEditing);
+  const isOverrideActive = $derived(
+    !readOnly && Boolean(editingNotice) && (editAnywayOverride || isLocallyEditing),
+  );
+
+  function emitBeginEditing(): void {
+    if (readOnly || effectiveTextReadOnly) return;
+    const id = trackedProjectId ?? projectId;
+    if (!id) return;
+    const scope = trackedDraftScope || draftScope || getDraftScope();
+    const trackKey = `${scope}:${id}`;
+    if (activePresenceProjectId === id && activePresenceTrackKey === trackKey) return;
+    activePresenceProjectId = id;
+    activePresenceTrackKey = trackKey;
+    presenceLeaseGen += 1;
+    activeLeaseGen = presenceLeaseGen;
+    onBeginEditing?.(id, 'notes');
+  }
+
+  function emitEndEditing(): void {
+    if (activePresenceProjectId === null) return;
+    const id = activePresenceProjectId;
+    activePresenceProjectId = null;
+    activePresenceTrackKey = null;
+    activeLeaseGen = 0;
+    onEndEditing?.(id);
   }
 
   function getPendingCount(scope: string, key: string): number {
@@ -90,6 +143,9 @@
           notesDraftToken = null;
         }
       }
+      if (trackedProjectKey === targetProjectKey && draftNotes === nextNotes) {
+        hasLiveSessionEdit = false;
+      }
       return true;
     };
     const onError = (): boolean => {
@@ -105,7 +161,8 @@
           ? onNotesChange?.(nextNotes, targetProjectId, capturedScope)
           : onNotesChange?.(nextNotes, targetProjectId);
       if (result && typeof (result as PromiseLike<boolean | void>).then === 'function') {
-        const prevForProj = pendingSavesByProject[targetProjectKey];
+        const saveKey = projectSaveKey(capturedScope, targetProjectKey);
+        const prevForProj = pendingSavesByProject[saveKey];
         const savePromise = Promise.resolve(result).then(
           (ok) => (ok === false ? onError() : onSuccess()),
           () => onError(),
@@ -118,11 +175,11 @@
               )
             : savePromise
         ).finally(() => {
-          if (pendingSavesByProject[targetProjectKey] === tracked) {
-            delete pendingSavesByProject[targetProjectKey];
+          if (pendingSavesByProject[saveKey] === tracked) {
+            delete pendingSavesByProject[saveKey];
           }
         });
-        pendingSavesByProject[targetProjectKey] = tracked;
+        pendingSavesByProject[saveKey] = tracked;
         return tracked;
       }
       if (result === false) {
@@ -134,15 +191,18 @@
     }
   }
 
-  function flushNotesNow(): Promise<boolean> {
+  function flushNotesNow(allowWhenAuthorized = false): Promise<boolean> {
     const targetKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
-    if (readOnly) return pendingSavesByProject[targetKey] ?? Promise.resolve(true);
-    const targetProjectId = trackedProjectId;
     const capturedScope = trackedDraftScope || draftScope || getDraftScope();
+    const saveKey = projectSaveKey(capturedScope, targetKey);
+    if (readOnly || (effectiveTextReadOnly && !allowWhenAuthorized)) {
+      return pendingSavesByProject[saveKey] ?? Promise.resolve(true);
+    }
+    const targetProjectId = trackedProjectId;
     const nextNotes = draftNotes;
     const prevBaseline = lastCommittedNotes;
     if (nextNotes === prevBaseline) {
-      return pendingSavesByProject[targetKey] ?? Promise.resolve(true);
+      return pendingSavesByProject[saveKey] ?? Promise.resolve(true);
     }
     const capturedKey = notesDraftKey;
     const capturedToken = notesDraftToken;
@@ -171,8 +231,9 @@
       const prevKey = untrack(() => trackedProjectKey);
       const prevProjectId = trackedProjectId;
       const prevReadOnly = trackedReadOnly;
+      const prevSoftLocked = trackedSoftLocked;
       const prevScope = trackedDraftScope || currentScope;
-      if (prevKey !== null && !prevReadOnly && !scopeChanged) {
+      if (prevKey !== null && !prevReadOnly && !prevSoftLocked && !scopeChanged) {
         const prevNotes = untrack(() => draftNotes);
         const prevBaseline = untrack(() => lastCommittedNotes);
         if (prevNotes !== prevBaseline) {
@@ -188,12 +249,18 @@
         }
       }
 
+      emitEndEditing();
       trackedProjectKey = nextKey;
       trackedDraftScope = currentScope;
       trackedProjectId = nextProjectId;
       trackedReadOnly = currentReadOnly;
+      editAnywayOverride = false;
+      hasLiveSessionEdit = false;
+      const incomingNotice = untrack(() => Boolean(editingNotice));
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-      notesFocused = !currentReadOnly && Boolean(textareaEl && activeEl === textareaEl);
+      const reusedFocus =
+        !currentReadOnly && !incomingNotice && Boolean(textareaEl && activeEl === textareaEl);
+      notesFocused = reusedFocus;
       lastCommittedNotes = incomingNotes;
 
       const recovered =
@@ -206,12 +273,18 @@
       draftNotes = recovered?.value ?? incomingNotes;
       notesDraftKey = recovered?.storageKey ?? null;
       notesDraftToken = recovered?.token ?? null;
+      if (reusedFocus && nextProjectId) {
+        emitBeginEditing();
+      }
       return;
     }
 
     trackedReadOnly = currentReadOnly;
     if (currentReadOnly) {
       notesFocused = false;
+      editAnywayOverride = false;
+      hasLiveSessionEdit = false;
+      emitEndEditing();
       draftNotes = incomingNotes;
       lastCommittedNotes = incomingNotes;
       notesDraftKey = null;
@@ -226,6 +299,29 @@
       draftNotes = incomingNotes;
       lastCommittedNotes = incomingNotes;
     }
+  });
+
+  $effect(() => {
+    trackedSoftLocked = effectiveTextReadOnly;
+  });
+
+  $effect(() => {
+    if (!editingNotice && !notesFocused) {
+      editAnywayOverride = false;
+    }
+  });
+
+  const presenceTrackKey = $derived(
+    `${draftScope ?? getDraftScope()}:${projectId ?? '__anonymous__'}`,
+  );
+
+  $effect(() => {
+    const trackKey = presenceTrackKey;
+    return () => {
+      if (activeLeaseGen > 0 && activePresenceTrackKey === trackKey) {
+        emitEndEditing();
+      }
+    };
   });
 
   $effect(() => {
@@ -246,12 +342,13 @@
     onExpandedChange?.(expanded);
     if (expanded) {
       await tick();
-      if (!readOnly) {
+      if (!effectiveTextReadOnly) {
         textareaEl?.focus();
       }
     } else {
       notesFocused = false;
       onEditingChange?.(false);
+      emitEndEditing();
     }
   }
 
@@ -260,13 +357,14 @@
     expanded = true;
     onExpandedChange?.(true);
     await tick();
-    if (!readOnly) {
+    if (!effectiveTextReadOnly) {
       textareaEl?.focus();
     }
   }
 
   function handleInput(event: Event): void {
-    if (readOnly) return;
+    if (effectiveTextReadOnly) return;
+    hasLiveSessionEdit = true;
     const target = event.currentTarget as HTMLTextAreaElement;
     const nextValue = target.value;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
@@ -285,20 +383,24 @@
   }
 
   function handleFocus(): void {
-    if (readOnly) return;
+    if (effectiveTextReadOnly) return;
     notesFocused = true;
     onEditingChange?.(true);
+    emitBeginEditing();
   }
 
   async function handleBlur(): Promise<void> {
+    const wasAllowedToEdit = !effectiveTextReadOnly;
     notesFocused = false;
     onEditingChange?.(false);
-    if (readOnly) return;
+    emitEndEditing();
+    if (!wasAllowedToEdit) return;
     const activeScope = trackedDraftScope || draftScope || getDraftScope();
     const activeKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
     if (draftNotes === lastCommittedNotes) {
       if (getPendingCount(activeScope, activeKey) > 0) return;
       // Clean blur: adopt latest remote notes and clear owned draft.
+      hasLiveSessionEdit = false;
       draftNotes = notes;
       lastCommittedNotes = notes;
       if (notesDraftKey && notesDraftToken) {
@@ -308,25 +410,40 @@
       notesDraftToken = null;
       return;
     }
-    await flushNotesNow();
+    await flushNotesNow(wasAllowedToEdit);
   }
 
   onMount(() => {
+    const reacquirePresenceIfFocused = (): void => {
+      if (readOnly || effectiveTextReadOnly || !notesFocused) return;
+      emitBeginEditing();
+    };
     const onVisibilityChange = (): void => {
-      if (document.visibilityState === 'hidden' && !readOnly) {
-        void flushNotesNow();
+      if (document.visibilityState === 'hidden') {
+        if (!effectiveTextReadOnly) {
+          void flushNotesNow();
+        }
+        emitEndEditing();
+      } else if (document.visibilityState === 'visible') {
+        reacquirePresenceIfFocused();
       }
     };
     const onPageHide = (): void => {
-      if (!readOnly) {
+      if (!effectiveTextReadOnly) {
         void flushNotesNow();
       }
+      emitEndEditing();
+    };
+    const onPageShow = (): void => {
+      reacquirePresenceIfFocused();
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
     };
   });
 </script>
@@ -336,6 +453,22 @@
   class:mob-desc-open={expanded}
   data-testid="mob-proj-notes-wrap"
 >
+  {#if editingNotice}
+    <div class="mob-proj-presence-wrap">
+      <EditingPresenceBanner
+        notice={editingNotice}
+        softReadOnly={isSoftReadOnly}
+        overrideActive={isOverrideActive}
+        onEditAnyway={readOnly
+          ? undefined
+          : () => {
+              editAnywayOverride = true;
+            }}
+        testId="mob-proj-presence-banner"
+      />
+    </div>
+  {/if}
+
   {#if expanded}
     <textarea
       bind:this={textareaEl}
@@ -343,8 +476,8 @@
       data-testid="mob-proj-notes-editor"
       rows="4"
       value={draftNotes}
-      readonly={readOnly}
-      disabled={readOnly}
+      readonly={effectiveTextReadOnly}
+      disabled={effectiveTextReadOnly}
       {placeholder}
       aria-label="Project notes"
       oninput={handleInput}
@@ -393,6 +526,10 @@
     background: var(--card);
     border-color: var(--select-border);
     padding: 10px 12px;
+  }
+
+  .mob-proj-presence-wrap {
+    margin-bottom: 7px;
   }
 
   .proj-notes-preview {

@@ -1,5 +1,14 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import {
+    clearFieldDraftByKey,
+    getDraftScope,
+    listFieldDraftsByPrefix,
+    loadFieldDraftWithMeta,
+    makeChecklistDraftKey,
+    resolveFieldDraftKey,
+    saveFieldDraft,
+  } from '../../lib/drafts';
   import type { EngineClient, OrderEntry } from '../../lib/engine/client';
   import {
     buildOrderKeysBetween,
@@ -28,6 +37,10 @@
     items?: ChecklistItemEntity[];
     orderEntries?: readonly OrderEntry[];
     engineClient?: EngineClient | null;
+    draftScope?: string;
+    readOnly?: boolean;
+    onFocusStep?: () => void;
+    onBlurStep?: (event?: FocusEvent) => void;
     onMutated?: () => void | Promise<void>;
     onChange?: (items: ChecklistItemEntity[]) => void;
   }
@@ -37,30 +50,117 @@
     items = $bindable([]),
     orderEntries = [],
     engineClient = null,
+    draftScope,
+    readOnly = false,
+    onFocusStep,
+    onBlurStep,
     onMutated,
     onChange,
   }: Props = $props();
 
   let trackedTaskId = $state('');
+  let trackedDraftScope = '';
+  let trackedReadOnly = false;
   let steps = $state<DraftStep[]>([]);
   let newStepText = $state('');
   let focusedStepId = $state<string | null>(null);
   let focusedStepBaseline = '';
+  let footerFocused = $state(false);
+  let addInputEl = $state<HTMLInputElement | null>(null);
+  let checklistPresenceFocused = false;
+  let checklistBlurFn: ((event?: FocusEvent) => void) | null = null;
   let deferredItems: ChecklistItemEntity[] | null = null;
   let dragFromIndex = $state<number | null>(null);
   let dragOverIndex = $state<number | null>(null);
   const inputEls: Record<string, HTMLInputElement> = {};
   const lastSavedText: Record<string, string> = {};
   const committingIds: Record<string, boolean> = {};
+  const stepDraftKeys: Record<string, string> = {};
+  const stepDraftTokens: Record<string, string> = {};
+  const liveEditedStepIds: Record<string, true> = {};
+  let footerDraftKey: string | null = null;
+  let footerDraftToken: string | null = null;
+  let submittingFooterKey: string | null = null;
 
-  function toDrafts(source: readonly ChecklistItemEntity[]): DraftStep[] {
-    return source.map((item) => {
+  function clearStepDraftMeta(stepId: string): void {
+    delete stepDraftKeys[stepId];
+    delete stepDraftTokens[stepId];
+  }
+
+  function clearAllStepDraftMeta(): void {
+    for (const key of Object.keys(stepDraftKeys)) {
+      delete stepDraftKeys[key];
+    }
+    for (const key of Object.keys(stepDraftTokens)) {
+      delete stepDraftTokens[key];
+    }
+    for (const key of Object.keys(liveEditedStepIds)) {
+      delete liveEditedStepIds[key];
+    }
+    footerDraftKey = null;
+    footerDraftToken = null;
+  }
+
+  function toDrafts(
+    source: readonly ChecklistItemEntity[],
+    currentTaskId: string,
+    scope: string,
+    allowRecover: boolean,
+  ): DraftStep[] {
+    const serverIds: Record<string, true> = {};
+    const result: DraftStep[] = source.map((item) => {
+      serverIds[item.id] = true;
       lastSavedText[item.id] = item.text;
+      if (allowRecover && currentTaskId) {
+        const recovered = loadFieldDraftWithMeta(
+          makeChecklistDraftKey(currentTaskId, item.id, scope),
+          item.text,
+        );
+        if (recovered) {
+          stepDraftKeys[item.id] = recovered.storageKey;
+          stepDraftTokens[item.id] = recovered.token;
+          return {
+            ...item,
+            text: recovered.value,
+            persisted: true,
+          };
+        }
+      }
       return {
         ...item,
         persisted: true,
       };
     });
+
+    if (allowRecover && currentTaskId) {
+      const prefix = makeChecklistDraftKey(currentTaskId, '', scope);
+      const orphanDrafts = listFieldDraftsByPrefix(prefix);
+      for (const draft of orphanDrafts) {
+        if (
+          !draft.suffix ||
+          draft.suffix === '__new__' ||
+          serverIds[draft.suffix] ||
+          draft.baseValue !== '' ||
+          draft.value.trim().length === 0
+        ) {
+          continue;
+        }
+        lastSavedText[draft.suffix] = '';
+        stepDraftKeys[draft.suffix] = draft.storageKey;
+        stepDraftTokens[draft.suffix] = draft.token;
+        result.push({
+          id: draft.suffix,
+          task_id: currentTaskId,
+          text: draft.value,
+          completed: false,
+          created_at: draft.updatedAt || Date.now(),
+          updated_at: draft.updatedAt || Date.now(),
+          persisted: false,
+        });
+      }
+    }
+
+    return result;
   }
 
   function toEntities(source: readonly DraftStep[]): ChecklistItemEntity[] {
@@ -85,7 +185,8 @@
     if (deferredItems === null) return;
     const pending = deferredItems;
     deferredItems = null;
-    const incoming = toDrafts(pending);
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const incoming = toDrafts(pending, trackedTaskId || taskId, activeScope, !readOnly);
     if (justCommitted) {
       const target = incoming.find((s) => s.id === justCommitted.id);
       if (target) {
@@ -104,17 +205,56 @@
   $effect(() => {
     const currentTaskId = taskId;
     const incomingItems = items;
+    const currentReadOnly = readOnly;
+    const currentScope = draftScope ?? getDraftScope();
+    const scopeChanged = trackedDraftScope !== '' && trackedDraftScope !== currentScope;
 
-    if (trackedTaskId !== currentTaskId) {
+    if (trackedTaskId !== currentTaskId || scopeChanged) {
       trackedTaskId = currentTaskId;
+      trackedDraftScope = currentScope;
+      trackedReadOnly = currentReadOnly;
       focusedStepId = null;
       focusedStepBaseline = '';
       deferredItems = null;
-      newStepText = '';
+      clearAllStepDraftMeta();
       for (const key of Object.keys(lastSavedText)) {
         delete lastSavedText[key];
       }
-      steps = toDrafts(incomingItems);
+      steps = toDrafts(incomingItems, currentTaskId, currentScope, !currentReadOnly);
+      const recoveredFooter =
+        currentTaskId && !currentReadOnly
+          ? loadFieldDraftWithMeta(makeChecklistDraftKey(currentTaskId, '__new__', currentScope), '')
+          : null;
+      newStepText = recoveredFooter?.value ?? '';
+      footerDraftKey = recoveredFooter?.storageKey ?? null;
+      footerDraftToken = recoveredFooter?.token ?? null;
+      return;
+    }
+
+    const prevReadOnly = trackedReadOnly;
+    trackedReadOnly = currentReadOnly;
+    if (currentReadOnly) {
+      deferredItems = null;
+      for (const key of Object.keys(liveEditedStepIds)) {
+        delete liveEditedStepIds[key];
+      }
+      steps = toDrafts(incomingItems, currentTaskId, currentScope, false);
+      return;
+    }
+
+    if (prevReadOnly && !currentReadOnly) {
+      steps = toDrafts(incomingItems, currentTaskId, currentScope, true);
+      if (!newStepText.trim() && currentTaskId) {
+        const recoveredFooter = loadFieldDraftWithMeta(
+          makeChecklistDraftKey(currentTaskId, '__new__', currentScope),
+          '',
+        );
+        if (recoveredFooter) {
+          newStepText = recoveredFooter.value;
+          footerDraftKey = recoveredFooter.storageKey;
+          footerDraftToken = recoveredFooter.token;
+        }
+      }
       return;
     }
 
@@ -124,7 +264,7 @@
     }
 
     deferredItems = null;
-    const incoming = toDrafts(incomingItems);
+    const incoming = toDrafts(incomingItems, currentTaskId, currentScope, true);
     const incomingIds = new Set(incoming.map((i) => i.id));
     const unsavedDrafts = untrack(() => steps).filter(
       (s) => !s.persisted && !incomingIds.has(s.id),
@@ -356,26 +496,41 @@
     return anyDispatched;
   }
 
-  async function commitStepText(step: DraftStep, baselineOverride?: string): Promise<void> {
-    const capturedTaskId = taskId;
+  async function commitStepText(step: DraftStep, baselineOverride?: string): Promise<boolean> {
+    if (readOnly) return false;
+    const capturedTaskId = trackedTaskId || taskId;
     const capturedStepId = step.id;
     const capturedCompleted = resolveLatestCompleted(step);
-    if (committingIds[capturedStepId]) return;
+    const capturedDraftKey = stepDraftKeys[capturedStepId] ?? null;
+    const capturedDraftToken = stepDraftTokens[capturedStepId] ?? null;
+    if (committingIds[capturedStepId]) return false;
     const trimmed = step.text.trim();
     if (!trimmed) {
       if (step.persisted) {
-        await removeStep(capturedStepId, false);
+        return removeStep(capturedStepId, false);
       } else {
+        if (capturedDraftKey && capturedDraftToken) {
+          clearFieldDraftByKey(capturedDraftKey, capturedDraftToken);
+        }
+        clearStepDraftMeta(capturedStepId);
+        delete liveEditedStepIds[capturedStepId];
         // Prune empty unpersisted drafts on blur so prop sync is never blocked
         steps = steps.filter((s) => s.id !== capturedStepId);
       }
-      return;
+      return true;
     }
     const baseline =
       baselineOverride !== undefined ? baselineOverride : (lastSavedText[capturedStepId] ?? '');
     if (step.persisted && trimmed === baseline) {
       step.text = trimmed;
-      return;
+      if (capturedDraftKey && capturedDraftToken) {
+        clearFieldDraftByKey(capturedDraftKey, capturedDraftToken);
+        if (stepDraftTokens[capturedStepId] === capturedDraftToken) {
+          clearStepDraftMeta(capturedStepId);
+        }
+      }
+      delete liveEditedStepIds[capturedStepId];
+      return true;
     }
 
     committingIds[capturedStepId] = true;
@@ -392,8 +547,20 @@
         text: trimmed,
         completed: capturedCompleted,
       });
+      if (res.error) {
+        return false;
+      }
       step.persisted = true;
       lastSavedText[capturedStepId] = trimmed;
+      if (capturedDraftKey && capturedDraftToken) {
+        clearFieldDraftByKey(capturedDraftKey, capturedDraftToken);
+        if (trackedTaskId === capturedTaskId && stepDraftTokens[capturedStepId] === capturedDraftToken) {
+          clearStepDraftMeta(capturedStepId);
+        }
+      }
+      if (trackedTaskId === capturedTaskId && step.text.trim() === trimmed) {
+        delete liveEditedStepIds[capturedStepId];
+      }
       if (focusedStepId === capturedStepId) {
         focusedStepBaseline = trimmed;
       }
@@ -417,26 +584,150 @@
       } else if (res.dispatched) {
         await onMutated?.();
       }
+      return true;
     } finally {
       delete committingIds[capturedStepId];
     }
   }
 
+  function handleStepInput(step: DraftStep): void {
+    if (readOnly) return;
+    liveEditedStepIds[step.id] = true;
+    const activeTaskId = trackedTaskId || taskId;
+    if (!activeTaskId) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const storageKey = resolveFieldDraftKey(
+      makeChecklistDraftKey(activeTaskId, step.id, activeScope),
+    );
+    const base = lastSavedText[step.id] ?? '';
+    const token = saveFieldDraft(storageKey, step.text, base, stepDraftTokens[step.id] ?? null);
+    if (token) {
+      stepDraftKeys[step.id] = storageKey;
+      stepDraftTokens[step.id] = token;
+    } else {
+      clearStepDraftMeta(step.id);
+    }
+  }
+
+  function handleFooterInput(): void {
+    if (readOnly) return;
+    const activeTaskId = trackedTaskId || taskId;
+    if (!activeTaskId) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const storageKey = resolveFieldDraftKey(
+      makeChecklistDraftKey(activeTaskId, '__new__', activeScope),
+    );
+    footerDraftToken = saveFieldDraft(storageKey, newStepText, '', footerDraftToken);
+    footerDraftKey = footerDraftToken ? storageKey : null;
+  }
+
+  function flushDirtyStepsOnHide(): void {
+    if (readOnly) return;
+    const flushOne = (step: DraftStep): void => {
+      if (!liveEditedStepIds[step.id]) return;
+      const trimmed = step.text.trim();
+      const baseline = lastSavedText[step.id] ?? '';
+      if (!trimmed) {
+        if (step.persisted) {
+          void commitStepText(step, baseline);
+        }
+        return;
+      }
+      if (!step.persisted || trimmed !== baseline) {
+        void commitStepText(step, baseline);
+      }
+    };
+
+    const activeId = focusedStepId;
+    if (activeId) {
+      const activeStep = steps.find((s) => s.id === activeId);
+      if (activeStep) {
+        flushOne(activeStep);
+      }
+    }
+    for (const step of [...steps]) {
+      if (step.id === activeId) continue;
+      flushOne(step);
+    }
+  }
+
+  onMount(() => {
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'hidden') {
+        flushDirtyStepsOnHide();
+      }
+    };
+    const onPageHide = (): void => {
+      flushDirtyStepsOnHide();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  });
+
+  function emitChecklistFocus(): void {
+    if (readOnly) return;
+    checklistBlurFn = onBlurStep ?? null;
+    if (!checklistPresenceFocused) {
+      checklistPresenceFocused = true;
+      onFocusStep?.();
+    }
+  }
+
+  function emitChecklistBlur(event?: FocusEvent): void {
+    if (!checklistPresenceFocused) return;
+    const blurFn = checklistBlurFn ?? onBlurStep;
+    checklistPresenceFocused = false;
+    checklistBlurFn = null;
+    blurFn?.(event);
+  }
+
+  const checklistTrackKey = $derived(taskId);
+
+  $effect(() => {
+    const id = checklistTrackKey;
+    void id;
+    return () => {
+      if (checklistPresenceFocused) {
+        emitChecklistBlur();
+      }
+    };
+  });
+
+  $effect(() => {
+    if (readOnly && (focusedStepId !== null || footerFocused || checklistPresenceFocused)) {
+      focusedStepId = null;
+      focusedStepBaseline = '';
+      footerFocused = false;
+      emitChecklistBlur();
+    }
+  });
+
   function handleStepFocus(step: DraftStep): void {
+    if (readOnly) return;
     focusedStepId = step.id;
-    focusedStepBaseline = step.text;
+    focusedStepBaseline = lastSavedText[step.id] ?? step.text;
+    emitChecklistFocus();
   }
 
   async function handleStepBlur(step: DraftStep, event: FocusEvent): Promise<void> {
     const related = event.relatedTarget;
     const movingWithinChecklist =
-      related instanceof HTMLInputElement && Object.values(inputEls).includes(related);
+      related instanceof HTMLInputElement &&
+      (Object.values(inputEls).includes(related) || related === addInputEl);
     const wasFocused = focusedStepId === step.id;
     const baseline = wasFocused ? focusedStepBaseline : (lastSavedText[step.id] ?? '');
 
     if (wasFocused) {
       focusedStepId = null;
       focusedStepBaseline = '';
+    }
+
+    if (!movingWithinChecklist) {
+      emitChecklistBlur(event);
     }
 
     const trimmed = step.text.trim();
@@ -451,6 +742,11 @@
     if (step.persisted && trimmed === baseline) {
       // Clean blur: never upsert unchanged step; adopt remote text and deferred order.
       step.text = trimmed;
+      if (stepDraftKeys[step.id] && stepDraftTokens[step.id]) {
+        clearFieldDraftByKey(stepDraftKeys[step.id]!, stepDraftTokens[step.id]!);
+        clearStepDraftMeta(step.id);
+      }
+      delete liveEditedStepIds[step.id];
       if (deferredItems !== null) {
         if (movingWithinChecklist) {
           adoptRemoteStepTextInPlace(step.id, deferredItems);
@@ -462,9 +758,9 @@
     }
 
     const committedId = step.id;
-    await commitStepText(step, baseline);
+    const committed = await commitStepText(step, baseline);
     if (!movingWithinChecklist && focusedStepId === null && deferredItems !== null) {
-      applyDeferredItems({ id: committedId, text: trimmed });
+      applyDeferredItems(committed ? { id: committedId, text: trimmed } : undefined);
     }
   }
 
@@ -513,31 +809,67 @@
     }
   }
 
-  async function removeStep(stepId: string, shouldFocusAdjacent = true): Promise<void> {
+  async function removeStep(stepId: string, shouldFocusAdjacent = true): Promise<boolean> {
     const idx = steps.findIndex((s) => s.id === stepId);
-    if (idx === -1) return;
+    if (idx === -1) return false;
     const target = steps[idx]!;
+    const capturedTaskId = trackedTaskId || taskId;
     const focusTargetId =
       idx > 0 ? steps[idx - 1]?.id : steps[idx + 1]?.id;
 
-    if (focusedStepId === stepId) {
+    const wasFocusedStep = focusedStepId === stepId;
+    if (wasFocusedStep) {
       focusedStepId = null;
       focusedStepBaseline = '';
     }
 
+    const capturedDraftKey = stepDraftKeys[stepId] ?? null;
+    const capturedDraftToken = stepDraftTokens[stepId] ?? null;
+    const wasLiveEdited = Boolean(liveEditedStepIds[stepId]);
+    delete liveEditedStepIds[stepId];
+
     steps = steps.filter((s) => s.id !== stepId);
     emitLocal();
 
+    if (shouldFocusAdjacent && focusTargetId && steps.some((s) => s.id === focusTargetId)) {
+      await focusStep(focusTargetId);
+    } else if (wasFocusedStep && !footerFocused) {
+      emitChecklistBlur();
+    }
+
     if (target.persisted) {
       const res = await dispatchDeleteChecklistItem(engineClient, stepId);
+      if (res.error) {
+        if (trackedTaskId === capturedTaskId && !steps.some((s) => s.id === stepId)) {
+          const restored = [...steps];
+          restored.splice(Math.min(idx, restored.length), 0, target);
+          steps = restored;
+          if (wasLiveEdited) {
+            liveEditedStepIds[stepId] = true;
+          }
+          emitLocal();
+        }
+        return false;
+      }
+      if (capturedDraftKey && capturedDraftToken) {
+        clearFieldDraftByKey(capturedDraftKey, capturedDraftToken);
+        if (stepDraftTokens[stepId] === capturedDraftToken) {
+          clearStepDraftMeta(stepId);
+        }
+      }
       if (res.dispatched) {
         await onMutated?.();
       }
+      return true;
     }
 
-    if (shouldFocusAdjacent && focusTargetId) {
-      await focusStep(focusTargetId);
+    if (capturedDraftKey && capturedDraftToken) {
+      clearFieldDraftByKey(capturedDraftKey, capturedDraftToken);
+      if (stepDraftTokens[stepId] === capturedDraftToken) {
+        clearStepDraftMeta(stepId);
+      }
     }
+    return true;
   }
 
   async function reorderSteps(fromIndex: number, toIndex: number): Promise<void> {
@@ -566,7 +898,8 @@
 
   async function insertPastedLinesAt(index: number, lines: string[]): Promise<void> {
     if (lines.length === 0) return;
-    const capturedTaskId = taskId;
+    const capturedTaskId = trackedTaskId || taskId;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     const now = Date.now();
     const next = [...steps];
     const current = next[index];
@@ -604,10 +937,26 @@
         (!current.persisted || lastSavedText[current.id] !== current.text.trim()),
     );
     const toPersist = [...(currentDirty && current ? [current] : []), ...created];
+    if (capturedTaskId) {
+      for (const step of toPersist) {
+        const storageKey = resolveFieldDraftKey(
+          makeChecklistDraftKey(capturedTaskId, step.id, capturedScope),
+        );
+        const base = lastSavedText[step.id] ?? '';
+        const token = saveFieldDraft(storageKey, step.text, base, stepDraftTokens[step.id] ?? null);
+        if (token) {
+          stepDraftKeys[step.id] = storageKey;
+          stepDraftTokens[step.id] = token;
+        }
+      }
+    }
     let anyDispatched = false;
+    const persistedSet: Record<string, true> = {};
     for (const step of toPersist) {
       const trimmed = step.text.trim();
       const latestCompleted = resolveLatestCompleted(step);
+      const capturedDraftKey = stepDraftKeys[step.id] ?? null;
+      const capturedDraftToken = stepDraftTokens[step.id] ?? null;
       step.completed = latestCompleted;
       const res = await dispatchUpsertChecklistItem(engineClient, {
         itemId: step.id,
@@ -615,8 +964,19 @@
         text: trimmed,
         completed: latestCompleted,
       });
+      if (res.error) {
+        continue;
+      }
       step.persisted = true;
+      persistedSet[step.id] = true;
       lastSavedText[step.id] = trimmed;
+      if (capturedDraftKey && capturedDraftToken) {
+        clearFieldDraftByKey(capturedDraftKey, capturedDraftToken);
+        if (trackedTaskId === capturedTaskId && stepDraftTokens[step.id] === capturedDraftToken) {
+          clearStepDraftMeta(step.id);
+        }
+      }
+      delete liveEditedStepIds[step.id];
       if (focusedStepId === step.id) {
         focusedStepBaseline = trimmed;
       }
@@ -629,8 +989,9 @@
       // existing untouched steps' order keys.
       const hadDeferred = deferredItems !== null;
       const liveBaseAfterAwait = deferredItems ?? items;
-      const insertedSteps =
-        current && anchorWasNew && current.text.trim() ? [current, ...created] : created;
+      const insertedSteps = (
+        current && anchorWasNew && current.text.trim() ? [current, ...created] : created
+      ).filter((s) => Boolean(persistedSet[s.id]));
       const anchorId = anchorWasNew ? prevPersistedId : (current?.id ?? null);
       const insertAtStart = anchorWasNew && prevPersistedId === null;
 
@@ -642,10 +1003,12 @@
           insertAtStart,
         );
         deferredItems = toEntities(merged);
-      } else {
-        emitLocal();
+      } else if (insertedSteps.length > 0 || (current && persistedSet[current.id])) {
+        const confirmed = toEntities(steps.filter((s) => s.persisted));
+        items = confirmed;
+        onChange?.(confirmed);
       }
-      if (anyDispatched) {
+      if (anyDispatched && insertedSteps.length > 0) {
         await persistInsertedStepsOrder(
           insertedSteps,
           anchorId,
@@ -667,49 +1030,113 @@
   async function appendStepsFromFooter(lines: string[]): Promise<void> {
     const clean = lines.map((l) => l.trim()).filter(Boolean);
     if (clean.length === 0) return;
-    const capturedTaskId = taskId;
-    const now = Date.now();
-    const created: DraftStep[] = clean.map((text, offset) => ({
-      id: generateChecklistId(),
-      task_id: capturedTaskId,
-      text,
-      completed: false,
-      created_at: now + offset,
-      updated_at: now + offset,
-      persisted: false,
-    }));
+    const capturedTaskId = trackedTaskId || taskId;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
+    const capturedFooterKey = footerDraftKey;
+    const capturedFooterToken = footerDraftToken;
+    const capturedFooterText = newStepText;
+    const submitKey = `${capturedScope}:${capturedTaskId}:${capturedFooterToken ?? clean.join('\n')}`;
+    if (submittingFooterKey === submitKey) return;
+    submittingFooterKey = submitKey;
 
-    steps = [...steps, ...created];
-    newStepText = '';
-
-    let anyDispatched = false;
-    for (const step of created) {
-      const res = await dispatchUpsertChecklistItem(engineClient, {
-        itemId: step.id,
-        taskId: capturedTaskId,
-        text: step.text,
+    try {
+      const now = Date.now();
+      const created: DraftStep[] = clean.map((text, offset) => ({
+        id: generateChecklistId(),
+        task_id: capturedTaskId,
+        text,
         completed: false,
-      });
-      step.persisted = true;
-      lastSavedText[step.id] = step.text;
-      if (res.dispatched) anyDispatched = true;
-    }
+        created_at: now + offset,
+        updated_at: now + offset,
+        persisted: false,
+      }));
 
-    if (trackedTaskId === capturedTaskId) {
-      const hadDeferred = deferredItems !== null;
-      const liveBaseAfterAwait = deferredItems ?? items;
-      if (hadDeferred) {
-        const merged = buildMergedOrderForInsertion(null, created, liveBaseAfterAwait);
-        deferredItems = toEntities(merged);
-      } else {
-        emitLocal();
+      steps = [...steps, ...created];
+
+      let anyDispatched = false;
+      let anyError = false;
+      const persistedCreated: DraftStep[] = [];
+      const failedIds: Record<string, true> = {};
+      for (const step of created) {
+        const res = await dispatchUpsertChecklistItem(engineClient, {
+          itemId: step.id,
+          taskId: capturedTaskId,
+          text: step.text,
+          completed: false,
+        });
+        if (res.error) {
+          anyError = true;
+          failedIds[step.id] = true;
+          if (clean.length > 1 && capturedTaskId) {
+            const stepKey = resolveFieldDraftKey(
+              makeChecklistDraftKey(capturedTaskId, step.id, capturedScope),
+            );
+            const tok = saveFieldDraft(stepKey, step.text, '', stepDraftTokens[step.id] ?? null);
+            if (tok) {
+              stepDraftKeys[step.id] = stepKey;
+              stepDraftTokens[step.id] = tok;
+            }
+          }
+          continue;
+        }
+        step.persisted = true;
+        lastSavedText[step.id] = step.text;
+        persistedCreated.push(step);
+        if (res.dispatched) anyDispatched = true;
       }
-      if (anyDispatched) {
-        await persistInsertedStepsOrder(created, null, false, liveBaseAfterAwait, capturedTaskId);
+
+      if (anyError && clean.length === 1 && trackedTaskId === capturedTaskId) {
+        steps = steps.filter((s) => !failedIds[s.id]);
+      }
+
+      if (!anyError) {
+        if (capturedFooterKey && capturedFooterToken) {
+          clearFieldDraftByKey(capturedFooterKey, capturedFooterToken);
+          if (footerDraftToken === capturedFooterToken) {
+            footerDraftKey = null;
+            footerDraftToken = null;
+          }
+        }
+        if (
+          trackedTaskId === capturedTaskId &&
+          (trackedDraftScope || draftScope || getDraftScope()) === capturedScope &&
+          footerDraftToken === null &&
+          newStepText === capturedFooterText
+        ) {
+          newStepText = '';
+        }
+      }
+
+      if (trackedTaskId === capturedTaskId) {
+        const hadDeferred = deferredItems !== null;
+        const liveBaseAfterAwait = deferredItems ?? items;
+        if (hadDeferred) {
+          if (persistedCreated.length > 0) {
+            const merged = buildMergedOrderForInsertion(null, persistedCreated, liveBaseAfterAwait);
+            deferredItems = toEntities(merged);
+          }
+        } else if (persistedCreated.length > 0) {
+          const confirmed = toEntities(steps.filter((s) => s.persisted));
+          items = confirmed;
+          onChange?.(confirmed);
+        }
+        if (anyDispatched && persistedCreated.length > 0) {
+          await persistInsertedStepsOrder(
+            persistedCreated,
+            null,
+            false,
+            liveBaseAfterAwait,
+            capturedTaskId,
+          );
+          await onMutated?.();
+        }
+      } else if (anyDispatched) {
         await onMutated?.();
       }
-    } else if (anyDispatched) {
-      await onMutated?.();
+    } finally {
+      if (submittingFooterKey === submitKey) {
+        submittingFooterKey = null;
+      }
     }
   }
 
@@ -787,7 +1214,24 @@
     void insertPastedLinesAt(index, lines);
   }
 
+  function handleFooterFocus(): void {
+    if (readOnly) return;
+    footerFocused = true;
+    emitChecklistFocus();
+  }
+
+  function handleFooterBlur(event: FocusEvent): void {
+    footerFocused = false;
+    const related = event.relatedTarget;
+    const movingWithinChecklist =
+      related instanceof HTMLInputElement && Object.values(inputEls).includes(related);
+    if (!movingWithinChecklist) {
+      emitChecklistBlur(event);
+    }
+  }
+
   function handleFooterKeyDown(event: KeyboardEvent): void {
+    if (readOnly) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       void appendStepsFromFooter([newStepText]);
@@ -795,6 +1239,7 @@
   }
 
   function handleFooterPaste(event: ClipboardEvent): void {
+    if (readOnly) return;
     const raw = event.clipboardData?.getData('text/plain') ?? '';
     if (!raw.includes('\n') && !raw.includes('\r')) return;
     const lines = parsePastedChecklistLines(raw);
@@ -883,11 +1328,20 @@
           data-testid={`checklist-step-input-${step.id}`}
           placeholder="Step…"
           aria-label={`Checklist step ${index + 1}`}
+          readonly={readOnly}
+          disabled={readOnly}
           bind:value={step.text}
+          oninput={() => handleStepInput(step)}
           onfocus={() => handleStepFocus(step)}
           onblur={(e) => void handleStepBlur(step, e)}
-          onkeydown={(e) => handleStepKeyDown(index, step, e)}
-          onpaste={(e) => handleStepPaste(index, e)}
+          onkeydown={(e) => {
+            if (readOnly) return;
+            handleStepKeyDown(index, step, e);
+          }}
+          onpaste={(e) => {
+            if (readOnly) return;
+            handleStepPaste(index, e);
+          }}
         />
 
         <div class="step-actions">
@@ -927,12 +1381,18 @@
 
   <div class="step-add-row">
     <input
+      bind:this={addInputEl}
       type="text"
       class="step-add-input"
       data-testid="checklist-add-input"
       placeholder="+ Add checklist step…"
       autocomplete="off"
+      readonly={readOnly}
+      disabled={readOnly}
       bind:value={newStepText}
+      oninput={handleFooterInput}
+      onfocus={handleFooterFocus}
+      onblur={handleFooterBlur}
       onkeydown={handleFooterKeyDown}
       onpaste={handleFooterPaste}
       aria-label="Add new checklist step"

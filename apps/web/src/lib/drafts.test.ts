@@ -8,6 +8,7 @@ import {
   getDraftScope,
   loadFieldDraft,
   loadFieldDraftWithMeta,
+  makeChecklistDraftKey,
   makeDraftKey,
   resolveFieldDraftKey,
   saveFieldDraft,
@@ -278,5 +279,18 @@ describe('drafts local crash-recovery helper', () => {
     );
     await expect(pStaleOrigin).rejects.toThrow(/scope changed/i);
     expect(events).not.toContain('stale-origin-must-not-run');
+  });
+
+  it('supports account-scoped checklist step draft keys and revision-token cleanup', () => {
+    setDraftScope('user-alice');
+    const stepKey = makeChecklistDraftKey('task-1', 'step-1');
+    expect(stepKey).toBe(`${DRAFT_STORAGE_PREFIX}user-alice:checklist:task-1:step-1`);
+    const newStepKey = makeChecklistDraftKey('task-1', '__new__', 'user-bob');
+    expect(newStepKey).toBe(`${DRAFT_STORAGE_PREFIX}user-bob:checklist:task-1:__new__`);
+
+    const tok = saveFieldDraft(stepKey, 'Edited step', 'Original step');
+    expect(loadFieldDraft(stepKey, 'Original step')).toBe('Edited step');
+    clearFieldDraftByKey(stepKey, tok);
+    expect(loadFieldDraft(stepKey, 'Original step')).toBeNull();
   });
 });

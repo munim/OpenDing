@@ -86,8 +86,12 @@ export class PresenceManager {
   private readonly now: () => number;
 
   private readonly fallbackDeviceId: string;
+  // Internal non-reactive bookkeeping for timers/AbortControllers/revisions (not rendered directly).
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
   private readonly activeEdits = new Map<string, ActiveEditTarget>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
   private readonly entityTransport = new Map<string, EntityTransportState>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
   private readonly lastEntityRevision = new Map<string, number>();
   private nextClientSeq = 0;
   private lastSnapshotRevision = 0;
@@ -169,6 +173,8 @@ export class PresenceManager {
     const normalizedSelf =
       currentUserId?.trim() || this.getRemoteConfigFn?.()?.userId?.trim() || null;
     const otherNames: string[] = [];
+    // Ephemeral local deduplication set scoped to this formatting call.
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
     const seenOtherUsers = new Set<string>();
     let hasSameUserOtherDevice = false;
 

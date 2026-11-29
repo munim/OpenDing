@@ -134,9 +134,12 @@ describe('markdown parser & XSS safety', () => {
     expect(textarea.value).toBe('Initial **bold** line');
 
     await fireEvent.input(textarea, { target: { value: 'Updated *italic* `fn()`' } });
-    await fireEvent.blur(textarea);
+    expect(onCommit).not.toHaveBeenCalled();
+    const nextField = document.createElement('input');
+    const blur = new FocusEvent('blur', { relatedTarget: nextField });
+    await fireEvent(textarea, blur);
 
-    expect(onCommit).toHaveBeenCalledWith('Updated *italic* `fn()`');
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith('Updated *italic* `fn()`', blur);
     const updatedPreview = screen.getByTestId('live-notes-preview');
     expect(updatedPreview.querySelector('em')?.textContent).toBe('italic');
     expect(updatedPreview.querySelector('code')?.textContent).toBe('fn()');
@@ -170,10 +173,11 @@ describe('markdown parser & XSS safety', () => {
     expect(textarea.value).toBe('Hello world');
     expect(textarea.selectionStart).toBe(5);
     expect(textarea.selectionEnd).toBe(5);
+    expect(onCommit).not.toHaveBeenCalled();
 
     // Clean blur adopts remote update
     await fireEvent.blur(textarea);
-    expect(onCommit).toHaveBeenCalledWith('Remote synced update');
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith('Remote synced update', expect.any(FocusEvent));
     expect(screen.getByTestId('sync-notes-preview')).toHaveTextContent('Remote synced update');
   });
 
@@ -198,8 +202,9 @@ describe('markdown parser & XSS safety', () => {
     });
 
     expect(textarea.value).toBe('Local edit');
+    expect(onCommit).not.toHaveBeenCalled();
     await fireEvent.blur(textarea);
-    expect(onCommit).toHaveBeenCalledWith('Local edit');
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith('Local edit', expect.any(FocusEvent));
     expect(screen.getByTestId('dirty-notes-preview')).toHaveTextContent('Local edit');
   });
 });

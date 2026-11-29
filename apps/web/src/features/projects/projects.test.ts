@@ -604,6 +604,145 @@ describe('ProjectView (v57)', () => {
     clearFieldDraft(makeDraftKey('project', 'p-ro-1', 'notes'));
     clearFieldDraft(makeDraftKey('project', 'p-ro-2', 'notes'));
   });
+
+  it('supports soft read-only presence banner, recovered draft lock, Edit anyway unlock, Viewer suppression, mid-edit protection, visibility restore, and project-scoped focus/blur/switch emission', async () => {
+    const began: Array<{ id: string; field?: string }> = [];
+    const ended: string[] = [];
+    const projA = makeProject({ id: 'p-pres-a', title: 'Alpha', notes: 'Alpha notes' });
+    const projB = makeProject({ id: 'p-pres-b', title: 'Beta', notes: 'Beta notes' });
+    saveFieldDraft(makeDraftKey('project', projA.id, 'notes'), 'Recovered Alpha notes', 'Alpha notes');
+    const onSaveProjectNotes = vi.fn(async () => true);
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        project: projA,
+        tasks: [],
+        plans: [],
+        projects: [projA, projB],
+        areas: [],
+        tags: [],
+        headings: [],
+        checklistItems: [],
+        orderEntries: [],
+        todayIso: TODAY,
+        userId: 'u1',
+        shareRole: 'editor',
+        editingNotice: 'Alice is editing',
+        onSaveProjectNotes,
+        onBeginEditing: (id, field) => began.push({ id, field }),
+        onEndEditing: (id) => ended.push(id),
+      },
+    });
+
+    // Recovered draft stays soft read-only and is NOT flushed on hide until Edit anyway
+    expect(screen.getByTestId('project-presence-banner')).toHaveTextContent('Alice is editing');
+    const titleBtn = screen.getByTestId('proj-title').querySelector('button')!;
+    expect(titleBtn).toBeDisabled();
+    expect(screen.getByTestId('proj-notes-preview')).toHaveAttribute('role', 'region');
+    expect(screen.getByTestId('proj-notes-preview')).toHaveTextContent('Recovered Alpha notes');
+    expect(began).toEqual([]);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(onSaveProjectNotes).not.toHaveBeenCalled();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    // Edit anyway unlocks title and notes
+    await fireEvent.click(screen.getByTestId('presence-edit-anyway'));
+    expect(titleBtn).not.toBeDisabled();
+    expect(screen.getByTestId('proj-notes-preview')).toHaveAttribute('role', 'textbox');
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+
+    // Edit notes -> emits beginEditing('p-pres-a', 'notes'); switch project A -> B without blurring -> emits endEditing('p-pres-a') via single shared callback!
+    await fireEvent.click(screen.getByTestId('proj-notes-preview'));
+    const notesInput = screen.getByTestId('proj-notes-input') as HTMLTextAreaElement;
+    await fireEvent.focus(notesInput);
+    expect(began).toEqual([{ id: 'p-pres-a', field: 'notes' }]);
+
+    await rerender({
+      project: projB,
+      editingNotice: null,
+    });
+    expect(ended).toEqual(['p-pres-a']);
+
+    // Mid-edit remote presence arriving while editing projB title must NOT close or disable input
+    await fireEvent.click(screen.getByTestId('proj-title').querySelector('button')!);
+    const projBTitleInput = screen.getByTestId('proj-title-input') as HTMLInputElement;
+    await fireEvent.input(projBTitleInput, { target: { value: 'Beta Draft' } });
+    await rerender({
+      project: projB,
+      editingNotice: 'Editing on another device',
+    });
+    expect(screen.getByTestId('proj-title-input')).toHaveValue('Beta Draft');
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+
+    // Hide tab ends presence for projB; returning visible reacquires lease for projB
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(ended).toEqual(['p-pres-a', 'p-pres-b']);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(began[began.length - 1]).toEqual({ id: 'p-pres-b', field: 'title' });
+
+    // Hard Viewer shareRole never shows Edit anyway
+    await rerender({
+      project: projB,
+      shareRole: 'viewer',
+      editingNotice: 'Alice is editing',
+    });
+    expect(screen.getByTestId('project-presence-banner')).toHaveTextContent('Alice is editing');
+    expect(screen.queryByTestId('presence-edit-anyway')).not.toBeInTheDocument();
+    clearFieldDraft(makeDraftKey('project', 'p-pres-a', 'notes'));
+    clearFieldDraft(makeDraftKey('project', 'p-pres-b', 'title'));
+  });
+
+  it('commits renamed project title on blur/Enter when remote presence arrives mid-rename and ends lease when tabbing to Markdown preview', async () => {
+    const onSaveProjectTitle = vi.fn(async () => true);
+    const ended: string[] = [];
+    const proj = makeProject({ id: 'p-rename-pres', title: 'Old Title', notes: 'Existing notes' });
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        project: proj,
+        tasks: [],
+        plans: [],
+        projects: [proj],
+        areas: [],
+        tags: [],
+        headings: [],
+        checklistItems: [],
+        orderEntries: [],
+        todayIso: TODAY,
+        userId: 'u1',
+        shareRole: 'editor',
+        editingNotice: null,
+        onSaveProjectTitle,
+        onBeginEditing: vi.fn(),
+        onEndEditing: (id) => ended.push(id),
+      },
+    });
+
+    // Start renaming title -> remote presence arrives mid-rename -> blur into Markdown preview
+    await fireEvent.click(screen.getByTestId('proj-title').querySelector('button')!);
+    const titleInput = screen.getByTestId('proj-title-input') as HTMLInputElement;
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Renamed While Remote Active' } });
+    await rerender({
+      project: proj,
+      editingNotice: 'Alice is editing',
+    });
+
+    const notesPreview = screen.getByTestId('proj-notes-preview');
+    await fireEvent.blur(titleInput, { relatedTarget: notesPreview });
+    await vi.waitFor(() => {
+      expect(onSaveProjectTitle).toHaveBeenCalledWith(
+        'p-rename-pres',
+        'Renamed While Remote Active',
+      );
+    });
+    // Tabbing into non-editing Markdown preview must NOT keep lease alive
+    expect(ended).toEqual(['p-rename-pres']);
+    clearFieldDraft(makeDraftKey('project', 'p-rename-pres', 'title'));
+  });
 });
 
 describe('AreaView', () => {

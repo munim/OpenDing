@@ -15,7 +15,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
-use opending_core::{ProjectId, ShareRole, TaskId, TaskParent, UserId};
+use opending_core::{
+    AreaId, Project, ProjectId, ShareRole, ShareScope, TaskId, TaskParent, UserId,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -170,6 +172,67 @@ async fn resolve_display_name(auth_state: &AuthState, user_id: UserId) -> String
     }
 }
 
+fn push_unique_scope(scopes: &mut Vec<String>, scope: String) {
+    if !scopes.contains(&scope) {
+        scopes.push(scope);
+    }
+}
+
+async fn append_area_presence_scopes(
+    auth_state: &AuthState,
+    area_id: AreaId,
+    scopes: &mut Vec<String>,
+) -> Result<(), AuthError> {
+    push_unique_scope(scopes, area_scope_key(area_id));
+    if let Some(area) = auth_state.repo.get_area(area_id).await.map_err(|err| {
+        AuthError::Internal(format!("failed to load area for presence scopes: {err}"))
+    })? {
+        push_unique_scope(scopes, user_scope_key(area.created_by));
+    }
+    let grants = auth_state
+        .repo
+        .list_resource_shares(ShareScope::Area(area_id))
+        .await
+        .map_err(|err| {
+            AuthError::Internal(format!(
+                "failed to load area share grants for presence scopes: {err}"
+            ))
+        })?;
+    for grant in grants {
+        push_unique_scope(scopes, user_scope_key(grant.user_id));
+    }
+    Ok(())
+}
+
+async fn collect_project_presence_scopes(
+    auth_state: &AuthState,
+    project: &Project,
+    extra_user_id: Option<UserId>,
+) -> Result<Vec<String>, AuthError> {
+    let mut scopes = Vec::new();
+    push_unique_scope(&mut scopes, project_scope_key(project.id));
+    push_unique_scope(&mut scopes, user_scope_key(project.created_by));
+    if let Some(uid) = extra_user_id {
+        push_unique_scope(&mut scopes, user_scope_key(uid));
+    }
+    let grants = auth_state
+        .repo
+        .list_resource_shares(ShareScope::Project(project.id))
+        .await
+        .map_err(|err| {
+            AuthError::Internal(format!(
+                "failed to load project share grants for presence scopes: {err}"
+            ))
+        })?;
+    for grant in grants {
+        push_unique_scope(&mut scopes, user_scope_key(grant.user_id));
+    }
+    if let Some(area_id) = project.area_id {
+        append_area_presence_scopes(auth_state, area_id, &mut scopes).await?;
+    }
+    Ok(scopes)
+}
+
 async fn authorize_presence_target(
     auth_state: &AuthState,
     user_id: UserId,
@@ -224,11 +287,14 @@ async fn authorize_presence_target(
                         }
                         None => None,
                     };
-                    let mut scopes = vec![project_scope_key(project.id)];
-                    if let Some(area_id) = project.area_id {
-                        scopes.push(area_scope_key(area_id));
-                    }
-                    (max_role(direct, inherited), scopes)
+                    let role = max_role(direct, inherited);
+                    let scopes = if matches!(role, Some(ShareRole::Owner | ShareRole::Editor)) {
+                        collect_project_presence_scopes(auth_state, &project, Some(task.created_by))
+                            .await?
+                    } else {
+                        Vec::new()
+                    };
+                    (role, scopes)
                 }
                 Some(TaskParent::Area(area_id)) => {
                     let role = acl
@@ -239,7 +305,12 @@ async fn authorize_presence_target(
                                 "failed to evaluate area ACL for presence: {err}"
                             ))
                         })?;
-                    (role, vec![area_scope_key(area_id)])
+                    let mut scopes = Vec::new();
+                    if matches!(role, Some(ShareRole::Owner | ShareRole::Editor)) {
+                        append_area_presence_scopes(auth_state, area_id, &mut scopes).await?;
+                        push_unique_scope(&mut scopes, user_scope_key(task.created_by));
+                    }
+                    (role, scopes)
                 }
                 None => {
                     let role = if task.created_by == user_id {
@@ -299,10 +370,8 @@ async fn authorize_presence_target(
                 None => Ok(PresenceAuthResult::NotFound),
                 Some(ShareRole::Viewer) => Ok(PresenceAuthResult::Forbidden),
                 Some(ShareRole::Owner | ShareRole::Editor) => {
-                    let mut scopes = vec![project_scope_key(project.id)];
-                    if let Some(area_id) = project.area_id {
-                        scopes.push(area_scope_key(area_id));
-                    }
+                    let scopes =
+                        collect_project_presence_scopes(auth_state, &project, None).await?;
                     Ok(PresenceAuthResult::Allowed { scopes })
                 }
             }
@@ -884,6 +953,10 @@ async fn handle_ws_connection(
         .collect();
 
     if !initial_presence.is_empty() {
+        if !revalidate_ws_credential(&auth_state, user_id, &credential).await {
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
         let snapshot = LiveDeltaEvent::PresenceSnapshot {
             entries: initial_presence,
             revision: snapshot_revision,
@@ -907,6 +980,12 @@ async fn handle_ws_connection(
                 let Some(event) = maybe_event else {
                     break;
                 };
+                if matches!(&event, LiveDeltaEvent::PresenceUpdate { .. })
+                    && !revalidate_ws_credential(&auth_state, user_id, &credential).await
+                {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
                 let Some(filtered) = filter_outgoing_event_for_user(
                     &auth_state,
                     user_id,
@@ -999,7 +1078,7 @@ where
 {
     let auth_state = AuthState::from_ref(&state);
     let hub = RealtimeHub::from_ref(&state);
-    let (auth, _credential) = authenticate_realtime(&auth_state, &headers, &query).await?;
+    let (auth, credential) = authenticate_realtime(&auth_state, &headers, &query).await?;
     let (event_stream, initial_presence, snapshot_revision) =
         resolve_user_stream_and_presence(&auth_state, &hub, &auth).await?;
     let heartbeat_interval = hub.heartbeat_interval();
@@ -1008,6 +1087,7 @@ where
     let user_id = auth.user_id;
     tokio::spawn(async move {
         let mut event_stream = event_stream;
+        let credential = credential;
         let mut shown_entities: HashMap<(PresenceEntityKind, String), (u64, bool)> =
             initial_presence
                 .iter()
@@ -1019,6 +1099,9 @@ where
                 })
                 .collect();
         if !initial_presence.is_empty() {
+            if !revalidate_ws_credential(&auth_state, user_id, &credential).await {
+                return;
+            }
             let snapshot = LiveDeltaEvent::PresenceSnapshot {
                 entries: initial_presence,
                 revision: snapshot_revision,
@@ -1047,6 +1130,11 @@ where
                     let Some(event) = maybe_event else {
                         break;
                     };
+                    if matches!(&event, LiveDeltaEvent::PresenceUpdate { .. })
+                        && !revalidate_ws_credential(&auth_state, user_id, &credential).await
+                    {
+                        break;
+                    }
                     let Some(filtered) = filter_outgoing_event_for_user(
                         &auth_state,
                         user_id,

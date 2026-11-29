@@ -12,7 +12,7 @@
     readonly?: boolean;
     onFocus?: () => void;
     onChange?: (next: string) => void;
-    onCommit?: (next: string) => void;
+    onCommit?: (next: string, event?: FocusEvent) => void;
   }
 
   let {
@@ -104,13 +104,13 @@
     onFocus?.();
   }
 
-  function handleBlur(): void {
+  function handleBlur(event: FocusEvent): void {
     const next = dirty ? draft : value;
     focused = false;
     editing = false;
     dirty = false;
     value = next;
-    onCommit?.(next);
+    onCommit?.(next, event);
   }
 
   function handleKeyDown(event: KeyboardEvent): void {
