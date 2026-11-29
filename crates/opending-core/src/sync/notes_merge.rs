@@ -209,13 +209,21 @@ pub fn merge_notes_3way(base: &str, ours: &str, theirs: &str) -> NoteMergeResult
     while i < ours_hunks.len() || j < theirs_hunks.len() {
         match (ours_hunks.get(i), theirs_hunks.get(j)) {
             (Some(o), None) => {
-                out.extend(base_lines[base_pos..o.base_start].iter().map(|s| (*s).to_string()));
+                out.extend(
+                    base_lines[base_pos..o.base_start]
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                );
                 out.extend(o.replacement.iter().map(|s| (*s).to_string()));
                 base_pos = o.base_end;
                 i += 1;
             }
             (None, Some(t)) => {
-                out.extend(base_lines[base_pos..t.base_start].iter().map(|s| (*s).to_string()));
+                out.extend(
+                    base_lines[base_pos..t.base_start]
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                );
                 out.extend(t.replacement.iter().map(|s| (*s).to_string()));
                 base_pos = t.base_end;
                 j += 1;
@@ -424,14 +432,9 @@ fn is_markdown_list_chunk(lines: &[&str]) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        let is_bullet = trimmed.starts_with("- ")
-            || trimmed.starts_with("* ")
-            || trimmed.starts_with("+ ");
-        let is_numbered = trimmed
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count()
-            > 0
+        let is_bullet =
+            trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ");
+        let is_numbered = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count() > 0
             && trimmed
                 .trim_start_matches(|c: char| c.is_ascii_digit())
                 .starts_with(". ");

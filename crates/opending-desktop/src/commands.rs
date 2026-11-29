@@ -834,7 +834,7 @@ mod tests {
 
     #[tokio::test]
     async fn execute_auth_http_request_scopes_cookies_blocks_redirects_and_clears_on_offline_logout()
-    {
+     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -856,10 +856,11 @@ mod tests {
                 } else if first_line.starts_with("GET /api/v1/auth/me ") {
                     let has_cookie = req_text.contains("cookie: opending_session=tok_live_1")
                         || req_text.contains("Cookie: opending_session=tok_live_1");
-                    let has_custom = req_text.to_ascii_lowercase().contains("x-test-client: desktop");
-                    let body = format!(
-                        "{{\"has_cookie\":{has_cookie},\"has_custom\":{has_custom}}}"
-                    );
+                    let has_custom = req_text
+                        .to_ascii_lowercase()
+                        .contains("x-test-client: desktop");
+                    let body =
+                        format!("{{\"has_cookie\":{has_cookie},\"has_custom\":{has_custom}}}");
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()

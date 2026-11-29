@@ -28,6 +28,11 @@ wasm-bindgen = "0.2"
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive"] }
 
+# Keep the web bundle small without changing optimization for native crates.
+[profile.release.package.opending-wasm]
+opt-level = "z"
+codegen-units = 1
+
 [workspace.lints.rust]
 missing_debug_implementations = "warn"
 
