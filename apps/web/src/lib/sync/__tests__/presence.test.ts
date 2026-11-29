@@ -412,7 +412,7 @@ describe('PresenceManager', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     // 3. Before 5s timeout, user calls endEditing (with WS open) -> stalled HTTP heartbeat #1
-    //    is IMMEDIATELY aborted and clear runs with strictly higher client_seq=2!
+    //    is IMMEDIATELY aborted and sequenced clear dispatches synchronously with client_seq=2!
     wsOpen = true;
     pm.endEditing('project', 'proj-7');
     await vi.advanceTimersByTimeAsync(0);
@@ -424,14 +424,47 @@ describe('PresenceManager', () => {
     ]);
     expect(pm.getTrackedEntityStateCount()).toBe(0);
 
-    // 4. Stalled HTTP heartbeat with no clear is automatically aborted at httpTimeoutMs (5000ms).
+    // 4. Stalled HTTP heartbeat followed by clearAll() / destroy() STILL dispatches keepalive clear
+    //    synchronously BEFORE dropping transport state (never discarded behind in-flight heartbeat!).
     wsOpen = false;
-    pm.beginEditing('project', 'proj-timeout', 'notes');
+    pm.beginEditing('project', 'proj-teardown', 'notes');
     expect(signals[1].aborted).toBe(false);
-    await vi.advanceTimersByTimeAsync(5_000);
+    pm.clearAll();
     expect(signals[1].aborted).toBe(true);
+    expect(events).toContain('http:clear::seq=4');
+    expect(pm.getTrackedEntityStateCount()).toBe(0);
 
-    // 5. Verify keepalive: true when clearing over HTTP with no in-flight op.
+    // 5. Stalled HTTP heartbeat with no clear is automatically aborted at httpTimeoutMs (5000ms).
+    pm.beginEditing('project', 'proj-timeout', 'notes');
+    expect(signals[3].aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(signals[3].aborted).toBe(true);
+
+    // 6. Tauri native HTTP proxy fallback enforces the same httpTimeoutMs deadline!
+    let tauriCalls = 0;
+    const pmTauri = new PresenceManager({
+      getDeviceId: () => 'dev-tauri',
+      tabId: 'tab-tauri',
+      getRemoteConfig: () => ({ baseUrl: 'https://sync.example.com', userId: 'user-self' }),
+      isOnline: () => true,
+      sendWsJson: () => false,
+      tauriHttpProxy: vi.fn(
+        () =>
+          new Promise<Response | null>(() => {
+            tauriCalls += 1;
+            // Intentionally never settles to verify timeout deadline frees transport slot.
+          }),
+      ),
+      httpTimeoutMs: 5_000,
+    });
+    pmTauri.beginEditing('task', 'task-tauri', 'title');
+    expect(tauriCalls).toBe(1);
+    expect(pmTauri.getTrackedEntityStateCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(pmTauri.getTrackedEntityStateCount()).toBe(0);
+    pmTauri.destroy();
+
+    // 7. Verify keepalive: true when clearing over HTTP with no in-flight op.
     const httpCalls: Array<{ init: RequestInit; body: Record<string, unknown> }> = [];
     const pmHttp = new PresenceManager({
       getDeviceId: () => 'dev-sse',
@@ -464,7 +497,7 @@ describe('PresenceManager', () => {
     pmHttp.destroy();
   });
 
-  it('does not self-filter by client_id alone when currentUserId is unknown', () => {
+  it('requires resolved userId before projecting notices so self is never shown as another editor', () => {
     const pm = new PresenceManager({
       getDeviceId: () => 'shared-dev',
       tabId: 'same-tab',
@@ -489,11 +522,17 @@ describe('PresenceManager', () => {
       ],
     });
 
-    // Without known userId, another user sharing client_id MUST NOT be hidden.
-    expect(pm.getActiveEditors('task', 'task-collision')).toHaveLength(1);
-    expect(pm.formatEditingNotice('task', 'task-collision')).toBe('Other User is editing');
+    // Without resolved userId, never project notices (prevents self from showing as another editor).
+    expect(pm.getActiveEditors('task', 'task-collision')).toEqual([]);
+    expect(pm.formatEditingNotice('task', 'task-collision')).toBeNull();
 
-    // Once exact matching currentUserId is supplied, self is filtered out cleanly.
+    // When caller supplies a different userId, remote user sharing client_id IS visible.
+    expect(pm.getActiveEditors('task', 'task-collision', 'user-self')).toHaveLength(1);
+    expect(pm.formatEditingNotice('task', 'task-collision', 'user-self')).toBe(
+      'Other User is editing',
+    );
+
+    // When caller supplies matching userId, exact (user_id, client_id) self is filtered out cleanly.
     expect(pm.getActiveEditors('task', 'task-collision', 'user-other')).toEqual([]);
     expect(pm.formatEditingNotice('task', 'task-collision', 'user-other')).toBeNull();
 

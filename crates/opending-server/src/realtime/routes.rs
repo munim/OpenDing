@@ -1,7 +1,7 @@
 //! Authenticated WebSocket (`/api/v1/realtime/ws`) and Server-Sent Events
 //! (`/api/v1/realtime/sse`) endpoints streaming compact [`LiveDeltaEvent`] frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -314,6 +314,7 @@ async fn filter_outgoing_event_for_user(
     auth_state: &AuthState,
     user_id: UserId,
     snapshot_revision: u64,
+    shown_entities: &mut HashSet<(PresenceEntityKind, String)>,
     event: LiveDeltaEvent,
 ) -> Option<LiveDeltaEvent> {
     match event {
@@ -328,14 +329,20 @@ async fn filter_outgoing_event_for_user(
             if revision <= snapshot_revision {
                 return None;
             }
+            let entity_key = (entity_kind, entity_id.clone());
             if editors.is_empty() {
-                return Some(LiveDeltaEvent::PresenceUpdate {
-                    entity_kind,
-                    entity_id,
-                    editors,
-                    revision,
-                    server_time_ms,
-                });
+                // Only emit an empty clear update if this connection previously displayed an active
+                // editor for this entity; otherwise drop silently so unseen UUIDs/timing never leak.
+                if shown_entities.remove(&entity_key) {
+                    return Some(LiveDeltaEvent::PresenceUpdate {
+                        entity_kind,
+                        entity_id,
+                        editors,
+                        revision,
+                        server_time_ms,
+                    });
+                }
+                return None;
             }
             let can_read = match Uuid::parse_str(&entity_id) {
                 Ok(uuid) => {
@@ -353,6 +360,7 @@ async fn filter_outgoing_event_for_user(
                 Err(_) => false,
             };
             if can_read {
+                shown_entities.insert(entity_key);
                 Some(LiveDeltaEvent::PresenceUpdate {
                     entity_kind,
                     entity_id,
@@ -360,9 +368,8 @@ async fn filter_outgoing_event_for_user(
                     revision,
                     server_time_ms,
                 })
-            } else {
-                // Never forward live editor identities/fields if the subscriber lost read access
-                // (e.g. task moved out of their project); clear any stale indicator instead.
+            } else if shown_entities.remove(&entity_key) {
+                // Clear a previously displayed indicator without disclosing live editors.
                 Some(LiveDeltaEvent::PresenceUpdate {
                     entity_kind,
                     entity_id,
@@ -370,6 +377,9 @@ async fn filter_outgoing_event_for_user(
                     revision,
                     server_time_ms,
                 })
+            } else {
+                // Subscriber never saw this entity on this connection and lacks read access -> drop silently.
+                None
             }
         }
         other => Some(other),
@@ -402,57 +412,103 @@ where
         AuthError::bad_request("invalid_entity_id", "entity_id must be a valid UUID")
     })?;
 
-    let scopes =
-        match authorize_presence_target(&auth_state, auth.user_id, body.entity_kind, entity_uuid)
-            .await?
-        {
-            PresenceAuthResult::Allowed { scopes } => scopes,
-            PresenceAuthResult::Forbidden => {
-                return Err(AuthError::forbidden(
-                    "forbidden",
-                    "write access is required to publish editing presence",
-                ));
-            }
-            PresenceAuthResult::NotFound => {
-                return Err(AuthError::not_found("not_found", "entity not found"));
-            }
-        };
+    let now_ms = now_timestamp();
+    if hub.is_user_presence_rate_limited(auth.user_id, now_ms) {
+        return Err(AuthError::rate_limited(
+            1,
+            "presence mutation rate limit exceeded",
+        ));
+    }
 
     let canonical_id = entity_uuid.to_string();
-    let now_ms = now_timestamp();
     match body.action {
         PresenceHttpAction::Heartbeat => {
             let display_name = resolve_display_name(&auth_state, auth.user_id).await;
-            match hub.upsert_presence(
-                body.entity_kind,
-                canonical_id,
-                auth.user_id,
-                display_name,
-                client_id,
-                field,
-                scopes,
-                None,
-                body.client_seq,
-                now_ms,
-            ) {
-                PresenceUpsertOutcome::Accepted(_)
-                | PresenceUpsertOutcome::Throttled(_)
-                | PresenceUpsertOutcome::StaleSequence => {}
-                PresenceUpsertOutcome::LimitExceeded => {
-                    return Err(AuthError::rate_limited(
-                        5,
-                        "active editing presence lease limit exceeded",
-                    ));
-                }
-                PresenceUpsertOutcome::Invalid => {
-                    return Err(AuthError::bad_request(
-                        "invalid_presence",
-                        "invalid presence payload",
-                    ));
+            for attempt in 0..2 {
+                let epoch = hub.invalidation_epoch();
+                let scopes = match authorize_presence_target(
+                    &auth_state,
+                    auth.user_id,
+                    body.entity_kind,
+                    entity_uuid,
+                )
+                .await?
+                {
+                    PresenceAuthResult::Allowed { scopes } => scopes,
+                    PresenceAuthResult::Forbidden => {
+                        return Err(AuthError::forbidden(
+                            "forbidden",
+                            "write access is required to publish editing presence",
+                        ));
+                    }
+                    PresenceAuthResult::NotFound => {
+                        return Err(AuthError::not_found("not_found", "entity not found"));
+                    }
+                };
+
+                match hub.upsert_presence_with_epoch(
+                    body.entity_kind,
+                    canonical_id.clone(),
+                    auth.user_id,
+                    display_name.clone(),
+                    client_id.clone(),
+                    field.clone(),
+                    scopes,
+                    None,
+                    body.client_seq,
+                    Some(epoch),
+                    now_timestamp(),
+                ) {
+                    PresenceUpsertOutcome::Accepted(_)
+                    | PresenceUpsertOutcome::Throttled(_)
+                    | PresenceUpsertOutcome::StaleSequence => break,
+                    PresenceUpsertOutcome::StaleEpoch => {
+                        if attempt == 0 {
+                            continue;
+                        }
+                        break;
+                    }
+                    PresenceUpsertOutcome::RateLimited => {
+                        return Err(AuthError::rate_limited(
+                            1,
+                            "presence mutation rate limit exceeded",
+                        ));
+                    }
+                    PresenceUpsertOutcome::LimitExceeded => {
+                        return Err(AuthError::rate_limited(
+                            5,
+                            "active editing presence lease limit exceeded",
+                        ));
+                    }
+                    PresenceUpsertOutcome::Invalid => {
+                        return Err(AuthError::bad_request(
+                            "invalid_presence",
+                            "invalid presence payload",
+                        ));
+                    }
                 }
             }
         }
         PresenceHttpAction::Clear => {
+            match authorize_presence_target(
+                &auth_state,
+                auth.user_id,
+                body.entity_kind,
+                entity_uuid,
+            )
+            .await?
+            {
+                PresenceAuthResult::Allowed { .. } => {}
+                PresenceAuthResult::Forbidden => {
+                    return Err(AuthError::forbidden(
+                        "forbidden",
+                        "write access is required to publish editing presence",
+                    ));
+                }
+                PresenceAuthResult::NotFound => {
+                    return Err(AuthError::not_found("not_found", "entity not found"));
+                }
+            }
             hub.clear_presence_entry(
                 body.entity_kind,
                 &canonical_id,
@@ -695,6 +751,10 @@ async fn handle_ws_client_message(
     }
 
     let now_ms = now_timestamp();
+    if hub.is_user_presence_rate_limited(user_id, now_ms) {
+        return WsMessageOutcome::Continue;
+    }
+
     match msg {
         WsClientMessage::PresenceHeartbeat {
             entity_kind,
@@ -712,23 +772,31 @@ async fn handle_ws_client_message(
             let Ok(entity_uuid) = Uuid::parse_str(entity_id.trim()) else {
                 return WsMessageOutcome::Continue;
             };
-            let Ok(PresenceAuthResult::Allowed { scopes }) =
-                authorize_presence_target(auth_state, user_id, entity_kind, entity_uuid).await
-            else {
-                return WsMessageOutcome::Continue;
-            };
-            let _ = hub.upsert_presence(
-                entity_kind,
-                entity_uuid.to_string(),
-                user_id,
-                display_name.to_string(),
-                client_id,
-                field,
-                scopes,
-                Some(conn_id),
-                client_seq,
-                now_ms,
-            );
+            let canonical_id = entity_uuid.to_string();
+            for attempt in 0..2 {
+                let epoch = hub.invalidation_epoch();
+                let Ok(PresenceAuthResult::Allowed { scopes }) =
+                    authorize_presence_target(auth_state, user_id, entity_kind, entity_uuid).await
+                else {
+                    return WsMessageOutcome::Continue;
+                };
+                match hub.upsert_presence_with_epoch(
+                    entity_kind,
+                    canonical_id.clone(),
+                    user_id,
+                    display_name.to_string(),
+                    client_id.clone(),
+                    field.clone(),
+                    scopes,
+                    Some(conn_id),
+                    client_seq,
+                    Some(epoch),
+                    now_timestamp(),
+                ) {
+                    PresenceUpsertOutcome::StaleEpoch if attempt == 0 => continue,
+                    _ => break,
+                }
+            }
         }
         WsClientMessage::PresenceClear {
             entity_kind,
@@ -759,6 +827,7 @@ async fn handle_ws_client_message(
                     conn_id,
                     user_id,
                     clean_client_id.as_deref(),
+                    client_seq,
                     now_ms,
                 );
             }
@@ -787,6 +856,11 @@ async fn handle_ws_connection(
         conn_id,
     };
 
+    let mut shown_entities: HashSet<(PresenceEntityKind, String)> = initial_presence
+        .iter()
+        .map(|rec| (rec.entity_kind, rec.entity_id.clone()))
+        .collect();
+
     if !initial_presence.is_empty() {
         let snapshot = LiveDeltaEvent::PresenceSnapshot {
             entries: initial_presence,
@@ -811,9 +885,14 @@ async fn handle_ws_connection(
                 let Some(event) = maybe_event else {
                     break;
                 };
-                let Some(filtered) =
-                    filter_outgoing_event_for_user(&auth_state, user_id, snapshot_revision, event)
-                        .await
+                let Some(filtered) = filter_outgoing_event_for_user(
+                    &auth_state,
+                    user_id,
+                    snapshot_revision,
+                    &mut shown_entities,
+                    event,
+                )
+                .await
                 else {
                     continue;
                 };
@@ -907,6 +986,10 @@ where
     let user_id = auth.user_id;
     tokio::spawn(async move {
         let mut event_stream = event_stream;
+        let mut shown_entities: HashSet<(PresenceEntityKind, String)> = initial_presence
+            .iter()
+            .map(|rec| (rec.entity_kind, rec.entity_id.clone()))
+            .collect();
         if !initial_presence.is_empty() {
             let snapshot = LiveDeltaEvent::PresenceSnapshot {
                 entries: initial_presence,
@@ -936,9 +1019,14 @@ where
                     let Some(event) = maybe_event else {
                         break;
                     };
-                    let Some(filtered) =
-                        filter_outgoing_event_for_user(&auth_state, user_id, snapshot_revision, event)
-                            .await
+                    let Some(filtered) = filter_outgoing_event_for_user(
+                        &auth_state,
+                        user_id,
+                        snapshot_revision,
+                        &mut shown_entities,
+                        event,
+                    )
+                    .await
                     else {
                         continue;
                     };

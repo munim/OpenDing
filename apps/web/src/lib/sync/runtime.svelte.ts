@@ -941,7 +941,7 @@ export class SyncRuntime {
     this.pendingOps = pendingCount;
 
     if (err instanceof SyncAuthError) {
-      this.presence.clearAll();
+      this.presence.clearAll({ silent: true });
       this.realtime.disconnect();
       this.clearRetryTimer();
       this.status = {

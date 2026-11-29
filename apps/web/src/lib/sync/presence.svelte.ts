@@ -11,6 +11,11 @@ export const DEFAULT_PRESENCE_RENEW_INTERVAL_MS = 15_000;
 export const DEFAULT_PRESENCE_PRUNE_INTERVAL_MS = 5_000;
 export const DEFAULT_PRESENCE_HTTP_TIMEOUT_MS = 5_000;
 
+export type TauriHttpProxyLike = (
+  url: string,
+  init: { method: string; body?: string },
+) => Promise<Response | null>;
+
 export interface PresenceManagerOptions {
   getDeviceId?: () => string;
   tabId?: string;
@@ -18,6 +23,7 @@ export interface PresenceManagerOptions {
   getRemoteConfig?: () => RemoteSyncConfig | null;
   isOnline?: () => boolean;
   fetch?: FetchLike;
+  tauriHttpProxy?: TauriHttpProxyLike | null;
   renewIntervalMs?: number;
   pruneIntervalMs?: number;
   httpTimeoutMs?: number;
@@ -32,13 +38,12 @@ interface ActiveEditTarget {
 }
 
 interface PendingEntityOp {
-  kind: 'heartbeat' | 'clear';
+  kind: 'heartbeat';
   run: (controller: AbortController | null) => Promise<void> | void;
 }
 
 interface EntityTransportState {
   running: boolean;
-  inFlightKind: 'heartbeat' | 'clear' | null;
   inFlightAbort: AbortController | null;
   pendingOp: PendingEntityOp | null;
 }
@@ -59,8 +64,8 @@ export function presenceEntityKey(entityKind: PresenceEntityKind, entityId: stri
  * - Maintains a reactive map of remote active editors keyed by `task:<id>` / `project:<id>`.
  * - Distinguishes same-user multi-tab / multi-device sessions via `${deviceId}:${tabId}`.
  * - Rejects stale out-of-order frames via monotonic server `revision`.
- * - Tags every WS and HTTP mutation with a monotonic `client_seq` and bounds HTTP requests
- *   with `AbortController` timeouts + superseded-heartbeat abort & renewal coalescing.
+ * - Tags every WS and HTTP mutation with a monotonic `client_seq` and bounds HTTP/Tauri
+ *   requests with timeouts, superseded-heartbeat abort, and renewal coalescing.
  * - Never blocks or locks local-first writes (ADR 0004).
  */
 export class PresenceManager {
@@ -74,6 +79,7 @@ export class PresenceManager {
   private readonly isOnlineFn: () => boolean;
   private readonly fetchImpl: FetchLike;
   private readonly hasCustomFetch: boolean;
+  private readonly tauriHttpProxyOverride?: TauriHttpProxyLike | null;
   private readonly renewIntervalMs: number;
   private readonly pruneIntervalMs: number;
   private readonly httpTimeoutMs: number;
@@ -101,6 +107,7 @@ export class PresenceManager {
       (() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
     this.hasCustomFetch = Boolean(options.fetch);
     this.fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.tauriHttpProxyOverride = options.tauriHttpProxy;
     this.renewIntervalMs = Math.max(100, options.renewIntervalMs ?? DEFAULT_PRESENCE_RENEW_INTERVAL_MS);
     this.pruneIntervalMs = Math.max(100, options.pruneIntervalMs ?? DEFAULT_PRESENCE_PRUNE_INTERVAL_MS);
     this.httpTimeoutMs = Math.max(50, options.httpTimeoutMs ?? DEFAULT_PRESENCE_HTTP_TIMEOUT_MS);
@@ -117,20 +124,29 @@ export class PresenceManager {
 
   /**
    * Returns active, non-expired remote editors for `(entityKind, entityId)`,
-   * excluding this tab's own `(user_id, client_id)` lease when `user_id` is known.
+   * excluding this tab's own `(user_id, client_id)` lease.
+   *
+   * Requires a resolved `userId` (either configured or caller-supplied) so an unresolved
+   * identity state never projects this tab's own lease as another editor.
    */
   getActiveEditors(
     entityKind: PresenceEntityKind,
     entityId: string,
     currentUserId?: string | null,
   ): EditingPresenceRecord[] {
+    const resolvedUserId =
+      currentUserId?.trim() || this.getRemoteConfigFn?.()?.userId?.trim() || null;
+    if (!resolvedUserId) return [];
+
     const key = presenceEntityKey(entityKind, entityId);
     const list = this.entriesByKey[key];
     if (!list || list.length === 0) return [];
     const ownClientId = this.getClientId();
     const serverNow = this.serverNow();
     return list.filter(
-      (rec) => !this.isSelfRecord(rec, ownClientId, currentUserId) && rec.expires_at_ms > serverNow,
+      (rec) =>
+        !(rec.user_id === resolvedUserId && rec.client_id === ownClientId) &&
+        rec.expires_at_ms > serverNow,
     );
   }
 
@@ -140,7 +156,7 @@ export class PresenceManager {
    * - `"<A> and <B> are editing"` for 2 remote collaborators
    * - `"<A>, <B> and <N> other(s) are editing"` for 3+ remote collaborators
    * - `"Editing on another device"` when only the same user on another `client_id` is active
-   * - `null` when no remote editor is active
+   * - `null` when no remote editor is active or `userId` is unresolved
    */
   formatEditingNotice(
     entityKind: PresenceEntityKind,
@@ -150,7 +166,8 @@ export class PresenceManager {
     const editors = this.getActiveEditors(entityKind, entityId, currentUserId);
     if (editors.length === 0) return null;
 
-    const normalizedSelf = currentUserId?.trim() || this.getRemoteConfigFn?.()?.userId?.trim() || null;
+    const normalizedSelf =
+      currentUserId?.trim() || this.getRemoteConfigFn?.()?.userId?.trim() || null;
     const otherNames: string[] = [];
     const seenOtherUsers = new Set<string>();
     let hasSameUserOtherDevice = false;
@@ -223,8 +240,8 @@ export class PresenceManager {
 
   /**
    * Ends editing presence for a specific entity (or all locally active entities if omitted),
-   * clearing renewal timers, aborting any superseded in-flight HTTP heartbeat, and sending
-   * `presence_clear` via WS or `keepalive: true` HTTP fallback.
+   * clearing renewal timers, aborting any in-flight HTTP heartbeat, and immediately dispatching
+   * sequenced per-entity clears via WS or `keepalive: true` HTTP fallback.
    */
   endEditing(entityKind?: PresenceEntityKind, entityId?: string): void {
     if (entityKind && entityId) {
@@ -234,7 +251,8 @@ export class PresenceManager {
         this.stopTargetTimer(existing);
         this.activeEdits.delete(key);
       }
-      this.scheduleClear(key, entityKind, entityId);
+      this.abortAndDropTransport(key);
+      this.dispatchImmediateClear(entityKind, entityId);
       return;
     }
 
@@ -245,25 +263,10 @@ export class PresenceManager {
     }
     this.activeEdits.clear();
 
-    const config = this.getRemoteConfigFn?.() ?? null;
-    const hasActiveTransport = snapshot.some((t) =>
-      this.entityTransport.has(presenceEntityKey(t.entityKind, t.entityId)),
-    );
-
-    if (!hasActiveTransport && config && this.isOnlineFn()) {
-      const clientId = this.getClientId();
-      const clientSeq = ++this.nextClientSeq;
-      const sentViaWs = this.sendWsJsonFn?.({
-        type: 'presence_clear',
-        client_id: clientId,
-        client_seq: clientSeq,
-      });
-      if (sentViaWs) return;
-    }
-
     for (const target of snapshot) {
       const key = presenceEntityKey(target.entityKind, target.entityId);
-      this.scheduleClear(key, target.entityKind, target.entityId);
+      this.abortAndDropTransport(key);
+      this.dispatchImmediateClear(target.entityKind, target.entityId);
     }
   }
 
@@ -291,7 +294,7 @@ export class PresenceManager {
       this.lastEntityRevision.set(key, event.revision);
 
       const filtered = event.editors.filter(
-        (rec) => !this.isSelfRecord(rec, ownClientId) && rec.expires_at_ms > serverNow,
+        (rec) => !this.isConfiguredSelfRecord(rec, ownClientId) && rec.expires_at_ms > serverNow,
       );
       if (filtered.length > 0) {
         this.entriesByKey = {
@@ -316,7 +319,7 @@ export class PresenceManager {
 
     const grouped: Record<string, EditingPresenceRecord[]> = {};
     for (const rec of event.entries) {
-      if (this.isSelfRecord(rec, ownClientId) || rec.expires_at_ms <= serverNow) {
+      if (this.isConfiguredSelfRecord(rec, ownClientId) || rec.expires_at_ms <= serverNow) {
         continue;
       }
       const key = presenceEntityKey(rec.entity_kind, rec.entity_id);
@@ -372,7 +375,7 @@ export class PresenceManager {
     for (const key of keys) {
       const list = this.entriesByKey[key];
       const active = list.filter(
-        (rec) => !this.isSelfRecord(rec, ownClientId) && rec.expires_at_ms > serverNow,
+        (rec) => !this.isConfiguredSelfRecord(rec, ownClientId) && rec.expires_at_ms > serverNow,
       );
       if (active.length !== list.length) {
         changed = true;
@@ -391,19 +394,22 @@ export class PresenceManager {
   }
 
   /**
-   * Stops all timers, aborts in-flight heartbeats, and clears local active edit targets,
-   * transport tracking entries, and remote presence entries without sending network requests.
+   * Aborts in-flight heartbeats, immediately dispatches sequenced clears for all active local
+   * edits (unless `options.silent` is `true`, e.g. on expired credentials), and wipes all local
+   * and remote presence state.
    */
-  clearAll(): void {
-    for (const target of this.activeEdits.values()) {
-      this.stopTargetTimer(target);
+  clearAll(options: { silent?: boolean } = {}): void {
+    if (!options.silent && this.activeEdits.size > 0) {
+      this.endEditing();
+    } else {
+      for (const target of this.activeEdits.values()) {
+        this.stopTargetTimer(target);
+      }
+      this.activeEdits.clear();
     }
-    this.activeEdits.clear();
 
     for (const state of this.entityTransport.values()) {
-      if (state.inFlightKind === 'heartbeat') {
-        state.inFlightAbort?.abort();
-      }
+      state.inFlightAbort?.abort();
       state.pendingOp = null;
     }
     this.entityTransport.clear();
@@ -416,17 +422,18 @@ export class PresenceManager {
    */
   reset(): void {
     this.destroyed = false;
-    this.clearAll();
+    this.clearAll({ silent: true });
   }
 
   /**
-   * Tears down the presence manager, sending best-effort clear notifications and freeing all timers.
+   * Tears down the presence manager, immediately dispatching sequenced clears for all active
+   * edits and freeing all timers and transport tracking entries.
    */
   destroy(): void {
     if (this.destroyed) return;
     this.endEditing();
     this.destroyed = true;
-    this.clearAll();
+    this.clearAll({ silent: true });
   }
 
   /**
@@ -436,12 +443,8 @@ export class PresenceManager {
     return this.entityTransport.size;
   }
 
-  private isSelfRecord(
-    rec: EditingPresenceRecord,
-    ownClientId: string,
-    explicitUserId?: string | null,
-  ): boolean {
-    const ownUserId = explicitUserId?.trim() || this.getRemoteConfigFn?.()?.userId?.trim() || null;
+  private isConfiguredSelfRecord(rec: EditingPresenceRecord, ownClientId: string): boolean {
+    const ownUserId = this.getRemoteConfigFn?.()?.userId?.trim() || null;
     if (!ownUserId) return false;
     return rec.user_id === ownUserId && rec.client_id === ownClientId;
   }
@@ -455,6 +458,14 @@ export class PresenceManager {
       clearInterval(target.timer);
       target.timer = null;
     }
+  }
+
+  private abortAndDropTransport(key: string): void {
+    const state = this.entityTransport.get(key);
+    if (!state) return;
+    state.pendingOp = null;
+    state.inFlightAbort?.abort();
+    this.entityTransport.delete(key);
   }
 
   private syncPruneTimer(): void {
@@ -475,16 +486,56 @@ export class PresenceManager {
     }
   }
 
-  private scheduleEntityOp(
+  private scheduleHeartbeat(
     key: string,
-    op: PendingEntityOp,
+    target: ActiveEditTarget,
     isPeriodicRenewal: boolean,
   ): void {
+    const config = this.getRemoteConfigFn?.() ?? null;
+    if (!config || !this.isOnlineFn()) return;
+
+    const op: PendingEntityOp = {
+      kind: 'heartbeat',
+      run: (controller) => {
+        if (this.destroyed || this.activeEdits.get(key) !== target) return;
+        const activeConfig = this.getRemoteConfigFn?.() ?? null;
+        if (!activeConfig || !this.isOnlineFn()) return;
+
+        const clientId = this.getClientId();
+        const clientSeq = ++this.nextClientSeq;
+        const wsPayload: Record<string, unknown> = {
+          type: 'presence_heartbeat',
+          entity_kind: target.entityKind,
+          entity_id: target.entityId,
+          client_id: clientId,
+          client_seq: clientSeq,
+        };
+        if (target.field) {
+          wsPayload.field = target.field;
+        }
+
+        if (this.sendWsJsonFn?.(wsPayload)) {
+          return;
+        }
+
+        const httpPayload: Record<string, unknown> = {
+          action: 'heartbeat',
+          entity_kind: target.entityKind,
+          entity_id: target.entityId,
+          client_id: clientId,
+          client_seq: clientSeq,
+        };
+        if (target.field) {
+          httpPayload.field = target.field;
+        }
+        return this.sendHttpPresence(activeConfig, httpPayload, false, controller);
+      },
+    };
+
     let state = this.entityTransport.get(key);
     if (!state) {
       state = {
         running: false,
-        inFlightKind: null,
         inFlightAbort: null,
         pendingOp: null,
       };
@@ -492,15 +543,12 @@ export class PresenceManager {
     }
 
     if (state.running) {
-      // Coalesce periodic renewals: never pile up renewals while a heartbeat or clear is in flight/queued.
-      if (isPeriodicRenewal && (state.inFlightKind === 'heartbeat' || state.pendingOp !== null)) {
+      // Coalesce periodic renewals: never pile up renewals while a heartbeat is already in flight.
+      if (isPeriodicRenewal) {
         return;
       }
-      // Abort a superseded/stalled in-flight HTTP heartbeat immediately when a clear or explicit
-      // new edit arrives so a stalled request never blocks clear/renewal.
-      if (state.inFlightKind === 'heartbeat') {
-        state.inFlightAbort?.abort();
-      }
+      // Explicit edit update: abort stalled/superseded heartbeat and replace pending slot.
+      state.inFlightAbort?.abort();
       state.pendingOp = op;
       return;
     }
@@ -511,7 +559,6 @@ export class PresenceManager {
   private runEntityOp(key: string, state: EntityTransportState, op: PendingEntityOp): void {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     state.running = true;
-    state.inFlightKind = op.kind;
     state.inFlightAbort = controller;
 
     let result: Promise<void> | void;
@@ -523,11 +570,10 @@ export class PresenceManager {
 
     if (!result) {
       state.running = false;
-      state.inFlightKind = null;
       state.inFlightAbort = null;
       const next = state.pendingOp;
       state.pendingOp = null;
-      if (next) {
+      if (next && this.entityTransport.get(key) === state) {
         this.runEntityOp(key, state, next);
       } else if (this.entityTransport.get(key) === state) {
         this.entityTransport.delete(key);
@@ -537,7 +583,6 @@ export class PresenceManager {
 
     void result.finally(() => {
       state.running = false;
-      state.inFlightKind = null;
       state.inFlightAbort = null;
       const next = state.pendingOp;
       state.pendingOp = null;
@@ -549,106 +594,37 @@ export class PresenceManager {
     });
   }
 
-  private scheduleHeartbeat(
-    key: string,
-    target: ActiveEditTarget,
-    isPeriodicRenewal: boolean,
-  ): void {
+  /**
+   * Dispatches a sequenced per-entity clear synchronously over WS (when open) or `keepalive: true`
+   * HTTP fallback so teardown/config switches never lose a clear queued behind an in-flight heartbeat.
+   */
+  private dispatchImmediateClear(entityKind: PresenceEntityKind, entityId: string): void {
     const config = this.getRemoteConfigFn?.() ?? null;
     if (!config || !this.isOnlineFn()) return;
 
-    this.scheduleEntityOp(
-      key,
+    const clientId = this.getClientId();
+    const clientSeq = ++this.nextClientSeq;
+    const sentViaWs = this.sendWsJsonFn?.({
+      type: 'presence_clear',
+      entity_kind: entityKind,
+      entity_id: entityId,
+      client_id: clientId,
+      client_seq: clientSeq,
+    });
+    if (sentViaWs) return;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    void this.sendHttpPresence(
+      config,
       {
-        kind: 'heartbeat',
-        run: (controller) => {
-          if (this.destroyed || this.activeEdits.get(key) !== target) return;
-          const activeConfig = this.getRemoteConfigFn?.() ?? null;
-          if (!activeConfig || !this.isOnlineFn()) return;
-
-          const clientId = this.getClientId();
-          const clientSeq = ++this.nextClientSeq;
-          const wsPayload: Record<string, unknown> = {
-            type: 'presence_heartbeat',
-            entity_kind: target.entityKind,
-            entity_id: target.entityId,
-            client_id: clientId,
-            client_seq: clientSeq,
-          };
-          if (target.field) {
-            wsPayload.field = target.field;
-          }
-
-          if (this.sendWsJsonFn?.(wsPayload)) {
-            return;
-          }
-
-          const httpPayload: Record<string, unknown> = {
-            action: 'heartbeat',
-            entity_kind: target.entityKind,
-            entity_id: target.entityId,
-            client_id: clientId,
-            client_seq: clientSeq,
-          };
-          if (target.field) {
-            httpPayload.field = target.field;
-          }
-          return this.sendHttpPresence(activeConfig, httpPayload, false, controller);
-        },
+        action: 'clear',
+        entity_kind: entityKind,
+        entity_id: entityId,
+        client_id: clientId,
+        client_seq: clientSeq,
       },
-      isPeriodicRenewal,
-    );
-  }
-
-  private scheduleClear(
-    key: string,
-    entityKind: PresenceEntityKind,
-    entityId: string,
-  ): void {
-    const capturedConfig = this.getRemoteConfigFn?.() ?? null;
-    if (!capturedConfig || !this.isOnlineFn()) return;
-    const capturedClientId = this.getClientId();
-
-    this.scheduleEntityOp(
-      key,
-      {
-        kind: 'clear',
-        run: (controller) => {
-          if (!this.isOnlineFn()) return;
-          const clientSeq = ++this.nextClientSeq;
-          const currentConfig = this.getRemoteConfigFn?.() ?? null;
-          const sameTargetConfig =
-            currentConfig &&
-            currentConfig.baseUrl === capturedConfig.baseUrl &&
-            currentConfig.userId === capturedConfig.userId &&
-            currentConfig.accessToken === capturedConfig.accessToken;
-
-          if (sameTargetConfig) {
-            const sentViaWs = this.sendWsJsonFn?.({
-              type: 'presence_clear',
-              entity_kind: entityKind,
-              entity_id: entityId,
-              client_id: capturedClientId,
-              client_seq: clientSeq,
-            });
-            if (sentViaWs) return;
-          }
-
-          return this.sendHttpPresence(
-            capturedConfig,
-            {
-              action: 'clear',
-              entity_kind: entityKind,
-              entity_id: entityId,
-              client_id: capturedClientId,
-              client_seq: clientSeq,
-            },
-            true,
-            controller,
-          );
-        },
-      },
-      false,
+      true,
+      controller,
     );
   }
 
@@ -661,15 +637,15 @@ export class PresenceManager {
     const url = `${normalizeBaseUrl(config.baseUrl)}/api/v1/realtime/presence`;
     const serializedBody = JSON.stringify(payload);
 
-    if (!this.hasCustomFetch && !config.accessToken?.trim() && hasTauriHttpProxy()) {
-      return fetchViaTauriHttpProxy(url, {
-        method: 'POST',
-        body: serializedBody,
-      })
-        .then(() => undefined)
-        .catch(() => {
-          // Presence is ephemeral and best-effort.
-        });
+    const tauriProxy =
+      this.tauriHttpProxyOverride !== undefined
+        ? this.tauriHttpProxyOverride
+        : !this.hasCustomFetch && !config.accessToken?.trim() && hasTauriHttpProxy()
+          ? fetchViaTauriHttpProxy
+          : null;
+
+    if (tauriProxy && !config.accessToken?.trim()) {
+      return this.sendViaTauriProxyWithTimeout(tauriProxy, url, serializedBody, controller);
     }
 
     const headers: Record<string, string> = {
@@ -708,5 +684,40 @@ export class PresenceManager {
           clearTimeout(timeoutId);
         }
       });
+  }
+
+  private async sendViaTauriProxyWithTimeout(
+    proxyFn: TauriHttpProxyLike,
+    url: string,
+    serializedBody: string,
+    controller: AbortController | null,
+  ): Promise<void> {
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+    try {
+      await Promise.race([
+        proxyFn(url, { method: 'POST', body: serializedBody }),
+        new Promise<null>((resolve) => {
+          timeoutId = setTimeout(() => resolve(null), this.httpTimeoutMs);
+          if (controller) {
+            if (controller.signal.aborted) {
+              resolve(null);
+              return;
+            }
+            onAbort = () => resolve(null);
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          }
+        }),
+      ]);
+    } catch {
+      // Presence is ephemeral and best-effort.
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+      if (controller && onAbort) {
+        controller.signal.removeEventListener('abort', onAbort);
+      }
+    }
   }
 }

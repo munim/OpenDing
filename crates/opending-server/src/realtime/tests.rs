@@ -1771,8 +1771,10 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
     }
 
     // 4. Per-user global cap enforced across multiple entities at MAX_PRESENCE_LEASES_PER_USER (64).
+    //    Spread timestamps by 20ms per lease (1.28s total) to stay under the 60/sec per-user rate limit.
     for idx in 0..MAX_PRESENCE_LEASES_PER_USER {
         let tid = TaskId::new().to_string();
+        let ts = Timestamp::from_millis(expired_t.0 + (idx as i64) * 20);
         assert!(matches!(
             hub.upsert_presence(
                 PresenceEntityKind::Task,
@@ -1784,11 +1786,12 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
                 vec![pscope.clone()],
                 None,
                 None,
-                expired_t,
+                ts,
             ),
             PresenceUpsertOutcome::Accepted(_)
         ));
     }
+    let overflow_ts = Timestamp::from_millis(expired_t.0 + 3_000);
     assert_eq!(
         hub.upsert_presence(
             PresenceEntityKind::Task,
@@ -1799,11 +1802,13 @@ async fn hub_presence_caps_throttling_revisions_post_expiry_clear_and_background
             None,
             vec![pscope.clone()],
             None,
-            None,
-            expired_t,
+            Some(999),
+            overflow_ts,
         ),
         PresenceUpsertOutcome::LimitExceeded,
     );
+    // Over-cap rejection must NOT allocate a `client_seq` tombstone.
+    assert_eq!(hub.client_seq_tombstone_count(), 0);
 
     // 5. Hub-owned background sweeper clears expired HTTP-only leases even with ZERO streams connected.
     let sweep_hub = RealtimeHub::with_presence_ttl(Duration::from_millis(80));
@@ -1983,6 +1988,7 @@ async fn presence_channel_isolation_prevents_durable_sync_resync_required() {
         heartbeat_interval: Duration::from_secs(30),
         presence_ttl: Duration::from_secs(30),
         presence_min_heartbeat_interval: Duration::ZERO,
+        presence_user_rate_limit_per_sec: 0,
     });
     let alice = UserId::new();
     let bob = UserId::new();
@@ -2291,4 +2297,276 @@ async fn server_client_seq_orders_ws_and_http_presence_mutations() {
     );
 
     let _ = alice_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn bounded_client_seq_tombstones_sweeper_start_epoch_handoff_wildcard_seq_and_user_rate_limit()
+ {
+    use crate::realtime::{MAX_PRESENCE_CLIENT_SEQ_PER_USER, PresenceUpsertOutcome};
+
+    let alice = UserId::new();
+    let project_id = ProjectId::new();
+    let pscope = project_scope_key(project_id);
+
+    // 1. Clear-only traffic starts the sweeper and bounds `client_seq` tombstones per user.
+    let clear_hub = RealtimeHub::new(RealtimeConfig {
+        presence_ttl: Duration::from_secs(30),
+        presence_user_rate_limit_per_sec: 0, // unlimited for tombstone cap stress test
+        ..RealtimeConfig::default()
+    });
+    assert!(!clear_hub.is_presence_sweeper_running());
+    let t0 = now_timestamp();
+    for idx in 0..(MAX_PRESENCE_CLIENT_SEQ_PER_USER + 40) {
+        let tid = TaskId::new().to_string();
+        clear_hub.clear_presence_entry(
+            PresenceEntityKind::Task,
+            &tid,
+            alice,
+            &format!("c-{idx}"),
+            Some(1),
+            Timestamp::from_millis(t0.0 + idx as i64),
+        );
+    }
+    assert!(
+        clear_hub.is_presence_sweeper_running(),
+        "clear-only tombstone insertion must start the expiry sweeper"
+    );
+    assert_eq!(
+        clear_hub.client_seq_tombstone_count(),
+        MAX_PRESENCE_CLIENT_SEQ_PER_USER,
+        "client_seq tombstones per user must stay strictly bounded"
+    );
+
+    // 2. Move-epoch race guard: `invalidate_entity_presence` bumps epoch so a stale
+    //    pre-move authorization returns `StaleEpoch` instead of recreating the lease.
+    let epoch_hub = RealtimeHub::with_presence_ttl(Duration::from_secs(30));
+    let task_id = TaskId::new().to_string();
+    let epoch_before_move = epoch_hub.invalidation_epoch();
+    epoch_hub.invalidate_entity_presence(PresenceEntityKind::Task, &task_id, t0);
+    assert!(epoch_hub.invalidation_epoch() > epoch_before_move);
+    assert_eq!(
+        epoch_hub.upsert_presence_with_epoch(
+            PresenceEntityKind::Task,
+            task_id.clone(),
+            alice,
+            "Alice".to_string(),
+            "alice:tab1".to_string(),
+            None,
+            vec![pscope.clone()],
+            None,
+            Some(1),
+            Some(epoch_before_move),
+            t0,
+        ),
+        PresenceUpsertOutcome::StaleEpoch,
+    );
+    assert_eq!(epoch_hub.active_presence_count(), 0);
+
+    // 3. Throttled transport handoff updates `connection_id` so old connection disconnect
+    //    does NOT delete the lease now owned by the new connection.
+    let handoff_hub = RealtimeHub::with_presence_ttl(Duration::from_secs(30));
+    let h_task = TaskId::new().to_string();
+    assert!(matches!(
+        handoff_hub.upsert_presence(
+            PresenceEntityKind::Task,
+            h_task.clone(),
+            alice,
+            "Alice".to_string(),
+            "alice:tab1".to_string(),
+            Some("title".to_string()),
+            vec![pscope.clone()],
+            Some(101),
+            Some(1),
+            t0,
+        ),
+        PresenceUpsertOutcome::Accepted(_)
+    ));
+    // Reconnect handoff to conn 202 within throttle window (50ms later).
+    assert!(matches!(
+        handoff_hub.upsert_presence(
+            PresenceEntityKind::Task,
+            h_task.clone(),
+            alice,
+            "Alice".to_string(),
+            "alice:tab1".to_string(),
+            Some("title".to_string()),
+            vec![pscope.clone()],
+            Some(202),
+            Some(2),
+            Timestamp::from_millis(t0.0 + 50),
+        ),
+        PresenceUpsertOutcome::Throttled(_)
+    ));
+    // Old conn 101 disconnects -> lease MUST survive because conn 202 now owns it!
+    assert_eq!(
+        handoff_hub.clear_connection_presence(101, Timestamp::from_millis(t0.0 + 60)),
+        0
+    );
+    assert_eq!(handoff_hub.active_presence_count(), 1);
+    // New conn 202 disconnects -> lease clears!
+    assert_eq!(
+        handoff_hub.clear_connection_presence(202, Timestamp::from_millis(t0.0 + 70)),
+        1
+    );
+    assert_eq!(handoff_hub.active_presence_count(), 0);
+
+    // 4. Wildcard WS clear respects `client_seq` and does NOT delete a newer HTTP lease.
+    let wc_hub = RealtimeHub::with_presence_ttl(Duration::from_secs(30));
+    let wc_task = TaskId::new().to_string();
+    assert!(matches!(
+        wc_hub.upsert_presence(
+            PresenceEntityKind::Task,
+            wc_task.clone(),
+            alice,
+            "Alice".to_string(),
+            "alice:dual".to_string(),
+            None,
+            vec![pscope.clone()],
+            None,
+            Some(5),
+            t0,
+        ),
+        PresenceUpsertOutcome::Accepted(_)
+    ));
+    // Delayed wildcard clear with client_seq=4 must skip the newer lease (client_seq=5).
+    assert_eq!(
+        wc_hub.clear_connection_and_client_presence(
+            999,
+            alice,
+            Some("alice:dual"),
+            Some(4),
+            Timestamp::from_millis(t0.0 + 10),
+        ),
+        0
+    );
+    assert_eq!(wc_hub.active_presence_count(), 1);
+    // Newer wildcard clear with client_seq=6 clears it cleanly.
+    assert_eq!(
+        wc_hub.clear_connection_and_client_presence(
+            999,
+            alice,
+            Some("alice:dual"),
+            Some(6),
+            Timestamp::from_millis(t0.0 + 20),
+        ),
+        1
+    );
+    assert_eq!(wc_hub.active_presence_count(), 0);
+
+    // 5. Per-user mutation rate limit caps churn (new leases + clears) per 1s window.
+    let rl_hub = RealtimeHub::new(RealtimeConfig {
+        presence_ttl: Duration::from_secs(30),
+        presence_user_rate_limit_per_sec: 3,
+        ..RealtimeConfig::default()
+    });
+    for idx in 0..3 {
+        assert!(matches!(
+            rl_hub.upsert_presence(
+                PresenceEntityKind::Task,
+                TaskId::new().to_string(),
+                alice,
+                "Alice".to_string(),
+                format!("rl-{idx}"),
+                None,
+                vec![pscope.clone()],
+                None,
+                None,
+                t0,
+            ),
+            PresenceUpsertOutcome::Accepted(_)
+        ));
+    }
+    assert!(rl_hub.is_user_presence_rate_limited(alice, t0));
+    assert_eq!(
+        rl_hub.upsert_presence(
+            PresenceEntityKind::Task,
+            TaskId::new().to_string(),
+            alice,
+            "Alice".to_string(),
+            "rl-4".to_string(),
+            None,
+            vec![pscope.clone()],
+            None,
+            None,
+            t0,
+        ),
+        PresenceUpsertOutcome::RateLimited,
+    );
+    // Next 1-second window resets cleanly.
+    let next_sec = Timestamp::from_millis(t0.0 + 1_001);
+    assert!(!rl_hub.is_user_presence_rate_limited(alice, next_sec));
+    assert!(matches!(
+        rl_hub.upsert_presence(
+            PresenceEntityKind::Task,
+            TaskId::new().to_string(),
+            alice,
+            "Alice".to_string(),
+            "rl-next".to_string(),
+            None,
+            vec![pscope],
+            None,
+            None,
+            next_sec,
+        ),
+        PresenceUpsertOutcome::Accepted(_)
+    ));
+}
+
+#[tokio::test]
+async fn shown_entities_suppresses_unseen_empty_and_acl_denied_presence_updates() {
+    let server = LiveServer::start(Duration::from_secs(30)).await;
+    let (alice, _alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (bob, bob_pat) = server.create_user_with_pat("bob", &["sync"]).await;
+
+    let project_a = server.seed_shared_project(alice, bob).await;
+    // Private task owned by Alice (Bob has NO read access and NEVER saw it on his WS).
+    let secret_task = server.seed_task(alice, None, "Alice Secret Task").await;
+
+    let (mut bob_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={bob_pat}")))
+            .await
+            .unwrap();
+
+    let now = now_timestamp();
+    // 1. Broadcast an ACL-denied non-empty update on Bob's scope for an entity Bob never saw ->
+    //    MUST be dropped silently (neither live editors nor empty UUID disclosure!).
+    server.state.realtime.publish(
+        &project_scope_key(project_a),
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind: PresenceEntityKind::Task,
+            entity_id: secret_task.to_string(),
+            editors: vec![crate::realtime::EditingPresenceRecord {
+                entity_kind: PresenceEntityKind::Task,
+                entity_id: secret_task.to_string(),
+                user_id: alice,
+                display_name: "alice".to_string(),
+                client_id: "alice:t1".to_string(),
+                field: Some("secret".to_string()),
+                expires_at_ms: Timestamp::from_millis(now.0 + 30_000),
+            }],
+            revision: 100,
+            server_time_ms: now,
+        },
+    );
+
+    // 2. Broadcast an empty clear update for another unseen entity -> MUST also be dropped silently!
+    server.state.realtime.publish(
+        &project_scope_key(project_a),
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind: PresenceEntityKind::Task,
+            entity_id: TaskId::new().to_string(),
+            editors: Vec::new(),
+            revision: 101,
+            server_time_ms: now,
+        },
+    );
+
+    assert!(
+        timeout(Duration::from_millis(80), bob_ws.next())
+            .await
+            .is_err(),
+        "unseen empty and ACL-denied PresenceUpdate frames must be dropped silently"
+    );
+
+    let _ = bob_ws.close(None).await;
 }
