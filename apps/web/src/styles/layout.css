@@ -363,8 +363,7 @@ main {
 }
 
 .task-title-field > textarea,
-.task-title-mirror,
-.task-title-field::after {
+.task-title-mirror {
   grid-area: 1 / 1;
   min-width: 0;
   padding: var(--task-title-padding) 0;
@@ -373,14 +372,9 @@ main {
   overflow-wrap: anywhere;
 }
 
-/* Hidden copies size the editor to the wrapped title at any available width. */
-.task-title-mirror,
-.task-title-field::after {
+/* The mirror sizes the editor and exposes the title's visual lines for keyboard navigation. */
+.task-title-mirror {
   visibility: hidden;
-}
-
-.task-title-field[data-title]::after {
-  content: attr(data-title) ' ';
 }
 
 .task-title-field > textarea {

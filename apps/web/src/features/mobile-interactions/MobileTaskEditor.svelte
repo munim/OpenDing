@@ -23,9 +23,11 @@
     computeDeadlineBadge,
     formatMoveBreadcrumb,
     formatWhenPillLabel,
+    handleTitleArrowDown,
     parseRepeatConfig,
     readTitleField,
     splitDirectAndInheritedTags,
+    titleMirrorText,
   } from '../task-editor/model';
   import DeadlinePicker from '../task-editor/pickers/DeadlinePicker.svelte';
   import EffortPicker from '../task-editor/pickers/EffortPicker.svelte';
@@ -121,6 +123,8 @@
   }: Props = $props();
 
   let titleInputEl = $state<HTMLTextAreaElement | null>(null);
+  let titleMirrorEl = $state<HTMLSpanElement | null>(null);
+  let notesWrapEl = $state<HTMLDivElement | null>(null);
   let activePicker = $state<PickerKind>(null);
   let actionsSheetOpen = $state(false);
 
@@ -224,7 +228,7 @@
         ></button>
       </div>
 
-      <div class="task-title-field mob-ed-title" data-title={draftTitle}>
+      <div class="task-title-field mob-ed-title">
         <textarea
           bind:this={titleInputEl}
           rows="1"
@@ -245,13 +249,18 @@
             } else if (event.key === 'Escape') {
               event.preventDefault();
               void handleCancel();
+            } else {
+              handleTitleArrowDown(event, titleMirrorEl, notesWrapEl);
             }
           }}
         ></textarea>
+        <span class="task-title-mirror" aria-hidden="true" bind:this={titleMirrorEl}>
+          {titleMirrorText(draftTitle)}
+        </span>
       </div>
     </div>
 
-    <div class="mob-ed-notes">
+    <div class="mob-ed-notes" bind:this={notesWrapEl}>
       {#if notesSlot}
         {@render notesSlot({
           task,

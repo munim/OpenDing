@@ -64,8 +64,9 @@ describe('first-line checkbox alignment', () => {
     ['mobile', mobileEditor, '.mob-ed-top'],
   ])('anchors the %s editor checkbox while its title field grows', (_name, source, selector) => {
     expect(declarations(source, selector)).toContain('align-items: flex-start;');
-    expect(source).toMatch(/class="task-title-field [^"]+"(?: data-title=\{draftTitle\})?>\s*<textarea/);
+    expect(source).toMatch(/class="task-title-field [^"]+">\s*<textarea/);
+    expect(source).toContain('class="task-title-mirror" aria-hidden="true"');
     expect(declarations(layout, '.task-title-field')).toContain('line-height: var(--task-title-line-height);');
-    expect(declarations(layout, '.task-title-field[data-title]::after')).toContain('content: attr(data-title)');
+    expect(declarations(layout, '.task-title-mirror')).toContain('visibility: hidden;');
   });
 });

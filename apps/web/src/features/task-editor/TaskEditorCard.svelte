@@ -24,9 +24,11 @@
     computeDeadlineBadge,
     formatMoveBreadcrumb,
     formatWhenPillLabel,
+    handleTitleArrowDown,
     parseRepeatConfig,
     readTitleField,
     splitDirectAndInheritedTags,
+    titleMirrorText,
     type ChecklistItemEntity,
     type ReminderEntity,
     type RepeatCadencePreset,
@@ -146,6 +148,7 @@
   let cardEl = $state<HTMLDivElement | null>(null);
   let titleInputEl = $state<HTMLTextAreaElement | null>(null);
   let titleMirrorEl = $state<HTMLSpanElement | null>(null);
+  let notesWrapEl = $state<HTMLDivElement | null>(null);
   let notesAreaEl = $state<HTMLTextAreaElement | null>(null);
 
   let whenBtnEl = $state<HTMLButtonElement | null>(null);
@@ -343,22 +346,6 @@
     scheduleDebouncedSave();
   }
 
-  function focusNotesArea(): void {
-    if (notesAreaEl) {
-      notesAreaEl.focus();
-      return;
-    }
-    const slotTextarea = cardEl?.querySelector<HTMLTextAreaElement>('.te-card-notes-wrap textarea');
-    if (slotTextarea) {
-      slotTextarea.focus();
-      return;
-    }
-    const previewTrigger = cardEl?.querySelector<HTMLElement>(
-      '.te-card-notes-wrap [role="button"], .te-card-notes-wrap button',
-    );
-    previewTrigger?.click();
-  }
-
   function focusChecklistAdd(): void {
     const input = cardEl?.querySelector<HTMLInputElement>(
       '.te-card-checklist-slot input[type="text"], [data-testid="checklist-add-input"]',
@@ -373,42 +360,11 @@
     addBtn?.click();
   }
 
-  function isCaretOnLastTitleLine(title: HTMLTextAreaElement): boolean {
-    const { value, selectionEnd: caret } = title;
-    if (title.selectionStart !== caret) return false;
-    if (caret === value.length) return true;
-
-    const text = titleMirrorEl?.firstChild;
-    // Measure only when the mirror matches the field and its extra sizing space.
-    if (!(text instanceof Text) || text.data !== value + ' ') return false;
-
-    const range = document.createRange();
-    range.setStart(text, caret);
-    range.collapse(true);
-    // At a soft-wrap boundary the range can touch both lines. Leave that ArrowDown to the browser.
-    const caretRect = range.getBoundingClientRect();
-    range.setStart(text, value.length);
-    range.collapse(true);
-    const lastLineRect = range.getBoundingClientRect();
-    return caretRect.height > 0 && lastLineRect.height > 0 && caretRect.top === lastLineRect.top;
-  }
-
-  function handleTitleKeydown(event: KeyboardEvent): void {
+  function handleTitleKeydown(event: KeyboardEvent & { currentTarget: HTMLTextAreaElement }): void {
     if (event.key === 'Enter' && !event.isComposing) {
       event.preventDefault();
     }
-    if (
-      event.key === 'ArrowDown' &&
-      !event.isComposing &&
-      !event.shiftKey &&
-      !event.metaKey &&
-      !event.ctrlKey &&
-      !event.altKey
-    ) {
-      if (!isCaretOnLastTitleLine(event.currentTarget as HTMLTextAreaElement)) return;
-      event.preventDefault();
-      focusNotesArea();
-    }
+    handleTitleArrowDown(event, titleMirrorEl, notesWrapEl);
   }
 
   function handleNotesKeydown(event: KeyboardEvent): void {
@@ -791,7 +747,7 @@
           onblur={() => void flushContentNow()}
         ></textarea>
         <span class="task-title-mirror" aria-hidden="true" bind:this={titleMirrorEl}>
-          {draftTitle.replace(/\r\n?/g, '\n') + ' '}
+          {titleMirrorText(draftTitle)}
         </span>
       </div>
     </div>
@@ -802,7 +758,7 @@
       </div>
     {/if}
 
-    <div class="te-card-notes-wrap">
+    <div class="te-card-notes-wrap" bind:this={notesWrapEl}>
       {#if notesSlot}
         {@render notesSlot({
           task,
