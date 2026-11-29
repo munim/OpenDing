@@ -117,9 +117,34 @@ export function finishTaskDrag(): void {
   }
 }
 
-export function hasTaskDragPayload(
-  dataTransfer: Pick<DataTransfer, 'types' | 'getData'> | null | undefined,
+function isExplicitFileTransfer(
+  dataTransfer:
+    | Partial<Pick<DataTransfer, 'types' | 'files' | 'items'>>
+    | null
+    | undefined,
 ): boolean {
+  if (!dataTransfer) return false;
+  const types = dataTransfer.types ? Array.from(dataTransfer.types) : [];
+  if (types.includes(DND_MIME_TYPE)) return false;
+  if (types.includes('Files')) return true;
+  if (dataTransfer.files && dataTransfer.files.length > 0) return true;
+  if (
+    dataTransfer.items &&
+    Array.from(dataTransfer.items).some((item) => item.kind === 'file')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function hasTaskDragPayload(
+  dataTransfer:
+    | (Pick<DataTransfer, 'types' | 'getData'> &
+        Partial<Pick<DataTransfer, 'files' | 'items'>>)
+    | null
+    | undefined,
+): boolean {
+  if (isExplicitFileTransfer(dataTransfer)) return false;
   if (activeDragIds.length > 0) return true;
   if (!dataTransfer) return false;
   const types = dataTransfer.types;
@@ -150,9 +175,14 @@ export function resolveDragTaskIds(
 }
 
 export function parseTransferTaskIds(
-  dataTransfer: Pick<DataTransfer, 'getData' | 'types'> | null | undefined,
+  dataTransfer:
+    | (Pick<DataTransfer, 'getData' | 'types'> &
+        Partial<Pick<DataTransfer, 'files' | 'items'>>)
+    | null
+    | undefined,
   fallbackIds: readonly string[] = activeDragIds,
 ): string[] {
+  if (isExplicitFileTransfer(dataTransfer)) return [];
   const customRaw = dataTransfer?.getData?.(DND_MIME_TYPE) || '';
   const hasCustomType = Boolean(
     dataTransfer?.types && Array.from(dataTransfer.types).includes(DND_MIME_TYPE),
@@ -493,6 +523,7 @@ export function desktopDnd(
     },
     destroy() {
       unregisterCleanup();
+      finishTaskDrag();
       clearDraggingVisuals();
       node.removeEventListener('pointerdown', handlePointerDownCapture, { capture: true });
       node.removeEventListener('mousedown', handlePointerDownCapture, { capture: true });

@@ -101,6 +101,7 @@ describe('TaskRow drag-start gating on interactive controls vs row body / grip',
       title: 'Ship release',
       processing: 'inbox',
       deadline: '2026-12-01',
+      effort_minutes: 30,
       parent: { project: { project_id: 'p1', heading_id: null } },
       tag_ids: ['tag-1'],
     }),
@@ -145,6 +146,15 @@ describe('TaskRow drag-start gating on interactive controls vs row body / grip',
         checklistItems: [
           { id: 'c1', task_id: 't1', text: 'Step 1', completed: false },
         ],
+        reminder: {
+          id: 'rem-1',
+          task_id: 't1',
+          time: '09:00',
+          timezone: 'UTC',
+          state: 'pending',
+        },
+        isShared: true,
+        assigneeLabel: 'Alex',
         onScheduleInboxTask: vi.fn(),
         onDragTaskStart,
       },
@@ -155,14 +165,33 @@ describe('TaskRow drag-start gating on interactive controls vs row body / grip',
     const title = screen.getByText('Ship release');
     const checkbox = row.querySelector<HTMLButtonElement>('button.chk')!;
     const chkBadge = screen.getByTestId('inline-chk-btn-t1');
+    const effortChip = screen.getByTestId('effort-chip-t1');
+    const assigneePill = screen.getByTestId('row-assignee-t1');
+    const reminderChip = row.querySelector<HTMLElement>('.te-quiet-chip')!;
     const tagBtn = screen.getByTestId('row-tag-urgent');
     const breadcrumb = screen.getByTestId('row-breadcrumb-t1');
     const deadlineBadge = screen.getByTestId('row-deadline-t1');
     const moreBtn = screen.getByTestId('row-more-btn-t1');
     const inboxPill = screen.getByTestId('inbox-date-pill-t1');
 
-    // 1. Interactive controls cancel dragstart even when browser sets dragstart target to parent <li>
-    for (const control of [checkbox, chkBadge, tagBtn, breadcrumb, deadlineBadge, moreBtn, inboxPill]) {
+    expect(effortChip).toHaveAttribute('data-no-drag', 'true');
+    expect(assigneePill).toHaveAttribute('data-no-drag', 'true');
+    expect(reminderChip).toHaveAttribute('data-no-drag', 'true');
+    expect(deadlineBadge).toHaveAttribute('data-no-drag', 'true');
+
+    // 1. Interactive controls and non-button badges cancel dragstart even when browser sets dragstart target to parent <li>
+    for (const control of [
+      checkbox,
+      chkBadge,
+      effortChip,
+      assigneePill,
+      reminderChip,
+      tagBtn,
+      breadcrumb,
+      deadlineBadge,
+      moreBtn,
+      inboxPill,
+    ]) {
       const { dt, store } = makeMockDataTransfer();
       await fireEvent.pointerDown(control);
       const ev = dispatchDrag(row, 'dragstart', dt);
@@ -248,10 +277,15 @@ describe('TaskRow drag-start gating on interactive controls vs row body / grip',
     const row = screen.getByTestId('engine-task-row');
     const checkbox = row.querySelector<HTMLButtonElement>('button.chk')!;
     const parentLink = row.querySelector<HTMLButtonElement>('button.parent-link')!;
+    const deadlineBadge = screen.getByTestId('views-row-deadline-t1');
+    const effortBadge = screen.getByTestId('views-row-effort-t1');
     const tagBtn = row.querySelector<HTMLButtonElement>('button.whisper-tag')!;
     const title = screen.getByText('Ship release');
 
-    for (const control of [checkbox, parentLink, tagBtn]) {
+    expect(deadlineBadge).toHaveAttribute('data-no-drag', 'true');
+    expect(effortBadge).toHaveAttribute('data-no-drag', 'true');
+
+    for (const control of [checkbox, parentLink, deadlineBadge, effortBadge, tagBtn]) {
       const { dt } = makeMockDataTransfer();
       await fireEvent.pointerDown(control);
       const ev = dispatchDrag(row, 'dragstart', dt);
@@ -462,6 +496,92 @@ describe('Web DnD consumer targets (Sidebar, Today/Evening, ImportWizard)', () =
     expect(todayBtn.classList.contains('drop-target-active')).toBe(false);
     expect(getActiveDragIds()).toEqual([]);
     expect(document.body.classList.contains('is-dragging-task')).toBe(false);
+  });
+
+  it('rejects explicit file drops on Sidebar Trash even if stale activeDragIds exist and clears payload on row/action teardown', () => {
+    const onDropTask = vi.fn();
+    render(Sidebar, {
+      props: {
+        activeRoute: { kind: 'inbox' },
+        counts: { inbox: 1, today: 0, upcoming: 0, anytime: 0, someday: 0, logbook: 0, trash: 0 },
+        areas: [],
+        projects: [],
+        tasks: [],
+        onNavigate: vi.fn(),
+        onOpenQuickFind: vi.fn(),
+        onCreateProject: vi.fn(),
+        onCreateArea: vi.fn(),
+        onToggleTheme: vi.fn(),
+        onOpenManageTags: vi.fn(),
+        onOpenShortcuts: vi.fn(),
+        onOpenPreferences: vi.fn(),
+        onDropTask,
+      },
+    });
+
+    // 1. Even with stale activeDragIds present, explicit file transfers are rejected before fallback
+    const { dt: startDt } = makeMockDataTransfer();
+    const startEv = new Event('dragstart', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(startEv, 'dataTransfer', { value: startDt });
+    prepareTaskDragTransfer('t-stale', [], startEv);
+    expect(getActiveDragIds()).toEqual(['t-stale']);
+
+    const droppedFile = new File(['hello'], 'notes.md', { type: 'text/markdown' });
+    const { dt: fileDt } = makeMockDataTransfer({
+      types: ['Files'],
+      files: [droppedFile],
+    });
+    expect(hasTaskDragPayload(fileDt)).toBe(false);
+    expect(parseTransferTaskIds(fileDt)).toEqual([]);
+
+    const trashBtn = screen.getByTestId('nav-trash');
+    const overEv = dispatchDrag(trashBtn, 'dragover', fileDt);
+    expect(overEv.defaultPrevented).toBe(false);
+    expect(trashBtn.classList.contains('drop-target-active')).toBe(false);
+    dispatchDrag(trashBtn, 'drop', fileDt);
+    expect(onDropTask).not.toHaveBeenCalled();
+
+    // 2. Unmounting a dragging TaskRow clears activeDragIds even without dragend
+    finishTaskDrag();
+    const rowView = render(EditorTaskRow, {
+      props: {
+        context: {
+          task: makeTask({ id: 't-unmount', title: 'Disappearing row' }),
+          plan: undefined,
+          project: undefined,
+          area: undefined,
+          tags: [],
+          isToday: false,
+          isEvening: false,
+          isInbox: false,
+          isOverdue: false,
+          showProjectBadge: false,
+          showTodayStar: false,
+          showStartPrefix: false,
+          showStopDate: false,
+        },
+        todayIso: '2026-11-29',
+      },
+    });
+    const unmountRowEl = rowView.getByTestId('engine-task-row');
+    dispatchDrag(unmountRowEl, 'dragstart', makeMockDataTransfer().dt);
+    expect(getActiveDragIds()).toEqual(['t-unmount']);
+    rowView.unmount();
+    expect(getActiveDragIds()).toEqual([]);
+
+    // 3. Destroying desktopDnd action clears activeDragIds
+    const host = document.createElement('div');
+    host.innerHTML = `<li data-testid="engine-task-row" data-task-id="t-action" draggable="true">Row</li>`;
+    document.body.appendChild(host);
+    const action = desktopDnd(host, {
+      getSelectedIds: () => ['t-action'],
+      onReorderRow: vi.fn(),
+    });
+    dispatchDrag(host.firstElementChild!, 'dragstart', makeMockDataTransfer().dt);
+    expect(getActiveDragIds()).toEqual(['t-action']);
+    action.destroy();
+    expect(getActiveDragIds()).toEqual([]);
+    host.remove();
   });
 
   it('TodayView daytime and This Evening zones support fallback drag payload and clear hover on task-drag cleanup', () => {

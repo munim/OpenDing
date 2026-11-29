@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { onDestroy, type Snippet } from 'svelte';
   import type {
     Area,
     PlanningBucket,
@@ -7,7 +7,13 @@
     Task,
   } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
-  import { DND_MIME_TYPE, isDragBlockedTarget, setActiveDragIds } from '../dnd';
+  import {
+    DND_MIME_TYPE,
+    finishTaskDrag,
+    getActiveDragIds,
+    isDragBlockedTarget,
+    setActiveDragIds,
+  } from '../dnd';
   import {
     formatEffort,
     formatShortDate,
@@ -114,6 +120,13 @@
   let pointerDownSeen = false;
   let wasSelectedOnPointerDown = false;
   let dragOriginBlocked = false;
+  let isDragSource = false;
+
+  onDestroy(() => {
+    if (isDragSource && getActiveDragIds().includes(task.id)) {
+      finishTaskDrag();
+    }
+  });
 
   const task = $derived(context.task);
   const isCompleted = $derived(task.lifecycle.status === 'completed');
@@ -248,12 +261,18 @@
     dragOriginBlocked = false;
   }
 
+  function handleDragEnd(): void {
+    dragOriginBlocked = false;
+    isDragSource = false;
+  }
+
   function handleDragStart(event: DragEvent): void {
     if (isTrashed || readOnly || dragOriginBlocked || isDragBlockedTarget(event.target)) {
       dragOriginBlocked = false;
       event.preventDefault();
       return;
     }
+    isDragSource = true;
     setActiveDragIds([task.id]);
     event.dataTransfer?.setData(DND_MIME_TYPE, task.id);
     event.dataTransfer?.setData('text/plain', task.id);
@@ -312,7 +331,7 @@
   onfocus={() => onSelect?.(task.id, 'focus')}
   onkeydown={handleRowKeydown}
   ondragstart={handleDragStart}
-  ondragend={clearDragOriginGuard}
+  ondragend={handleDragEnd}
 >
   <div class="spine-row te-spine-row">
     {#if !isTrashed && !readOnly}
@@ -377,7 +396,7 @@
     <div class="spine-content">
       <div class="te-title-line">
         {#if context.showStartPrefix && scheduledDate}
-          <span class="te-start-prefix">{formatShortDate(scheduledDate)}</span>
+          <span class="te-start-prefix" data-no-drag="true">{formatShortDate(scheduledDate)}</span>
         {/if}
 
         {#if context.showTodayStar && context.isToday}
@@ -409,20 +428,25 @@
         {/if}
 
         {#if activeReminder}
-          <span class="te-quiet-chip" title={`Reminder ${activeReminder.time}`}>
+          <span class="te-quiet-chip" data-no-drag="true" title={`Reminder ${activeReminder.time}`}>
             <Icon name="clock" size={11.5} />
             <span>{activeReminder.time}</span>
           </span>
         {/if}
 
         {#if hasRepeat}
-          <span class="te-repeat-chip" title="Repeating task">
+          <span class="te-repeat-chip" data-no-drag="true" title="Repeating task">
             <Icon name="repeat" size={11.5} />
           </span>
         {/if}
 
         {#if task.effort_minutes}
-          <span class="te-effort-chip" data-testid={`effort-chip-${task.id}`} title="Estimated effort">
+          <span
+            class="te-effort-chip"
+            data-testid={`effort-chip-${task.id}`}
+            data-no-drag="true"
+            title="Estimated effort"
+          >
             {formatEffort(task.effort_minutes)}
           </span>
         {/if}
@@ -431,6 +455,7 @@
           <span
             class="te-assignee-pill"
             data-testid={`row-assignee-${task.id}`}
+            data-no-drag="true"
             title={`Assigned to ${assigneeLabel}`}
           >
             {assigneeLabel}
@@ -635,6 +660,7 @@
             class:is-overdue={deadlineBadge.tone === 'overdue'}
             class:is-today={deadlineBadge.tone === 'today'}
             data-testid={`row-deadline-${task.id}`}
+            data-no-drag="true"
             title={`Deadline: ${deadlineBadge.iso}`}
           >
             <Icon name="flag" size={11.5} />
