@@ -31,6 +31,7 @@
 
   const SWIPE_DISMISS_THRESHOLD = 64;
   const VIEWPORT_MARGIN = 12;
+  const ANCHOR_SCOPE_SELECTOR = '[data-popover-anchor-scope]';
 
   let surfaceEl = $state<HTMLDivElement | null>(null);
   let layerDepth = $state(0);
@@ -69,7 +70,7 @@
     if (trigger && (!retainedAnchor || trigger === retainedAnchor.trigger)) {
       const rect = trigger.getBoundingClientRect();
       if (rect.width || rect.height) {
-        const scope = retainedAnchor?.scope ?? trigger.closest('[data-popover-anchor-scope]');
+        const scope = retainedAnchor?.scope ?? trigger.closest(ANCHOR_SCOPE_SELECTOR);
         if (scope) {
           const scopeEdge = trigger.dataset.popoverAnchorEdge === 'right' ? 'right' : 'left';
           const scopeRect = scope.getBoundingClientRect();
@@ -195,6 +196,9 @@
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(onReflow);
       resizeObserver.observe(surfaceEl);
+      const scope = retainedAnchor?.scope ?? anchor?.closest(ANCHOR_SCOPE_SELECTOR);
+      if (scope) resizeObserver.observe(scope);
+      if (anchor && anchor !== scope) resizeObserver.observe(anchor);
     }
 
     window.addEventListener('resize', onReflow, { passive: true });
