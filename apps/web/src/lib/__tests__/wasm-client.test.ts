@@ -14,6 +14,9 @@ import {
   StorageBlockedError,
   StorageQuotaError,
 } from '../storage/indexeddb';
+import { SyncOutbox } from '../sync/outbox';
+import { SyncRuntime } from '../sync/runtime.svelte';
+import { dispatchCreateHeading, dispatchRenameHeading, dispatchArchiveHeading } from '../../features/projects/actions';
 
 let realWasmRuntime: WasmRuntimeAdapter;
 
@@ -324,5 +327,119 @@ describe('WasmEngineClient + IndexedDB integration', () => {
     } finally {
       delete win.__TAURI_INTERNALS__;
     }
+  });
+
+  it('dispatches heading lifecycle actions through real opending-wasm and enqueues create_heading before move_task into sync outbox', async () => {
+    const idb = new IDBFactory();
+    const dbName = 'opending_wasm_heading_sync';
+    const userId = '01936c8a-0000-7000-8000-000000002001';
+    const projectId = '01936c8a-0000-7000-8000-000000002002';
+    const headingId = '01936c8a-0000-7000-8000-000000002003';
+    const taskId = '01936c8a-0000-7000-8000-000000002004';
+
+    const rawClient = new WasmEngineClient({
+      storage: new IndexedDbStorage({ dbName, indexedDB: idb }),
+      wasmRuntime: realWasmRuntime,
+    });
+    const outbox = new SyncOutbox({ dbName: `${dbName}_sync`, indexedDB: idb });
+    const runtime = new SyncRuntime({
+      outbox,
+      isOnline: () => false,
+      WebSocket: null,
+      EventSource: null,
+    });
+    const wrapped = runtime.wrapEngine(rawClient);
+
+    await wrapped.init({ dbName, userId });
+    await runtime.configureRemote({
+      baseUrl: 'https://sync.example.test',
+      userId,
+    });
+
+    await wrapped.dispatch({
+      type: 'create_project',
+      project_id: projectId,
+      title: 'Roadmap',
+      notes: '',
+      area_id: null,
+      planning: 'active',
+      deadline: null,
+      tag_ids: [],
+    });
+
+    await wrapped.dispatch({
+      type: 'create_task',
+      task_id: taskId,
+      title: 'Ship heading sync fix',
+      notes: '',
+      processing: 'processed',
+      parent: { project: { project_id: projectId, heading_id: null } },
+      deadline: null,
+      effort_minutes: null,
+      assignee_id: null,
+      source_url: null,
+      tag_ids: [],
+    });
+
+    const created = await dispatchCreateHeading(wrapped, {
+      headingId,
+      projectId,
+      title: 'Milestone 1',
+    });
+    expect(created).toBe(true);
+
+    await wrapped.dispatch({
+      type: 'move_task',
+      task_id: taskId,
+      parent: { project: { project_id: projectId, heading_id: headingId } },
+      processing: 'processed',
+    });
+
+    await dispatchRenameHeading(wrapped, { headingId, title: 'Milestone One' });
+    await dispatchArchiveHeading(wrapped, headingId);
+
+    const queuedOps = await outbox.peekBatch(20);
+    expect(queuedOps.map((o) => o.action.type)).toEqual([
+      'create_project',
+      'create_task',
+      'create_heading',
+      'move_task',
+      'rename_heading',
+      'archive_heading',
+    ]);
+    expect(queuedOps[2]?.action).toEqual({
+      type: 'create_heading',
+      heading_id: headingId,
+      project_id: projectId,
+      title: 'Milestone 1',
+    });
+    expect(queuedOps[3]?.action).toEqual({
+      type: 'move_task',
+      task_id: taskId,
+      parent: { project: { project_id: projectId, heading_id: headingId } },
+      processing: 'processed',
+    });
+
+    await runtime.dispose();
+    await rawClient.close();
+
+    // Verify heading and task parent persist across reload in IndexedDB.
+    const reloaded = new WasmEngineClient({
+      storage: new IndexedDbStorage({ dbName, indexedDB: idb }),
+      wasmRuntime: realWasmRuntime,
+    });
+    await reloaded.init({ dbName });
+    const snap = JSON.parse(await reloaded.exportJson()) as {
+      headings: Array<{ id: string; title: string; archived_at: number | null }>;
+      tasks: Array<{ id: string; parent: { project?: { project_id: string; heading_id: string | null } } | null }>;
+    };
+    expect(snap.headings).toHaveLength(1);
+    expect(snap.headings[0]?.id).toBe(headingId);
+    expect(snap.headings[0]?.title).toBe('Milestone One');
+    expect(snap.headings[0]?.archived_at).not.toBeNull();
+    expect(snap.tasks[0]?.parent).toEqual({
+      project: { project_id: projectId, heading_id: headingId },
+    });
+    await reloaded.close();
   });
 });

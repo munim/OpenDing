@@ -231,6 +231,12 @@ export type DomainAction =
       target: PurgeTarget;
     }
   | {
+      type: 'convert_task_to_project';
+      task_id: string;
+      new_project_id: string;
+      area_id: string | null;
+    }
+  | {
       type: 'create_project';
       project_id: string;
       title: string;
@@ -266,6 +272,37 @@ export type DomainAction =
       name: string;
     }
   | {
+      type: 'create_heading';
+      heading_id: string;
+      project_id: string;
+      title: string;
+    }
+  | {
+      type: 'rename_heading';
+      heading_id: string;
+      title: string;
+    }
+  | {
+      type: 'archive_heading';
+      heading_id: string;
+    }
+  | {
+      type: 'upsert_checklist_item';
+      item_id: string;
+      task_id: string;
+      text: string;
+      completed: boolean;
+    }
+  | {
+      type: 'toggle_checklist_item';
+      item_id: string;
+      completed: boolean;
+    }
+  | {
+      type: 'delete_checklist_item';
+      item_id: string;
+    }
+  | {
       type: 'upsert_tag';
       tag_id: string;
       name: string;
@@ -282,6 +319,54 @@ export type DomainAction =
       context: OrderContext;
       item_id: string;
       position: string;
+    }
+  | {
+      type: 'upsert_reminder';
+      reminder_id: string;
+      task_id: string;
+      time: string;
+      timezone: string;
+    }
+  | {
+      type: 'dismiss_reminder';
+      reminder_id: string;
+    }
+  | {
+      type: 'snooze_reminder';
+      reminder_id: string;
+      until: number;
+    }
+  | {
+      type: 'upsert_repeat_template';
+      template_id: string;
+      target_kind: 'task' | 'project';
+      title: string;
+      notes: string;
+      parent: TaskParent | null;
+      mode: 'fixed_schedule' | 'after_completion';
+      cadence: Record<string, unknown>;
+      deadline_offset_days: number | null;
+      reminder_time: string | null;
+      end_date: string | null;
+    }
+  | {
+      type: 'pause_repeat_template';
+      template_id: string;
+      paused: boolean;
+    }
+  | {
+      type: 'stop_repeat_template';
+      template_id: string;
+    }
+  | {
+      type: 'upsert_external_ref';
+      external_ref_id: string;
+      task_id: string;
+      provider: string;
+      external_id: string;
+      external_url: string;
+      remote_status: string | null;
+      sync_mode: 'link_only' | 'two_way_complete';
     };
 
 export interface OpLogEntry {

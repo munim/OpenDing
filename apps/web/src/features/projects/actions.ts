@@ -1,5 +1,4 @@
 import type {
-  DomainAction,
   EngineClient,
   FieldPatch,
   PlanningBucket,
@@ -79,59 +78,13 @@ export function formatProjectPlanLabel(planning: PlanningBucket, todayIso: strin
   return `Scheduled ${formatShortDate(planning.scheduled)}`;
 }
 
-async function fallbackHeadingSnapshotMutation(
-  engineClient: EngineClient,
-  action: ExtendedProjectAction,
-): Promise<boolean> {
-  const raw = await engineClient.exportJson();
-  const snap = JSON.parse(raw) as Snapshot;
-  if (!Array.isArray(snap.headings)) return false;
-
-  const now = Date.now();
-  if (action.type === 'create_heading') {
-    snap.headings.push({
-      id: action.heading_id,
-      project_id: action.project_id,
-      title: action.title.trim(),
-      archived_at: null,
-      created_at: now,
-      updated_at: now,
-    });
-  } else if (action.type === 'rename_heading') {
-    const idx = snap.headings.findIndex((h) => h.id === action.heading_id);
-    if (idx >= 0) {
-      snap.headings[idx] = {
-        ...snap.headings[idx]!,
-        title: action.title.trim(),
-        updated_at: now,
-      };
-    }
-  } else if (action.type === 'archive_heading') {
-    const idx = snap.headings.findIndex((h) => h.id === action.heading_id);
-    if (idx >= 0) {
-      snap.headings[idx] = {
-        ...snap.headings[idx]!,
-        archived_at: now,
-        updated_at: now,
-      };
-    }
-  }
-
-  await engineClient.importJson(JSON.stringify(snap));
-  return true;
-}
-
 async function dispatchHeadingAction(
   engineClient: EngineClient | null | undefined,
   action: ExtendedProjectAction,
 ): Promise<boolean> {
   if (!engineClient) return false;
-  try {
-    await engineClient.dispatch(action as unknown as DomainAction);
-    return true;
-  } catch {
-    return fallbackHeadingSnapshotMutation(engineClient, action);
-  }
+  await engineClient.dispatch(action);
+  return true;
 }
 
 export async function dispatchCreateHeading(

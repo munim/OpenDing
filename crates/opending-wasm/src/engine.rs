@@ -5,11 +5,13 @@
 
 use std::collections::HashSet;
 
+use opending_core::reducer::{
+    ActionContext, StateMutation, WorkspaceState, apply_action_with_context, apply_undo,
+};
 use opending_core::{
     ActionMetadata, ActorCapabilities, ActorId, ActorType, Area, CalendarDate, DomainAction,
-    DomainError, FieldPatch, LifecycleState, OpId, OpLogEntry, OrderContext, OrderEntry,
-    PlanningBucket, ProcessingState, Project, PurgeTarget, Snapshot, Tag, TagTarget, Task, TaskId,
-    Timestamp, UserId, UserTaskPlan,
+    DomainError, OpId, OpLogEntry, OrderContext, OrderEntry, PlanningBucket, ProcessingState,
+    Project, Snapshot, Task, TaskId, Timestamp, UserId, UserTaskPlan,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -247,6 +249,7 @@ impl ImportSummary {
 /// Pure-Rust in-memory state machine wrapped by [`crate::WasmEngine`].
 #[derive(Debug, Clone)]
 pub struct EngineCore {
+    workspace: WorkspaceState,
     snapshot: Snapshot,
     default_actor_id: ActorId,
 }
@@ -254,11 +257,14 @@ pub struct EngineCore {
 impl EngineCore {
     /// Creates a new engine hydrated from an optional JSON [`Snapshot`].
     pub fn from_snapshot_json(snapshot_json: Option<&str>) -> Result<Self, DomainError> {
-        let snapshot = match snapshot_json {
+        let parsed = match snapshot_json {
             Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Snapshot>(raw)?,
             _ => Snapshot::default(),
         };
+        let workspace = WorkspaceState::from_snapshot(parsed);
+        let snapshot = workspace.to_snapshot();
         Ok(Self {
+            workspace,
             snapshot,
             default_actor_id: ActorId::new(),
         })
@@ -277,8 +283,11 @@ impl EngineCore {
 
     /// Replaces the current workspace [`Snapshot`] from a JSON payload.
     pub fn import_snapshot_json(&mut self, payload: &str) -> Result<ImportSummary, DomainError> {
-        let snapshot: Snapshot = serde_json::from_str(payload)?;
+        let parsed: Snapshot = serde_json::from_str(payload)?;
+        let workspace = WorkspaceState::from_snapshot(parsed);
+        let snapshot = workspace.to_snapshot();
         let summary = ImportSummary::from_snapshot(&snapshot);
+        self.workspace = workspace;
         self.snapshot = snapshot;
         Ok(summary)
     }
@@ -308,7 +317,8 @@ impl EngineCore {
         self.apply_action(action, meta, capabilities, today)
     }
 
-    /// Validates and applies a [`DomainAction`], mutating `self.snapshot` atomically on success.
+    /// Validates and applies a [`DomainAction`] via `opending-core`'s pure reducer,
+    /// mutating `self.workspace` and `self.snapshot` atomically on success.
     pub fn apply_action(
         &mut self,
         action: DomainAction,
@@ -316,685 +326,36 @@ impl EngineCore {
         capabilities: ActorCapabilities,
         today: Option<CalendarDate>,
     ) -> Result<DispatchResult, DomainError> {
-        action.validate(&meta, capabilities)?;
+        let ctx = ActionContext {
+            capabilities,
+            today,
+        };
+        let effect = apply_action_with_context(&mut self.workspace, action.clone(), meta, ctx)?;
 
-        let actor_user_id = UserId::from_uuid(meta.actor_id.as_uuid());
-        let mut next = self.snapshot.clone();
-        let mut deltas = EntityDeltas::default();
-        let mut affected_ids: Vec<String> = Vec::new();
+        let result = (|| -> Result<DispatchResult, DomainError> {
+            let (deltas, affected_ids) =
+                collect_entity_deltas(&self.workspace, &effect.op_patch.mutations)?;
+            let next_snapshot = self.workspace.to_snapshot();
+            let snapshot_json = serde_json::to_string(&next_snapshot)?;
+            self.snapshot = next_snapshot;
 
-        match &action {
-            DomainAction::CreateTask {
-                task_id,
-                title,
-                notes,
-                processing,
-                parent,
-                deadline,
-                effort_minutes,
-                assignee_id,
-                source_url,
-                tag_ids,
-            } => {
-                if title.trim().is_empty() {
-                    return Err(DomainError::InvalidInput(
-                        "task title must not be empty".to_string(),
-                    ));
-                }
-                if next.tasks.iter().any(|t| t.id == *task_id) {
-                    return Err(DomainError::InvalidTransition(format!(
-                        "task already exists: {task_id}"
-                    )));
-                }
-                let task = Task {
-                    id: *task_id,
-                    title: title.trim().to_string(),
-                    notes: notes.clone(),
-                    processing: *processing,
-                    parent: *parent,
-                    deadline: *deadline,
-                    effort_minutes: *effort_minutes,
-                    lifecycle: LifecycleState::Open,
-                    logged_at: None,
-                    trashed_at: None,
-                    assignee_id: *assignee_id,
-                    created_by: actor_user_id,
-                    updated_by: actor_user_id,
-                    completed_by: None,
-                    repeat_occurrence: None,
-                    source_url: source_url.clone(),
-                    tag_ids: tag_ids.clone(),
-                    created_at: meta.timestamp_ms,
-                    updated_at: meta.timestamp_ms,
-                };
-                deltas
-                    .upserted_entities
-                    .push(entity_record("task", &task.id.to_string(), &task)?);
-                affected_ids.push(task.id.to_string());
-                next.tasks.push(task);
-            }
+            Ok(DispatchResult {
+                op: OpLogEntry {
+                    meta,
+                    action,
+                    synced: false,
+                },
+                affected_ids,
+                snapshot_json,
+                entity_deltas: deltas,
+            })
+        })();
 
-            DomainAction::UpdateTaskContent {
-                task_id,
-                title,
-                notes,
-                assignee_id,
-                source_url,
-            } => {
-                let task = find_task_mut(&mut next.tasks, *task_id)?;
-                if let Some(new_title) = title {
-                    if new_title.trim().is_empty() {
-                        return Err(DomainError::InvalidInput(
-                            "task title must not be empty".to_string(),
-                        ));
-                    }
-                    task.title = new_title.trim().to_string();
-                }
-                if let Some(new_notes) = notes {
-                    task.notes = new_notes.clone();
-                }
-                apply_field_patch(&mut task.assignee_id, assignee_id.clone());
-                apply_field_patch(&mut task.source_url, source_url.clone());
-                task.updated_by = actor_user_id;
-                task.updated_at = meta.timestamp_ms;
-
-                let updated = task.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "task",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::AssignPersonalPlan {
-                user_id,
-                task_id,
-                planning,
-                evening_intent,
-                today_order,
-            } => {
-                if !next.tasks.iter().any(|t| t.id == *task_id) {
-                    return Err(DomainError::NotFound {
-                        entity: "task",
-                        id: task_id.to_string(),
-                    });
-                }
-
-                let mut existing_order = None;
-                if let Some(existing) = next
-                    .user_task_plans
-                    .iter()
-                    .find(|p| p.user_id == *user_id && p.task_id == *task_id)
-                {
-                    existing_order = existing.today_order.clone();
-                }
-                apply_field_patch(&mut existing_order, today_order.clone());
-
-                let plan = UserTaskPlan {
-                    user_id: *user_id,
-                    task_id: *task_id,
-                    planning: *planning,
-                    evening_intent: *evening_intent,
-                    today_order: existing_order,
-                    updated_at: meta.timestamp_ms,
-                };
-                if let Some(today_date) = today {
-                    plan.validate(today_date)?;
-                }
-
-                if let Some(slot) = next
-                    .user_task_plans
-                    .iter_mut()
-                    .find(|p| p.user_id == *user_id && p.task_id == *task_id)
-                {
-                    *slot = plan.clone();
-                } else {
-                    next.user_task_plans.push(plan.clone());
-                }
-
-                deltas.upserted_user_plans.push(plan);
-                affected_ids.push(task_id.to_string());
-            }
-
-            DomainAction::AssignDeadline { task_id, deadline } => {
-                let task = find_task_mut(&mut next.tasks, *task_id)?;
-                task.deadline = *deadline;
-                task.updated_by = actor_user_id;
-                task.updated_at = meta.timestamp_ms;
-                let updated = task.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "task",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::SetEffort {
-                task_id,
-                effort_minutes,
-            } => {
-                let task = find_task_mut(&mut next.tasks, *task_id)?;
-                task.effort_minutes = *effort_minutes;
-                task.updated_by = actor_user_id;
-                task.updated_at = meta.timestamp_ms;
-                let updated = task.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "task",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::MoveTask {
-                task_id,
-                parent,
-                processing,
-            } => {
-                let task = find_task_mut(&mut next.tasks, *task_id)?;
-                task.parent = *parent;
-                task.processing = *processing;
-                task.updated_by = actor_user_id;
-                task.updated_at = meta.timestamp_ms;
-                let updated = task.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "task",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::CompleteTask {
-                task_id,
-                completed_by,
-            } => {
-                let task = find_task_mut(&mut next.tasks, *task_id)?;
-                task.lifecycle = LifecycleState::Completed {
-                    at: meta.timestamp_ms,
-                };
-                task.completed_by = Some(*completed_by);
-                task.updated_by = actor_user_id;
-                task.updated_at = meta.timestamp_ms;
-                let updated = task.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "task",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::CancelTask { task_id } => {
-                let task = find_task_mut(&mut next.tasks, *task_id)?;
-                task.lifecycle = LifecycleState::Canceled {
-                    at: meta.timestamp_ms,
-                };
-                task.completed_by = None;
-                task.updated_by = actor_user_id;
-                task.updated_at = meta.timestamp_ms;
-                let updated = task.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "task",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::ReopenTask { task_id } => {
-                let task = find_task_mut(&mut next.tasks, *task_id)?;
-                task.lifecycle = LifecycleState::Open;
-                task.completed_by = None;
-                task.logged_at = None;
-                task.updated_by = actor_user_id;
-                task.updated_at = meta.timestamp_ms;
-                let updated = task.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "task",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::LogCompleted {
-                task_ids,
-                project_ids,
-            } => {
-                for task_id in task_ids {
-                    let task = find_task_mut(&mut next.tasks, *task_id)?;
-                    if !task.lifecycle.is_terminal() {
-                        return Err(DomainError::InvalidTransition(format!(
-                            "cannot log open task: {task_id}"
-                        )));
-                    }
-                    task.logged_at = Some(meta.timestamp_ms);
-                    task.updated_by = actor_user_id;
-                    task.updated_at = meta.timestamp_ms;
-                    let updated = task.clone();
-                    deltas.upserted_entities.push(entity_record(
-                        "task",
-                        &updated.id.to_string(),
-                        &updated,
-                    )?);
-                    affected_ids.push(updated.id.to_string());
-                }
-                for project_id in project_ids {
-                    let project = next
-                        .projects
-                        .iter_mut()
-                        .find(|p| p.id == *project_id)
-                        .ok_or_else(|| DomainError::NotFound {
-                            entity: "project",
-                            id: project_id.to_string(),
-                        })?;
-                    if !project.lifecycle.is_terminal() {
-                        return Err(DomainError::InvalidTransition(format!(
-                            "cannot log open project: {project_id}"
-                        )));
-                    }
-                    project.logged_at = Some(meta.timestamp_ms);
-                    project.updated_by = actor_user_id;
-                    project.updated_at = meta.timestamp_ms;
-                    let updated = project.clone();
-                    deltas.upserted_entities.push(entity_record(
-                        "project",
-                        &updated.id.to_string(),
-                        &updated,
-                    )?);
-                    affected_ids.push(updated.id.to_string());
-                }
-            }
-
-            DomainAction::TrashTask { task_id } => {
-                let task = find_task_mut(&mut next.tasks, *task_id)?;
-                task.trashed_at = Some(meta.timestamp_ms);
-                task.updated_by = actor_user_id;
-                task.updated_at = meta.timestamp_ms;
-                let updated = task.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "task",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::RestoreTask { task_id } => {
-                let task = find_task_mut(&mut next.tasks, *task_id)?;
-                task.trashed_at = None;
-                task.updated_by = actor_user_id;
-                task.updated_at = meta.timestamp_ms;
-                let updated = task.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "task",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::PurgeTrashed { target } => match target {
-                PurgeTarget::Task(task_id) => {
-                    let idx = next
-                        .tasks
-                        .iter()
-                        .position(|t| t.id == *task_id)
-                        .ok_or_else(|| DomainError::NotFound {
-                            entity: "task",
-                            id: task_id.to_string(),
-                        })?;
-                    DomainAction::validate_purge_trashed(
-                        &meta,
-                        capabilities,
-                        next.tasks[idx].trashed_at,
-                    )?;
-                    next.tasks.remove(idx);
-                    deltas.deleted_entities.push(EntityKey {
-                        kind: "task".to_string(),
-                        id: task_id.to_string(),
-                    });
-                    next.user_task_plans.retain(|p| {
-                        if p.task_id == *task_id {
-                            deltas.deleted_user_plans.push(UserPlanKey {
-                                user_id: p.user_id,
-                                task_id: p.task_id,
-                            });
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    affected_ids.push(task_id.to_string());
-                }
-                PurgeTarget::Project(project_id) => {
-                    let idx = next
-                        .projects
-                        .iter()
-                        .position(|p| p.id == *project_id)
-                        .ok_or_else(|| DomainError::NotFound {
-                            entity: "project",
-                            id: project_id.to_string(),
-                        })?;
-                    DomainAction::validate_purge_trashed(
-                        &meta,
-                        capabilities,
-                        next.projects[idx].trashed_at,
-                    )?;
-                    next.projects.remove(idx);
-                    deltas.deleted_entities.push(EntityKey {
-                        kind: "project".to_string(),
-                        id: project_id.to_string(),
-                    });
-                    affected_ids.push(project_id.to_string());
-                }
-            },
-
-            DomainAction::CreateProject {
-                project_id,
-                title,
-                notes,
-                area_id,
-                planning,
-                deadline,
-                tag_ids,
-            } => {
-                if title.trim().is_empty() {
-                    return Err(DomainError::InvalidInput(
-                        "project title must not be empty".to_string(),
-                    ));
-                }
-                if next.projects.iter().any(|p| p.id == *project_id) {
-                    return Err(DomainError::InvalidTransition(format!(
-                        "project already exists: {project_id}"
-                    )));
-                }
-                let project = Project {
-                    id: *project_id,
-                    title: title.trim().to_string(),
-                    notes: notes.clone(),
-                    area_id: *area_id,
-                    planning: *planning,
-                    deadline: *deadline,
-                    evening_intent: false,
-                    lifecycle: LifecycleState::Open,
-                    logged_at: None,
-                    trashed_at: None,
-                    tag_ids: tag_ids.clone(),
-                    created_by: actor_user_id,
-                    updated_by: actor_user_id,
-                    created_at: meta.timestamp_ms,
-                    updated_at: meta.timestamp_ms,
-                };
-                deltas.upserted_entities.push(entity_record(
-                    "project",
-                    &project.id.to_string(),
-                    &project,
-                )?);
-                affected_ids.push(project.id.to_string());
-                next.projects.push(project);
-            }
-
-            DomainAction::UpdateProject {
-                project_id,
-                title,
-                notes,
-                area_id,
-                planning,
-                deadline,
-                evening_intent,
-            } => {
-                let project = next
-                    .projects
-                    .iter_mut()
-                    .find(|p| p.id == *project_id)
-                    .ok_or_else(|| DomainError::NotFound {
-                        entity: "project",
-                        id: project_id.to_string(),
-                    })?;
-                if let Some(new_title) = title {
-                    if new_title.trim().is_empty() {
-                        return Err(DomainError::InvalidInput(
-                            "project title must not be empty".to_string(),
-                        ));
-                    }
-                    project.title = new_title.trim().to_string();
-                }
-                if let Some(new_notes) = notes {
-                    project.notes = new_notes.clone();
-                }
-                apply_field_patch(&mut project.area_id, area_id.clone());
-                if let Some(new_planning) = planning {
-                    project.planning = *new_planning;
-                }
-                apply_field_patch(&mut project.deadline, deadline.clone());
-                if let Some(new_evening) = evening_intent {
-                    project.evening_intent = *new_evening;
-                }
-                project.updated_by = actor_user_id;
-                project.updated_at = meta.timestamp_ms;
-                let updated = project.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "project",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::CompleteProject { project_id } => {
-                let project = next
-                    .projects
-                    .iter_mut()
-                    .find(|p| p.id == *project_id)
-                    .ok_or_else(|| DomainError::NotFound {
-                        entity: "project",
-                        id: project_id.to_string(),
-                    })?;
-                project.lifecycle = LifecycleState::Completed {
-                    at: meta.timestamp_ms,
-                };
-                project.updated_by = actor_user_id;
-                project.updated_at = meta.timestamp_ms;
-                let updated = project.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "project",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::CreateArea {
-                area_id,
-                name,
-                tag_ids,
-            } => {
-                if next.areas.iter().any(|a| a.id == *area_id) {
-                    return Err(DomainError::InvalidTransition(format!(
-                        "area already exists: {area_id}"
-                    )));
-                }
-                let area = Area {
-                    id: *area_id,
-                    name: name.trim().to_string(),
-                    tag_ids: tag_ids.clone(),
-                    created_by: actor_user_id,
-                    updated_by: actor_user_id,
-                    created_at: meta.timestamp_ms,
-                    updated_at: meta.timestamp_ms,
-                };
-                deltas
-                    .upserted_entities
-                    .push(entity_record("area", &area.id.to_string(), &area)?);
-                affected_ids.push(area.id.to_string());
-                next.areas.push(area);
-            }
-
-            DomainAction::UpdateArea { area_id, name } => {
-                let area = next
-                    .areas
-                    .iter_mut()
-                    .find(|a| a.id == *area_id)
-                    .ok_or_else(|| DomainError::NotFound {
-                        entity: "area",
-                        id: area_id.to_string(),
-                    })?;
-                area.name = name.trim().to_string();
-                area.updated_by = actor_user_id;
-                area.updated_at = meta.timestamp_ms;
-                let updated = area.clone();
-                deltas.upserted_entities.push(entity_record(
-                    "area",
-                    &updated.id.to_string(),
-                    &updated,
-                )?);
-                affected_ids.push(updated.id.to_string());
-            }
-
-            DomainAction::UpsertTag {
-                tag_id,
-                name,
-                parent_id,
-                shortcut_slot,
-            } => {
-                let tag = if let Some(existing) = next.tags.iter_mut().find(|t| t.id == *tag_id) {
-                    existing.name = name.trim().to_string();
-                    existing.parent_id = *parent_id;
-                    existing.shortcut_slot = *shortcut_slot;
-                    existing.updated_at = meta.timestamp_ms;
-                    existing.clone()
-                } else {
-                    let created = Tag {
-                        id: *tag_id,
-                        name: name.trim().to_string(),
-                        parent_id: *parent_id,
-                        shortcut_slot: *shortcut_slot,
-                        created_at: meta.timestamp_ms,
-                        updated_at: meta.timestamp_ms,
-                    };
-                    next.tags.push(created.clone());
-                    created
-                };
-                deltas
-                    .upserted_entities
-                    .push(entity_record("tag", &tag.id.to_string(), &tag)?);
-                affected_ids.push(tag.id.to_string());
-            }
-
-            DomainAction::SetItemTags { target, tag_ids } => match target {
-                TagTarget::Task(task_id) => {
-                    let task = find_task_mut(&mut next.tasks, *task_id)?;
-                    task.tag_ids = tag_ids.clone();
-                    task.updated_by = actor_user_id;
-                    task.updated_at = meta.timestamp_ms;
-                    let updated = task.clone();
-                    deltas.upserted_entities.push(entity_record(
-                        "task",
-                        &updated.id.to_string(),
-                        &updated,
-                    )?);
-                    affected_ids.push(updated.id.to_string());
-                }
-                TagTarget::Project(project_id) => {
-                    let project = next
-                        .projects
-                        .iter_mut()
-                        .find(|p| p.id == *project_id)
-                        .ok_or_else(|| DomainError::NotFound {
-                            entity: "project",
-                            id: project_id.to_string(),
-                        })?;
-                    project.tag_ids = tag_ids.clone();
-                    project.updated_by = actor_user_id;
-                    project.updated_at = meta.timestamp_ms;
-                    let updated = project.clone();
-                    deltas.upserted_entities.push(entity_record(
-                        "project",
-                        &updated.id.to_string(),
-                        &updated,
-                    )?);
-                    affected_ids.push(updated.id.to_string());
-                }
-                TagTarget::Area(area_id) => {
-                    let area = next
-                        .areas
-                        .iter_mut()
-                        .find(|a| a.id == *area_id)
-                        .ok_or_else(|| DomainError::NotFound {
-                            entity: "area",
-                            id: area_id.to_string(),
-                        })?;
-                    area.tag_ids = tag_ids.clone();
-                    area.updated_by = actor_user_id;
-                    area.updated_at = meta.timestamp_ms;
-                    let updated = area.clone();
-                    deltas.upserted_entities.push(entity_record(
-                        "area",
-                        &updated.id.to_string(),
-                        &updated,
-                    )?);
-                    affected_ids.push(updated.id.to_string());
-                }
-            },
-
-            DomainAction::ReorderItem {
-                context,
-                item_id,
-                position,
-            } => {
-                let entry = OrderEntry {
-                    context: *context,
-                    item_id: *item_id,
-                    position: position.clone(),
-                    updated_at: meta.timestamp_ms,
-                };
-                if let Some(existing) = next
-                    .order_entries
-                    .iter_mut()
-                    .find(|e| e.context == *context && e.item_id == *item_id)
-                {
-                    *existing = entry;
-                } else {
-                    next.order_entries.push(entry);
-                }
-                let context_entries: Vec<OrderEntry> = next
-                    .order_entries
-                    .iter()
-                    .filter(|e| e.context == *context)
-                    .cloned()
-                    .collect();
-                deltas.upserted_orders.push(OrderContextRecord {
-                    context_key: order_context_key(*context),
-                    context: *context,
-                    entries: context_entries,
-                });
-                affected_ids.push(item_id.to_string());
-            }
-
-            other => {
-                return Err(DomainError::InvalidTransition(format!(
-                    "action not implemented in M0 spike: {other:?}"
-                )));
-            }
+        if result.is_err() {
+            let _ = apply_undo(&mut self.workspace, &effect.undo_patch);
         }
 
-        let snapshot_json = serde_json::to_string(&next)?;
-        self.snapshot = next;
-
-        Ok(DispatchResult {
-            op: OpLogEntry {
-                meta,
-                action,
-                synced: false,
-            },
-            affected_ids,
-            snapshot_json,
-            entity_deltas: deltas,
-        })
+        result
     }
 
     /// Evaluates a smart-list [`ViewQuery`] against the current [`Snapshot`].
@@ -1162,22 +523,292 @@ pub fn order_context_key(context: OrderContext) -> String {
     }
 }
 
-fn find_task_mut(tasks: &mut [Task], task_id: TaskId) -> Result<&mut Task, DomainError> {
-    tasks
-        .iter_mut()
-        .find(|t| t.id == task_id)
-        .ok_or_else(|| DomainError::NotFound {
-            entity: "task",
-            id: task_id.to_string(),
-        })
-}
+fn collect_entity_deltas(
+    workspace: &WorkspaceState,
+    mutations: &[StateMutation],
+) -> Result<(EntityDeltas, Vec<String>), DomainError> {
+    let mut deltas = EntityDeltas::default();
+    let mut affected_ids: Vec<String> = Vec::new();
+    let mut seen_affected: HashSet<String> = HashSet::new();
+    let mut seen_upserted: HashSet<(&'static str, String)> = HashSet::new();
+    let mut seen_deleted: HashSet<(&'static str, String)> = HashSet::new();
+    let mut seen_upserted_plans: HashSet<(UserId, TaskId)> = HashSet::new();
+    let mut seen_deleted_plans: HashSet<(UserId, TaskId)> = HashSet::new();
+    let mut touched_order_contexts: Vec<OrderContext> = Vec::new();
 
-fn apply_field_patch<T>(target: &mut Option<T>, patch: FieldPatch<T>) {
-    match patch {
-        FieldPatch::Unchanged => {}
-        FieldPatch::Set(val) => *target = Some(val),
-        FieldPatch::Clear => *target = None,
+    let mut push_affected = |id: String| {
+        if seen_affected.insert(id.clone()) {
+            affected_ids.push(id);
+        }
+    };
+
+    for mutation in mutations {
+        match mutation {
+            StateMutation::UpsertTask(reducer_task) => {
+                let id_str = reducer_task.id.to_string();
+                push_affected(id_str.clone());
+                if let Some(task) = workspace.tasks.get(&reducer_task.id)
+                    && seen_upserted.insert(("task", id_str.clone()))
+                {
+                    deltas
+                        .upserted_entities
+                        .push(entity_record("task", &id_str, task)?);
+                }
+            }
+            StateMutation::DeleteTask(id) => {
+                let id_str = id.to_string();
+                push_affected(id_str.clone());
+                if !workspace.tasks.contains_key(id)
+                    && seen_deleted.insert(("task", id_str.clone()))
+                {
+                    deltas.deleted_entities.push(EntityKey {
+                        kind: "task".to_string(),
+                        id: id_str,
+                    });
+                }
+            }
+            StateMutation::UpsertUserTaskPlan(reducer_plan) => {
+                let key = reducer_plan.key();
+                push_affected(reducer_plan.task_id.to_string());
+                if let Some(plan) = workspace.user_task_plans.get(&key)
+                    && seen_upserted_plans.insert(key)
+                {
+                    deltas.upserted_user_plans.push(plan.clone());
+                }
+            }
+            StateMutation::DeleteUserTaskPlan { user_id, task_id } => {
+                let key = (*user_id, *task_id);
+                push_affected(task_id.to_string());
+                if !workspace.user_task_plans.contains_key(&key)
+                    && seen_deleted_plans.insert(key)
+                {
+                    deltas.deleted_user_plans.push(UserPlanKey {
+                        user_id: *user_id,
+                        task_id: *task_id,
+                    });
+                }
+            }
+            StateMutation::UpsertProject(reducer_project) => {
+                let id_str = reducer_project.id.to_string();
+                push_affected(id_str.clone());
+                if let Some(project) = workspace.projects.get(&reducer_project.id)
+                    && seen_upserted.insert(("project", id_str.clone()))
+                {
+                    deltas
+                        .upserted_entities
+                        .push(entity_record("project", &id_str, project)?);
+                }
+            }
+            StateMutation::DeleteProject(id) => {
+                let id_str = id.to_string();
+                push_affected(id_str.clone());
+                if !workspace.projects.contains_key(id)
+                    && seen_deleted.insert(("project", id_str.clone()))
+                {
+                    deltas.deleted_entities.push(EntityKey {
+                        kind: "project".to_string(),
+                        id: id_str,
+                    });
+                }
+            }
+            StateMutation::UpsertArea(reducer_area) => {
+                let id_str = reducer_area.id.to_string();
+                push_affected(id_str.clone());
+                if let Some(area) = workspace.areas.get(&reducer_area.id)
+                    && seen_upserted.insert(("area", id_str.clone()))
+                {
+                    deltas
+                        .upserted_entities
+                        .push(entity_record("area", &id_str, area)?);
+                }
+            }
+            StateMutation::DeleteArea(id) => {
+                let id_str = id.to_string();
+                push_affected(id_str.clone());
+                if !workspace.areas.contains_key(id)
+                    && seen_deleted.insert(("area", id_str.clone()))
+                {
+                    deltas.deleted_entities.push(EntityKey {
+                        kind: "area".to_string(),
+                        id: id_str,
+                    });
+                }
+            }
+            StateMutation::UpsertHeading(reducer_heading) => {
+                let id_str = reducer_heading.id.to_string();
+                push_affected(id_str.clone());
+                if let Some(heading) = workspace.headings.get(&reducer_heading.id)
+                    && seen_upserted.insert(("heading", id_str.clone()))
+                {
+                    deltas
+                        .upserted_entities
+                        .push(entity_record("heading", &id_str, heading)?);
+                }
+            }
+            StateMutation::DeleteHeading(id) => {
+                let id_str = id.to_string();
+                push_affected(id_str.clone());
+                if !workspace.headings.contains_key(id)
+                    && seen_deleted.insert(("heading", id_str.clone()))
+                {
+                    deltas.deleted_entities.push(EntityKey {
+                        kind: "heading".to_string(),
+                        id: id_str,
+                    });
+                }
+            }
+            StateMutation::UpsertChecklistItem(reducer_item) => {
+                let id_str = reducer_item.id.to_string();
+                push_affected(id_str.clone());
+                if let Some(item) = workspace.checklist_items.get(&reducer_item.id)
+                    && seen_upserted.insert(("checklist_item", id_str.clone()))
+                {
+                    deltas
+                        .upserted_entities
+                        .push(entity_record("checklist_item", &id_str, item)?);
+                }
+            }
+            StateMutation::DeleteChecklistItem(id) => {
+                let id_str = id.to_string();
+                push_affected(id_str.clone());
+                if !workspace.checklist_items.contains_key(id)
+                    && seen_deleted.insert(("checklist_item", id_str.clone()))
+                {
+                    deltas.deleted_entities.push(EntityKey {
+                        kind: "checklist_item".to_string(),
+                        id: id_str,
+                    });
+                }
+            }
+            StateMutation::UpsertTag(reducer_tag) => {
+                let id_str = reducer_tag.id.to_string();
+                push_affected(id_str.clone());
+                if let Some(tag) = workspace.tags.get(&reducer_tag.id)
+                    && seen_upserted.insert(("tag", id_str.clone()))
+                {
+                    deltas
+                        .upserted_entities
+                        .push(entity_record("tag", &id_str, tag)?);
+                }
+            }
+            StateMutation::DeleteTag(id) => {
+                let id_str = id.to_string();
+                push_affected(id_str.clone());
+                if !workspace.tags.contains_key(id)
+                    && seen_deleted.insert(("tag", id_str.clone()))
+                {
+                    deltas.deleted_entities.push(EntityKey {
+                        kind: "tag".to_string(),
+                        id: id_str,
+                    });
+                }
+            }
+            StateMutation::UpsertReminder(reducer_rem) => {
+                let id_str = reducer_rem.id.to_string();
+                push_affected(id_str.clone());
+                if let Some(rem) = workspace.reminders.get(&reducer_rem.id)
+                    && seen_upserted.insert(("reminder", id_str.clone()))
+                {
+                    deltas
+                        .upserted_entities
+                        .push(entity_record("reminder", &id_str, rem)?);
+                }
+            }
+            StateMutation::DeleteReminder(id) => {
+                let id_str = id.to_string();
+                push_affected(id_str.clone());
+                if !workspace.reminders.contains_key(id)
+                    && seen_deleted.insert(("reminder", id_str.clone()))
+                {
+                    deltas.deleted_entities.push(EntityKey {
+                        kind: "reminder".to_string(),
+                        id: id_str,
+                    });
+                }
+            }
+            StateMutation::UpsertRepeatTemplate(reducer_tpl) => {
+                let id_str = reducer_tpl.id.to_string();
+                push_affected(id_str.clone());
+                if let Some(tpl) = workspace.repeat_templates.get(&reducer_tpl.id)
+                    && seen_upserted.insert(("repeat_template", id_str.clone()))
+                {
+                    deltas
+                        .upserted_entities
+                        .push(entity_record("repeat_template", &id_str, tpl)?);
+                }
+            }
+            StateMutation::DeleteRepeatTemplate(id) => {
+                let id_str = id.to_string();
+                push_affected(id_str.clone());
+                if !workspace.repeat_templates.contains_key(id)
+                    && seen_deleted.insert(("repeat_template", id_str.clone()))
+                {
+                    deltas.deleted_entities.push(EntityKey {
+                        kind: "repeat_template".to_string(),
+                        id: id_str,
+                    });
+                }
+            }
+            StateMutation::UpsertOrderEntry(entry) => {
+                push_affected(entry.item_id.to_string());
+                if !touched_order_contexts.contains(&entry.context) {
+                    touched_order_contexts.push(entry.context);
+                }
+            }
+            StateMutation::DeleteOrderEntry { context, item_id } => {
+                push_affected(item_id.to_string());
+                if !touched_order_contexts.contains(context) {
+                    touched_order_contexts.push(*context);
+                }
+            }
+            StateMutation::UpsertExternalRef(reducer_ext) => {
+                let id_str = reducer_ext.id.to_string();
+                push_affected(id_str.clone());
+                if let Some(ext) = workspace.external_refs.get(&reducer_ext.id)
+                    && seen_upserted.insert(("external_ref", id_str.clone()))
+                {
+                    deltas
+                        .upserted_entities
+                        .push(entity_record("external_ref", &id_str, ext)?);
+                }
+            }
+            StateMutation::DeleteExternalRef(id) => {
+                let id_str = id.to_string();
+                push_affected(id_str.clone());
+                if !workspace.external_refs.contains_key(id)
+                    && seen_deleted.insert(("external_ref", id_str.clone()))
+                {
+                    deltas.deleted_entities.push(EntityKey {
+                        kind: "external_ref".to_string(),
+                        id: id_str,
+                    });
+                }
+            }
+            StateMutation::SetProjectTrashLinks { .. }
+            | StateMutation::ClearProjectTrashLinks { .. } => {}
+        }
     }
+
+    for ctx in touched_order_contexts {
+        let context_key = order_context_key(ctx);
+        let entries: Vec<OrderEntry> = workspace
+            .order_entries
+            .values()
+            .filter(|e| e.context == ctx)
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            deltas.deleted_order_keys.push(context_key);
+        } else {
+            deltas.upserted_orders.push(OrderContextRecord {
+                context_key,
+                context: ctx,
+                entries,
+            });
+        }
+    }
+
+    Ok((deltas, affected_ids))
 }
 
 fn entity_record<T: Serialize>(
@@ -1194,7 +825,11 @@ fn entity_record<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
-    use opending_core::{AreaId, OrderKey, ProjectId};
+    use opending_core::{
+        AreaId, ChecklistItemId, ExternalRefId, ExternalSyncMode, FieldPatch, HeadingId, IanaTz,
+        LifecycleState, LocalWallTime, OrderKey, ProjectId, ReminderId, RepeatCadence, RepeatMode,
+        RepeatTargetKind, RepeatTemplateId, TaskParent,
+    };
 
     use super::*;
 
@@ -1462,5 +1097,325 @@ mod tests {
         let res = engine.apply_action_json(&valid_task_json).unwrap();
         assert_eq!(res.affected_ids.len(), 1);
         assert_eq!(engine.snapshot().tasks.len(), 1);
+    }
+
+    #[test]
+    fn heading_crud_and_move_task_into_heading_emit_deltas_and_preserve_invariants() {
+        let mut engine = EngineCore::from_snapshot_json(None).unwrap();
+        let project_id = ProjectId::new();
+        let heading_id = HeadingId::new();
+        let task_id = TaskId::new();
+
+        engine
+            .apply_action(
+                DomainAction::CreateProject {
+                    project_id,
+                    title: "Launch".to_string(),
+                    notes: String::new(),
+                    area_id: None,
+                    planning: PlanningBucket::Active,
+                    deadline: None,
+                    tag_ids: vec![],
+                },
+                meta(1000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+
+        let created_heading = engine
+            .apply_action(
+                DomainAction::CreateHeading {
+                    heading_id,
+                    project_id,
+                    title: "Phase 1".to_string(),
+                },
+                meta(2000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(created_heading.affected_ids, vec![heading_id.to_string()]);
+        assert_eq!(created_heading.entity_deltas.upserted_entities.len(), 1);
+        assert_eq!(
+            created_heading.entity_deltas.upserted_entities[0].kind,
+            "heading"
+        );
+        assert_eq!(engine.snapshot().headings.len(), 1);
+        assert_eq!(engine.snapshot().headings[0].title, "Phase 1");
+
+        engine
+            .apply_action(
+                DomainAction::CreateTask {
+                    task_id,
+                    title: "Draft announcement".to_string(),
+                    notes: String::new(),
+                    processing: ProcessingState::Processed,
+                    parent: Some(TaskParent::Project {
+                        project_id,
+                        heading_id: None,
+                    }),
+                    deadline: None,
+                    effort_minutes: None,
+                    assignee_id: None,
+                    source_url: None,
+                    tag_ids: vec![],
+                },
+                meta(2500),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+
+        let moved = engine
+            .apply_action(
+                DomainAction::MoveTask {
+                    task_id,
+                    parent: Some(TaskParent::Project {
+                        project_id,
+                        heading_id: Some(heading_id),
+                    }),
+                    processing: ProcessingState::Processed,
+                },
+                meta(3000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(moved.affected_ids, vec![task_id.to_string()]);
+        assert_eq!(
+            engine.snapshot().tasks[0].parent,
+            Some(TaskParent::Project {
+                project_id,
+                heading_id: Some(heading_id),
+            })
+        );
+
+        let renamed = engine
+            .apply_action(
+                DomainAction::RenameHeading {
+                    heading_id,
+                    title: "Phase One".to_string(),
+                },
+                meta(4000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(renamed.entity_deltas.upserted_entities[0].kind, "heading");
+        assert_eq!(engine.snapshot().headings[0].title, "Phase One");
+
+        let archived = engine
+            .apply_action(
+                DomainAction::ArchiveHeading { heading_id },
+                meta(5000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(archived.entity_deltas.upserted_entities[0].kind, "heading");
+        assert!(engine.snapshot().headings[0].archived_at.is_some());
+    }
+
+    #[test]
+    fn checklists_reminders_repeats_external_refs_and_convert_task_work_in_wasm_engine() {
+        let mut engine = EngineCore::from_snapshot_json(None).unwrap();
+        let task_id = TaskId::new();
+        let item_id = ChecklistItemId::new();
+        let reminder_id = ReminderId::new();
+        let template_id = RepeatTemplateId::new();
+        let ext_id = ExternalRefId::new();
+        let new_project_id = ProjectId::new();
+
+        engine
+            .apply_action(
+                DomainAction::CreateTask {
+                    task_id,
+                    title: "Ship release".to_string(),
+                    notes: String::new(),
+                    processing: ProcessingState::Processed,
+                    parent: None,
+                    deadline: None,
+                    effort_minutes: None,
+                    assignee_id: None,
+                    source_url: None,
+                    tag_ids: vec![],
+                },
+                meta(1000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+
+        let step = engine
+            .apply_action(
+                DomainAction::UpsertChecklistItem {
+                    item_id,
+                    task_id,
+                    text: "Run smoke tests".to_string(),
+                    completed: false,
+                },
+                meta(2000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            step.entity_deltas.upserted_entities[0].kind,
+            "checklist_item"
+        );
+
+        engine
+            .apply_action(
+                DomainAction::ToggleChecklistItem {
+                    item_id,
+                    completed: true,
+                },
+                meta(2100),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert!(engine.snapshot().checklist_items[0].completed);
+
+        let rem = engine
+            .apply_action(
+                DomainAction::UpsertReminder {
+                    reminder_id,
+                    task_id,
+                    time: LocalWallTime::new(9, 30).unwrap(),
+                    timezone: IanaTz::new("UTC").unwrap(),
+                },
+                meta(2200),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(rem.entity_deltas.upserted_entities[0].kind, "reminder");
+
+        engine
+            .apply_action(
+                DomainAction::SnoozeReminder {
+                    reminder_id,
+                    until: Timestamp::from_millis(5000),
+                },
+                meta(2300),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+
+        engine
+            .apply_action(
+                DomainAction::DismissReminder { reminder_id },
+                meta(2400),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+
+        let ext = engine
+            .apply_action(
+                DomainAction::UpsertExternalRef {
+                    external_ref_id: ext_id,
+                    task_id,
+                    provider: "github".to_string(),
+                    external_id: "123".to_string(),
+                    external_url: "https://github.com/org/repo/issues/123".to_string(),
+                    remote_status: Some("open".to_string()),
+                    sync_mode: ExternalSyncMode::LinkOnly,
+                },
+                meta(2500),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(ext.entity_deltas.upserted_entities[0].kind, "external_ref");
+
+        let tpl = engine
+            .apply_action(
+                DomainAction::UpsertRepeatTemplate {
+                    template_id,
+                    target_kind: RepeatTargetKind::Task,
+                    title: "Weekly review".to_string(),
+                    notes: String::new(),
+                    parent: None,
+                    mode: RepeatMode::FixedSchedule,
+                    cadence: RepeatCadence::Daily { interval: 1 },
+                    deadline_offset_days: None,
+                    reminder_time: None,
+                    end_date: None,
+                },
+                meta(2600),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            tpl.entity_deltas.upserted_entities[0].kind,
+            "repeat_template"
+        );
+
+        engine
+            .apply_action(
+                DomainAction::PauseRepeatTemplate {
+                    template_id,
+                    paused: true,
+                },
+                meta(2700),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+
+        engine
+            .apply_action(
+                DomainAction::StopRepeatTemplate { template_id },
+                meta(2800),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+
+        let deleted_step = engine
+            .apply_action(
+                DomainAction::DeleteChecklistItem { item_id },
+                meta(2900),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(deleted_step.entity_deltas.deleted_entities.len(), 1);
+        assert_eq!(
+            deleted_step.entity_deltas.deleted_entities[0].kind,
+            "checklist_item"
+        );
+
+        let converted = engine
+            .apply_action(
+                DomainAction::ConvertTaskToProject {
+                    task_id,
+                    new_project_id,
+                    area_id: None,
+                },
+                meta(3000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            converted
+                .entity_deltas
+                .upserted_entities
+                .iter()
+                .any(|e| e.kind == "project" && e.id == new_project_id.to_string())
+        );
+        assert!(
+            engine
+                .snapshot()
+                .projects
+                .iter()
+                .any(|p| p.id == new_project_id)
+        );
     }
 }

@@ -1,4 +1,4 @@
-import type { DomainAction, EngineClient, OrderEntry } from '../../lib/engine/client';
+import type { EngineClient, OrderEntry } from '../../lib/engine/client';
 
 export interface ChecklistItemEntity {
   id: string;
@@ -137,63 +137,6 @@ export function generateChecklistId(): string {
   });
 }
 
-async function fallbackChecklistSnapshotMutation(
-  engineClient: EngineClient,
-  action: ChecklistAction,
-): Promise<boolean> {
-  try {
-    const raw = await engineClient.exportJson();
-    const snap = JSON.parse(raw) as {
-      checklist_items?: Array<Record<string, unknown>>;
-      order_entries?: OrderEntry[];
-    };
-    if (!Array.isArray(snap.checklist_items)) return false;
-
-    const now = Date.now();
-    if (action.type === 'upsert_checklist_item') {
-      const idx = snap.checklist_items.findIndex((c) => c.id === action.item_id);
-      if (idx >= 0) {
-        const prev = snap.checklist_items[idx]!;
-        snap.checklist_items[idx] = {
-          ...prev,
-          id: action.item_id,
-          task_id: action.task_id,
-          text: action.text.trim(),
-          completed: action.completed,
-          updated_at: now,
-        };
-      } else {
-        snap.checklist_items.push({
-          id: action.item_id,
-          task_id: action.task_id,
-          text: action.text.trim(),
-          completed: action.completed,
-          created_at: now,
-          updated_at: now,
-        });
-      }
-    } else if (action.type === 'toggle_checklist_item') {
-      const idx = snap.checklist_items.findIndex((c) => c.id === action.item_id);
-      if (idx >= 0) {
-        snap.checklist_items[idx] = {
-          ...snap.checklist_items[idx]!,
-          completed: action.completed,
-          updated_at: now,
-        };
-      }
-    } else if (action.type === 'delete_checklist_item') {
-      snap.checklist_items = snap.checklist_items.filter((c) => c.id !== action.item_id);
-    } else {
-      return false;
-    }
-
-    await engineClient.importJson(JSON.stringify(snap));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function dispatchChecklistAction(
   engineClient: EngineClient | null | undefined,
   action: ChecklistAction,
@@ -202,14 +145,9 @@ async function dispatchChecklistAction(
     return { dispatched: false, fallback: true };
   }
   try {
-    await engineClient.dispatch(action as unknown as DomainAction);
+    await engineClient.dispatch(action);
     return { dispatched: true, fallback: false };
   } catch (err) {
-    // Graceful snapshot-persisted fallback for WASM builds that don't yet wire checklist actions
-    const persistedViaSnapshot = await fallbackChecklistSnapshotMutation(engineClient, action);
-    if (persistedViaSnapshot) {
-      return { dispatched: true, fallback: true };
-    }
     return {
       dispatched: false,
       fallback: true,
