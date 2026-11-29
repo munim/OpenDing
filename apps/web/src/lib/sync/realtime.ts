@@ -1,6 +1,12 @@
 import { computeBackoffMs, type BackoffOptions } from './backoff';
 import { normalizeBaseUrl } from './transport';
-import type { LiveDeltaEvent, RealtimeTransportState, RemoteSyncConfig } from './types';
+import type {
+  EditingPresenceRecord,
+  LiveDeltaEvent,
+  PresenceEntityKind,
+  RealtimeTransportState,
+  RemoteSyncConfig,
+} from './types';
 
 export interface WebSocketLike {
   readonly readyState: number;
@@ -61,6 +67,39 @@ export function buildRealtimeUrls(config: RemoteSyncConfig): { wsUrl: string; ss
   };
 }
 
+function isPresenceEntityKind(value: unknown): value is PresenceEntityKind {
+  return value === 'task' || value === 'project';
+}
+
+function parseEditingPresenceRecord(raw: unknown): EditingPresenceRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    !isPresenceEntityKind(rec.entity_kind) ||
+    typeof rec.entity_id !== 'string' ||
+    typeof rec.user_id !== 'string' ||
+    typeof rec.display_name !== 'string' ||
+    typeof rec.client_id !== 'string' ||
+    typeof rec.expires_at_ms !== 'number' ||
+    !Number.isFinite(rec.expires_at_ms)
+  ) {
+    return null;
+  }
+
+  const parsed: EditingPresenceRecord = {
+    entity_kind: rec.entity_kind,
+    entity_id: rec.entity_id,
+    user_id: rec.user_id,
+    display_name: rec.display_name,
+    client_id: rec.client_id,
+    expires_at_ms: rec.expires_at_ms,
+  };
+  if (typeof rec.field === 'string' && rec.field.length > 0) {
+    parsed.field = rec.field;
+  }
+  return parsed;
+}
+
 export function parseLiveDeltaEvent(raw: unknown): LiveDeltaEvent | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -115,10 +154,56 @@ export function parseLiveDeltaEvent(raw: unknown): LiveDeltaEvent | null {
     };
   }
 
+  if (type === 'presence_update') {
+    if (
+      !isPresenceEntityKind(record.entity_kind) ||
+      typeof record.entity_id !== 'string' ||
+      !Array.isArray(record.editors) ||
+      typeof record.server_time_ms !== 'number'
+    ) {
+      return null;
+    }
+    const editors: EditingPresenceRecord[] = [];
+    for (const item of record.editors) {
+      const valid = parseEditingPresenceRecord(item);
+      if (valid) editors.push(valid);
+    }
+    return {
+      type: 'presence_update',
+      entity_kind: record.entity_kind,
+      entity_id: record.entity_id,
+      editors,
+      server_time_ms: record.server_time_ms,
+    };
+  }
+
+  if (type === 'presence_snapshot') {
+    if (!Array.isArray(record.entries) || typeof record.server_time_ms !== 'number') {
+      return null;
+    }
+    const entries: EditingPresenceRecord[] = [];
+    for (const item of record.entries) {
+      const valid = parseEditingPresenceRecord(item);
+      if (valid) entries.push(valid);
+    }
+    return {
+      type: 'presence_snapshot',
+      entries,
+      server_time_ms: record.server_time_ms,
+    };
+  }
+
   return null;
 }
 
-const NAMED_SSE_EVENTS = ['ops_available', 'scope_revoked', 'heartbeat', 'resync_required'] as const;
+const NAMED_SSE_EVENTS = [
+  'ops_available',
+  'scope_revoked',
+  'heartbeat',
+  'resync_required',
+  'presence_update',
+  'presence_snapshot',
+] as const;
 
 /**
  * Manages live delta streaming over `/api/v1/realtime/ws` with jittered exponential
@@ -164,6 +249,27 @@ export class RealtimeClient {
 
   getState(): RealtimeTransportState {
     return this.state;
+  }
+
+  /**
+   * Sends a JSON-encoded frame over the active open WebSocket connection.
+   * Returns `true` if sent over an open WebSocket, or `false` if unavailable (e.g., SSE or disconnected).
+   */
+  sendJson(payload: unknown): boolean {
+    if (
+      !this.ws ||
+      this.state !== 'websocket' ||
+      this.ws.readyState !== 1 ||
+      typeof this.ws.send !== 'function'
+    ) {
+      return false;
+    }
+    try {
+      this.ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   connect(config: RemoteSyncConfig): void {

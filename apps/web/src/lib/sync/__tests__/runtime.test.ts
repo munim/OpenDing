@@ -273,6 +273,7 @@ class MockWs implements WebSocketLike {
   onerror: ((event: Event) => void) | null = null;
   onclose: ((event: CloseEvent) => void) | null = null;
   readonly url: string;
+  readonly sentFrames: string[] = [];
 
   constructor(url: string) {
     this.url = url;
@@ -282,6 +283,10 @@ class MockWs implements WebSocketLike {
   open(): void {
     this.readyState = 1;
     this.onopen?.(new Event('open'));
+  }
+
+  send(data: string): void {
+    this.sentFrames.push(data);
   }
 
   sendJson(payload: unknown): void {
@@ -1558,6 +1563,109 @@ describe('SyncRuntime', () => {
 
     expect(runtime.getSyncStatus().cursor).toBe(3);
     expect(outbox.getCursor()).toBe(3);
+    runtime.dispose();
+  });
+
+  it('forwards presence events, resends active presence on WS open, and clears on disconnect', async () => {
+    MockWs.instances = [];
+    const outbox = new SyncOutbox({ dbName: `presence-rt-${Date.now()}`, indexedDB: new IDBFactory() });
+    const raw = new InMemoryEngineClient(USER_ID);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/sync/snapshot')) {
+        return jsonResponse({
+          protocol_version: PROTOCOL_VERSION,
+          entities: {
+            tasks: [],
+            projects: [],
+            areas: [],
+            headings: [],
+            checklist_items: [],
+            tags: [],
+            reminders: [],
+            repeat_templates: [],
+            external_refs: [],
+          },
+          user_task_plans: [],
+          order_entries: [],
+          shares: [],
+          latest_seq: 1,
+          compaction_watermark: 0,
+          server_time_ms: Date.now(),
+        } satisfies SyncSnapshotResponse);
+      }
+      if (url.includes('/api/v1/sync/pull')) {
+        return jsonResponse({
+          protocol_version: PROTOCOL_VERSION,
+          ops: [],
+          revoked_scopes: [],
+          next_seq: 1,
+          next_cursor: 1,
+          has_more: false,
+          latest_seq: 1,
+          server_time_ms: Date.now(),
+        } satisfies PullResponse);
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    const runtime = new SyncRuntime({
+      outbox,
+      fetch: fetchMock,
+      WebSocket: MockWs,
+      EventSource: MockSse,
+      presenceTabId: 'tab-rt',
+    });
+    const engine = runtime.wrapEngine(raw);
+    await engine.init();
+    await runtime.configureRemote({ baseUrl: 'http://sync.local', userId: USER_ID });
+
+    expect(MockWs.instances).toHaveLength(1);
+    const ws = MockWs.instances[0];
+    ws.open();
+
+    // Incoming presence_snapshot updates runtime.presence reactively
+    const now = Date.now();
+    ws.sendJson({
+      type: 'presence_snapshot',
+      server_time_ms: now,
+      entries: [
+        {
+          entity_kind: 'task',
+          entity_id: 'task-collab',
+          user_id: '22222222-2222-4222-8222-222222222222',
+          display_name: 'Bob',
+          client_id: 'bob-dev:tab1',
+          field: 'title',
+          expires_at_ms: now + 30_000,
+        },
+      ],
+    });
+    expect(runtime.presence.formatEditingNotice('task', 'task-collab', USER_ID)).toBe(
+      'Bob is editing',
+    );
+
+    // Begin editing sends heartbeat over WS
+    runtime.presence.beginEditing('task', 'task-collab', 'notes');
+    expect(ws.sentFrames).toHaveLength(1);
+    expect(JSON.parse(ws.sentFrames[0])).toMatchObject({
+      type: 'presence_heartbeat',
+      entity_kind: 'task',
+      entity_id: 'task-collab',
+      field: 'notes',
+    });
+
+    // WS reconnect (onOpen) automatically re-emits active heartbeat
+    ws.open();
+    expect(ws.sentFrames).toHaveLength(2);
+
+    // Switching back to LocalOnly sends presence_clear and wipes remote presence state
+    await runtime.configureRemote(null);
+    expect(JSON.parse(ws.sentFrames[2])).toMatchObject({
+      type: 'presence_clear',
+    });
+    expect(runtime.presence.getActiveEditors('task', 'task-collab')).toEqual([]);
+
     runtime.dispose();
   });
 });

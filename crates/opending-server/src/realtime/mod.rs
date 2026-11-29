@@ -7,8 +7,9 @@ pub mod routes;
 mod tests;
 
 pub use hub::{
-    DEFAULT_BROADCAST_CAPACITY, DEFAULT_HEARTBEAT_INTERVAL, LiveDeltaEvent, RealtimeConfig,
-    RealtimeHub, ScopeSubscription, UserEventStream, is_op_visible_to_user,
-    is_personal_plan_action, personal_plan_owner,
+    DEFAULT_BROADCAST_CAPACITY, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_PRESENCE_TTL,
+    EditingPresenceRecord, LiveDeltaEvent, PresenceEntityKind, RealtimeConfig, RealtimeHub,
+    ScopeSubscription, UserEventStream, is_op_visible_to_user, is_personal_plan_action,
+    personal_plan_owner,
 };
-pub use routes::{RealtimeQuery, realtime_router};
+pub use routes::{PresenceHttpAction, PresenceHttpRequest, RealtimeQuery, realtime_router};

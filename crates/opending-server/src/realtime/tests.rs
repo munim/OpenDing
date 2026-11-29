@@ -6,12 +6,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION, ServerOpRecord};
 use opending_core::{
     ActorId, ActorType, CalendarDate, DomainAction, FieldPatch, LifecycleState, OpId, OrderContext,
     OrderKey, PlanningBucket, ProcessingState, Project, ProjectId, ShareGrant, ShareRole,
-    ShareScope, TaskId, TaskParent, Timestamp, UserId,
+    ShareScope, Task, TaskId, TaskParent, Timestamp, UserId,
 };
 use tokio::net::TcpListener;
 use tokio::time::timeout;
@@ -25,7 +25,9 @@ use crate::auth::AuthConfig;
 use crate::auth::crypto::{generate_pat, now_timestamp};
 use crate::config::ServerConfig;
 use crate::db::{PersonalAccessToken, Repository, SqliteRepository, User, UserRole};
-use crate::realtime::{LiveDeltaEvent, RealtimeHub};
+use crate::realtime::{
+    DEFAULT_PRESENCE_TTL, LiveDeltaEvent, PresenceEntityKind, RealtimeConfig, RealtimeHub,
+};
 use crate::sharing::{ResourceType, project_scope_key, user_scope_key};
 
 fn shared_http_client() -> reqwest::Client {
@@ -50,13 +52,21 @@ struct LiveServer {
 
 impl LiveServer {
     async fn start(heartbeat_interval: Duration) -> Self {
+        Self::start_with_presence_ttl(heartbeat_interval, DEFAULT_PRESENCE_TTL).await
+    }
+
+    async fn start_with_presence_ttl(heartbeat_interval: Duration, presence_ttl: Duration) -> Self {
         let sqlite = SqliteRepository::connect("sqlite::memory:", 1)
             .await
             .expect("in-memory sqlite");
         let repo: Arc<dyn Repository> = Arc::new(sqlite);
         let config = ServerConfig::with_database_url("sqlite::memory:").unwrap();
         let auth_config = AuthConfig::from_server_config(&config);
-        let hub = RealtimeHub::with_heartbeat_interval(heartbeat_interval);
+        let hub = RealtimeHub::new(RealtimeConfig {
+            heartbeat_interval,
+            presence_ttl,
+            ..RealtimeConfig::default()
+        });
         let state = AppState::new(config, Arc::clone(&repo), auth_config, hub).expect("state");
         let app = build_app(state.clone());
 
@@ -168,6 +178,64 @@ impl LiveServer {
                 .unwrap();
         }
         project_id
+    }
+
+    async fn grant_project_role(
+        &self,
+        owner: UserId,
+        project_id: ProjectId,
+        user_id: UserId,
+        role: ShareRole,
+    ) {
+        let now = now_timestamp();
+        self.repo
+            .upsert_share(&ShareGrant {
+                scope: ShareScope::Project(project_id),
+                user_id,
+                role,
+                granted_by: owner,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn seed_task(&self, owner: UserId, parent: Option<TaskParent>, title: &str) -> TaskId {
+        let now = now_timestamp();
+        let task_id = TaskId::new();
+        self.repo
+            .upsert_task(
+                owner,
+                &Task {
+                    id: task_id,
+                    title: title.to_string(),
+                    notes: String::new(),
+                    processing: if parent.is_some() {
+                        ProcessingState::Processed
+                    } else {
+                        ProcessingState::Inbox
+                    },
+                    parent,
+                    deadline: None,
+                    effort_minutes: None,
+                    lifecycle: LifecycleState::Open,
+                    logged_at: None,
+                    trashed_at: None,
+                    assignee_id: None,
+                    created_by: owner,
+                    updated_by: owner,
+                    completed_by: None,
+                    repeat_occurrence: None,
+                    source_url: None,
+                    tag_ids: Vec::new(),
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .await
+            .unwrap();
+        task_id
     }
 }
 
@@ -760,4 +828,598 @@ async fn ws_blocks_cross_origin_cookie_cswsh_and_allows_unrelated_cookie_with_qu
         .await
         .expect("unrelated cookie must not block ?token= PAT fallback");
     let _ = pat_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn hub_presence_upsert_clear_ttl_expiry_and_snapshot_filtering() {
+    let hub = RealtimeHub::with_presence_ttl(Duration::from_millis(200));
+    let alice = UserId::new();
+    let bob = UserId::new();
+    let project_id = ProjectId::new();
+    let shared_task_id = TaskId::new().to_string();
+    let private_task_id = TaskId::new().to_string();
+    let pscope = project_scope_key(project_id);
+
+    let mut bob_stream = hub.subscribe_user_scopes(bob, [user_scope_key(bob), pscope.clone()]);
+
+    let t0 = Timestamp::from_millis(1_764_201_600_000);
+    hub.upsert_presence(
+        PresenceEntityKind::Task,
+        shared_task_id.clone(),
+        alice,
+        "Alice".to_string(),
+        "dev-a:tab-1".to_string(),
+        Some("title".to_string()),
+        vec![pscope.clone(), user_scope_key(alice)],
+        Some(1),
+        t0,
+    );
+
+    // Same user on a second device/tab is tracked distinctly by `client_id`.
+    hub.upsert_presence(
+        PresenceEntityKind::Task,
+        shared_task_id.clone(),
+        alice,
+        "Alice".to_string(),
+        "dev-b:tab-2".to_string(),
+        None,
+        vec![pscope.clone(), user_scope_key(alice)],
+        Some(2),
+        Timestamp::from_millis(t0.0 + 50),
+    );
+
+    // Private Inbox task only scoped to Alice's user channel.
+    hub.upsert_presence(
+        PresenceEntityKind::Task,
+        private_task_id.clone(),
+        alice,
+        "Alice".to_string(),
+        "dev-a:tab-1".to_string(),
+        None,
+        vec![user_scope_key(alice)],
+        Some(1),
+        t0,
+    );
+
+    // Bob's snapshot sees only the shared task entries, never Alice's private task.
+    let bob_snap = hub.snapshot_presence_for_scopes(&[user_scope_key(bob), pscope.clone()], t0);
+    assert_eq!(bob_snap.len(), 2);
+    assert!(bob_snap.iter().all(|r| r.entity_id == shared_task_id));
+
+    // Drain the two upsert broadcasts on Bob's stream.
+    let ev1 = timeout(Duration::from_secs(1), bob_stream.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev1,
+        LiveDeltaEvent::PresenceUpdate { ref editors, .. } if editors.len() == 1
+    ));
+    let ev2 = timeout(Duration::from_secs(1), bob_stream.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev2,
+        LiveDeltaEvent::PresenceUpdate { ref editors, .. } if editors.len() == 2
+    ));
+
+    // At t0 + 210ms, dev-a:tab-1 (expires t0+200) expires while dev-b:tab-2 (expires t0+250) stays.
+    let pruned = hub.prune_expired_presence(Timestamp::from_millis(t0.0 + 210));
+    assert_eq!(pruned, 2); // shared_task dev-a + private_task dev-a
+    let ev3 = timeout(Duration::from_secs(1), bob_stream.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev3 {
+        LiveDeltaEvent::PresenceUpdate {
+            entity_id, editors, ..
+        } => {
+            assert_eq!(entity_id, shared_task_id);
+            assert_eq!(editors.len(), 1);
+            assert_eq!(editors[0].client_id, "dev-b:tab-2");
+        }
+        other => panic!("expected PresenceUpdate after partial TTL expiry, got {other:?}"),
+    }
+
+    // Explicit clear removes the remaining entry and broadcasts empty editors.
+    assert!(hub.clear_presence_entry(
+        PresenceEntityKind::Task,
+        &shared_task_id,
+        alice,
+        "dev-b:tab-2",
+        Timestamp::from_millis(t0.0 + 220),
+    ));
+    let ev4 = timeout(Duration::from_secs(1), bob_stream.next_event())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev4 {
+        LiveDeltaEvent::PresenceUpdate {
+            entity_id, editors, ..
+        } => {
+            assert_eq!(entity_id, shared_task_id);
+            assert!(editors.is_empty());
+        }
+        other => panic!("expected empty PresenceUpdate after clear, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ws_presence_heartbeat_clear_disconnect_same_user_devices_and_late_join_snapshot() {
+    let server = LiveServer::start(Duration::from_secs(30)).await;
+    let (alice, alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (bob, bob_pat) = server.create_user_with_pat("bob", &["sync"]).await;
+    let (carol, carol_pat) = server.create_user_with_pat("carol", &["sync"]).await;
+    let project_id = server.seed_shared_project(alice, bob).await;
+    server
+        .grant_project_role(alice, project_id, carol, ShareRole::Editor)
+        .await;
+    let task_id = server
+        .seed_task(
+            alice,
+            Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            }),
+            "Collaborative Task",
+        )
+        .await;
+
+    let (mut alice_ws1, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={alice_pat}")))
+            .await
+            .unwrap();
+    let (mut bob_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={bob_pat}")))
+            .await
+            .unwrap();
+
+    // Backward compatibility: no PresenceSnapshot frame emitted when no presence is active.
+    assert!(
+        timeout(Duration::from_millis(60), bob_ws.next())
+            .await
+            .is_err(),
+        "empty presence state must not send PresenceSnapshot on connect"
+    );
+
+    // Plain "ping" continues to work unchanged.
+    alice_ws1
+        .send(Message::Text("ping".to_string().into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_ws_delta(&mut alice_ws1).await,
+        LiveDeltaEvent::Heartbeat { .. }
+    ));
+
+    // Alice device 1 starts editing the task.
+    let hb1 = serde_json::json!({
+        "type": "presence_heartbeat",
+        "entity_kind": "task",
+        "entity_id": task_id.to_string(),
+        "client_id": "alice-laptop:tab1",
+        "field": "title",
+    });
+    alice_ws1
+        .send(Message::Text(hb1.to_string().into()))
+        .await
+        .unwrap();
+
+    match next_ws_delta(&mut bob_ws).await {
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind,
+            entity_id,
+            editors,
+            ..
+        } => {
+            assert_eq!(entity_kind, PresenceEntityKind::Task);
+            assert_eq!(entity_id, task_id.to_string());
+            assert_eq!(editors.len(), 1);
+            assert_eq!(editors[0].user_id, alice);
+            assert_eq!(editors[0].display_name, "alice");
+            assert_eq!(editors[0].client_id, "alice-laptop:tab1");
+            assert_eq!(editors[0].field.as_deref(), Some("title"));
+        }
+        other => panic!("expected PresenceUpdate for Bob, got {other:?}"),
+    }
+
+    // Late joiner Carol connects via WS -> receives PresenceSnapshot as first frame.
+    let (mut carol_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={carol_pat}")))
+            .await
+            .unwrap();
+    match next_ws_delta(&mut carol_ws).await {
+        LiveDeltaEvent::PresenceSnapshot { entries, .. } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].entity_id, task_id.to_string());
+            assert_eq!(entries[0].client_id, "alice-laptop:tab1");
+        }
+        other => panic!("expected PresenceSnapshot for late-joining Carol, got {other:?}"),
+    }
+
+    // Same user Alice connects on a second device/tab -> receives PresenceSnapshot and edits too.
+    let (mut alice_ws2, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={alice_pat}")))
+            .await
+            .unwrap();
+    match next_ws_delta(&mut alice_ws2).await {
+        LiveDeltaEvent::PresenceSnapshot { entries, .. } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].client_id, "alice-laptop:tab1");
+        }
+        other => panic!("expected PresenceSnapshot for Alice device 2, got {other:?}"),
+    }
+
+    let hb2 = serde_json::json!({
+        "type": "presence_heartbeat",
+        "entity_kind": "task",
+        "entity_id": task_id.to_string(),
+        "client_id": "alice-phone:tab2",
+        "field": "notes",
+    });
+    alice_ws2
+        .send(Message::Text(hb2.to_string().into()))
+        .await
+        .unwrap();
+
+    match next_ws_delta(&mut bob_ws).await {
+        LiveDeltaEvent::PresenceUpdate { editors, .. } => {
+            assert_eq!(editors.len(), 2);
+            let client_ids: Vec<&str> = editors.iter().map(|e| e.client_id.as_str()).collect();
+            assert_eq!(client_ids, vec!["alice-laptop:tab1", "alice-phone:tab2"]);
+        }
+        other => panic!("expected 2 Alice devices in PresenceUpdate, got {other:?}"),
+    }
+
+    // Alice device 1 disconnects abruptly -> server immediately removes only device 1's entry.
+    drop(alice_ws1);
+    match next_ws_delta(&mut bob_ws).await {
+        LiveDeltaEvent::PresenceUpdate { editors, .. } => {
+            assert_eq!(editors.len(), 1);
+            assert_eq!(editors[0].client_id, "alice-phone:tab2");
+        }
+        other => panic!("expected disconnect cleanup PresenceUpdate, got {other:?}"),
+    }
+
+    // Alice device 2 sends wildcard presence_clear (entity omitted) -> clears remaining entry.
+    let clear_all = serde_json::json!({
+        "type": "presence_clear",
+        "client_id": "alice-phone:tab2",
+    });
+    alice_ws2
+        .send(Message::Text(clear_all.to_string().into()))
+        .await
+        .unwrap();
+    match next_ws_delta(&mut bob_ws).await {
+        LiveDeltaEvent::PresenceUpdate { editors, .. } => {
+            assert!(editors.is_empty());
+        }
+        other => panic!("expected empty PresenceUpdate after presence_clear, got {other:?}"),
+    }
+
+    let _ = alice_ws2.close(None).await;
+    let _ = bob_ws.close(None).await;
+    let _ = carol_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn ws_and_http_presence_enforce_acl_csrf_and_reject_viewers_without_uuid_leak() {
+    use crate::auth::SESSION_COOKIE_NAME;
+
+    let server = LiveServer::start(Duration::from_secs(30)).await;
+    let (alice, _alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (vicky, vicky_pat) = server.create_user_with_pat("vicky", &["sync"]).await;
+    let (mallory, mallory_pat) = server.create_user_with_pat("mallory", &["sync"]).await;
+
+    let project_id = server.seed_shared_project(alice, vicky).await;
+    // Downgrade Vicky to Viewer.
+    server
+        .grant_project_role(alice, project_id, vicky, ShareRole::Viewer)
+        .await;
+    let shared_task_id = server
+        .seed_task(
+            alice,
+            Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            }),
+            "Shared Task",
+        )
+        .await;
+    let foreign_task_id = server.seed_task(alice, None, "Alice Secret Inbox").await;
+
+    // 1. Viewer cannot publish presence via HTTP -> 403 Forbidden.
+    let viewer_resp = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .bearer_auth(&vicky_pat)
+        .json(&serde_json::json!({
+            "action": "heartbeat",
+            "entity_kind": "task",
+            "entity_id": shared_task_id.to_string(),
+            "client_id": "vicky-dev:tab1",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(viewer_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Non-member gets 404 for both Alice's foreign task and a random nonexistent UUID (no leak).
+    for target_id in [
+        shared_task_id.to_string(),
+        foreign_task_id.to_string(),
+        Uuid::now_v7().to_string(),
+    ] {
+        let resp = server
+            .client
+            .post(server.http_url("/api/v1/realtime/presence"))
+            .bearer_auth(&mallory_pat)
+            .json(&serde_json::json!({
+                "action": "heartbeat",
+                "entity_kind": "task",
+                "entity_id": target_id,
+                "client_id": "mallory-dev:tab1",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    // 3. Viewer & non-member WS heartbeats are silently ignored.
+    let (mut vicky_ws, _) =
+        connect_async(server.ws_url(&format!("/api/v1/realtime/ws?token={vicky_pat}")))
+            .await
+            .unwrap();
+    vicky_ws
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "presence_heartbeat",
+                "entity_kind": "task",
+                "entity_id": shared_task_id.to_string(),
+                "client_id": "vicky-ws:tab1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    // Follow up with a ping to guarantee the previous frame was processed.
+    vicky_ws
+        .send(Message::Text("ping".to_string().into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_ws_delta(&mut vicky_ws).await,
+        LiveDeltaEvent::Heartbeat { .. }
+    ));
+    assert!(
+        server
+            .state
+            .realtime
+            .active_presence_for_entity(
+                PresenceEntityKind::Task,
+                &shared_task_id.to_string(),
+                now_timestamp(),
+            )
+            .is_empty(),
+        "viewer WS heartbeat must be silently ignored"
+    );
+
+    // 4. Cookie-authenticated HTTP POST enforces CSRF Origin validation.
+    let (session_token, _session) = server
+        .state
+        .auth
+        .rotate_session(alice, None, None, None)
+        .await
+        .unwrap();
+    let csrf_bad = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .header("Cookie", format!("{SESSION_COOKIE_NAME}={session_token}"))
+        .header("Origin", "https://evil.example.com")
+        .json(&serde_json::json!({
+            "action": "heartbeat",
+            "entity_kind": "project",
+            "entity_id": project_id.to_string(),
+            "client_id": "alice-web:tab1",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_bad.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let csrf_ok = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .header("Cookie", format!("{SESSION_COOKIE_NAME}={session_token}"))
+        .header("Origin", "http://localhost:8080")
+        .json(&serde_json::json!({
+            "action": "heartbeat",
+            "entity_kind": "project",
+            "entity_id": project_id.to_string(),
+            "client_id": "alice-web:tab1",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_ok.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // Viewer Vicky CAN observe Alice's presence over WS even though Vicky cannot set it.
+    match next_ws_delta(&mut vicky_ws).await {
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind,
+            entity_id,
+            editors,
+            ..
+        } => {
+            assert_eq!(entity_kind, PresenceEntityKind::Project);
+            assert_eq!(entity_id, project_id.to_string());
+            assert_eq!(editors.len(), 1);
+            assert_eq!(editors[0].user_id, alice);
+        }
+        other => panic!("expected viewer to observe owner PresenceUpdate, got {other:?}"),
+    }
+
+    let _ = mallory;
+    let _ = vicky_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn http_presence_fallback_sse_delivery_late_snapshot_and_ttl_expiry() {
+    let server =
+        LiveServer::start_with_presence_ttl(Duration::from_secs(30), Duration::from_millis(120))
+            .await;
+    let (alice, alice_pat) = server.create_user_with_pat("alice", &["sync"]).await;
+    let (bob, bob_pat) = server.create_user_with_pat("bob", &["sync"]).await;
+    let project_id = server.seed_shared_project(alice, bob).await;
+
+    // Bob subscribes over SSE.
+    let sse_resp = server
+        .client
+        .get(server.http_url("/api/v1/realtime/sse"))
+        .bearer_auth(&bob_pat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let mut sse_stream = sse_resp.bytes_stream();
+
+    // Helper to read next SSE `data:` JSON event.
+    async fn next_sse_event<S, B, E>(stream: &mut S, buf: &mut String) -> LiveDeltaEvent
+    where
+        S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+        B: AsRef<[u8]>,
+        E: std::fmt::Debug,
+    {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                while let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim_end_matches('\r').to_string();
+                    buf.drain(..=pos);
+                    if let Some(json_str) = line.strip_prefix("data:") {
+                        let trimmed = json_str.trim();
+                        if !trimmed.is_empty() {
+                            return serde_json::from_str::<LiveDeltaEvent>(trimmed)
+                                .expect("valid SSE LiveDeltaEvent JSON");
+                        }
+                    }
+                }
+                let chunk = stream
+                    .next()
+                    .await
+                    .expect("SSE stream ended unexpectedly")
+                    .expect("SSE chunk error");
+                buf.push_str(&String::from_utf8_lossy(chunk.as_ref()));
+            }
+        })
+        .await
+        .expect("timed out waiting for SSE event")
+    }
+
+    // Alice publishes editing presence via HTTP fallback.
+    let hb_resp = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .bearer_auth(&alice_pat)
+        .json(&serde_json::json!({
+            "action": "heartbeat",
+            "entity_kind": "project",
+            "entity_id": project_id.to_string(),
+            "client_id": "alice-sse:tab1",
+            "field": "notes",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hb_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let mut bob_buf = String::new();
+    match next_sse_event(&mut sse_stream, &mut bob_buf).await {
+        LiveDeltaEvent::PresenceUpdate {
+            entity_kind,
+            entity_id,
+            editors,
+            ..
+        } => {
+            assert_eq!(entity_kind, PresenceEntityKind::Project);
+            assert_eq!(entity_id, project_id.to_string());
+            assert_eq!(editors.len(), 1);
+            assert_eq!(editors[0].client_id, "alice-sse:tab1");
+            assert_eq!(editors[0].field.as_deref(), Some("notes"));
+        }
+        other => panic!("expected SSE PresenceUpdate, got {other:?}"),
+    }
+
+    // Late-joining SSE connection receives PresenceSnapshot immediately.
+    let late_sse = server
+        .client
+        .get(server.http_url("/api/v1/realtime/sse"))
+        .bearer_auth(&bob_pat)
+        .send()
+        .await
+        .unwrap();
+    let mut late_stream = late_sse.bytes_stream();
+    let mut late_buf = String::new();
+    match next_sse_event(&mut late_stream, &mut late_buf).await {
+        LiveDeltaEvent::PresenceSnapshot { entries, .. } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].entity_id, project_id.to_string());
+        }
+        other => panic!("expected SSE PresenceSnapshot on late join, got {other:?}"),
+    }
+
+    // Wait for TTL expiry (120ms) + lightweight sweep -> Bob receives empty PresenceUpdate automatically!
+    match next_sse_event(&mut sse_stream, &mut bob_buf).await {
+        LiveDeltaEvent::PresenceUpdate {
+            entity_id, editors, ..
+        } => {
+            assert_eq!(entity_id, project_id.to_string());
+            assert!(
+                editors.is_empty(),
+                "expired presence should clear via sweep and broadcast empty editors"
+            );
+        }
+        other => panic!("expected TTL expiry PresenceUpdate over SSE, got {other:?}"),
+    }
+
+    // Also verify explicit HTTP `action: "clear"` returns 204 and immediately clears presence.
+    let hb2 = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .bearer_auth(&alice_pat)
+        .json(&serde_json::json!({
+            "action": "heartbeat",
+            "entity_kind": "project",
+            "entity_id": project_id.to_string(),
+            "client_id": "alice-sse:tab2",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hb2.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(matches!(
+        next_sse_event(&mut sse_stream, &mut bob_buf).await,
+        LiveDeltaEvent::PresenceUpdate { ref editors, .. } if editors.len() == 1
+    ));
+
+    let clear_resp = server
+        .client
+        .post(server.http_url("/api/v1/realtime/presence"))
+        .bearer_auth(&alice_pat)
+        .json(&serde_json::json!({
+            "action": "clear",
+            "entity_kind": "project",
+            "entity_id": project_id.to_string(),
+            "client_id": "alice-sse:tab2",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(matches!(
+        next_sse_event(&mut sse_stream, &mut bob_buf).await,
+        LiveDeltaEvent::PresenceUpdate { ref editors, .. } if editors.is_empty()
+    ));
 }

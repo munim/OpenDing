@@ -8,6 +8,7 @@ import type {
 } from '../engine/client';
 import { computeBackoffMs, type BackoffOptions } from './backoff';
 import { SyncOutbox, type SyncOutboxOptions } from './outbox';
+import { PresenceManager } from './presence.svelte';
 import {
   RealtimeClient,
   type EventSourceConstructorLike,
@@ -58,6 +59,8 @@ export interface SyncRuntimeOptions {
   document?: Document | null;
   window?: Window | null;
   isOnline?: () => boolean;
+  presenceRenewIntervalMs?: number;
+  presenceTabId?: string;
 }
 
 const APPLIED_OP_CACHE_LIMIT = 5_000;
@@ -72,6 +75,8 @@ export class SyncRuntime {
   rejectedOps = $state<RejectedOpRecord[]>([]);
   remoteConfigured = $state<boolean>(false);
   deferredRemoteCount = $state<number>(0);
+
+  readonly presence: PresenceManager;
 
   private readonly outbox: SyncOutbox;
   private readonly http: SyncHttpTransport;
@@ -132,11 +137,23 @@ export class SyncRuntime {
         this.transport = next;
       },
       onOpen: () => {
+        this.presence.resendActive();
         // Catch up any deltas missed while disconnected.
         if (this.remoteConfig && this.status.kind !== 'auth_expired') {
           void this.triggerSync();
         }
       },
+    });
+
+    this.presence = new PresenceManager({
+      getDeviceId: () => this.deviceId || this.outbox.getDeviceId(),
+      tabId: options.presenceTabId,
+      sendWsJson: (payload) => this.realtime.sendJson(payload),
+      getRemoteConfig: () => this.remoteConfig,
+      isOnline: () => this.isOnlineFn(),
+      fetch: options.fetch,
+      renewIntervalMs: options.presenceRenewIntervalMs,
+      now: this.now,
     });
   }
 
@@ -310,6 +327,8 @@ export class SyncRuntime {
     this.clearTimers();
 
     if (!config) {
+      this.presence.endEditing();
+      this.presence.clearAll();
       this.remoteConfig = null;
       this.remoteConfigured = false;
       this.bootstrapped = false;
@@ -698,6 +717,11 @@ export class SyncRuntime {
       return;
     }
 
+    if (event.type === 'presence_update' || event.type === 'presence_snapshot') {
+      this.presence.handleEvent(event);
+      return;
+    }
+
     if (event.type === 'resync_required') {
       void this.triggerSync();
       return;
@@ -910,6 +934,7 @@ export class SyncRuntime {
     this.pendingOps = pendingCount;
 
     if (err instanceof SyncAuthError) {
+      this.presence.clearAll();
       this.realtime.disconnect();
       this.clearRetryTimer();
       this.status = {
@@ -1093,6 +1118,7 @@ export class SyncRuntime {
   dispose(): void {
     this.disposed = true;
     this.configGeneration += 1;
+    this.presence.destroy();
     this.remoteConfig = null;
     this.remoteConfigured = false;
     this.clearTimers();
