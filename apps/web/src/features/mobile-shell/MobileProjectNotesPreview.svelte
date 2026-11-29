@@ -56,6 +56,9 @@
   let hasLiveSessionEdit = $state(false);
   let editAnywayOverride = $state(false);
   let activePresenceProjectId: string | null = null;
+  let activePresenceTrackKey: string | null = null;
+  let presenceLeaseGen = 0;
+  let activeLeaseGen = 0;
   let notesDraftKey: string | null = null;
   let notesDraftToken: string | null = null;
   const pendingSavesByFieldKey: Record<string, number> = {};
@@ -85,8 +88,13 @@
     if (readOnly || effectiveTextReadOnly) return;
     const id = trackedProjectId ?? projectId;
     if (!id) return;
-    if (activePresenceProjectId === id) return;
+    const scope = trackedDraftScope || draftScope || getDraftScope();
+    const trackKey = `${scope}:${id}`;
+    if (activePresenceProjectId === id && activePresenceTrackKey === trackKey) return;
     activePresenceProjectId = id;
+    activePresenceTrackKey = trackKey;
+    presenceLeaseGen += 1;
+    activeLeaseGen = presenceLeaseGen;
     onBeginEditing?.(id, 'notes');
   }
 
@@ -94,6 +102,8 @@
     if (activePresenceProjectId === null) return;
     const id = activePresenceProjectId;
     activePresenceProjectId = null;
+    activePresenceTrackKey = null;
+    activeLeaseGen = 0;
     onEndEditing?.(id);
   }
 
@@ -307,10 +317,8 @@
 
   $effect(() => {
     const trackKey = presenceTrackKey;
-    const capturedId = untrack(() => projectId ?? null);
-    void trackKey;
     return () => {
-      if (capturedId && activePresenceProjectId === capturedId) {
+      if (activeLeaseGen > 0 && activePresenceTrackKey === trackKey) {
         emitEndEditing();
       }
     };

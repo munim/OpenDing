@@ -679,7 +679,6 @@
       titleDraftToken = null;
       return;
     }
-    hasLiveTitleEdit = false;
     await commitProjectTitle(
       capturedProjectId,
       targetProject,
@@ -813,7 +812,6 @@
       notesDraftToken = null;
       return;
     }
-    hasLiveNotesEdit = false;
     await commitProjectNotes(
       capturedProjectId,
       targetProject,
@@ -831,7 +829,6 @@
     const targetProject = activeProject;
     const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     if (canFlushProjectField('notes') && notesDraft !== notesBaseline) {
-      hasLiveNotesEdit = false;
       void commitProjectNotes(
         capturedProjectId,
         targetProject,
@@ -845,7 +842,6 @@
     if (editingTitle && canFlushProjectField('title')) {
       const clean = titleDraft.trim();
       if (clean && clean !== titleBaseline) {
-        hasLiveTitleEdit = false;
         void commitProjectTitle(
           capturedProjectId,
           targetProject,

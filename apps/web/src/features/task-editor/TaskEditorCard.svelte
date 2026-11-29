@@ -203,6 +203,8 @@
   let hasLiveNotesEdit = $state(false);
   let localSessionExemption = $state(false);
   let editAnywayOverride = $state(false);
+  let pendingNotesPreviewHandoff = false;
+  let notesPreviewHandoffTimer: ReturnType<typeof setTimeout> | null = null;
   let activePresenceEntityId: string | null = null;
   let titleDraftKey: string | null = null;
   let titleDraftToken: string | null = null;
@@ -269,6 +271,37 @@
       return type === 'text' && !el.disabled && !el.readOnly;
     }
     return false;
+  }
+
+  function clearNotesPreviewHandoff(): void {
+    pendingNotesPreviewHandoff = false;
+    if (notesPreviewHandoffTimer !== null) {
+      clearTimeout(notesPreviewHandoffTimer);
+      notesPreviewHandoffTimer = null;
+    }
+  }
+
+  function handleNotesWrapPointerDown(event: PointerEvent): void {
+    if (readOnly || !editingNotice || !hasAnyTextFocus) return;
+    const target = event.target;
+    if (
+      target instanceof Element &&
+      notesWrapEl?.contains(target) &&
+      target.closest('.md-preview, [role="textbox"]')
+    ) {
+      clearNotesPreviewHandoff();
+      pendingNotesPreviewHandoff = true;
+      notesPreviewHandoffTimer = setTimeout(() => {
+        notesPreviewHandoffTimer = null;
+        if (pendingNotesPreviewHandoff) {
+          pendingNotesPreviewHandoff = false;
+          if (!titleFocused && !notesFocused && !checklistFocused) {
+            localSessionExemption = false;
+            emitEndEditing();
+          }
+        }
+      }, 150);
+    }
   }
 
   function isTextFieldTarget(target: EventTarget | null | undefined): boolean {
@@ -392,6 +425,7 @@
       trackedReadOnly = currentReadOnly;
       editAnywayOverride = false;
       localSessionExemption = false;
+      clearNotesPreviewHandoff();
       hasLiveTitleEdit = false;
       hasLiveNotesEdit = false;
       checklistFocused = false;
@@ -436,6 +470,7 @@
       checklistFocused = false;
       editAnywayOverride = false;
       localSessionExemption = false;
+      clearNotesPreviewHandoff();
       hasLiveTitleEdit = false;
       hasLiveNotesEdit = false;
       emitEndEditing();
@@ -558,12 +593,22 @@
           titleDraftToken = null;
         }
       }
+      if (
+        hasTitle &&
+        trackedTaskId === targetTaskId &&
+        (draftTitle.trim() || lastCommittedTitle || task.title) === patch.title
+      ) {
+        hasLiveTitleEdit = false;
+      }
       if (hasNotes && capturedNotesKey && capturedNotesToken) {
         clearFieldDraftByKey(capturedNotesKey, capturedNotesToken);
         if (trackedTaskId === targetTaskId && notesDraftToken === capturedNotesToken) {
           notesDraftKey = null;
           notesDraftToken = null;
         }
+      }
+      if (hasNotes && trackedTaskId === targetTaskId && draftNotes === patch.notes) {
+        hasLiveNotesEdit = false;
       }
       return true;
     };
@@ -640,16 +685,18 @@
       if (nextTitle !== prevTitle) {
         patch.title = nextTitle;
         lastCommittedTitle = nextTitle;
+      } else {
+        hasLiveTitleEdit = false;
       }
-      hasLiveTitleEdit = false;
     }
 
     if (fields.notes && canFlushTaskField('notes', allowWhenAuthorized)) {
       if (capturedRawNotes !== prevNotes) {
         patch.notes = capturedRawNotes;
         lastCommittedNotes = capturedRawNotes;
+      } else {
+        hasLiveNotesEdit = false;
       }
-      hasLiveNotesEdit = false;
     }
 
     if (patch.title === undefined && patch.notes === undefined) {
@@ -708,7 +755,8 @@
 
   async function handleTitleBlur(event?: FocusEvent): Promise<void> {
     const wasAllowedToEdit = !effectiveTextReadOnly;
-    const movingToSiblingField = isTextFieldTarget(event?.relatedTarget);
+    const movingToSiblingField =
+      isTextFieldTarget(event?.relatedTarget) || pendingNotesPreviewHandoff;
     if (movingToSiblingField && editingNotice && !readOnly) {
       localSessionExemption = true;
     } else if (!notesFocused && !checklistFocused) {
@@ -741,6 +789,7 @@
 
   function handleNotesFocus(): void {
     if (effectiveTextReadOnly) return;
+    clearNotesPreviewHandoff();
     localSessionExemption = false;
     if (titleFocused) {
       titleFocused = false;
@@ -803,7 +852,8 @@
   }
 
   function handleChecklistBlur(event?: FocusEvent): void {
-    const movingToSiblingField = isTextFieldTarget(event?.relatedTarget);
+    const movingToSiblingField =
+      isTextFieldTarget(event?.relatedTarget) || pendingNotesPreviewHandoff;
     if (movingToSiblingField && editingNotice && !readOnly) {
       localSessionExemption = true;
     } else if (!titleFocused && !notesFocused) {
@@ -818,8 +868,11 @@
   async function flushAndClose(): Promise<void> {
     if (closed) return;
     closed = true;
+    const currentId = trackedTaskId || task.id;
+    const currentScope = trackedDraftScope || draftScope || getDraftScope();
     const flushTitleAllowed = canFlushTaskField('title', titleFocused);
     const flushNotesAllowed = canFlushTaskField('notes', notesFocused);
+    clearNotesPreviewHandoff();
     activePicker = null;
     overflowOpen = false;
     titleFocused = false;
@@ -827,13 +880,15 @@
     checklistFocused = false;
     localSessionExemption = false;
     emitEndEditing();
+    const existingInFlight = pendingSavesByTask[pendingTaskKey(currentScope, currentId)];
+    if (existingInFlight) {
+      await existingInFlight;
+    }
     if (flushTitleAllowed || flushNotesAllowed) {
       await commitFields(
         { title: flushTitleAllowed, notes: flushNotesAllowed },
         true,
       );
-      const currentId = trackedTaskId || task.id;
-      const currentScope = trackedDraftScope || draftScope || getDraftScope();
       const inFlight = pendingSavesByTask[pendingTaskKey(currentScope, currentId)];
       if (inFlight) await inFlight;
     }
@@ -1286,6 +1341,7 @@
 
   onDestroy(() => {
     clearSuppressTimer();
+    clearNotesPreviewHandoff();
   });
 </script>
 
@@ -1396,9 +1452,11 @@
       </div>
     {/if}
 
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="te-card-notes-wrap"
       bind:this={notesWrapEl}
+      onpointerdown={handleNotesWrapPointerDown}
       onfocusin={handleNotesFocusIn}
     >
       {#if notesSlot}
