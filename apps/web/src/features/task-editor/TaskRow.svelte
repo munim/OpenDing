@@ -46,7 +46,9 @@
     reminder?: ReminderEntity;
     repeatTemplate?: RepeatTemplateEntity;
     isSelected?: boolean;
-    onSelect?: (taskId: string) => void;
+    /** On mobile touch viewports, a second tap on an already-selected row expands the editor. */
+    expandOnSelectedClick?: boolean;
+    onSelect?: (taskId: string, source?: 'click' | 'focus') => void;
     onExpand?: (taskId: string) => void;
     onToggleComplete?: (taskId: string) => void;
     onMoveToEvening?: (taskId: string) => void | Promise<void>;
@@ -84,6 +86,7 @@
     reminder,
     repeatTemplate,
     isSelected = false,
+    expandOnSelectedClick = false,
     onSelect,
     onExpand,
     onToggleComplete,
@@ -107,6 +110,8 @@
   let checklistPeekOpen = $state(false);
   let inboxDateEditing = $state(false);
   let inboxNlInput = $state('');
+  let pointerDownSeen = false;
+  let wasSelectedOnPointerDown = false;
 
   const task = $derived(context.task);
   const isCompleted = $derived(task.lifecycle.status === 'completed');
@@ -159,12 +164,44 @@
     checklistPeekOpen = !checklistPeekOpen;
   }
 
-  function handleRowClick(event: MouseEvent): void {
+  function isRowInteractiveTarget(target: HTMLElement | null): boolean {
+    return Boolean(target?.closest('button, input, a, form, .te-drag-grip'));
+  }
+
+  function handleRowPointerDown(event: PointerEvent): void {
     const target = event.target as HTMLElement | null;
-    if (target?.closest('button, input, a, form, .te-drag-grip')) {
+    if (isRowInteractiveTarget(target)) {
+      pointerDownSeen = false;
+      wasSelectedOnPointerDown = false;
       return;
     }
-    onSelect?.(task.id);
+    pointerDownSeen = true;
+    wasSelectedOnPointerDown = isSelected;
+  }
+
+  function handleRowClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement | null;
+    if (isRowInteractiveTarget(target)) {
+      return;
+    }
+    const wasSelectedBeforeClick = pointerDownSeen ? wasSelectedOnPointerDown : isSelected;
+    pointerDownSeen = false;
+    wasSelectedOnPointerDown = false;
+    const shouldExpand = expandOnSelectedClick && wasSelectedBeforeClick;
+    onSelect?.(task.id, 'click');
+    if (shouldExpand && !isTrashed) {
+      onExpand?.(task.id);
+    }
+  }
+
+  function handleRowDblClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement | null;
+    if (isRowInteractiveTarget(target)) {
+      return;
+    }
+    pointerDownSeen = false;
+    wasSelectedOnPointerDown = false;
+    onSelect?.(task.id, 'click');
     if (!isTrashed) {
       onExpand?.(task.id);
     }
@@ -249,8 +286,10 @@
   data-selected={isSelected ? 'true' : 'false'}
   draggable={!isTrashed && !readOnly}
   tabindex="0"
+  onpointerdown={handleRowPointerDown}
   onclick={handleRowClick}
-  onfocus={() => onSelect?.(task.id)}
+  ondblclick={handleRowDblClick}
+  onfocus={() => onSelect?.(task.id, 'focus')}
   onkeydown={handleRowKeydown}
   ondragstart={handleDragStart}
 >
@@ -638,14 +677,25 @@
 
   .te-spine-row {
     position: relative;
-    padding: 7px 0;
+    padding: 7px 10px;
+    margin: 0 -10px;
+    user-select: none;
+  }
+
+  .te-spine-row :global(input),
+  .te-spine-row :global(textarea) {
+    user-select: text;
+  }
+
+  .te-spine-row :global(.spine-check) {
+    padding-top: 2px;
   }
 
   /* Outer-rail drag grip placed LEFT outside the content spine (v54) */
   .te-drag-grip {
     position: absolute;
-    left: -18px;
-    top: 8px;
+    left: -15px;
+    top: 9px;
     width: 14px;
     text-align: center;
     font-size: 11px;
@@ -664,6 +714,11 @@
   }
 
   @media (max-width: 780px) {
+    .te-spine-row {
+      padding: 10px 6px;
+      margin: 0 -6px;
+    }
+
     .te-drag-grip {
       display: none;
     }
@@ -854,8 +909,9 @@
   .te-qa-btn {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 4px;
-    padding: 2px 7px;
+    padding: 0 7px;
     height: 24px;
     border-radius: 6px;
     font-size: 11.5px;
@@ -863,9 +919,19 @@
     color: var(--muted);
   }
 
+  .te-more-btn {
+    width: 24px;
+    padding: 0;
+  }
+
   .te-qa-btn:hover {
     color: var(--ink);
     background: var(--rail-hover);
+  }
+
+  .te-row-item.selected .te-qa-btn:hover {
+    color: var(--ink);
+    background: color-mix(in srgb, var(--ink) 12%, transparent);
   }
 
   .te-dl-flag {

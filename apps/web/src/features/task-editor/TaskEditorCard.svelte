@@ -346,15 +346,77 @@
     scheduleDebouncedSave();
   }
 
+  function focusNotesArea(): void {
+    if (notesAreaEl) {
+      notesAreaEl.focus();
+      return;
+    }
+    const slotTextarea = cardEl?.querySelector<HTMLTextAreaElement>('.te-card-notes-wrap textarea');
+    if (slotTextarea) {
+      slotTextarea.focus();
+      return;
+    }
+    const previewTrigger = cardEl?.querySelector<HTMLElement>(
+      '.te-card-notes-wrap [role="button"], .te-card-notes-wrap button',
+    );
+    previewTrigger?.click();
+  }
+
+  function focusChecklistAdd(): void {
+    const input = cardEl?.querySelector<HTMLInputElement>(
+      '.te-card-checklist-slot input[type="text"], [data-testid="checklist-add-input"]',
+    );
+    if (input) {
+      input.focus();
+      return;
+    }
+    const addBtn = cardEl?.querySelector<HTMLButtonElement>(
+      '[data-testid="checklist-add-btn"], .te-card-checklist-slot button',
+    );
+    addBtn?.click();
+  }
+
+  function handleTitleKeydown(event: KeyboardEvent): void {
+    if (
+      event.key === 'ArrowDown' &&
+      !event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
+      event.preventDefault();
+      focusNotesArea();
+    }
+  }
+
+  function handleNotesKeydown(event: KeyboardEvent): void {
+    if (
+      event.key === 'ArrowUp' &&
+      !event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
+      const textarea = event.currentTarget as HTMLTextAreaElement;
+      if (textarea.selectionStart === 0 && textarea.selectionEnd === 0) {
+        event.preventDefault();
+        titleInputEl?.focus();
+      }
+    }
+  }
+
   function handleCardKeydown(event: KeyboardEvent): void {
-    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+    const mod = event.metaKey || event.ctrlKey;
+    const key = event.key.toLowerCase();
+
+    if (mod && event.key === 'Enter') {
       event.preventDefault();
       event.stopPropagation();
       void flushAndClose();
       return;
     }
 
-    if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'z') {
+    if (mod && !event.shiftKey && !event.altKey && key === 'z') {
       if (onUndo && !saveTimer) {
         const target = event.target as HTMLElement | null;
         const inText = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
@@ -364,6 +426,93 @@
         }
       }
       return;
+    }
+
+    // Mouse-free scheduling & metadata shortcuts inside TaskEditorCard
+    if (mod && !event.shiftKey && !event.altKey) {
+      if (key === 's') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePicker('when');
+        return;
+      }
+      if (key === 't') {
+        event.preventDefault();
+        event.stopPropagation();
+        void onSelectWhen(task.id, { scheduled: todayIso }, false);
+        return;
+      }
+      if (key === 'e') {
+        event.preventDefault();
+        event.stopPropagation();
+        void onSelectWhen(task.id, { scheduled: todayIso }, true);
+        return;
+      }
+      if (key === 'k' && !readOnly) {
+        event.preventDefault();
+        event.stopPropagation();
+        void onToggleComplete(task.id);
+        return;
+      }
+      if (key === 'd' && !readOnly) {
+        event.preventDefault();
+        event.stopPropagation();
+        void flushContentNow().then(() => onDuplicate(task.id));
+        return;
+      }
+    }
+
+    if (mod && event.altKey && !event.shiftKey && key === 'k' && !readOnly) {
+      event.preventDefault();
+      event.stopPropagation();
+      void flushContentNow().then(() => onToggleCancel(task.id));
+      return;
+    }
+
+    if (mod && event.shiftKey && !event.altKey && !readOnly) {
+      if (key === 'd') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePicker('deadline');
+        return;
+      }
+      if (key === 'm') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePicker('move');
+        return;
+      }
+      if (key === 't') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePicker('tags');
+        return;
+      }
+      if (key === 'e') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePicker('effort');
+        return;
+      }
+      if (key === 'r') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePicker('repeat');
+        return;
+      }
+      if (key === 'c') {
+        event.preventDefault();
+        event.stopPropagation();
+        focusChecklistAdd();
+        return;
+      }
+      if (event.key === 'Backspace') {
+        event.preventDefault();
+        event.stopPropagation();
+        void onTrash(task.id);
+        onClose();
+        return;
+      }
     }
 
     if (event.key === 'Escape') {
@@ -480,6 +629,7 @@
         autocomplete="off"
         aria-label="Task title"
         oninput={handleTitleInput}
+        onkeydown={handleTitleKeydown}
         onblur={() => void flushContentNow()}
       />
     </div>
@@ -511,6 +661,7 @@
           disabled={readOnly}
           aria-label="Task notes"
           oninput={(e) => handleNotesInput((e.currentTarget as HTMLTextAreaElement).value)}
+          onkeydown={handleNotesKeydown}
           onblur={() => void flushContentNow()}
         ></textarea>
       {/if}
@@ -543,6 +694,7 @@
           class:is-quiet={!whenDisplay.isActiveBlue}
           class:is-open={activePicker === 'when'}
           data-testid="pill-when"
+          title="Schedule When (⌘S · ⌘T Today · ⌘E Evening)"
           aria-expanded={activePicker === 'when'}
           onclick={() => togglePicker('when')}
         >
@@ -560,6 +712,7 @@
             class:is-quiet={deadlineBadge.tone !== 'overdue'}
             class:is-open={activePicker === 'deadline'}
             data-testid="pill-deadline"
+            title="Change deadline (⇧⌘D)"
             disabled={readOnly}
             aria-expanded={activePicker === 'deadline'}
             onclick={() => togglePicker('deadline')}
@@ -574,7 +727,7 @@
             class="te-ghost-btn"
             class:is-open={activePicker === 'deadline'}
             data-testid="pill-deadline"
-            title="Set deadline"
+            title="Set deadline (⇧⌘D)"
             aria-label="Set deadline"
             aria-expanded={activePicker === 'deadline'}
             onclick={() => togglePicker('deadline')}
@@ -592,7 +745,7 @@
             class:is-open={activePicker === 'move'}
             data-testid="pill-move"
             disabled={readOnly}
-            title={moveBreadcrumb}
+            title={`${moveBreadcrumb} (⇧⌘M)`}
             aria-expanded={activePicker === 'move'}
             onclick={() => togglePicker('move')}
           >
@@ -606,7 +759,7 @@
             class="te-ghost-btn"
             class:is-open={activePicker === 'move'}
             data-testid="pill-move"
-            title="Move to project, heading, or area"
+            title="Move to project, heading, or area (⇧⌘M)"
             aria-label="Move to project, heading, or area"
             aria-expanded={activePicker === 'move'}
             onclick={() => togglePicker('move')}
@@ -692,7 +845,7 @@
             class="te-ghost-btn"
             class:is-open={activePicker === 'tags'}
             data-testid="ghost-btn-tags"
-            title="Add or edit tags"
+            title="Add or edit tags (⇧⌘T)"
             aria-label="Add or edit tags"
             aria-expanded={activePicker === 'tags'}
             onclick={() => togglePicker('tags')}
@@ -707,7 +860,7 @@
               class="te-ghost-btn"
               class:is-open={activePicker === 'effort'}
               data-testid="ghost-btn-effort"
-              title="Estimate effort"
+              title="Estimate effort (⇧⌘E)"
               aria-label="Estimate effort"
               aria-expanded={activePicker === 'effort'}
               onclick={() => togglePicker('effort')}
@@ -723,7 +876,7 @@
               class="te-ghost-btn"
               class:is-open={activePicker === 'repeat'}
               data-testid="ghost-btn-repeat"
-              title="Reminder & repeat"
+              title="Reminder & repeat (⇧⌘R)"
               aria-label="Reminder & repeat"
               aria-expanded={activePicker === 'repeat'}
               onclick={() => togglePicker('repeat')}
@@ -840,6 +993,7 @@
           <Icon name="plus" size={15} />
           <span>Duplicate</span>
         </span>
+        <kbd class="overflow-kbd">⌘D</kbd>
       </button>
 
       <button
@@ -873,6 +1027,7 @@
           <Icon name="check-circle" size={15} />
           <span>{isCanceled ? 'Reopen Task' : 'Mark Canceled'}</span>
         </span>
+        <kbd class="overflow-kbd">⌥⌘K</kbd>
       </button>
 
       <button
@@ -889,6 +1044,7 @@
           <Icon name="trash" size={15} />
           <span>Move to Trash</span>
         </span>
+        <kbd class="overflow-kbd">⇧⌘⌫</kbd>
       </button>
     </div>
   </FloatingSurface>
@@ -904,6 +1060,13 @@
     color: var(--muted);
     font-size: 11.8px;
     line-height: 1.35;
+  }
+
+  .overflow-kbd {
+    font-family: inherit;
+    font-size: 11px;
+    color: var(--muted-faint);
+    flex: none;
   }
 
   .te-card-checklist-slot.is-readonly {

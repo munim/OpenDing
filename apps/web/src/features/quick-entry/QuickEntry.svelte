@@ -40,6 +40,7 @@
     initialContext?: QuickEntryInitialContext;
     onClose: () => void;
     onCommitted?: (count: number) => void;
+    onPickerOpenChange?: (open: boolean) => void;
   }
 
   let {
@@ -52,6 +53,7 @@
     initialContext,
     onClose,
     onCommitted,
+    onPickerOpenChange,
   }: Props = $props();
 
   interface AbsorbedUndoRecord {
@@ -106,6 +108,11 @@
   let titleInputEl = $state<HTMLInputElement | null>(null);
   let notesTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let checklistContainerEl = $state<HTMLDivElement | null>(null);
+  let cardEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    onPickerOpenChange?.(openPicker !== null);
+  });
 
   const pickerForceMode = $derived<'auto' | 'popover' | 'sheet'>(
     mode === 'mobile-sheet' ? 'sheet' : 'auto',
@@ -356,9 +363,37 @@
       }
     }
 
+    if (
+      event.key === 'ArrowDown' &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey
+    ) {
+      event.preventDefault();
+      notesTextareaEl?.focus();
+      return;
+    }
+
     if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
       event.preventDefault();
       void handleCommit(false);
+    }
+  }
+
+  function onNotesKeydown(event: KeyboardEvent): void {
+    if (
+      event.key === 'ArrowUp' &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey
+    ) {
+      const textarea = event.currentTarget as HTMLTextAreaElement;
+      if (textarea.selectionStart === 0 && textarea.selectionEnd === 0) {
+        event.preventDefault();
+        titleInputEl?.focus();
+      }
     }
   }
 
@@ -564,16 +599,108 @@
     titleInputEl?.focus();
   }
 
+  function findAnchorForPicker(kind: Exclude<QuickEntryPickerKind, null>): HTMLElement | null {
+    if (!cardEl) return null;
+    const selectorByKind: Record<Exclude<QuickEntryPickerKind, null>, string> = {
+      dest: '[data-testid="qe-dest-pill"]',
+      when: '[data-testid="qe-when-pill"]',
+      deadline: '[data-testid="qe-btn-dl"], [data-testid="qe-tok-dl"] .whisper-main',
+      tags: '[data-testid="qe-btn-tags"], [data-testid^="qe-tok-tag-"] .whisper-main',
+      effort: '[data-testid="qe-btn-effort"], [data-testid="qe-tok-mins"] .whisper-main',
+      link: '[data-testid="qe-btn-link"], [data-testid="qe-tok-link"] .whisper-main',
+    };
+    return cardEl.querySelector<HTMLElement>(selectorByKind[kind]) ?? cardEl;
+  }
+
+  function togglePickerByKeyboard(kind: Exclude<QuickEntryPickerKind, null>): void {
+    const anchor = findAnchorForPicker(kind);
+    if (anchor) {
+      togglePicker(kind, anchor);
+    }
+  }
+
   function onCardKeydown(event: KeyboardEvent): void {
     const mod = event.metaKey || event.ctrlKey;
+    const key = event.key.toLowerCase();
+
     if (mod && !event.shiftKey && event.key === 'Enter') {
       event.preventDefault();
+      event.stopPropagation();
       void handleCommit(true);
       return;
     }
-    if (mod && event.shiftKey && event.key.toLowerCase() === 'c') {
+
+    if (mod && event.shiftKey && key === 'c') {
       event.preventDefault();
+      event.stopPropagation();
       void addChecklistStep();
+      return;
+    }
+
+    if (mod && !event.shiftKey && !event.altKey) {
+      if (key === 's') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePickerByKeyboard('when');
+        return;
+      }
+      if (key === 't') {
+        event.preventDefault();
+        event.stopPropagation();
+        const isAlreadyToday =
+          when !== null &&
+          !when.evening_intent &&
+          when.planning !== null &&
+          typeof when.planning === 'object' &&
+          when.planning.scheduled === todayIso;
+        when = isAlreadyToday ? null : { planning: { scheduled: todayIso }, evening_intent: false };
+        return;
+      }
+      if (key === 'e') {
+        event.preventDefault();
+        event.stopPropagation();
+        const isAlreadyEvening =
+          when !== null &&
+          when.evening_intent &&
+          when.planning !== null &&
+          typeof when.planning === 'object' &&
+          when.planning.scheduled === todayIso;
+        when = isAlreadyEvening ? null : { planning: { scheduled: todayIso }, evening_intent: true };
+        return;
+      }
+    }
+
+    if (mod && event.shiftKey && !event.altKey) {
+      if (key === 'm') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePickerByKeyboard('dest');
+        return;
+      }
+      if (key === 'd') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePickerByKeyboard('deadline');
+        return;
+      }
+      if (key === 't') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePickerByKeyboard('tags');
+        return;
+      }
+      if (key === 'e') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePickerByKeyboard('effort');
+        return;
+      }
+      if (key === 'l') {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePickerByKeyboard('link');
+        return;
+      }
     }
   }
 
@@ -599,6 +726,7 @@
 
 {#snippet cardBody()}
   <div
+    bind:this={cardEl}
     class="qe-card"
     class:qe-mode-standalone={mode === 'standalone-hud'}
     class:qe-mode-sheet={mode === 'mobile-sheet'}
@@ -648,6 +776,7 @@
           data-testid="qe-notes"
           placeholder="Notes"
           oninput={onNotesInput}
+          onkeydown={onNotesKeydown}
         ></textarea>
 
         {#if checklist.length > 0}
@@ -735,6 +864,7 @@
             class="qe-pill-btn qe-dest-quiet"
             class:is-open={openPicker === 'dest'}
             data-testid="qe-dest-pill"
+            title="Move to list (⇧⌘M)"
             aria-expanded={openPicker === 'dest'}
             onclick={(event) => togglePicker('dest', event.currentTarget as HTMLElement)}
           >
@@ -749,6 +879,7 @@
             class:filled={when !== null}
             class:is-open={openPicker === 'when'}
             data-testid="qe-when-pill"
+            title="Schedule When (⌘S · ⌘T Today · ⌘E Evening)"
             aria-expanded={openPicker === 'when'}
             onclick={(event) => togglePicker('when', event.currentTarget as HTMLElement)}
           >
@@ -868,7 +999,7 @@
               class="ghost-meta-btn"
               class:is-open={openPicker === 'deadline'}
               data-testid="qe-btn-dl"
-              title="Set deadline"
+              title="Set deadline (⇧⌘D)"
               aria-label="Set deadline"
               onclick={(event) => togglePicker('deadline', event.currentTarget as HTMLElement)}
             >
@@ -894,7 +1025,7 @@
               class="ghost-meta-btn"
               class:is-open={openPicker === 'tags'}
               data-testid="qe-btn-tags"
-              title="Add tags"
+              title="Add tags (⇧⌘T)"
               aria-label="Add tags"
               onclick={(event) => togglePicker('tags', event.currentTarget as HTMLElement)}
             >
@@ -908,7 +1039,7 @@
               class="ghost-meta-btn"
               class:is-open={openPicker === 'effort'}
               data-testid="qe-btn-effort"
-              title="Estimate effort"
+              title="Estimate effort (⇧⌘E)"
               aria-label="Estimate effort"
               onclick={(event) => togglePicker('effort', event.currentTarget as HTMLElement)}
             >
@@ -922,7 +1053,7 @@
               class="ghost-meta-btn"
               class:is-open={openPicker === 'link'}
               data-testid="qe-btn-link"
-              title="Attach source link"
+              title="Attach source link (⇧⌘L)"
               aria-label="Attach source link"
               onclick={(event) => togglePicker('link', event.currentTarget as HTMLElement)}
             >
@@ -932,7 +1063,7 @@
         </div>
 
         <div class="qe-foot-acts">
-          <span class="qe-kbd-hint">⌘↵ next · ↵ save</span>
+          <span class="qe-kbd-hint">⌘S when · ⇧⌘M list · ⌘↵ next · ↵ save</span>
 
           {#if sessionCapturedCount > 0}
             <span class="qe-session-chip" data-testid="qe-session-chip" role="status" aria-live="polite">
@@ -1098,7 +1229,10 @@
   }
 
   .qe-card.qe-mode-standalone {
-    width: min(548px, 100%);
+    width: 100%;
+    box-shadow:
+      0 6px 18px -4px rgba(0, 0, 0, 0.36),
+      0 1px 3px rgba(0, 0, 0, 0.22);
   }
 
   .qe-card.qe-mode-sheet {

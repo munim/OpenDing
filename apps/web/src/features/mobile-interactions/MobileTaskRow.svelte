@@ -52,7 +52,9 @@
     repeatTemplate?: RepeatTemplateEntity;
     selectMode?: boolean;
     isSelected?: boolean;
+    isFocused?: boolean;
     swipeWhenOpen?: boolean;
+    onFocusTask?: (taskId: string | null) => void;
     onOpenEditor?: (taskId: string) => void;
     onToggleSelect?: (taskId: string) => void;
     onToggleComplete?: (taskId: string) => void | Promise<void>;
@@ -85,7 +87,9 @@
     repeatTemplate,
     selectMode = false,
     isSelected = false,
+    isFocused = false,
     swipeWhenOpen = false,
+    onFocusTask,
     onOpenEditor,
     onToggleSelect,
     onToggleComplete,
@@ -103,6 +107,7 @@
 
   let rowItemEl = $state<HTMLLIElement | null>(null);
   let checklistPeekOpen = $state(false);
+  let localFocused = $state(false);
   let swipeDx = $state(0);
   let swipeStage = $state<'none' | 'short-right' | 'deep-right' | 'short-left' | 'deep-left'>(
     'none',
@@ -116,6 +121,7 @@
   let suppressClickUntil = 0;
 
   const task = $derived(context.task);
+  const effectiveFocused = $derived(!selectMode && (onFocusTask ? isFocused : localFocused));
   const isCompleted = $derived(task.lifecycle.status === 'completed');
   const isCanceled = $derived(task.lifecycle.status === 'canceled');
   const isClosed = $derived(isCompleted || isCanceled);
@@ -315,6 +321,8 @@
       dragSession = null;
       resetGestureVisuals();
       suppressClickUntil = Date.now() + 350;
+      localFocused = false;
+      onFocusTask?.(null);
       if (target) {
         void onTouchDrop?.(task.id, target);
       }
@@ -324,8 +332,14 @@
     const { outcome } = finishRowGesture(finalState);
     resetGestureVisuals();
 
+    if (finalState.phase === 'swiping' || finalState.movedBeyondTap) {
+      suppressClickUntil = Date.now() + 350;
+    }
+
     if (outcome !== 'none') {
       suppressClickUntil = Date.now() + 350;
+      localFocused = false;
+      onFocusTask?.(null);
       if (outcome === 'reveal-when') {
         onToggleSwipeWhen?.(swipeWhenOpen ? null : task.id);
       } else if (outcome === 'move-evening') {
@@ -355,6 +369,21 @@
       return;
     }
     if (isTrashed) return;
+
+    if (!effectiveFocused) {
+      if (onFocusTask) {
+        onFocusTask(task.id);
+      } else {
+        localFocused = true;
+      }
+      return;
+    }
+
+    if (onFocusTask) {
+      onFocusTask(null);
+    } else {
+      localFocused = false;
+    }
     onOpenEditor?.(task.id);
   }
 
@@ -379,6 +408,7 @@
   class:completed={isCompleted}
   class:canceled={isCanceled}
   class:selected={selectMode && isSelected}
+  class:focused={effectiveFocused}
   class:swiping-r={isSwiping && swipeDx > 24}
   class:swiping-deep-r={isSwiping && swipeStage === 'deep-right'}
   class:swiping-l={isSwiping && swipeDx < -24}
@@ -386,6 +416,7 @@
   data-testid="engine-task-row"
   data-task-id={task.id}
   data-selected={selectMode && isSelected ? 'true' : undefined}
+  data-focused={effectiveFocused ? 'true' : undefined}
 >
   <div class="mob-row-wrap" role="presentation" onpointerdown={onRowPointerDown}>
     {#if isSwiping}
@@ -684,7 +715,8 @@
     background: var(--row-hover);
   }
 
-  .mob-task-item.selected .mob-row-surface {
+  .mob-task-item.selected .mob-row-surface,
+  .mob-task-item.focused .mob-row-surface {
     background: var(--accent-soft);
     box-shadow: inset 0 0 0 1px var(--select-border);
   }

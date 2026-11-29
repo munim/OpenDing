@@ -51,6 +51,7 @@
     pwaStore,
     registerServiceWorker,
     StorageQuotaBanner,
+    unregisterServiceWorkers,
     wrapEngineWithQuotaMonitor,
     type SwController,
   } from './features/pwa';
@@ -272,6 +273,7 @@
 
   let editingTaskId = $state<string | null>(null);
   let mobileSwipeWhenTaskId = $state<string | null>(null);
+  let mobileFocusedTaskId = $state<string | null>(null);
   let mobileSelectedIds = $state<string[]>([]);
 
   let engineClient = $state<EngineClient | null>(null);
@@ -802,10 +804,14 @@
   function cancelEditingTask(): void {
     editingTaskId = null;
     mobileShell.setEditingTask(false);
+    if (viewport.isMobile) {
+      selectionStore.clear();
+    }
   }
 
   function startEditingTask(task: Task): void {
     mobileSwipeWhenTaskId = null;
+    mobileFocusedTaskId = null;
     editingTaskId = task.id;
     mobileShell.setEditingTask(true);
   }
@@ -814,6 +820,31 @@
     if (editingTaskId && !viewTasks.some((task) => task.id === editingTaskId)) {
       cancelEditingTask();
     }
+    if (mobileFocusedTaskId && !viewTasks.some((task) => task.id === mobileFocusedTaskId)) {
+      mobileFocusedTaskId = null;
+    }
+  });
+
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    if (!viewport.isMobile || (mobileFocusedTaskId === null && !selectionStore.hasSelection)) {
+      return;
+    }
+    const handleOutsideTap = (event: PointerEvent): void => {
+      const target = event.target instanceof Element ? event.target : null;
+      const row = target?.closest<HTMLElement>('[data-testid="engine-task-row"]');
+      const tappedId = row?.dataset.taskId ?? null;
+      if (mobileFocusedTaskId !== null && tappedId !== mobileFocusedTaskId) {
+        mobileFocusedTaskId = null;
+      }
+      if (selectionStore.hasSelection && (!tappedId || !selectionStore.isSelected(tappedId))) {
+        selectionStore.clear();
+      }
+    };
+    document.addEventListener('pointerdown', handleOutsideTap, true);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsideTap, true);
+    };
   });
 
   $effect(() => {
@@ -825,6 +856,9 @@
     if (typeof document === 'undefined') return;
     const active = viewport.isMobile && mobileShell.viewOptions.selectMode;
     document.body.classList.toggle('mob-select-mode', active);
+    if (active) {
+      mobileFocusedTaskId = null;
+    }
     if (!active && mobileSelectedIds.length > 0) {
       mobileSelectedIds = [];
     }
@@ -1102,6 +1136,7 @@
     shortcutsHubOpen = false;
     preferencesOpen = false;
     mobileSwipeWhenTaskId = null;
+    mobileFocusedTaskId = null;
     cancelEditingTask();
     selectionStore.clear();
     viewRouter.navigate(route);
@@ -3038,10 +3073,23 @@
       const nextKey = `${signedInUser.id}@${serverUrl}`;
       if (wiredAuthSyncKey !== nextKey) {
         wiredAuthSyncKey = nextKey;
-        void syncRuntime.configureRemote({
-          baseUrl: serverUrl,
-          userId: signedInUser.id,
-        });
+        void (async () => {
+          if (isDesktopRuntime()) {
+            try {
+              await invokeTauriCommand('engine_init', {
+                configJson: JSON.stringify({ user_id: signedInUser.id }),
+              });
+            } catch {
+              // Proceed with remote sync even if identity re-init fails
+            }
+          }
+          if (wiredAuthSyncKey !== nextKey) return;
+          await syncRuntime.configureRemote({
+            baseUrl: serverUrl,
+            userId: signedInUser.id,
+            mergeLocalOnSignIn: true,
+          });
+        })();
       }
     } else if (wiredAuthSyncKey !== null) {
       wiredAuthSyncKey = null;
@@ -3853,27 +3901,31 @@
 
     const stopOnlineSync = pwaStore.syncOnlineStatus();
     let swController: SwController | null = null;
-    void registerServiceWorker({
-      onOfflineReady: () => {
-        pwaStore.markOfflineReady();
-      },
-      onUpdateReady: (applyUpdate) => {
-        pwaStore.markUpdateAvailable(applyUpdate);
-        toast.show('Update ready — Reload', {
-          duration: 0,
-          action: {
-            label: 'Reload',
-            onClick: () => pwaStore.applyUpdate(),
-          },
-        });
-      },
-    }).then((controller) => {
-      if (disposed) {
-        controller?.dispose();
-      } else {
-        swController = controller;
-      }
-    });
+    if (import.meta.env.PROD && !isDesktopRuntime()) {
+      void registerServiceWorker({
+        onOfflineReady: () => {
+          pwaStore.markOfflineReady();
+        },
+        onUpdateReady: (applyUpdate) => {
+          pwaStore.markUpdateAvailable(applyUpdate);
+          toast.show('Update ready — Reload', {
+            duration: 0,
+            action: {
+              label: 'Reload',
+              onClick: () => pwaStore.applyUpdate(),
+            },
+          });
+        },
+      }).then((controller) => {
+        if (disposed) {
+          controller?.dispose();
+        } else {
+          swController = controller;
+        }
+      });
+    } else if (import.meta.env.DEV) {
+      void unregisterServiceWorkers();
+    }
 
     let disposed = false;
     let unsubscribeEngine: (() => void) | null = null;
@@ -4031,7 +4083,7 @@
       onUndo={handleUndo}
       onClose={() => {
         if (editingTaskId === ctx.task.id) {
-          editingTaskId = null;
+          cancelEditingTask();
         }
       }}
       notesSlot={notesSlot ?? defaultNotesSlot}
@@ -4053,9 +4105,10 @@
       {assigneeLabel}
       {completedByLabel}
       isSelected={selectionStore.isSelected(ctx.task.id)}
-      onSelect={(id) => {
+      expandOnSelectedClick={viewport.isMobile}
+      onSelect={(id, source) => {
         if (suppressNextFocusSelect) return;
-        if (selectionStore.count > 1 && selectionStore.isSelected(id)) return;
+        if (source === 'focus' && selectionStore.count > 1 && selectionStore.isSelected(id)) return;
         selectionStore.selectOnly(id);
       }}
       onExpand={(id) => {
@@ -4128,7 +4181,11 @@
       repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
       selectMode={mobileShell.viewOptions.selectMode}
       isSelected={mobileSelectedIds.includes(ctx.task.id)}
+      isFocused={!mobileShell.viewOptions.selectMode && mobileFocusedTaskId === ctx.task.id}
       swipeWhenOpen={mobileSwipeWhenTaskId === ctx.task.id}
+      onFocusTask={(id) => {
+        mobileFocusedTaskId = id;
+      }}
       onOpenEditor={(id) => {
         const target = allTasks.find((t) => t.id === id);
         if (target) startEditingTask(target);
@@ -4460,7 +4517,7 @@
             onChangeLogMode={(next) => setLogMode(next)}
             onImported={refreshSnapshot}
             onApplyUpdate={() => pwaStore.applyUpdate()}
-            onOpenAuth={() => authStore.openAuthSheet()}
+            onOpenAuth={(tab) => authStore.openAuthSheet(tab)}
             onWipeLocalCache={handleWipeLocalCache}
           />
         {:else if shortcutsHubOpen}

@@ -285,10 +285,16 @@ describe('M1-11 Mobile Interactions components', () => {
     expect(screen.getByTestId('mob-dl-flag')).toBeInTheDocument();
     expect(screen.getByText('#ux')).toBeInTheDocument();
 
-    // 1-tap anywhere on row opens inline editor
+    // 1st tap selects/highlights row without opening editor; 2nd tap opens inline editor
+    const rowItem = screen.getByTestId('engine-task-row');
     const surface = screen.getByTestId('mobile-edit-task');
     await fireEvent.click(surface);
+    expect(onOpenEditor).not.toHaveBeenCalled();
+    expect(rowItem).toHaveAttribute('data-focused', 'true');
+
+    await fireEvent.click(surface);
     expect(onOpenEditor).toHaveBeenCalledWith('t-mob');
+    expect(rowItem).not.toHaveAttribute('data-focused', 'true');
 
     // Short swipe right -> reveals SwipeWhenStrip
     const wrap = container.querySelector('.mob-row-wrap')!;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import Icon from '../../../lib/icons/Icon.svelte';
   import FloatingSurface from '../../../lib/ui/FloatingSurface.svelte';
   import { offsetIsoDate } from '../../views/model';
@@ -24,6 +25,7 @@
   }: Props = $props();
 
   let nlInput = $state('');
+  let nlInputEl = $state<HTMLInputElement | null>(null);
   const parsed = $derived(parseNaturalDate(nlInput, todayIso));
 
   const presets = $derived([
@@ -34,7 +36,9 @@
   ]);
 
   $effect(() => {
-    if (!open) {
+    if (open) {
+      void tick().then(() => nlInputEl?.focus());
+    } else {
       nlInput = '';
     }
   });
@@ -69,6 +73,7 @@
   <div class="picker-body">
     <form class="nl-form" onsubmit={handleSubmit}>
       <input
+        bind:this={nlInputEl}
         type="text"
         class="picker-input"
         data-testid="deadline-nl-input"

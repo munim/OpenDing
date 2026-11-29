@@ -354,21 +354,26 @@
   .tm-input {
     flex: 1 1 180px;
     min-width: 140px;
+    height: 34px;
     font-size: 13px;
   }
 
   .tm-select {
+    height: 34px;
     font-size: 12.5px;
-    padding: 6px 8px;
+    padding: 0 28px 0 9px;
   }
 
   .tm-slot-select {
-    width: 84px;
+    width: 92px;
   }
 
   .tm-add-btn {
+    height: 34px;
     font-size: 12.5px;
-    padding: 6px 13px;
+    padding: 0 13px;
+    display: inline-flex;
+    align-items: center;
   }
 
   .tm-empty {
@@ -443,12 +448,15 @@
   }
 
   .tm-slot-pill {
+    min-height: 26px;
+    height: 26px;
     font-size: 11.5px;
     font-weight: 600;
-    padding: 3px 6px;
+    padding: 0 24px 0 8px;
     border-radius: 6px;
     color: var(--muted);
-    background: var(--line-soft);
+    background-color: var(--line-soft);
+    background-position: right 7px center;
     border: 1px solid var(--line);
   }
 

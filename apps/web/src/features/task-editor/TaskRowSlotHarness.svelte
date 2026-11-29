@@ -10,6 +10,7 @@
     projects?: readonly Project[];
     areas?: readonly Area[];
     checklistItems: readonly ChecklistItemEntity[];
+    onSelect?: (id: string, source?: 'click' | 'focus') => void;
     onExpand?: (id: string) => void;
     onToggleComplete?: (id: string) => void;
     onNavigateRow?: (dir: 'up' | 'down', id: string) => void;
@@ -21,6 +22,7 @@
     projects = [],
     areas = [],
     checklistItems,
+    onSelect,
     onExpand,
     onToggleComplete,
     onNavigateRow,
@@ -34,6 +36,7 @@
     {projects}
     {areas}
     {checklistItems}
+    {onSelect}
     {onExpand}
     {onToggleComplete}
     {onNavigateRow}

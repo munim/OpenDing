@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import FloatingSurface from '../../../lib/ui/FloatingSurface.svelte';
   import type { TagEntity } from '../../views/model';
   import { buildTagTree, cleanTagName, flattenTagTree } from '../model';
@@ -26,6 +27,9 @@
   }: Props = $props();
 
   let query = $state('');
+  let searchEl = $state<HTMLInputElement | null>(null);
+  let activeIndex = $state(0);
+  let navigated = $state(false);
 
   const flatHierarchy = $derived(flattenTagTree(buildTagTree(allTags)));
   const cleanedQuery = $derived(cleanTagName(query));
@@ -42,10 +46,22 @@
       allTags.some((t) => cleanTagName(t.name).toLowerCase() === lowered),
   );
 
+  const canCreate = $derived(Boolean(cleanedQuery && !exactMatch));
+
   $effect(() => {
-    if (!open) {
+    if (open) {
+      activeIndex = 0;
+      navigated = false;
+      void tick().then(() => searchEl?.focus());
+    } else {
       query = '';
     }
+  });
+
+  $effect(() => {
+    void query;
+    activeIndex = 0;
+    navigated = false;
   });
 
   async function handleCreate(): Promise<void> {
@@ -56,15 +72,40 @@
   }
 
   async function handleKeydown(event: KeyboardEvent): Promise<void> {
+    const total = filtered.length + (canCreate ? 1 : 0);
+    if (event.key === 'ArrowDown' && total > 0) {
+      event.preventDefault();
+      activeIndex = (activeIndex + 1) % total;
+      navigated = true;
+      return;
+    }
+    if (event.key === 'ArrowUp' && total > 0) {
+      event.preventDefault();
+      activeIndex = (activeIndex - 1 + total) % total;
+      navigated = true;
+      return;
+    }
     if (event.key !== 'Enter') return;
     event.preventDefault();
-    if (!cleanedQuery) return;
-    const exact = allTags.find((t) => cleanTagName(t.name).toLowerCase() === lowered);
-    if (exact) {
-      await onToggleTag(exact.id);
-      query = '';
-    } else {
+    if (cleanedQuery) {
+      if (!navigated) {
+        const exact = allTags.find((t) => cleanTagName(t.name).toLowerCase() === lowered);
+        if (exact) {
+          await onToggleTag(exact.id);
+          query = '';
+          return;
+        }
+      }
+      if (activeIndex < filtered.length && filtered[activeIndex]) {
+        await onToggleTag(filtered[activeIndex].tag.id);
+        query = '';
+        return;
+      }
       await handleCreate();
+      return;
+    }
+    if (activeIndex < filtered.length && filtered[activeIndex]) {
+      await onToggleTag(filtered[activeIndex].tag.id);
     }
   }
 </script>
@@ -80,6 +121,7 @@
 >
   <div class="tag-picker-body">
     <input
+      bind:this={searchEl}
       type="text"
       class="tag-search"
       data-testid="tag-picker-search"
@@ -91,16 +133,18 @@
     />
 
     <div class="tag-list" role="listbox" aria-label="Available tags">
-      {#each filtered as { tag, depth } (tag.id)}
+      {#each filtered as { tag, depth }, idx (tag.id)}
         {@const isDirect = directTagIds.includes(tag.id)}
         {@const isInherited = !isDirect && inheritedTagIds.includes(tag.id)}
         <button
           type="button"
           class="tag-row"
           class:is-on={isDirect}
+          class:is-focused={idx === activeIndex}
           class:is-inherited={isInherited}
           style={`padding-left: ${10 + depth * 14}px;`}
           data-testid={`tag-opt-${cleanTagName(tag.name)}`}
+          onmouseenter={() => (activeIndex = idx)}
           onclick={() => void onToggleTag(tag.id)}
         >
           <span class="tag-name">
@@ -176,7 +220,8 @@
     color: var(--popover-text);
   }
 
-  .tag-row:hover {
+  .tag-row:hover,
+  .tag-row.is-focused:not(.is-on) {
     background: var(--row-hover);
   }
 

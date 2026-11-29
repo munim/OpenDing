@@ -200,12 +200,20 @@
   .creator-input,
   .creator-select {
     width: 100%;
+    height: 32px;
     font-size: 13px;
-    padding: 6px 9px;
     border-radius: 7px;
-    background: var(--input);
+    background-color: var(--input);
     border: 1px solid var(--card-border);
     color: var(--ink);
+  }
+
+  .creator-input {
+    padding: 0 9px;
+  }
+
+  .creator-select {
+    padding: 0 28px 0 9px;
   }
 
   .creator-actions {

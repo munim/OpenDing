@@ -145,11 +145,18 @@
     const frame = requestAnimationFrame(updatePopoverPosition);
     const onReflow = () => updatePopoverPosition();
 
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(onReflow);
+      resizeObserver.observe(surfaceEl);
+    }
+
     window.addEventListener('resize', onReflow, { passive: true });
     window.addEventListener('scroll', onReflow, true);
 
     return () => {
       cancelAnimationFrame(frame);
+      resizeObserver?.disconnect();
       window.removeEventListener('resize', onReflow);
       window.removeEventListener('scroll', onReflow, true);
     };

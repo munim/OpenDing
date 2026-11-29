@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import FloatingSurface from '../../../lib/ui/FloatingSurface.svelte';
   import { formatEffort } from '../../views/model';
   import { EFFORT_STOPS } from '../model';
@@ -18,6 +19,19 @@
     onSelectEffort,
     onClose,
   }: Props = $props();
+
+  let segEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    if (open) {
+      void tick().then(() => {
+        const target =
+          segEl?.querySelector<HTMLButtonElement>('.seg-btn.is-on') ??
+          segEl?.querySelector<HTMLButtonElement>('.seg-btn');
+        target?.focus();
+      });
+    }
+  });
 
   async function applyMinutes(next: number | null): Promise<void> {
     await onSelectEffort(next);
@@ -51,7 +65,7 @@
       </strong>
     </div>
 
-    <div class="effort-seg" role="group" aria-label="Effort presets">
+    <div bind:this={segEl} class="effort-seg" role="group" aria-label="Effort presets">
       {#each EFFORT_STOPS as stop (stop.label)}
         {@const active = (currentMinutes ?? null) === stop.minutes}
         <button

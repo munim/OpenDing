@@ -493,7 +493,7 @@
   .nav-group {
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
   }
 
   .nav-ico {
@@ -573,8 +573,8 @@
   .area-row.active {
     background: var(--card);
     box-shadow:
-      0 1px 3px rgba(15, 23, 42, 0.06),
-      0 0 0 1px var(--rail-border);
+      0 1px 2px rgba(15, 23, 42, 0.06),
+      inset 0 0 0 1px var(--rail-border);
   }
 
   .area-chevron {

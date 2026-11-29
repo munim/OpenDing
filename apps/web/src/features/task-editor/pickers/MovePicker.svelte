@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import type {
     Area,
     ProcessingState,
@@ -35,13 +36,23 @@
   }: Props = $props();
 
   let query = $state('');
+  let searchEl = $state<HTMLInputElement | null>(null);
+  let activeIndex = $state(0);
 
   const result = $derived(buildMoveDestinations(areas, projects, headings, query));
 
   $effect(() => {
-    if (!open) {
+    if (open) {
+      activeIndex = 0;
+      void tick().then(() => searchEl?.focus());
+    } else {
       query = '';
     }
+  });
+
+  $effect(() => {
+    void query;
+    activeIndex = 0;
   });
 
   function isCurrent(dest: MoveDestination): boolean {
@@ -74,12 +85,27 @@
   }
 
   async function handleKeydown(event: KeyboardEvent): Promise<void> {
+    const total = result.items.length + (result.canCreateProject ? 1 : 0);
+    if (event.key === 'ArrowDown' && total > 0) {
+      event.preventDefault();
+      activeIndex = (activeIndex + 1) % total;
+      return;
+    }
+    if (event.key === 'ArrowUp' && total > 0) {
+      event.preventDefault();
+      activeIndex = (activeIndex - 1 + total) % total;
+      return;
+    }
     if (event.key !== 'Enter') return;
     event.preventDefault();
-    const first = result.items[0];
-    if (first) {
-      await selectDest(first);
-    } else if (result.canCreateProject) {
+    if (activeIndex < result.items.length) {
+      const target = result.items[activeIndex];
+      if (target) {
+        await selectDest(target);
+        return;
+      }
+    }
+    if (result.canCreateProject) {
       await handleCreateAndMove();
     }
   }
@@ -95,6 +121,7 @@
 >
   <div class="move-body">
     <input
+      bind:this={searchEl}
       type="text"
       class="move-search"
       data-testid="move-search-input"
@@ -106,13 +133,15 @@
     />
 
     <div class="move-list" role="listbox" aria-label="Move destinations">
-      {#each result.items as dest (`${dest.kind}:${dest.id}`)}
+      {#each result.items as dest, idx (`${dest.kind}:${dest.id}`)}
         <button
           type="button"
           class="move-opt"
           class:is-active={isCurrent(dest)}
+          class:is-focused={idx === activeIndex}
           class:is-indented={dest.indent > 0 && !query.trim()}
           data-testid={`move-opt-${dest.kind}-${dest.id}`}
+          onmouseenter={() => (activeIndex = idx)}
           onclick={() => void selectDest(dest)}
         >
           <span class="move-lead">
@@ -132,7 +161,9 @@
         <button
           type="button"
           class="move-opt create-opt"
+          class:is-focused={activeIndex === result.items.length}
           data-testid="move-create-project"
+          onmouseenter={() => (activeIndex = result.items.length)}
           onclick={() => void handleCreateAndMove()}
         >
           <span class="move-lead">
@@ -192,7 +223,8 @@
     padding-left: 22px;
   }
 
-  .move-opt:hover {
+  .move-opt:hover,
+  .move-opt.is-focused:not(.is-active) {
     background: var(--accent-soft);
     color: var(--accent);
   }

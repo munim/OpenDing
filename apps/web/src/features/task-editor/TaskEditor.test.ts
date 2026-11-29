@@ -233,6 +233,7 @@ describe('TaskRow (v54 spine-aligned)', () => {
       showProjectBadge: true,
     };
 
+    const onSelect = vi.fn();
     const onExpand = vi.fn();
     const onToggleComplete = vi.fn();
     const onNavigateRow = vi.fn();
@@ -244,6 +245,7 @@ describe('TaskRow (v54 spine-aligned)', () => {
         projects: SAMPLE_PROJECTS,
         areas: SAMPLE_AREAS,
         checklistItems,
+        onSelect,
         onExpand,
         onToggleComplete,
         onNavigateRow,
@@ -270,8 +272,24 @@ describe('TaskRow (v54 spine-aligned)', () => {
     await fireEvent.click(chkBtn);
     expect(screen.getByTestId('mounted-checklist-peek')).toHaveTextContent('Verify build');
 
-    // Keyboard: ArrowDown, Space, Enter
+    // Single click selects without opening editor; double-click opens editor
     const row = screen.getByTestId('engine-task-row');
+    await fireEvent.click(row);
+    expect(onSelect).toHaveBeenCalledWith('t-row', 'click');
+    expect(onExpand).not.toHaveBeenCalled();
+
+    await fireEvent.dblClick(row);
+    expect(onExpand).toHaveBeenCalledWith('t-row');
+
+    onExpand.mockClear();
+
+    // Hover "Edit task" (•••) button still expands on single click
+    await fireEvent.click(screen.getByTestId('row-more-btn-t-row'));
+    expect(onExpand).toHaveBeenCalledWith('t-row');
+
+    onExpand.mockClear();
+
+    // Keyboard: ArrowDown, Space, Enter
     await fireEvent.keyDown(row, { key: 'ArrowDown' });
     expect(onNavigateRow).toHaveBeenCalledWith('down', 't-row');
     await fireEvent.keyDown(row, { key: ' ' });
@@ -541,6 +559,92 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     await fireEvent.click(screen.getByTestId('overflow-duplicate'));
     expect(callbacks.onDuplicate).toHaveBeenCalledWith('t-1');
   });
+
+  it('supports mouse-free keyboard shortcuts for pickers, scheduling, and redesigned repeat picker', async () => {
+    const callbacks = {
+      onSaveContent: vi.fn(),
+      onToggleComplete: vi.fn(),
+      onSelectWhen: vi.fn(),
+      onClearWhen: vi.fn(),
+      onSelectDeadline: vi.fn(),
+      onMoveTask: vi.fn(),
+      onCreateProjectAndMove: vi.fn(),
+      onToggleTag: vi.fn(),
+      onCreateAndAttachTag: vi.fn(),
+      onSetEffort: vi.fn(),
+      onSetReminder: vi.fn(),
+      onSaveRepeat: vi.fn(),
+      onDuplicate: vi.fn(),
+      onConvertToProject: vi.fn(),
+      onToggleCancel: vi.fn(),
+      onTrash: vi.fn(),
+      onClose: vi.fn(),
+    };
+
+    render(TaskEditorCard, {
+      props: {
+        task: makeTask({ id: 't-kbd', title: 'Keyboard driven task' }),
+        todayIso: TODAY,
+        allTags: SAMPLE_TAGS,
+        projects: SAMPLE_PROJECTS,
+        areas: SAMPLE_AREAS,
+        headings: SAMPLE_HEADINGS,
+        ...callbacks,
+      },
+    });
+
+    const card = screen.getByTestId('task-editor-card');
+
+    // Mod+T schedules Today, Mod+E schedules This Evening
+    await fireEvent.keyDown(card, { key: 't', metaKey: true });
+    expect(callbacks.onSelectWhen).toHaveBeenCalledWith('t-kbd', { scheduled: TODAY }, false);
+    await fireEvent.keyDown(card, { key: 'e', metaKey: true });
+    expect(callbacks.onSelectWhen).toHaveBeenCalledWith('t-kbd', { scheduled: TODAY }, true);
+
+    // Mod+S opens When picker
+    await fireEvent.keyDown(card, { key: 's', metaKey: true });
+    expect(screen.getByTestId('picker-when')).toBeInTheDocument();
+
+    // Shift+Mod+D switches to Deadline picker
+    await fireEvent.keyDown(card, { key: 'D', metaKey: true, shiftKey: true });
+    expect(screen.getByTestId('picker-deadline')).toBeInTheDocument();
+
+    // Shift+Mod+M switches to Move picker
+    await fireEvent.keyDown(card, { key: 'M', metaKey: true, shiftKey: true });
+    expect(screen.getByTestId('picker-move')).toBeInTheDocument();
+
+    // Shift+Mod+T switches to Tag picker
+    await fireEvent.keyDown(card, { key: 'T', metaKey: true, shiftKey: true });
+    expect(screen.getByTestId('picker-tags')).toBeInTheDocument();
+
+    // Shift+Mod+E switches to Effort picker
+    await fireEvent.keyDown(card, { key: 'E', metaKey: true, shiftKey: true });
+    expect(screen.getByTestId('picker-effort')).toBeInTheDocument();
+
+    // Shift+Mod+R opens redesigned Repeat & Reminder picker
+    await fireEvent.keyDown(card, { key: 'R', metaKey: true, shiftKey: true });
+    expect(screen.getByTestId('picker-repeat-reminder')).toBeInTheDocument();
+    await fireEvent.change(screen.getByTestId('repeat-cadence-select'), {
+      target: { value: 'weekly' },
+    });
+    expect(callbacks.onSaveRepeat).toHaveBeenCalledWith('t-kbd', {
+      cadence: 'weekly',
+      interval: 1,
+      mode: 'after_completion',
+    });
+
+    // Segmented mode button appears once cadence != none
+    await fireEvent.click(screen.getByTestId('repeat-mode-fixed-schedule'));
+    expect(callbacks.onSaveRepeat).toHaveBeenCalledWith('t-kbd', {
+      cadence: 'weekly',
+      interval: 1,
+      mode: 'fixed_schedule',
+    });
+
+    // Mod+K toggles completion
+    await fireEvent.keyDown(card, { key: 'k', metaKey: true });
+    expect(callbacks.onToggleComplete).toHaveBeenCalledWith('t-kbd');
+  });
 });
 
 describe('TagManagerView', () => {
@@ -639,5 +743,33 @@ describe('TagManagerView', () => {
     expect(optionValues).not.toContain('tag-work');
     expect(optionValues).not.toContain('tag-release');
     expect(optionValues).not.toContain('tag-qa');
+  });
+
+  it('respects ArrowDown highlight over exact query match on Enter in TagPicker', async () => {
+    const { default: TagPicker } = await import('./pickers/TagPicker.svelte');
+    const onToggleTag = vi.fn();
+    const onCreateTag = vi.fn();
+    const tags: TagEntity[] = [
+      { id: 'tag-work', name: 'work', parent_id: null, shortcut_slot: null },
+      { id: 'tag-workshop', name: 'workshop', parent_id: null, shortcut_slot: null },
+    ];
+
+    render(TagPicker, {
+      props: {
+        open: true,
+        allTags: tags,
+        directTagIds: [],
+        onToggleTag,
+        onCreateTag,
+      },
+    });
+
+    const search = screen.getByTestId('tag-picker-search');
+    await fireEvent.input(search, { target: { value: 'work' } });
+    await fireEvent.keyDown(search, { key: 'ArrowDown' });
+    await fireEvent.keyDown(search, { key: 'Enter' });
+
+    expect(onToggleTag).toHaveBeenCalledWith('tag-workshop');
+    expect(onCreateTag).not.toHaveBeenCalled();
   });
 });
