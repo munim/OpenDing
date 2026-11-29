@@ -10,6 +10,7 @@
     testId?: string;
     spineAligned?: boolean;
     readonly?: boolean;
+    onFocus?: () => void;
     onChange?: (next: string) => void;
     onCommit?: (next: string) => void;
   }
@@ -21,16 +22,22 @@
     testId = 'markdown-notes',
     spineAligned = false,
     readonly = false,
+    onFocus,
     onChange,
     onCommit,
   }: Props = $props();
 
   let editing = $state(false);
+  let focused = $state(false);
+  let draft = $state('');
+  let focusBase = '';
+  let dirty = false;
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
 
-  const hasContent = $derived(value.trim().length > 0);
-  const showEditor = $derived(!readonly && (editing || !hasContent));
-  const blocks = $derived(parseMarkdown(value));
+  const displayedValue = $derived(focused ? draft : value);
+  const hasContent = $derived(displayedValue.trim().length > 0);
+  const showEditor = $derived(!readonly && (editing || focused || !hasContent));
+  const blocks = $derived(parseMarkdown(displayedValue));
 
   function resizeTextarea(): void {
     if (!textareaEl) return;
@@ -39,7 +46,15 @@
   }
 
   $effect(() => {
-    void value;
+    if (readonly && (focused || editing)) {
+      focused = false;
+      editing = false;
+      dirty = false;
+    }
+  });
+
+  $effect(() => {
+    void displayedValue;
     if (showEditor && textareaEl) {
       resizeTextarea();
     }
@@ -47,32 +62,55 @@
 
   async function enterEditAtLine(lineIndex?: number): Promise<void> {
     if (readonly) return;
+    if (!focused) {
+      draft = value;
+      focusBase = value;
+      dirty = false;
+    }
     editing = true;
     await tick();
     if (!textareaEl) return;
     resizeTextarea();
     textareaEl.focus();
     if (typeof lineIndex === 'number') {
-      const pos = lineEndOffset(value, lineIndex);
+      const pos = lineEndOffset(draft, lineIndex);
       textareaEl.setSelectionRange(pos, pos);
     }
   }
 
   function handleInput(event: Event): void {
     const target = event.currentTarget as HTMLTextAreaElement;
-    value = target.value;
+    if (!focused) {
+      focusBase = value;
+    }
+    draft = target.value;
+    dirty = focused ? draft !== focusBase : true;
+    if (!focused) {
+      value = draft;
+    }
     resizeTextarea();
-    onChange?.(value);
+    onChange?.(draft);
   }
 
   function handleFocus(): void {
+    if (!focused) {
+      draft = value;
+      focusBase = value;
+      dirty = false;
+    }
+    focused = true;
     editing = true;
     resizeTextarea();
+    onFocus?.();
   }
 
   function handleBlur(): void {
+    const next = dirty ? draft : value;
+    focused = false;
     editing = false;
-    onCommit?.(value);
+    dirty = false;
+    value = next;
+    onCommit?.(next);
   }
 
   function handleKeyDown(event: KeyboardEvent): void {
@@ -113,7 +151,7 @@
       {placeholder}
       aria-label={ariaLabel}
       data-testid={`${testId}-input`}
-      {value}
+      value={displayedValue}
       oninput={handleInput}
       onfocus={handleFocus}
       onblur={handleBlur}

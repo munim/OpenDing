@@ -141,4 +141,65 @@ describe('markdown parser & XSS safety', () => {
     expect(updatedPreview.querySelector('em')?.textContent).toBe('italic');
     expect(updatedPreview.querySelector('code')?.textContent).toBe('fn()');
   });
+
+  it('fires onFocus, preserves textarea value & caret during external value updates, and adopts remote on clean blur', async () => {
+    const onFocus = vi.fn();
+    const onCommit = vi.fn();
+    const { rerender } = render(MarkdownNotes, {
+      props: {
+        value: 'Hello world',
+        testId: 'sync-notes',
+        onFocus,
+        onCommit,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('sync-notes-preview'));
+    const textarea = screen.getByTestId('sync-notes-input') as HTMLTextAreaElement;
+    expect(onFocus).toHaveBeenCalledTimes(1);
+
+    textarea.setSelectionRange(5, 5);
+    await rerender({
+      value: 'Remote synced update',
+      testId: 'sync-notes',
+      onFocus,
+      onCommit,
+    });
+
+    // While focused, textarea value and caret stay untouched
+    expect(textarea.value).toBe('Hello world');
+    expect(textarea.selectionStart).toBe(5);
+    expect(textarea.selectionEnd).toBe(5);
+
+    // Clean blur adopts remote update
+    await fireEvent.blur(textarea);
+    expect(onCommit).toHaveBeenCalledWith('Remote synced update');
+    expect(screen.getByTestId('sync-notes-preview')).toHaveTextContent('Remote synced update');
+  });
+
+  it('commits local edit on dirty blur even when external value updated while focused', async () => {
+    const onCommit = vi.fn();
+    const { rerender } = render(MarkdownNotes, {
+      props: {
+        value: 'Initial',
+        testId: 'dirty-notes',
+        onCommit,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('dirty-notes-preview'));
+    const textarea = screen.getByTestId('dirty-notes-input') as HTMLTextAreaElement;
+    await fireEvent.input(textarea, { target: { value: 'Local edit' } });
+
+    await rerender({
+      value: 'Remote overwrite attempt',
+      testId: 'dirty-notes',
+      onCommit,
+    });
+
+    expect(textarea.value).toBe('Local edit');
+    await fireEvent.blur(textarea);
+    expect(onCommit).toHaveBeenCalledWith('Local edit');
+    expect(screen.getByTestId('dirty-notes-preview')).toHaveTextContent('Local edit');
+  });
 });

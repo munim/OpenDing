@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import type { ComponentProps } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../../lib/drafts';
 import type { Area, Project, Task, UserTaskPlan } from '../../../lib/engine/client';
 import type { TagEntity, TaskRowContext } from '../../views/model';
 import MobileBatchDock from '../MobileBatchDock.svelte';
@@ -469,7 +470,7 @@ describe('M1-11 Mobile Interactions components', () => {
     expect(movesToNotes ? notes : title).toHaveFocus();
   });
 
-  it('MobileTaskEditor flushes debounced content before executing Task Actions sheet mutations', async () => {
+  it('MobileTaskEditor flushes dirty content as partial patch before executing Task Actions sheet mutations', async () => {
     const task = makeTask({ id: 't-ed', title: 'Initial title', notes: 'Initial notes' });
     const callOrder: string[] = [];
     const onSaveContent = vi.fn(async () => {
@@ -494,7 +495,7 @@ describe('M1-11 Mobile Interactions components', () => {
       onToggleCancel,
     });
 
-    // Edit title without blurring (debounced save has not fired yet)
+    // Edit title without blurring (no mid-typing save)
     const input = screen.getByTestId('inline-task-editor-input');
     await fireEvent.input(input, { target: { value: 'Updated before duplicate' } });
     expect(onSaveContent).not.toHaveBeenCalled();
@@ -506,10 +507,274 @@ describe('M1-11 Mobile Interactions components', () => {
     await vi.waitFor(() => {
       expect(onSaveContent).toHaveBeenCalledWith('t-ed', {
         title: 'Updated before duplicate',
-        notes: 'Initial notes',
       });
       expect(onDuplicate).toHaveBeenCalledWith('t-ed');
     });
     expect(callOrder).toEqual(['save', 'duplicate']);
+  });
+
+  it('MobileTaskEditor commits on blur/visibilitychange/pagehide, restores drafts, protects focused fields, and resets on entity switch', async () => {
+    vi.useFakeTimers();
+    const taskId = 't-mob-sync';
+    saveFieldDraft(makeDraftKey('task', taskId, 'notes'), 'Recovered mobile notes', 'Saved notes');
+
+    const onSaveContent = vi.fn();
+    const { rerender } = renderMobileEditor({
+      task: makeTask({ id: taskId, title: 'Mobile title', notes: 'Saved notes' }),
+      onSaveContent,
+    });
+
+    const titleInput = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    const notesInput = screen.getByLabelText('Task notes') as HTMLTextAreaElement;
+    expect(notesInput.value).toBe('Recovered mobile notes');
+
+    // No mid-typing saves even after 5s
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Typing mobile' } });
+    vi.advanceTimersByTime(5000);
+    expect(onSaveContent).not.toHaveBeenCalled();
+
+    // Switching focus to notes flushes partial { title } only
+    await fireEvent.focus(notesInput);
+    expect(onSaveContent).toHaveBeenCalledWith(taskId, { title: 'Typing mobile' });
+
+    // Visibility hidden flushes recovered dirty notes and clears draft
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await Promise.resolve();
+    expect(onSaveContent).toHaveBeenCalledWith(taskId, { notes: 'Recovered mobile notes' });
+    expect(loadFieldDraft(makeDraftKey('task', taskId, 'notes'), 'Saved notes')).toBeNull();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    // Protect focused title from remote overwrite; clean blur adopts remote
+    onSaveContent.mockClear();
+    await fireEvent.focus(titleInput);
+    titleInput.setSelectionRange(4, 4);
+    await rerender({
+      task: makeTask({ id: taskId, title: 'Remote mobile title', notes: 'Recovered mobile notes' }),
+    });
+    expect(titleInput.value).toBe('Typing mobile');
+    expect(titleInput.selectionStart).toBe(4);
+
+    await fireEvent.blur(titleInput);
+    expect(onSaveContent).not.toHaveBeenCalled();
+    expect(titleInput.value).toBe('Remote mobile title');
+
+    // Entity switch resets baselines & drafts
+    await rerender({
+      task: makeTask({ id: 't-mob-next', title: 'Next mobile task', notes: 'Next notes' }),
+    });
+    expect(titleInput.value).toBe('Next mobile task');
+    expect(notesInput.value).toBe('Next notes');
+
+    clearFieldDraft(makeDraftKey('task', taskId, 'title'));
+    clearFieldDraft(makeDraftKey('task', taskId, 'notes'));
+  });
+
+  it('MobileTaskEditor commits on Escape, discards only uncommitted input on Cancel, awaits in-flight save before actions, and resets on Viewer downgrade', async () => {
+    // 1. Escape commits dirty edits and closes
+    const onSaveEsc = vi.fn();
+    const onCloseEsc = vi.fn();
+    const escView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-esc', title: 'Original', notes: '' }),
+      onSaveContent: onSaveEsc,
+      onClose: onCloseEsc,
+    });
+    const escTitle = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    await fireEvent.input(escTitle, { target: { value: 'Committed on Escape' } });
+    await fireEvent.keyDown(escTitle, { key: 'Escape' });
+    await vi.waitFor(() => {
+      expect(onSaveEsc).toHaveBeenCalledWith('t-mob-esc', { title: 'Committed on Escape' });
+      expect(onCloseEsc).toHaveBeenCalledTimes(1);
+    });
+    escView.unmount();
+
+    // 2. Cancel discards ONLY uncommitted local input without overwriting remote updates
+    const onSaveCancel = vi.fn();
+    const onCloseCancel = vi.fn();
+    const cancelView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-cancel', title: 'Start', notes: 'Initial notes' }),
+      onSaveContent: onSaveCancel,
+      onClose: onCloseCancel,
+    });
+    const cancelTitle = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    // Remote update arrives while clean
+    await cancelView.rerender({
+      task: makeTask({ id: 't-mob-cancel', title: 'Remote Title', notes: 'Remote Notes' }),
+    });
+    await fireEvent.input(cancelTitle, { target: { value: 'Uncommitted typing' } });
+    await fireEvent.click(screen.getByTestId('inline-task-editor-cancel'));
+    expect(onSaveCancel).not.toHaveBeenCalled();
+    expect(onCloseCancel).toHaveBeenCalledTimes(1);
+    expect(loadFieldDraft(makeDraftKey('task', 't-mob-cancel', 'title'), 'Remote Title')).toBeNull();
+    cancelView.unmount();
+
+    // 3. In-flight blur save is awaited before Duplicate, and Viewer downgrade resets dirty draft
+    const callOrder: string[] = [];
+    let releaseSave!: () => void;
+    const slowSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          releaseSave = () => {
+            callOrder.push('save-done');
+            resolve(true);
+          };
+        }),
+    );
+    const onDuplicate = vi.fn(() => {
+      callOrder.push('duplicate');
+    });
+    const view = renderMobileEditor({
+      task: makeTask({ id: 't-mob-flight', title: 'Old', notes: '' }),
+      onSaveContent: slowSave,
+      onDuplicate,
+    });
+    const titleInput = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'New' } });
+    const blurP = fireEvent.blur(titleInput);
+
+    await fireEvent.click(screen.getByTestId('mob-task-actions-trigger'));
+    await fireEvent.click(screen.getByTestId('mob-act-duplicate'));
+    expect(onDuplicate).not.toHaveBeenCalled();
+
+    releaseSave();
+    await blurP;
+    await vi.waitFor(() => expect(onDuplicate).toHaveBeenCalledWith('t-mob-flight'));
+    expect(callOrder).toEqual(['save-done', 'duplicate']);
+
+    // Viewer downgrade resets dirty text to persisted value
+    await fireEvent.focus(titleInput);
+    await fireEvent.input(titleInput, { target: { value: 'Dirty before viewer' } });
+    await view.rerender({
+      task: makeTask({ id: 't-mob-flight', title: 'Persisted Title', notes: '' }),
+      readOnly: true,
+    });
+    expect(titleInput.value).toBe('Persisted Title');
+    clearFieldDraft(makeDraftKey('task', 't-mob-flight', 'title'));
+    view.unmount();
+
+    // 4. Real pointerdown -> blur -> click on Cancel never triggers a blur-commit
+    const onSaveSeq = vi.fn();
+    const onCloseSeq = vi.fn();
+    const seqView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-cancel-seq', title: 'Original', notes: '' }),
+      onSaveContent: onSaveSeq,
+      onClose: onCloseSeq,
+    });
+    const seqTitle = screen.getByTestId('inline-task-editor-input') as HTMLTextAreaElement;
+    const cancelBtn = screen.getByTestId('inline-task-editor-cancel');
+    await fireEvent.focus(seqTitle);
+    await fireEvent.input(seqTitle, { target: { value: 'Do not commit on cancel' } });
+    await fireEvent.pointerDown(cancelBtn);
+    await fireEvent.blur(seqTitle);
+    await fireEvent.click(cancelBtn);
+    expect(onSaveSeq).not.toHaveBeenCalled();
+    expect(onCloseSeq).toHaveBeenCalledTimes(1);
+    expect(loadFieldDraft(makeDraftKey('task', 't-mob-cancel-seq', 'title'), 'Original')).toBeNull();
+    seqView.unmount();
+
+    // 5. Failed flush aborts Duplicate / Convert in MobileTaskEditor
+    const failMobSave = vi.fn(async () => false);
+    const onMobConvert = vi.fn();
+    const onMobClose = vi.fn();
+    renderMobileEditor({
+      task: makeTask({ id: 't-mob-abort', title: 'Start', notes: '' }),
+      onSaveContent: failMobSave,
+      onConvertToProject: onMobConvert,
+      onClose: onMobClose,
+    });
+    const abortInput = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.input(abortInput, { target: { value: 'Fails to save' } });
+    await fireEvent.click(screen.getByTestId('mob-task-actions-trigger'));
+    await fireEvent.click(screen.getByTestId('mob-act-convert'));
+    await vi.waitFor(() => expect(failMobSave).toHaveBeenCalledTimes(1));
+    expect(onMobConvert).not.toHaveBeenCalled();
+    expect(onMobClose).not.toHaveBeenCalled();
+    clearFieldDraft(makeDraftKey('task', 't-mob-abort', 'title'));
+  });
+
+  it('MobileTaskEditor keeps editor open when Done save fails, clears newer draft on Cancel while older save is pending, and isolates per-task failures', async () => {
+    // 1. Done stays open when flushSave fails
+    const failDoneSave = vi.fn(async () => false);
+    const onCloseDone = vi.fn();
+    const doneView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-done-fail', title: 'Start', notes: '' }),
+      onSaveContent: failDoneSave,
+      onClose: onCloseDone,
+    });
+    const doneInput = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.input(doneInput, { target: { value: 'Will fail on Done' } });
+    await fireEvent.click(screen.getByTestId('inline-task-editor-done'));
+    await vi.waitFor(() => expect(failDoneSave).toHaveBeenCalledTimes(1));
+    expect(onCloseDone).not.toHaveBeenCalled();
+    expect(loadFieldDraft(makeDraftKey('task', 't-mob-done-fail', 'title'), 'Start')).toBe(
+      'Will fail on Done',
+    );
+    clearFieldDraft(makeDraftKey('task', 't-mob-done-fail', 'title'));
+    doneView.unmount();
+
+    // 2. Cancel clears a newer uncommitted draft even while an older revision save is still pending
+    let resolveRev1!: (ok: boolean) => void;
+    const revSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveRev1 = resolve;
+        }),
+    );
+    const onCloseCancel = vi.fn();
+    const cancelView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-cancel-rev', title: 'Base', notes: '' }),
+      onSaveContent: revSave,
+      onClose: onCloseCancel,
+    });
+    const revInput = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.focus(revInput);
+    await fireEvent.input(revInput, { target: { value: 'Rev 1 pending' } });
+    const blurRev1 = fireEvent.blur(revInput);
+
+    // While Rev 1 is STILL in flight, user types Rev 2 and clicks Cancel
+    await fireEvent.focus(revInput);
+    await fireEvent.input(revInput, { target: { value: 'Rev 2 canceled' } });
+    const cancelBtn = screen.getByTestId('inline-task-editor-cancel');
+    await fireEvent.pointerDown(cancelBtn);
+    await fireEvent.blur(revInput);
+    await fireEvent.click(cancelBtn);
+
+    expect(onCloseCancel).toHaveBeenCalledTimes(1);
+    // Newer uncommitted Rev 2 draft MUST be cleared immediately on Cancel
+    expect(loadFieldDraft(makeDraftKey('task', 't-mob-cancel-rev', 'title'), 'Base')).toBeNull();
+    resolveRev1(true);
+    await blurRev1;
+    cancelView.unmount();
+
+    // 3. Failed save on Task A does NOT block actions on Task B
+    let resolveFailA!: (ok: boolean) => void;
+    const perTaskSave = vi.fn((id: string) => {
+      if (id === 't-mob-a') {
+        return new Promise<boolean>((resolve) => {
+          resolveFailA = resolve;
+        });
+      }
+      return Promise.resolve(true);
+    });
+    const onDuplicate = vi.fn();
+    const switchView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-a', title: 'Mob A', notes: '' }),
+      onSaveContent: perTaskSave,
+      onDuplicate,
+    });
+    const switchInput = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.input(switchInput, { target: { value: 'Mob A failing' } });
+    await switchView.rerender({
+      task: makeTask({ id: 't-mob-b', title: 'Mob B', notes: '' }),
+    });
+    resolveFailA(false);
+    await Promise.resolve();
+
+    await fireEvent.click(screen.getByTestId('mob-task-actions-trigger'));
+    await fireEvent.click(screen.getByTestId('mob-act-duplicate'));
+    await vi.waitFor(() => expect(onDuplicate).toHaveBeenCalledWith('t-mob-b'));
+    clearFieldDraft(makeDraftKey('task', 't-mob-a', 'title'));
   });
 });

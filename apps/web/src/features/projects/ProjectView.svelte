@@ -1,5 +1,13 @@
 <script lang="ts">
-  import { tick, type Snippet } from 'svelte';
+  import { onMount, tick, untrack, type Snippet } from 'svelte';
+  import {
+    clearFieldDraftByKey,
+    getDraftScope,
+    loadFieldDraftWithMeta,
+    makeDraftKey,
+    resolveFieldDraftKey,
+    saveFieldDraft,
+  } from '../../lib/drafts';
   import type {
     Area,
     EngineClient,
@@ -62,8 +70,20 @@
     orderEntries?: readonly OrderEntry[];
     todayIso: string;
     userId?: string;
+    draftScope?: string;
     engineClient?: EngineClient | null;
     onMutated?: () => void | Promise<void>;
+    canEditProject?: (projectId: string) => boolean;
+    onSaveProjectTitle?: (
+      projectId: string,
+      title: string,
+      originScope?: string,
+    ) => boolean | void | Promise<boolean | void>;
+    onSaveProjectNotes?: (
+      projectId: string,
+      notes: string,
+      originScope?: string,
+    ) => boolean | void | Promise<boolean | void>;
     onToggleComplete?: (taskId: string) => void;
     onSelectTag?: (tagName: string) => void;
     onOpenProject?: (projectId: string) => void;
@@ -88,8 +108,12 @@
     orderEntries = [],
     todayIso,
     userId,
+    draftScope,
     engineClient = null,
     onMutated,
+    canEditProject,
+    onSaveProjectTitle,
+    onSaveProjectNotes,
     onToggleComplete,
     onSelectTag,
     onOpenProject,
@@ -103,9 +127,22 @@
   }: Props = $props();
 
   // Inline UI states (zero modal <dialog>)
+  let trackedProjectId = $state<string | null>(null);
+  let trackedDraftScope = '';
+  let trackedReadOnly = false;
   let editingTitle = $state(false);
+  let titleFocused = $state(false);
   let titleDraft = $state('');
+  let titleBaseline = $state('');
   let notesDraft = $state('');
+  let notesBaseline = $state('');
+  let notesFocused = $state(false);
+  let titleDraftKey: string | null = null;
+  let titleDraftToken: string | null = null;
+  let notesDraftKey: string | null = null;
+  let notesDraftToken: string | null = null;
+  let titlePendingSaves = 0;
+  let notesPendingSaves = 0;
 
   let planMenuOpen = $state(false);
   let planAnchor = $state<HTMLElement | null>(null);
@@ -128,6 +165,7 @@
 
   let renamingHeadingId = $state<string | null>(null);
   let renameHeadingDraft = $state('');
+  let renameHeadingBaseline = $state('');
 
   let showLater = $state(false);
   let showLogged = $state(false);
@@ -139,15 +177,122 @@
   let localCompletedTaskIds = $state<Set<string>>(new Set());
 
   $effect(() => {
-    void project?.id;
-    notesDraft = project?.notes ?? '';
-    editingTitle = false;
-    addingHeading = false;
-    renamingHeadingId = null;
-    confirmCompleteOpen = false;
-    localHeadings = null;
-    localProjectOverride = null;
-    localCompletedTaskIds = new Set();
+    const nextId = project?.id ?? null;
+    const incomingTitle = project?.title ?? '';
+    const incomingNotes = project?.notes ?? '';
+    const nextReadOnly = isReadOnly;
+    const currentScope = draftScope ?? getDraftScope();
+
+    const scopeChanged = trackedDraftScope !== '' && trackedDraftScope !== currentScope;
+    if (trackedProjectId !== nextId || scopeChanged) {
+      const prevId = untrack(() => trackedProjectId);
+      const prevReadOnly = trackedReadOnly;
+      const prevScope = trackedDraftScope || currentScope;
+      const canEditPrev =
+        !scopeChanged && prevId
+          ? canEditProject
+            ? canEditProject(prevId)
+            : !prevReadOnly
+          : false;
+      if (prevId && canEditPrev) {
+        const prevNotes = untrack(() => notesDraft);
+        const prevNotesBase = untrack(() => notesBaseline);
+        if (prevNotes !== prevNotesBase) {
+          void commitProjectNotes(
+            prevId,
+            null,
+            prevNotes,
+            prevNotesBase,
+            notesDraftKey,
+            notesDraftToken,
+            prevScope,
+          );
+        }
+        const wasEditingTitle = untrack(() => editingTitle);
+        const prevTitle = untrack(() => titleDraft).trim();
+        const prevTitleBase = untrack(() => titleBaseline);
+        if (wasEditingTitle && prevTitle && prevTitle !== prevTitleBase) {
+          void commitProjectTitle(
+            prevId,
+            null,
+            prevTitle,
+            prevTitleBase,
+            titleDraftKey,
+            titleDraftToken,
+            prevScope,
+            false,
+          );
+        }
+      }
+
+      trackedProjectId = nextId;
+      trackedDraftScope = currentScope;
+      trackedReadOnly = nextReadOnly;
+      editingTitle = false;
+      titleFocused = false;
+      notesFocused = false;
+      addingHeading = false;
+      renamingHeadingId = null;
+      renameHeadingDraft = '';
+      renameHeadingBaseline = '';
+      confirmCompleteOpen = false;
+      localHeadings = null;
+      localProjectOverride = null;
+      localCompletedTaskIds = new Set();
+
+      titleBaseline = incomingTitle;
+      titleDraft = incomingTitle;
+      titleDraftKey = null;
+      titleDraftToken = null;
+      notesBaseline = incomingNotes;
+      const recoveredNotes =
+        nextId && !nextReadOnly
+          ? loadFieldDraftWithMeta(
+              makeDraftKey('project', nextId, 'notes', currentScope),
+              incomingNotes,
+            )
+          : null;
+      notesDraft = recoveredNotes?.value ?? incomingNotes;
+      notesDraftKey = recoveredNotes?.storageKey ?? null;
+      notesDraftToken = recoveredNotes?.token ?? null;
+      return;
+    }
+
+    trackedReadOnly = nextReadOnly;
+    if (nextReadOnly) {
+      editingTitle = false;
+      titleFocused = false;
+      notesFocused = false;
+      addingHeading = false;
+      renamingHeadingId = null;
+      renameHeadingDraft = '';
+      renameHeadingBaseline = '';
+      titleDraft = incomingTitle;
+      titleBaseline = incomingTitle;
+      notesDraft = incomingNotes;
+      notesBaseline = incomingNotes;
+      titleDraftKey = null;
+      titleDraftToken = null;
+      notesDraftKey = null;
+      notesDraftToken = null;
+      return;
+    }
+
+    // Same project: protect focused or dirty fields from remote snapshot overwrites.
+    const isEditingTitle = untrack(() => editingTitle);
+    const isTitleFocused = untrack(() => titleFocused);
+    if (!isEditingTitle && !isTitleFocused) {
+      titleDraft = incomingTitle;
+      titleBaseline = incomingTitle;
+    }
+
+    const isNotesFocused = untrack(() => notesFocused);
+    const curNotesDraft = untrack(() => notesDraft);
+    const curNotesBaseline = untrack(() => notesBaseline);
+    if (!isNotesFocused && curNotesDraft === curNotesBaseline && incomingNotes !== curNotesBaseline) {
+      notesDraft = incomingNotes;
+      notesBaseline = incomingNotes;
+    }
   });
 
   $effect(() => {
@@ -272,49 +417,278 @@
 
   function startTitleEdit(): void {
     if (!activeProject || isReadOnly) return;
-    titleDraft = activeProject.title;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    titleBaseline = activeProject.title;
+    const recovered = loadFieldDraftWithMeta(
+      makeDraftKey('project', activeProject.id, 'title', activeScope),
+      activeProject.title,
+    );
+    titleDraft = recovered?.value ?? activeProject.title;
+    titleDraftKey = recovered?.storageKey ?? null;
+    titleDraftToken = recovered?.token ?? null;
     editingTitle = true;
+    titleFocused = true;
+  }
+
+  async function commitProjectTitle(
+    capturedProjectId: string,
+    targetProject: Project | null,
+    cleanTitle: string,
+    prevBaseline: string,
+    capturedKey: string | null,
+    capturedToken: string | null,
+    capturedScope: string,
+    showToast = true,
+  ): Promise<void> {
+    if (canEditProject && !canEditProject(capturedProjectId)) {
+      return;
+    }
+    titlePendingSaves += 1;
+    if (trackedProjectId === capturedProjectId) {
+      titleBaseline = cleanTitle;
+    }
+    try {
+      let persisted = false;
+      if (onSaveProjectTitle) {
+        const res =
+          draftScope !== undefined
+            ? await onSaveProjectTitle(capturedProjectId, cleanTitle, capturedScope)
+            : await onSaveProjectTitle(capturedProjectId, cleanTitle);
+        persisted = res !== false;
+      } else {
+        const dispatched = await dispatchUpdateProject(engineClient, {
+          projectId: capturedProjectId,
+          title: cleanTitle,
+        });
+        persisted = dispatched;
+        if (dispatched) {
+          await onMutated?.();
+        } else if (targetProject && trackedProjectId === capturedProjectId) {
+          localProjectOverride = { ...targetProject, title: cleanTitle };
+        }
+      }
+      if (persisted) {
+        if (capturedKey && capturedToken) {
+          clearFieldDraftByKey(capturedKey, capturedToken);
+          if (trackedProjectId === capturedProjectId && titleDraftToken === capturedToken) {
+            titleDraftKey = null;
+            titleDraftToken = null;
+          }
+        }
+        if (showToast) {
+          toast.show(`Renamed project to "${cleanTitle}"`);
+        }
+      } else if (trackedProjectId === capturedProjectId && titleBaseline === cleanTitle) {
+        titleBaseline = prevBaseline;
+      }
+    } catch (err) {
+      if (trackedProjectId === capturedProjectId && titleBaseline === cleanTitle) {
+        titleBaseline = prevBaseline;
+      }
+      if (!onSaveProjectTitle) {
+        toast.show(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } finally {
+      titlePendingSaves = Math.max(0, titlePendingSaves - 1);
+    }
   }
 
   async function saveTitleEdit(event?: SubmitEvent): Promise<void> {
     event?.preventDefault();
-    if (!activeProject || isReadOnly) return;
+    if (!editingTitle) return;
+    const targetProject = activeProject;
+    const capturedProjectId = targetProject?.id ?? null;
+    const baseline = titleBaseline;
+    const capturedKey = titleDraftKey;
+    const capturedToken = titleDraftToken;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     const clean = titleDraft.trim();
     editingTitle = false;
-    if (!clean || clean === activeProject.title) return;
-    try {
-      const dispatched = await dispatchUpdateProject(engineClient, {
-        projectId: activeProject.id,
-        title: clean,
-      });
-      if (dispatched) {
-        await onMutated?.();
-      } else {
-        localProjectOverride = { ...activeProject, title: clean };
+    titleFocused = false;
+    if (!targetProject || !capturedProjectId || isReadOnly) return;
+    if (!clean || clean === baseline) {
+      if (titlePendingSaves > 0) return;
+      // Clean blur: adopt latest remote project.title and clear owned draft.
+      titleDraft = targetProject.title;
+      titleBaseline = targetProject.title;
+      if (capturedKey && capturedToken) {
+        clearFieldDraftByKey(capturedKey, capturedToken);
       }
-      toast.show(`Renamed project to "${clean}"`);
+      titleDraftKey = null;
+      titleDraftToken = null;
+      return;
+    }
+    await commitProjectTitle(
+      capturedProjectId,
+      targetProject,
+      clean,
+      baseline,
+      capturedKey,
+      capturedToken,
+      capturedScope,
+      true,
+    );
+  }
+
+  function handleNotesFocus(): void {
+    notesFocused = true;
+  }
+
+  function handleNotesChange(nextNotes: string): void {
+    if (nextNotes === notesDraft && notesPendingSaves > 0) return;
+    notesDraft = nextNotes;
+    if (activeProject && !isReadOnly) {
+      const activeScope = trackedDraftScope || draftScope || getDraftScope();
+      const storageKey = resolveFieldDraftKey(
+        makeDraftKey('project', activeProject.id, 'notes', activeScope),
+      );
+      const base = notesPendingSaves > 0 ? activeProject.notes : notesBaseline;
+      notesDraftToken = saveFieldDraft(storageKey, nextNotes, base, notesDraftToken);
+      notesDraftKey = notesDraftToken ? storageKey : null;
+    }
+  }
+
+  async function commitProjectNotes(
+    capturedProjectId: string,
+    targetProject: Project | null,
+    nextNotes: string,
+    prevBaseline: string,
+    capturedKey: string | null,
+    capturedToken: string | null,
+    capturedScope: string,
+  ): Promise<void> {
+    if (canEditProject && !canEditProject(capturedProjectId)) {
+      return;
+    }
+    notesPendingSaves += 1;
+    if (trackedProjectId === capturedProjectId) {
+      notesBaseline = nextNotes;
+      notesDraft = nextNotes;
+    }
+    try {
+      let persisted = false;
+      if (onSaveProjectNotes) {
+        const res =
+          draftScope !== undefined
+            ? await onSaveProjectNotes(capturedProjectId, nextNotes, capturedScope)
+            : await onSaveProjectNotes(capturedProjectId, nextNotes);
+        persisted = res !== false;
+      } else {
+        const dispatched = await dispatchUpdateProject(engineClient, {
+          projectId: capturedProjectId,
+          notes: nextNotes,
+        });
+        persisted = dispatched;
+        if (dispatched) {
+          await onMutated?.();
+        } else if (targetProject && trackedProjectId === capturedProjectId) {
+          localProjectOverride = { ...targetProject, notes: nextNotes };
+        }
+      }
+      if (persisted) {
+        if (capturedKey && capturedToken) {
+          clearFieldDraftByKey(capturedKey, capturedToken);
+          if (trackedProjectId === capturedProjectId && notesDraftToken === capturedToken) {
+            notesDraftKey = null;
+            notesDraftToken = null;
+          }
+        }
+      } else if (trackedProjectId === capturedProjectId && notesBaseline === nextNotes) {
+        notesBaseline = prevBaseline;
+      }
     } catch (err) {
-      toast.show(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (trackedProjectId === capturedProjectId && notesBaseline === nextNotes) {
+        notesBaseline = prevBaseline;
+      }
+      if (!onSaveProjectNotes) {
+        toast.show(`Save notes failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } finally {
+      notesPendingSaves = Math.max(0, notesPendingSaves - 1);
     }
   }
 
   async function handleCommitNotes(nextNotes: string): Promise<void> {
-    if (!activeProject || isReadOnly) return;
-    if (nextNotes === activeProject.notes) return;
-    try {
-      const dispatched = await dispatchUpdateProject(engineClient, {
-        projectId: activeProject.id,
-        notes: nextNotes,
-      });
-      if (dispatched) {
-        await onMutated?.();
-      } else {
-        localProjectOverride = { ...activeProject, notes: nextNotes };
+    notesFocused = false;
+    const targetProject = activeProject;
+    const capturedProjectId = targetProject?.id ?? null;
+    if (!targetProject || !capturedProjectId || isReadOnly) return;
+    const baseline = notesBaseline;
+    const capturedKey = notesDraftKey;
+    const capturedToken = notesDraftToken;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
+    if (nextNotes === baseline) {
+      if (notesPendingSaves > 0) return;
+      // Clean blur: adopt latest remote project.notes and clear owned draft.
+      notesDraft = targetProject.notes;
+      notesBaseline = targetProject.notes;
+      if (capturedKey && capturedToken) {
+        clearFieldDraftByKey(capturedKey, capturedToken);
       }
-    } catch (err) {
-      toast.show(`Save notes failed: ${err instanceof Error ? err.message : String(err)}`);
+      notesDraftKey = null;
+      notesDraftToken = null;
+      return;
+    }
+    await commitProjectNotes(
+      capturedProjectId,
+      targetProject,
+      nextNotes,
+      baseline,
+      capturedKey,
+      capturedToken,
+      capturedScope,
+    );
+  }
+
+  function flushProjectDraftsOnHide(): void {
+    if (isReadOnly || !activeProject) return;
+    const capturedProjectId = activeProject.id;
+    const targetProject = activeProject;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
+    if (notesDraft !== notesBaseline) {
+      void commitProjectNotes(
+        capturedProjectId,
+        targetProject,
+        notesDraft,
+        notesBaseline,
+        notesDraftKey,
+        notesDraftToken,
+        capturedScope,
+      );
+    }
+    if (editingTitle) {
+      const clean = titleDraft.trim();
+      if (clean && clean !== titleBaseline) {
+        void commitProjectTitle(
+          capturedProjectId,
+          targetProject,
+          clean,
+          titleBaseline,
+          titleDraftKey,
+          titleDraftToken,
+          capturedScope,
+          false,
+        );
+      }
     }
   }
+
+  onMount(() => {
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'hidden') {
+        flushProjectDraftsOnHide();
+      }
+    };
+    const onPageHide = (): void => {
+      flushProjectDraftsOnHide();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  });
 
   async function applyPlanning(planning: PlanningBucket, label?: string): Promise<void> {
     if (!activeProject) return;
@@ -473,24 +847,28 @@
   function startRenameHeading(heading: HeadingEntity): void {
     if (isReadOnly) return;
     renamingHeadingId = heading.id;
+    renameHeadingBaseline = heading.title;
     renameHeadingDraft = heading.title;
   }
 
   async function submitRenameHeading(heading: HeadingEntity, event?: SubmitEvent): Promise<void> {
     event?.preventDefault();
+    if (renamingHeadingId !== heading.id) return;
+    const capturedHeadingId = heading.id;
+    const baseline = renameHeadingBaseline;
     const clean = renameHeadingDraft.trim();
     renamingHeadingId = null;
-    if (!clean || clean === heading.title) return;
+    if (isReadOnly || !clean || clean === baseline) return;
     try {
       const dispatched = await dispatchRenameHeading(engineClient, {
-        headingId: heading.id,
+        headingId: capturedHeadingId,
         title: clean,
       });
       if (dispatched) {
         await onMutated?.();
       } else {
         const base = localHeadings ?? [...headings];
-        localHeadings = base.map((h) => (h.id === heading.id ? { ...h, title: clean } : h));
+        localHeadings = base.map((h) => (h.id === capturedHeadingId ? { ...h, title: clean } : h));
       }
       toast.show(`Renamed heading to "${clean}"`);
     } catch (err) {
@@ -667,11 +1045,31 @@
             data-testid="proj-title-input"
             bind:value={titleDraft}
             aria-label="Project title"
+            onfocus={() => (titleFocused = true)}
+            oninput={() => {
+              if (activeProject && !isReadOnly) {
+                const activeScope = trackedDraftScope || draftScope || getDraftScope();
+                const storageKey = resolveFieldDraftKey(
+                  makeDraftKey('project', activeProject.id, 'title', activeScope),
+                );
+                const base = titlePendingSaves > 0 ? activeProject.title : titleBaseline;
+                titleDraftToken = saveFieldDraft(storageKey, titleDraft, base, titleDraftToken);
+                titleDraftKey = titleDraftToken ? storageKey : null;
+              }
+            }}
             onblur={() => void saveTitleEdit()}
             onkeydown={(e) => {
               if (e.key === 'Escape') {
                 e.stopPropagation();
+                if (titleDraftKey && titleDraftToken && titlePendingSaves === 0) {
+                  clearFieldDraftByKey(titleDraftKey, titleDraftToken);
+                }
+                titleDraftKey = null;
+                titleDraftToken = null;
                 editingTitle = false;
+                titleFocused = false;
+                titleDraft = activeProject?.title ?? '';
+                titleBaseline = titleDraft;
               }
             }}
           />
@@ -853,15 +1251,19 @@
     {/if}
 
     <!-- Spine-aligned auto-growing Clean Live Markdown Notes (zero toolbar, zero WikiLinks) -->
-    <MarkdownNotes
-      bind:value={notesDraft}
-      spineAligned={true}
-      readonly={isReadOnly}
-      testId="proj-notes"
-      ariaLabel="Project notes"
-      placeholder="Write project notes — supports **bold**, *italic*, `code`, lists, and https:// links…"
-      onCommit={(next) => void handleCommitNotes(next)}
-    />
+    {#key `${draftScope ?? ''}:${activeProject?.id ?? ''}`}
+      <MarkdownNotes
+        value={notesDraft}
+        spineAligned={true}
+        readonly={isReadOnly}
+        testId="proj-notes"
+        ariaLabel="Project notes"
+        placeholder="Write project notes — supports **bold**, *italic*, `code`, lists, and https:// links…"
+        onFocus={handleNotesFocus}
+        onChange={handleNotesChange}
+        onCommit={(next) => void handleCommitNotes(next)}
+      />
+    {/key}
   </header>
 
   {#if isReadOnly}

@@ -5,6 +5,8 @@ import ChecklistEditor from './ChecklistEditor.svelte';
 import InlineChecklistPeek from './InlineChecklistPeek.svelte';
 import TaskRowWithPeek from './TaskRowWithPeek.svelte';
 import {
+  buildOrderKeysBetween,
+  midpointOrderKey,
   parsePastedChecklistLines,
   sortChecklistItems,
   type ChecklistItemEntity,
@@ -128,6 +130,20 @@ describe('checklist helpers', () => {
     ];
 
     expect(sortChecklistItems('t1', items, orders).map((s) => s.id)).toEqual(['c3', 'c1', 'c2']);
+  });
+
+  it('validates strict lexicographic bounds in midpointOrderKey/buildOrderKeysBetween', () => {
+    // Tight/impossible bounds return null so callers cleanly re-index affected span
+    expect(midpointOrderKey('a', 'a0')).toBeNull();
+    expect(midpointOrderKey('00001000', '00001000')).toBeNull();
+    expect(buildOrderKeysBetween('a', 'a0', 2)).toBeNull();
+
+    const between = buildOrderKeysBetween('00001000', '00002000', 3);
+    expect(between).not.toBeNull();
+    expect('00001000' < between![0]!).toBe(true);
+    expect(between![0]! < between![1]!).toBe(true);
+    expect(between![1]! < between![2]!).toBe(true);
+    expect(between![2]! < '00002000').toBe(true);
   });
 });
 
@@ -360,7 +376,10 @@ describe('ChecklistEditor', () => {
       const upserts = dispatched.filter(
         (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
       );
-      expect(upserts).toHaveLength(3); // current + 2 inserted steps
+      expect(upserts).toHaveLength(2); // 2 newly inserted steps only (unchanged c1 is not upserted)
+      expect(
+        upserts.some((a) => (a as unknown as { item_id?: string }).item_id === 'c1'),
+      ).toBe(false);
     });
   });
 
@@ -462,5 +481,380 @@ describe('ChecklistEditor', () => {
       (a) => (a as unknown as { type: string }).type === 'toggle_checklist_item',
     );
     expect(toggles).toHaveLength(3); // 1 checked + 2 unchecked
+  });
+
+  it('protects focused step input value/caret and row order from remote items updates; clean blur adopts remote', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [
+      makeStep('c1', 'Alpha', false, 't1', 1),
+      makeStep('c2', 'Beta', false, 't1', 2),
+    ];
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const c1Input = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+    c1Input.setSelectionRange(2, 2);
+
+    // Remote sync reorders steps and edits c1 text while c1 is focused
+    await rerender({
+      taskId: 't1',
+      items: [
+        makeStep('c2', 'Beta remote', false, 't1', 2),
+        makeStep('c1', 'Alpha remote', false, 't1', 1),
+      ],
+      engineClient: client,
+    });
+
+    const inputsDuringFocus = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(inputsDuringFocus.map((el) => el.value)).toEqual(['Alpha', 'Beta']);
+    expect(c1Input.selectionStart).toBe(2);
+    expect(c1Input.selectionEnd).toBe(2);
+
+    // Clean blur: does not upsert unchanged step, adopts remote text + deferred order
+    await fireEvent.blur(c1Input);
+    expect(dispatched).toHaveLength(0);
+    const inputsAfterBlur = screen.getAllByPlaceholderText('Step…') as HTMLInputElement[];
+    expect(inputsAfterBlur.map((el) => el.value)).toEqual(['Beta remote', 'Alpha remote']);
+  });
+
+  it('commits dirty focused step with captured taskId even if taskId switches during await', async () => {
+    let resolveDispatch!: () => void;
+    const dispatched: DomainAction[] = [];
+    const client = {
+      dispatch: vi.fn(
+        (action: DomainAction) =>
+          new Promise((resolve) => {
+            dispatched.push(action);
+            resolveDispatch = () =>
+              resolve({
+                op: { meta: { op_id: 'op1', actor_id: 'u1', actor_type: 'human', timestamp_ms: 1 }, action, synced: false },
+                affected_ids: [],
+                snapshot_json: '{}',
+                entity_deltas: {
+                  upserted_entities: [],
+                  deleted_entities: [],
+                  upserted_user_plans: [],
+                  deleted_user_plans: [],
+                  upserted_orders: [],
+                  deleted_order_keys: [],
+                },
+              });
+          }),
+      ),
+    } as unknown as EngineClient;
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't-old',
+        items: [makeStep('c1', 'Original', false, 't-old', 1)],
+        engineClient: client,
+      },
+    });
+
+    const c1Input = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+    await fireEvent.input(c1Input, { target: { value: 'Edited local' } });
+
+    const blurPromise = fireEvent.blur(c1Input);
+
+    // Switch to another task while dispatch is still in flight
+    await rerender({
+      taskId: 't-new',
+      items: [makeStep('c9', 'New task step', false, 't-new', 1)],
+      engineClient: client,
+    });
+
+    resolveDispatch();
+    await blurPromise;
+
+    expect(dispatched).toEqual([
+      {
+        type: 'upsert_checklist_item',
+        item_id: 'c1',
+        task_id: 't-old',
+        text: 'Edited local',
+        completed: false,
+      },
+    ]);
+    expect(screen.getByTestId('checklist-step-input-c9')).toHaveValue('New task step');
+  });
+
+  it('preserves live remote completed flag on dirty text blur and preserves deferred remote order on multiline paste', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const initial = [
+      makeStep('c1', 'First', false, 't1', 1),
+      makeStep('c2', 'Second', false, 't1', 2),
+    ];
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    const c1Input = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+
+    // Remote sync checks c1 AND reorders [c2, c1] while c1 is focused
+    await rerender({
+      taskId: 't1',
+      items: [
+        makeStep('c2', 'Second', false, 't1', 2),
+        makeStep('c1', 'First', true, 't1', 1),
+      ],
+      orderEntries: [
+        { context: { checklist: 't1' }, item_id: 'c2', position: '00001000', updated_at: 2 },
+        { context: { checklist: 't1' }, item_id: 'c1', position: '00002000', updated_at: 2 },
+      ],
+      engineClient: client,
+    });
+
+    // Multiline paste into c1 writes order keys ONLY for the 2 newly pasted steps (never rewriting c1/c2)
+    await fireEvent.paste(c1Input, {
+      clipboardData: {
+        getData: () => '- Pasted A\n- Pasted B',
+      },
+    });
+
+    await waitFor(() => {
+      const reorders = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as Array<{ item_id: string; position: string }>;
+      expect(reorders).toHaveLength(2);
+      expect(reorders.some((r) => r.item_id === 'c1' || r.item_id === 'c2')).toBe(false);
+      // Both pasted steps sort strictly after c1 ('00002000') in ascending order
+      expect('00002000' < reorders[0]!.position).toBe(true);
+      expect(reorders[0]!.position < reorders[1]!.position).toBe(true);
+    });
+
+    // Dirty text blur on c1 must preserve live remote completed: true
+    dispatched.length = 0;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+    await fireEvent.input(c1Input, { target: { value: 'First edited' } });
+    await fireEvent.blur(c1Input);
+
+    await waitFor(() => {
+      expect(dispatched).toContainEqual({
+        type: 'upsert_checklist_item',
+        item_id: 'c1',
+        task_id: 't1',
+        text: 'First edited',
+        completed: true,
+      });
+    });
+  });
+
+  it('includes newly created empty anchor step in persisted order and respects concurrent remote reorder during paste await', async () => {
+    let releaseFirstUpsert!: () => void;
+    let upsertCount = 0;
+    const dispatched: DomainAction[] = [];
+    const client = {
+      dispatch: vi.fn((action: DomainAction) => {
+        dispatched.push(action);
+        if ((action as unknown as { type: string }).type === 'upsert_checklist_item') {
+          upsertCount += 1;
+          if (upsertCount === 1) {
+            return new Promise((resolve) => {
+              releaseFirstUpsert = () =>
+                resolve({
+                  op: { meta: { op_id: 'op1', actor_id: 'u1', actor_type: 'human', timestamp_ms: 1 }, action, synced: false },
+                  affected_ids: [],
+                  snapshot_json: '{}',
+                  entity_deltas: {
+                    upserted_entities: [],
+                    deleted_entities: [],
+                    upserted_user_plans: [],
+                    deleted_user_plans: [],
+                    upserted_orders: [],
+                    deleted_order_keys: [],
+                  },
+                });
+            });
+          }
+        }
+        return Promise.resolve({
+          op: { meta: { op_id: 'op', actor_id: 'u1', actor_type: 'human', timestamp_ms: 1 }, action, synced: false },
+          affected_ids: [],
+          snapshot_json: '{}',
+          entity_deltas: {
+            upserted_entities: [],
+            deleted_entities: [],
+            upserted_user_plans: [],
+            deleted_user_plans: [],
+            upserted_orders: [],
+            deleted_order_keys: [],
+          },
+        });
+      }),
+    } as unknown as EngineClient;
+
+    const initial = [
+      makeStep('c1', 'First', false, 't1', 1),
+      makeStep('c2', 'Second', false, 't1', 2),
+    ];
+
+    const { rerender } = render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        engineClient: client,
+      },
+    });
+
+    // Press Enter on c1 to insert a brand-new empty step right below c1
+    const c1Input = screen.getByTestId('checklist-step-input-c1') as HTMLInputElement;
+    c1Input.focus();
+    await fireEvent.focus(c1Input);
+    await fireEvent.keyDown(c1Input, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getAllByPlaceholderText('Step…')).toHaveLength(3);
+    });
+
+    const newEmptyInput = screen.getAllByPlaceholderText('Step…')[1] as HTMLInputElement;
+    const newAnchorId = newEmptyInput.dataset.testid!.replace('checklist-step-input-', '');
+
+    // Start multiline paste into the newly created empty step
+    const pastePromise = fireEvent.paste(newEmptyInput, {
+      clipboardData: {
+        getData: () => '- Anchor Line\n- Second Line',
+      },
+    });
+
+    // While first upsert is STILL awaiting, a snapshot arrives containing [c2, c1, newAnchor]
+    // (simulating both a remote reorder AND the post-upsert snapshot already including newAnchor at the end!)
+    await rerender({
+      taskId: 't1',
+      items: [
+        makeStep('c2', 'Second', false, 't1', 2),
+        makeStep('c1', 'First', false, 't1', 1),
+        makeStep(newAnchorId, 'Anchor Line', false, 't1', 3),
+      ],
+      orderEntries: [
+        { context: { checklist: 't1' }, item_id: 'c2', position: '00001000', updated_at: 2 },
+        { context: { checklist: 't1' }, item_id: 'c1', position: '00002000', updated_at: 2 },
+      ],
+      engineClient: client,
+    });
+
+    releaseFirstUpsert();
+    await pastePromise;
+
+    await waitFor(() => {
+      const reorders = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as Array<{ item_id: string; position: string }>;
+      // Only newly created anchor + second pasted line receive order keys (existing c2/c1 untouched!)
+      expect(reorders).toHaveLength(2);
+      expect(reorders.some((r) => r.item_id === 'c1' || r.item_id === 'c2')).toBe(false);
+      expect(reorders[0]?.item_id).toBe(newAnchorId);
+      // Positioned strictly after c1 ('00002000') in ascending order
+      expect('00002000' < reorders[0]!.position).toBe(true);
+      expect(reorders[0]!.position < reorders[1]!.position).toBe(true);
+    });
+  });
+
+  it('keeps appended steps at the bottom of an unkeyed checklist and resolves tight collided bounds', async () => {
+    // 1. Appending to an unkeyed checklist keys preceding unkeyed rows so appended step stays at bottom
+    const { client, dispatched } = makeMockEngine();
+    const initial = [
+      makeStep('c1', 'First', false, 't1', 1),
+      makeStep('c2', 'Second', false, 't1', 2),
+    ];
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't1',
+        items: initial,
+        orderEntries: [],
+        engineClient: client,
+      },
+    });
+    const addInput = screen.getByTestId('checklist-add-input');
+    await fireEvent.input(addInput, { target: { value: 'Third' } });
+    await fireEvent.keyDown(addInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      const reorders = dispatched.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as Array<{ item_id: string; position: string; context: { checklist: string } }>;
+      expect(reorders).toHaveLength(3);
+      const thirdUpsert = dispatched.find(
+        (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
+      ) as { item_id: string };
+      const allItems = [...initial, makeStep(thirdUpsert.item_id, 'Third', false, 't1', 3)];
+      const orderEntries: OrderEntry[] = reorders.map((r) => ({
+        context: r.context,
+        item_id: r.item_id,
+        position: r.position,
+        updated_at: 10,
+      }));
+      expect(sortChecklistItems('t1', allItems, orderEntries).map((s) => s.text)).toEqual([
+        'First',
+        'Second',
+        'Third',
+      ]);
+    });
+
+    // 2. Tight collided bounds ("a" vs "a0") cleanly re-index affected span so order stays valid
+    const { client: client2, dispatched: dispatched2 } = makeMockEngine();
+    const tightItems = [
+      makeStep('k1', 'One', false, 't2', 1),
+      makeStep('k2', 'Two', false, 't2', 2),
+    ];
+    const tightOrders: OrderEntry[] = [
+      { context: { checklist: 't2' }, item_id: 'k1', position: 'a', updated_at: 1 },
+      { context: { checklist: 't2' }, item_id: 'k2', position: 'a0', updated_at: 1 },
+    ];
+    render(ChecklistEditor, {
+      props: {
+        taskId: 't2',
+        items: tightItems,
+        orderEntries: tightOrders,
+        engineClient: client2,
+      },
+    });
+    const k1Input = screen.getByTestId('checklist-step-input-k1');
+    await fireEvent.paste(k1Input, {
+      clipboardData: { getData: () => '- Mid A\n- Mid B' },
+    });
+
+    await waitFor(() => {
+      const reorders = dispatched2.filter(
+        (a) => (a as unknown as { type: string }).type === 'reorder_item',
+      ) as Array<{ item_id: string; position: string; context: { checklist: string } }>;
+      expect(reorders.length).toBeGreaterThanOrEqual(3);
+      const upserts = dispatched2.filter(
+        (a) => (a as unknown as { type: string }).type === 'upsert_checklist_item',
+      ) as Array<{ item_id: string; text: string }>;
+      const allItems = [
+        ...tightItems,
+        ...upserts.map((u, idx) => makeStep(u.item_id, u.text, false, 't2', 10 + idx)),
+      ];
+      const mergedOrders = new Map(tightOrders.map((o) => [o.item_id, o]));
+      for (const r of reorders) {
+        mergedOrders.set(r.item_id, {
+          context: r.context,
+          item_id: r.item_id,
+          position: r.position,
+          updated_at: 20,
+        });
+      }
+      expect(
+        sortChecklistItems('t2', allItems, Array.from(mergedOrders.values())).map((s) => s.text),
+      ).toEqual(['One', 'Mid A', 'Mid B', 'Two']);
+    });
   });
 });

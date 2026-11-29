@@ -1,7 +1,8 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
-  import type { EngineClient } from '../../lib/engine/client';
+  import type { EngineClient, OrderEntry } from '../../lib/engine/client';
   import {
+    buildOrderKeysBetween,
     buildSequenceOrderKeys,
     dispatchDeleteChecklistItem,
     dispatchReorderChecklistItem,
@@ -25,6 +26,7 @@
   interface Props {
     taskId: string;
     items?: ChecklistItemEntity[];
+    orderEntries?: readonly OrderEntry[];
     engineClient?: EngineClient | null;
     onMutated?: () => void | Promise<void>;
     onChange?: (items: ChecklistItemEntity[]) => void;
@@ -33,13 +35,18 @@
   let {
     taskId,
     items = $bindable([]),
+    orderEntries = [],
     engineClient = null,
     onMutated,
     onChange,
   }: Props = $props();
 
+  let trackedTaskId = $state('');
   let steps = $state<DraftStep[]>([]);
   let newStepText = $state('');
+  let focusedStepId = $state<string | null>(null);
+  let focusedStepBaseline = '';
+  let deferredItems: ChecklistItemEntity[] | null = null;
   let dragFromIndex = $state<number | null>(null);
   let dragOverIndex = $state<number | null>(null);
   const inputEls: Record<string, HTMLInputElement> = {};
@@ -62,9 +69,62 @@
       .map(({ persisted: _persisted, ...rest }) => rest);
   }
 
-  // Sync external items updates while keeping unsaved empty drafts if active
+  function adoptRemoteStepTextInPlace(
+    stepId: string,
+    remoteItems: readonly ChecklistItemEntity[],
+  ): void {
+    const remote = remoteItems.find((item) => item.id === stepId);
+    const local = steps.find((s) => s.id === stepId);
+    if (!remote || !local) return;
+    local.text = remote.text;
+    local.completed = remote.completed;
+    lastSavedText[stepId] = remote.text;
+  }
+
+  function applyDeferredItems(justCommitted?: { id: string; text: string }): void {
+    if (deferredItems === null) return;
+    const pending = deferredItems;
+    deferredItems = null;
+    const incoming = toDrafts(pending);
+    if (justCommitted) {
+      const target = incoming.find((s) => s.id === justCommitted.id);
+      if (target) {
+        target.text = justCommitted.text;
+        lastSavedText[justCommitted.id] = justCommitted.text;
+      }
+    }
+    const incomingIds = new Set(incoming.map((i) => i.id));
+    const unsavedDrafts = steps.filter((s) => !s.persisted && !incomingIds.has(s.id));
+    if (unsavedDrafts.length === 0) {
+      steps = incoming;
+    }
+  }
+
+  // Sync external items updates while protecting focused step value/caret/order and unsaved drafts.
   $effect(() => {
-    const incoming = toDrafts(items);
+    const currentTaskId = taskId;
+    const incomingItems = items;
+
+    if (trackedTaskId !== currentTaskId) {
+      trackedTaskId = currentTaskId;
+      focusedStepId = null;
+      focusedStepBaseline = '';
+      deferredItems = null;
+      newStepText = '';
+      for (const key of Object.keys(lastSavedText)) {
+        delete lastSavedText[key];
+      }
+      steps = toDrafts(incomingItems);
+      return;
+    }
+
+    if (untrack(() => focusedStepId) !== null) {
+      deferredItems = incomingItems;
+      return;
+    }
+
+    deferredItems = null;
+    const incoming = toDrafts(incomingItems);
     const incomingIds = new Set(incoming.map((i) => i.id));
     const unsavedDrafts = untrack(() => steps).filter(
       (s) => !s.persisted && !incomingIds.has(s.id),
@@ -118,13 +178,16 @@
     onChange?.(next);
   }
 
-  async function persistOrder(orderedSteps: readonly DraftStep[]): Promise<boolean> {
+  async function persistOrder(
+    orderedSteps: readonly DraftStep[],
+    capturedTaskId = taskId,
+  ): Promise<boolean> {
     const persistable = orderedSteps.filter((s) => s.persisted && s.text.trim().length > 0);
     const keys = buildSequenceOrderKeys(persistable.length);
     let anyDispatched = false;
     for (let i = 0; i < persistable.length; i += 1) {
       const res = await dispatchReorderChecklistItem(engineClient, {
-        taskId,
+        taskId: capturedTaskId,
         itemId: persistable[i]!.id,
         position: keys[i]!,
       });
@@ -133,45 +196,275 @@
     return anyDispatched;
   }
 
-  async function commitStepText(step: DraftStep): Promise<void> {
-    if (committingIds[step.id]) return;
+  function resolveLatestCompleted(step: DraftStep): boolean {
+    const liveSource = deferredItems ?? items;
+    const liveItem = liveSource.find((item) => item.id === step.id);
+    return liveItem ? liveItem.completed : step.completed;
+  }
+
+  function buildMergedOrderForInsertion(
+    anchorStepId: string | null,
+    insertedSteps: readonly DraftStep[],
+    liveBase: readonly ChecklistItemEntity[],
+    insertAtStartWhenNoAnchor = false,
+  ): DraftStep[] {
+    const insertedById: Record<string, DraftStep> = {};
+    for (const s of insertedSteps) {
+      insertedById[s.id] = s;
+    }
+    const localById: Record<string, DraftStep> = {};
+    for (const s of steps) {
+      localById[s.id] = s;
+    }
+    const ordered: DraftStep[] = [];
+    const seen: Record<string, true> = {};
+
+    if (anchorStepId === null && insertAtStartWhenNoAnchor) {
+      for (const ins of insertedSteps) {
+        if (!seen[ins.id]) {
+          ordered.push(ins);
+          seen[ins.id] = true;
+        }
+      }
+    }
+
+    for (const remote of liveBase) {
+      if (insertedById[remote.id]) continue;
+      const local = localById[remote.id];
+      ordered.push(
+        local
+          ? { ...local, completed: remote.completed, persisted: true }
+          : { ...remote, persisted: true },
+      );
+      seen[remote.id] = true;
+      if (anchorStepId !== null && remote.id === anchorStepId) {
+        for (const ins of insertedSteps) {
+          if (!seen[ins.id]) {
+            ordered.push(ins);
+            seen[ins.id] = true;
+          }
+        }
+      }
+    }
+
+    for (const ins of insertedSteps) {
+      if (!seen[ins.id]) {
+        ordered.push(ins);
+        seen[ins.id] = true;
+      }
+    }
+
+    return ordered;
+  }
+
+  function findNearestPersistedBefore(source: readonly DraftStep[], idx: number): string | null {
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const candidate = source[i];
+      if (candidate && candidate.persisted) {
+        return candidate.id;
+      }
+    }
+    return null;
+  }
+
+  function getChecklistOrderPositions(capturedTaskId: string): Record<string, string> {
+    const posById: Record<string, string> = {};
+    for (const entry of orderEntries) {
+      if (
+        typeof entry.context === 'object' &&
+        entry.context !== null &&
+        'checklist' in entry.context &&
+        entry.context.checklist === capturedTaskId
+      ) {
+        posById[entry.item_id] = entry.position;
+      }
+    }
+    return posById;
+  }
+
+  async function persistInsertedStepsOrder(
+    insertedSteps: readonly DraftStep[],
+    anchorStepId: string | null,
+    insertAtStartWhenNoAnchor: boolean,
+    liveBase: readonly ChecklistItemEntity[],
+    capturedTaskId: string,
+  ): Promise<boolean> {
+    const persistableNew = insertedSteps.filter((s) => s.persisted && s.text.trim().length > 0);
+    if (persistableNew.length === 0) return false;
+
+    const insertedIdMap: Record<string, true> = {};
+    for (const s of persistableNew) {
+      insertedIdMap[s.id] = true;
+    }
+    const existingLive = liveBase.filter((item) => !insertedIdMap[item.id]);
+    const posById = getChecklistOrderPositions(capturedTaskId);
+
+    // Determine exact insertion index in `existingLive`.
+    let insertPos = existingLive.length;
+    if (anchorStepId !== null) {
+      const anchorIdx = existingLive.findIndex((item) => item.id === anchorStepId);
+      if (anchorIdx >= 0) {
+        insertPos = anchorIdx + 1;
+      }
+    } else if (insertAtStartWhenNoAnchor) {
+      insertPos = 0;
+    }
+
+    // Because `sortChecklistItems` places keyed rows before unkeyed rows, include any
+    // unkeyed existing rows preceding `insertPos` so inserted steps remain below them.
+    let startIdx = insertPos;
+    while (startIdx > 0 && posById[existingLive[startIdx - 1]!.id] === undefined) {
+      startIdx -= 1;
+    }
+    let endIdx = insertPos;
+
+    let spanItems: Array<{ id: string }> = [];
+    let keys: string[] = [];
+    while (true) {
+      const prevKey = startIdx > 0 ? (posById[existingLive[startIdx - 1]!.id] ?? null) : null;
+      const nextKey = endIdx < existingLive.length ? (posById[existingLive[endIdx]!.id] ?? null) : null;
+      spanItems = [
+        ...existingLive.slice(startIdx, insertPos),
+        ...persistableNew,
+        ...existingLive.slice(insertPos, endIdx),
+      ];
+      const computed = buildOrderKeysBetween(prevKey, nextKey, spanItems.length);
+      if (computed !== null) {
+        keys = computed;
+        break;
+      }
+      // Collided/tight bounds (e.g. "a" vs "a0"): expand affected span minimally.
+      if (endIdx < existingLive.length && posById[existingLive[endIdx]!.id] !== undefined) {
+        endIdx += 1;
+      } else if (startIdx > 0) {
+        startIdx -= 1;
+      } else {
+        keys = buildSequenceOrderKeys(spanItems.length);
+        break;
+      }
+    }
+
+    let anyDispatched = false;
+    for (let i = 0; i < spanItems.length; i += 1) {
+      const res = await dispatchReorderChecklistItem(engineClient, {
+        taskId: capturedTaskId,
+        itemId: spanItems[i]!.id,
+        position: keys[i]!,
+      });
+      if (res.dispatched) anyDispatched = true;
+    }
+    return anyDispatched;
+  }
+
+  async function commitStepText(step: DraftStep, baselineOverride?: string): Promise<void> {
+    const capturedTaskId = taskId;
+    const capturedStepId = step.id;
+    const capturedCompleted = resolveLatestCompleted(step);
+    if (committingIds[capturedStepId]) return;
     const trimmed = step.text.trim();
     if (!trimmed) {
       if (step.persisted) {
-        await removeStep(step.id, false);
+        await removeStep(capturedStepId, false);
       } else {
         // Prune empty unpersisted drafts on blur so prop sync is never blocked
-        steps = steps.filter((s) => s.id !== step.id);
+        steps = steps.filter((s) => s.id !== capturedStepId);
       }
       return;
     }
-    if (step.persisted && lastSavedText[step.id] === trimmed) {
+    const baseline =
+      baselineOverride !== undefined ? baselineOverride : (lastSavedText[capturedStepId] ?? '');
+    if (step.persisted && trimmed === baseline) {
       step.text = trimmed;
       return;
     }
 
-    committingIds[step.id] = true;
+    committingIds[capturedStepId] = true;
     try {
+      const stepIdx = steps.findIndex((s) => s.id === capturedStepId);
+      const prevPersistedId = stepIdx >= 0 ? findNearestPersistedBefore(steps, stepIdx) : null;
       step.text = trimmed;
+      step.completed = capturedCompleted;
       step.updated_at = Date.now();
-      const res = await dispatchUpsertChecklistItem(engineClient, {
-        itemId: step.id,
-        taskId,
-        text: trimmed,
-        completed: step.completed,
-      });
       const wasNew = !step.persisted;
+      const res = await dispatchUpsertChecklistItem(engineClient, {
+        itemId: capturedStepId,
+        taskId: capturedTaskId,
+        text: trimmed,
+        completed: capturedCompleted,
+      });
       step.persisted = true;
-      lastSavedText[step.id] = trimmed;
-      emitLocal();
-      if (res.dispatched) {
-        if (wasNew) {
-          await persistOrder(steps);
+      lastSavedText[capturedStepId] = trimmed;
+      if (focusedStepId === capturedStepId) {
+        focusedStepBaseline = trimmed;
+      }
+      if (trackedTaskId === capturedTaskId) {
+        const liveBaseForOrder = deferredItems;
+        if (!liveBaseForOrder) {
+          emitLocal();
         }
+        if (res.dispatched) {
+          if (wasNew) {
+            await persistInsertedStepsOrder(
+              [step],
+              prevPersistedId,
+              prevPersistedId === null,
+              liveBaseForOrder ?? items,
+              capturedTaskId,
+            );
+          }
+          await onMutated?.();
+        }
+      } else if (res.dispatched) {
         await onMutated?.();
       }
     } finally {
-      delete committingIds[step.id];
+      delete committingIds[capturedStepId];
+    }
+  }
+
+  function handleStepFocus(step: DraftStep): void {
+    focusedStepId = step.id;
+    focusedStepBaseline = step.text;
+  }
+
+  async function handleStepBlur(step: DraftStep, event: FocusEvent): Promise<void> {
+    const related = event.relatedTarget;
+    const movingWithinChecklist =
+      related instanceof HTMLInputElement && Object.values(inputEls).includes(related);
+    const wasFocused = focusedStepId === step.id;
+    const baseline = wasFocused ? focusedStepBaseline : (lastSavedText[step.id] ?? '');
+
+    if (wasFocused) {
+      focusedStepId = null;
+      focusedStepBaseline = '';
+    }
+
+    const trimmed = step.text.trim();
+    if (!trimmed) {
+      await commitStepText(step, baseline);
+      if (!movingWithinChecklist && focusedStepId === null && deferredItems !== null) {
+        applyDeferredItems();
+      }
+      return;
+    }
+
+    if (step.persisted && trimmed === baseline) {
+      // Clean blur: never upsert unchanged step; adopt remote text and deferred order.
+      step.text = trimmed;
+      if (deferredItems !== null) {
+        if (movingWithinChecklist) {
+          adoptRemoteStepTextInPlace(step.id, deferredItems);
+        } else if (focusedStepId === null) {
+          applyDeferredItems();
+        }
+      }
+      return;
+    }
+
+    const committedId = step.id;
+    await commitStepText(step, baseline);
+    if (!movingWithinChecklist && focusedStepId === null && deferredItems !== null) {
+      applyDeferredItems({ id: committedId, text: trimmed });
     }
   }
 
@@ -190,11 +483,12 @@
   }
 
   async function insertStepBelow(index: number): Promise<void> {
+    const capturedTaskId = taskId;
     const current = steps[index];
     const now = Date.now();
     const created: DraftStep = {
       id: generateChecklistId(),
-      task_id: taskId,
+      task_id: capturedTaskId,
       text: '',
       completed: false,
       created_at: now,
@@ -214,7 +508,9 @@
     ) {
       await commitStepText(current);
     }
-    await focusStep(created.id);
+    if (trackedTaskId === capturedTaskId) {
+      await focusStep(created.id);
+    }
   }
 
   async function removeStep(stepId: string, shouldFocusAdjacent = true): Promise<void> {
@@ -223,6 +519,11 @@
     const target = steps[idx]!;
     const focusTargetId =
       idx > 0 ? steps[idx - 1]?.id : steps[idx + 1]?.id;
+
+    if (focusedStepId === stepId) {
+      focusedStepId = null;
+      focusedStepBaseline = '';
+    }
 
     steps = steps.filter((s) => s.id !== stepId);
     emitLocal();
@@ -240,6 +541,7 @@
   }
 
   async function reorderSteps(fromIndex: number, toIndex: number): Promise<void> {
+    const capturedTaskId = taskId;
     if (
       fromIndex === toIndex ||
       fromIndex < 0 ||
@@ -256,7 +558,7 @@
     steps = next;
     emitLocal();
 
-    const dispatched = await persistOrder(steps);
+    const dispatched = await persistOrder(steps, capturedTaskId);
     if (dispatched) {
       await onMutated?.();
     }
@@ -264,10 +566,15 @@
 
   async function insertPastedLinesAt(index: number, lines: string[]): Promise<void> {
     if (lines.length === 0) return;
+    const capturedTaskId = taskId;
     const now = Date.now();
     const next = [...steps];
     const current = next[index];
-    let insertStart = index + 1;
+    const anchorWasNew = Boolean(
+      current && (!current.persisted || !items.some((item) => item.id === current.id)),
+    );
+    const prevPersistedId = findNearestPersistedBefore(next, index);
+    const insertStart = index + 1;
     let remaining = lines;
 
     if (current && current.text.trim() === '') {
@@ -278,7 +585,7 @@
 
     const created: DraftStep[] = remaining.map((text, offset) => ({
       id: generateChecklistId(),
-      task_id: taskId,
+      task_id: capturedTaskId,
       text,
       completed: false,
       created_at: now + offset + 1,
@@ -291,41 +598,80 @@
     }
     steps = next;
 
-    const toPersist = [
-      ...(current && current.text.trim() ? [current] : []),
-      ...created,
-    ];
+    const currentDirty = Boolean(
+      current &&
+        current.text.trim() &&
+        (!current.persisted || lastSavedText[current.id] !== current.text.trim()),
+    );
+    const toPersist = [...(currentDirty && current ? [current] : []), ...created];
     let anyDispatched = false;
     for (const step of toPersist) {
+      const trimmed = step.text.trim();
+      const latestCompleted = resolveLatestCompleted(step);
+      step.completed = latestCompleted;
       const res = await dispatchUpsertChecklistItem(engineClient, {
         itemId: step.id,
-        taskId,
-        text: step.text.trim(),
-        completed: step.completed,
+        taskId: capturedTaskId,
+        text: trimmed,
+        completed: latestCompleted,
       });
       step.persisted = true;
+      lastSavedText[step.id] = trimmed;
+      if (focusedStepId === step.id) {
+        focusedStepBaseline = trimmed;
+      }
       if (res.dispatched) anyDispatched = true;
     }
 
-    emitLocal();
-    if (anyDispatched) {
-      await persistOrder(steps);
-      await onMutated?.();
-    }
+    if (trackedTaskId === capturedTaskId) {
+      // Read the CURRENT live items prop AFTER awaiting upserts; position ONLY newly inserted
+      // steps (plus newly created anchor) using fractional midpoint keys without rewriting
+      // existing untouched steps' order keys.
+      const hadDeferred = deferredItems !== null;
+      const liveBaseAfterAwait = deferredItems ?? items;
+      const insertedSteps =
+        current && anchorWasNew && current.text.trim() ? [current, ...created] : created;
+      const anchorId = anchorWasNew ? prevPersistedId : (current?.id ?? null);
+      const insertAtStart = anchorWasNew && prevPersistedId === null;
 
-    const lastTarget = created[created.length - 1] ?? current;
-    if (lastTarget) {
-      await focusStep(lastTarget.id);
+      if (hadDeferred) {
+        const merged = buildMergedOrderForInsertion(
+          anchorId,
+          insertedSteps,
+          liveBaseAfterAwait,
+          insertAtStart,
+        );
+        deferredItems = toEntities(merged);
+      } else {
+        emitLocal();
+      }
+      if (anyDispatched) {
+        await persistInsertedStepsOrder(
+          insertedSteps,
+          anchorId,
+          insertAtStart,
+          liveBaseAfterAwait,
+          capturedTaskId,
+        );
+        await onMutated?.();
+      }
+      const lastTarget = created[created.length - 1] ?? current;
+      if (lastTarget) {
+        await focusStep(lastTarget.id);
+      }
+    } else if (anyDispatched) {
+      await onMutated?.();
     }
   }
 
   async function appendStepsFromFooter(lines: string[]): Promise<void> {
     const clean = lines.map((l) => l.trim()).filter(Boolean);
     if (clean.length === 0) return;
+    const capturedTaskId = taskId;
     const now = Date.now();
     const created: DraftStep[] = clean.map((text, offset) => ({
       id: generateChecklistId(),
-      task_id: taskId,
+      task_id: capturedTaskId,
       text,
       completed: false,
       created_at: now + offset,
@@ -340,17 +686,29 @@
     for (const step of created) {
       const res = await dispatchUpsertChecklistItem(engineClient, {
         itemId: step.id,
-        taskId,
+        taskId: capturedTaskId,
         text: step.text,
         completed: false,
       });
       step.persisted = true;
+      lastSavedText[step.id] = step.text;
       if (res.dispatched) anyDispatched = true;
     }
 
-    emitLocal();
-    if (anyDispatched) {
-      await persistOrder(steps);
+    if (trackedTaskId === capturedTaskId) {
+      const hadDeferred = deferredItems !== null;
+      const liveBaseAfterAwait = deferredItems ?? items;
+      if (hadDeferred) {
+        const merged = buildMergedOrderForInsertion(null, created, liveBaseAfterAwait);
+        deferredItems = toEntities(merged);
+      } else {
+        emitLocal();
+      }
+      if (anyDispatched) {
+        await persistInsertedStepsOrder(created, null, false, liveBaseAfterAwait, capturedTaskId);
+        await onMutated?.();
+      }
+    } else if (anyDispatched) {
       await onMutated?.();
     }
   }
@@ -526,7 +884,8 @@
           placeholder="Step…"
           aria-label={`Checklist step ${index + 1}`}
           bind:value={step.text}
-          onblur={() => void commitStepText(step)}
+          onfocus={() => handleStepFocus(step)}
+          onblur={(e) => void handleStepBlur(step, e)}
           onkeydown={(e) => handleStepKeyDown(index, step, e)}
           onpaste={(e) => handleStepPaste(index, e)}
         />

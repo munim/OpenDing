@@ -1,5 +1,13 @@
 <script lang="ts">
-  import { onDestroy, onMount, type Snippet } from 'svelte';
+  import { onMount, untrack, type Snippet } from 'svelte';
+  import {
+    clearFieldDraftByKey,
+    getDraftScope,
+    loadFieldDraftWithMeta,
+    makeDraftKey,
+    resolveFieldDraftKey,
+    saveFieldDraft,
+  } from '../../lib/drafts';
   import type {
     Area,
     PlanningBucket,
@@ -57,7 +65,13 @@
     reminder?: ReminderEntity;
     repeatTemplate?: RepeatTemplateEntity;
     debounceMs?: number;
-    onSaveContent: (taskId: string, patch: { title: string; notes: string }) => void | Promise<void>;
+    readOnly?: boolean;
+    draftScope?: string;
+    onSaveContent: (
+      taskId: string,
+      patch: { title?: string; notes?: string },
+      originScope?: string,
+    ) => boolean | void | Promise<boolean | void>;
     onToggleComplete: (taskId: string) => void | Promise<void>;
     onSelectWhen: (taskId: string, planning: PlanningBucket, evening: boolean) => void | Promise<void>;
     onClearWhen: (taskId: string) => void | Promise<void>;
@@ -98,7 +112,8 @@
     checklistItems = [],
     reminder,
     repeatTemplate,
-    debounceMs = 250,
+    readOnly = false,
+    draftScope,
     onSaveContent,
     onToggleComplete,
     onSelectWhen,
@@ -129,19 +144,161 @@
   let actionsSheetOpen = $state(false);
 
   let trackedTaskId = $state('');
-  let initialTitle = $state('');
-  let initialNotes = $state('');
+  let trackedDraftScope = '';
+  let trackedReadOnly = false;
+  let lastCommittedTitle = $state('');
+  let lastCommittedNotes = $state('');
   let draftTitle = $state('');
   let draftNotes = $state('');
-  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let titleFocused = $state(false);
+  let notesFocused = $state(false);
+  let titleDraftKey: string | null = null;
+  let titleDraftToken: string | null = null;
+  let notesDraftKey: string | null = null;
+  let notesDraftToken: string | null = null;
+  const pendingFieldSaves: Record<string, number> = {};
+  const pendingTitleTokens: Record<string, true> = {};
+  const pendingNotesTokens: Record<string, true> = {};
+  let canceling = false;
+  const pendingSavesByTask: Record<string, Promise<boolean>> = {};
+
+  function pendingFieldKey(scope: string, taskId: string, field: 'title' | 'notes'): string {
+    return `${scope}:${taskId}:${field}`;
+  }
+
+  function hasPendingFieldSave(scope: string, taskId: string, field: 'title' | 'notes'): boolean {
+    return (pendingFieldSaves[pendingFieldKey(scope, taskId, field)] ?? 0) > 0;
+  }
+
+  function adjustPendingFieldSave(
+    scope: string,
+    taskId: string,
+    field: 'title' | 'notes',
+    delta: number,
+  ): void {
+    const key = pendingFieldKey(scope, taskId, field);
+    const next = (pendingFieldSaves[key] ?? 0) + delta;
+    if (next <= 0) {
+      delete pendingFieldSaves[key];
+    } else {
+      pendingFieldSaves[key] = next;
+    }
+  }
+
+  function syncFocusFromDom(isReadOnly: boolean): void {
+    if (isReadOnly || typeof document === 'undefined') {
+      titleFocused = false;
+      notesFocused = false;
+      return;
+    }
+    const activeEl = document.activeElement;
+    titleFocused = Boolean(titleInputEl && activeEl === titleInputEl);
+    notesFocused = Boolean(
+      notesWrapEl &&
+        activeEl instanceof Element &&
+        notesWrapEl.contains(activeEl) &&
+        (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement),
+    );
+  }
 
   $effect(() => {
-    if (trackedTaskId !== task.id) {
-      trackedTaskId = task.id;
-      initialTitle = task.title;
-      initialNotes = task.notes;
-      draftTitle = task.title;
-      draftNotes = task.notes;
+    const currentId = task.id;
+    const incomingTitle = task.title;
+    const incomingNotes = task.notes;
+    const currentReadOnly = readOnly;
+    const currentScope = draftScope ?? getDraftScope();
+
+    const scopeChanged = trackedDraftScope !== '' && trackedDraftScope !== currentScope;
+    if (trackedTaskId !== currentId || scopeChanged) {
+      const prevId = untrack(() => trackedTaskId);
+      const prevReadOnly = trackedReadOnly;
+      const prevScope = trackedDraftScope || currentScope;
+      if (prevId && !prevReadOnly && !scopeChanged) {
+        const prevTitle = untrack(() => draftTitle);
+        const prevNotes = untrack(() => draftNotes);
+        const prevCommittedTitle = untrack(() => lastCommittedTitle);
+        const prevCommittedNotes = untrack(() => lastCommittedNotes);
+        const switchPatch: { title?: string; notes?: string } = {};
+        const trimmedPrevTitle = prevTitle.trim();
+        if (trimmedPrevTitle && trimmedPrevTitle !== prevCommittedTitle) {
+          switchPatch.title = trimmedPrevTitle;
+        }
+        if (prevNotes !== prevCommittedNotes) {
+          switchPatch.notes = prevNotes;
+        }
+        if (switchPatch.title !== undefined || switchPatch.notes !== undefined) {
+          void commitExplicitPatch(
+            prevId,
+            switchPatch,
+            prevCommittedTitle,
+            prevCommittedNotes,
+            titleDraftKey,
+            titleDraftToken,
+            notesDraftKey,
+            notesDraftToken,
+            prevScope,
+          );
+        }
+      }
+
+      trackedTaskId = currentId;
+      trackedDraftScope = currentScope;
+      trackedReadOnly = currentReadOnly;
+      syncFocusFromDom(currentReadOnly);
+      lastCommittedTitle = incomingTitle;
+      lastCommittedNotes = incomingNotes;
+
+      const recoveredTitle = currentReadOnly
+        ? null
+        : loadFieldDraftWithMeta(
+            makeDraftKey('task', currentId, 'title', currentScope),
+            incomingTitle,
+          );
+      const recoveredNotes = currentReadOnly
+        ? null
+        : loadFieldDraftWithMeta(
+            makeDraftKey('task', currentId, 'notes', currentScope),
+            incomingNotes,
+          );
+
+      draftTitle = recoveredTitle?.value ?? incomingTitle;
+      draftNotes = recoveredNotes?.value ?? incomingNotes;
+      titleDraftKey = recoveredTitle?.storageKey ?? null;
+      titleDraftToken = recoveredTitle?.token ?? null;
+      notesDraftKey = recoveredNotes?.storageKey ?? null;
+      notesDraftToken = recoveredNotes?.token ?? null;
+      return;
+    }
+
+    trackedReadOnly = currentReadOnly;
+    if (currentReadOnly) {
+      titleFocused = false;
+      notesFocused = false;
+      draftTitle = incomingTitle;
+      draftNotes = incomingNotes;
+      lastCommittedTitle = incomingTitle;
+      lastCommittedNotes = incomingNotes;
+      titleDraftKey = null;
+      titleDraftToken = null;
+      notesDraftKey = null;
+      notesDraftToken = null;
+      return;
+    }
+
+    const isTitleFocused = untrack(() => titleFocused);
+    const isNotesFocused = untrack(() => notesFocused);
+    const curDraftTitle = untrack(() => draftTitle);
+    const curDraftNotes = untrack(() => draftNotes);
+    const curCommittedTitle = untrack(() => lastCommittedTitle);
+    const curCommittedNotes = untrack(() => lastCommittedNotes);
+
+    if (!isTitleFocused && curDraftTitle === curCommittedTitle && incomingTitle !== curCommittedTitle) {
+      draftTitle = incomingTitle;
+      lastCommittedTitle = incomingTitle;
+    }
+    if (!isNotesFocused && curDraftNotes === curCommittedNotes && incomingNotes !== curCommittedNotes) {
+      draftNotes = incomingNotes;
+      lastCommittedNotes = incomingNotes;
     }
   });
 
@@ -164,48 +321,304 @@
   const repeatConfig = $derived(parseRepeatConfig(repeatTemplate));
   const hasActiveRepeat = $derived(repeatConfig.cadence !== 'none' && !repeatConfig.stopped);
 
-  function clearSaveTimer(): void {
-    if (saveTimer !== null) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
+  function commitExplicitPatch(
+    targetTaskId: string,
+    patch: { title?: string; notes?: string },
+    prevCommittedTitle: string,
+    prevCommittedNotes: string,
+    capturedTitleKey: string | null,
+    capturedTitleToken: string | null,
+    capturedNotesKey: string | null,
+    capturedNotesToken: string | null,
+    capturedScope: string,
+  ): boolean | Promise<boolean> {
+    const hasTitle = patch.title !== undefined;
+    const hasNotes = patch.notes !== undefined;
+    if (hasTitle) {
+      adjustPendingFieldSave(capturedScope, targetTaskId, 'title', 1);
+      if (capturedTitleToken) pendingTitleTokens[capturedTitleToken] = true;
+    }
+    if (hasNotes) {
+      adjustPendingFieldSave(capturedScope, targetTaskId, 'notes', 1);
+      if (capturedNotesToken) pendingNotesTokens[capturedNotesToken] = true;
+    }
+
+    const releasePending = (): void => {
+      if (hasTitle) {
+        adjustPendingFieldSave(capturedScope, targetTaskId, 'title', -1);
+        if (capturedTitleToken) delete pendingTitleTokens[capturedTitleToken];
+      }
+      if (hasNotes) {
+        adjustPendingFieldSave(capturedScope, targetTaskId, 'notes', -1);
+        if (capturedNotesToken) delete pendingNotesTokens[capturedNotesToken];
+      }
+    };
+
+    const onSuccess = (): boolean => {
+      releasePending();
+      if (hasTitle && capturedTitleKey && capturedTitleToken) {
+        clearFieldDraftByKey(capturedTitleKey, capturedTitleToken);
+        if (trackedTaskId === targetTaskId && titleDraftToken === capturedTitleToken) {
+          titleDraftKey = null;
+          titleDraftToken = null;
+        }
+      }
+      if (hasNotes && capturedNotesKey && capturedNotesToken) {
+        clearFieldDraftByKey(capturedNotesKey, capturedNotesToken);
+        if (trackedTaskId === targetTaskId && notesDraftToken === capturedNotesToken) {
+          notesDraftKey = null;
+          notesDraftToken = null;
+        }
+      }
+      return true;
+    };
+
+    const onError = (): boolean => {
+      releasePending();
+      if (trackedTaskId === targetTaskId) {
+        if (hasTitle && lastCommittedTitle === patch.title) {
+          lastCommittedTitle = prevCommittedTitle;
+        }
+        if (hasNotes && lastCommittedNotes === patch.notes) {
+          lastCommittedNotes = prevCommittedNotes;
+        }
+      }
+      return false;
+    };
+
+    try {
+      const result =
+        draftScope !== undefined
+          ? onSaveContent(targetTaskId, patch, capturedScope)
+          : onSaveContent(targetTaskId, patch);
+      if (result && typeof (result as PromiseLike<boolean | void>).then === 'function') {
+        const prevForTask = pendingSavesByTask[targetTaskId];
+        const savePromise = Promise.resolve(result).then(
+          (ok) => (ok === false ? onError() : onSuccess()),
+          () => onError(),
+        );
+        const tracked = (
+          prevForTask
+            ? prevForTask.then(
+                (prevOk) => savePromise.then((currOk) => prevOk && currOk),
+                () => savePromise.then(() => false),
+              )
+            : savePromise
+        ).finally(() => {
+          if (pendingSavesByTask[targetTaskId] === tracked) {
+            delete pendingSavesByTask[targetTaskId];
+          }
+        });
+        pendingSavesByTask[targetTaskId] = tracked;
+        return tracked;
+      }
+      if (result === false) {
+        return onError();
+      }
+      return onSuccess();
+    } catch {
+      return onError();
     }
   }
 
-  async function flushSave(): Promise<void> {
-    clearSaveTimer();
-    const nextTitle = draftTitle.trim() || task.title;
-    const nextNotes = draftNotes;
-    if (nextTitle === task.title && nextNotes === task.notes) return;
-    await onSaveContent(task.id, { title: nextTitle, notes: nextNotes });
+  function commitFields(fields: { title?: boolean; notes?: boolean }): boolean | Promise<boolean> {
+    if (readOnly) return true;
+    const targetTaskId = trackedTaskId || task.id;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
+    const capturedRawTitle = draftTitle;
+    const capturedRawNotes = draftNotes;
+    const prevTitle = lastCommittedTitle;
+    const prevNotes = lastCommittedNotes;
+    const capturedTitleKey = titleDraftKey;
+    const capturedTitleToken = titleDraftToken;
+    const capturedNotesKey = notesDraftKey;
+    const capturedNotesToken = notesDraftToken;
+    const patch: { title?: string; notes?: string } = {};
+
+    if (fields.title) {
+      const nextTitle = capturedRawTitle.trim() || prevTitle || task.title;
+      if (nextTitle !== prevTitle) {
+        patch.title = nextTitle;
+        lastCommittedTitle = nextTitle;
+      }
+    }
+
+    if (fields.notes) {
+      if (capturedRawNotes !== prevNotes) {
+        patch.notes = capturedRawNotes;
+        lastCommittedNotes = capturedRawNotes;
+      }
+    }
+
+    if (patch.title === undefined && patch.notes === undefined) return true;
+    return commitExplicitPatch(
+      targetTaskId,
+      patch,
+      prevTitle,
+      prevNotes,
+      capturedTitleKey,
+      capturedTitleToken,
+      capturedNotesKey,
+      capturedNotesToken,
+      capturedScope,
+    );
   }
 
-  function scheduleSave(): void {
-    clearSaveTimer();
-    saveTimer = setTimeout(() => {
-      saveTimer = null;
-      void flushSave();
-    }, debounceMs);
+  function hasDirtyContent(): boolean {
+    const currentId = trackedTaskId || task.id;
+    if (pendingSavesByTask[currentId] !== undefined) return true;
+    if (readOnly) return false;
+    const nextTitle = draftTitle.trim() || lastCommittedTitle || task.title;
+    return nextTitle !== lastCommittedTitle || draftNotes !== lastCommittedNotes;
+  }
+
+  function flushSave(): Promise<boolean> {
+    const currentId = trackedTaskId || task.id;
+    const next = commitFields({ title: true, notes: true });
+    if (next && typeof (next as PromiseLike<boolean>).then === 'function') {
+      return Promise.resolve(next);
+    }
+    if (next === false) {
+      return Promise.resolve(false);
+    }
+    const inFlightForTask = pendingSavesByTask[currentId];
+    if (inFlightForTask) return inFlightForTask;
+    return Promise.resolve(true);
+  }
+
+  function handleTitleFocus(): void {
+    canceling = false;
+    if (notesFocused) {
+      notesFocused = false;
+      void commitFields({ notes: true });
+    }
+    titleFocused = true;
+  }
+
+  async function handleTitleBlur(): Promise<void> {
+    titleFocused = false;
+    if (canceling || readOnly) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeTaskId = trackedTaskId || task.id;
+    const trimmed = draftTitle.trim();
+    if (!trimmed || trimmed === lastCommittedTitle) {
+      if (hasPendingFieldSave(activeScope, activeTaskId, 'title')) return;
+      draftTitle = task.title;
+      lastCommittedTitle = task.title;
+      if (titleDraftKey && titleDraftToken) {
+        clearFieldDraftByKey(titleDraftKey, titleDraftToken);
+      }
+      titleDraftKey = null;
+      titleDraftToken = null;
+      return;
+    }
+    await commitFields({ title: true });
+  }
+
+  function handleNotesFocus(): void {
+    canceling = false;
+    if (titleFocused) {
+      titleFocused = false;
+      void commitFields({ title: true });
+    }
+    notesFocused = true;
+  }
+
+  function handleNotesFocusIn(event: FocusEvent): void {
+    if (
+      event.target instanceof HTMLTextAreaElement ||
+      event.target instanceof HTMLInputElement
+    ) {
+      handleNotesFocus();
+    }
+  }
+
+  async function handleNotesBlur(nextValue?: string): Promise<void> {
+    notesFocused = false;
+    if (canceling || readOnly) return;
+    if (nextValue !== undefined && nextValue !== draftNotes) {
+      handleNotesInput(nextValue);
+    }
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeTaskId = trackedTaskId || task.id;
+    if (draftNotes === lastCommittedNotes) {
+      if (hasPendingFieldSave(activeScope, activeTaskId, 'notes')) return;
+      draftNotes = task.notes;
+      lastCommittedNotes = task.notes;
+      if (notesDraftKey && notesDraftToken) {
+        clearFieldDraftByKey(notesDraftKey, notesDraftToken);
+      }
+      notesDraftKey = null;
+      notesDraftToken = null;
+      return;
+    }
+    await commitFields({ notes: true });
+  }
+
+  function handleNotesInput(value: string): void {
+    if (readOnly) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeTaskId = trackedTaskId || task.id;
+    const notesPending = hasPendingFieldSave(activeScope, activeTaskId, 'notes');
+    if (value === draftNotes && notesPending) return;
+    draftNotes = value;
+    const notesStorageKey = resolveFieldDraftKey(
+      makeDraftKey('task', activeTaskId, 'notes', activeScope),
+    );
+    const notesBase = notesPending ? task.notes : lastCommittedNotes;
+    notesDraftToken = saveFieldDraft(notesStorageKey, draftNotes, notesBase, notesDraftToken);
+    notesDraftKey = notesDraftToken ? notesStorageKey : null;
   }
 
   async function handleDone(): Promise<void> {
-    await flushSave();
+    canceling = false;
+    if (!(await flushSave())) return;
     onClose();
   }
 
-  async function handleCancel(): Promise<void> {
-    clearSaveTimer();
-    if (task.title !== initialTitle || task.notes !== initialNotes) {
-      await onSaveContent(task.id, { title: initialTitle, notes: initialNotes });
+  function handleCancel(): void {
+    canceling = false;
+    // Clear any newer uncommitted draft whose revision token is NOT currently in flight.
+    if (titleDraftKey && titleDraftToken && !pendingTitleTokens[titleDraftToken]) {
+      clearFieldDraftByKey(titleDraftKey, titleDraftToken);
     }
+    if (notesDraftKey && notesDraftToken && !pendingNotesTokens[notesDraftToken]) {
+      clearFieldDraftByKey(notesDraftKey, notesDraftToken);
+    }
+    titleDraftKey = null;
+    titleDraftToken = null;
+    notesDraftKey = null;
+    notesDraftToken = null;
+    titleFocused = false;
+    notesFocused = false;
+    draftTitle = task.title;
+    draftNotes = task.notes;
+    lastCommittedTitle = task.title;
+    lastCommittedNotes = task.notes;
     onClose();
   }
 
   onMount(() => {
     titleInputEl?.focus();
-  });
 
-  onDestroy(() => {
-    clearSaveTimer();
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'hidden' && !readOnly) {
+        void flushSave();
+      }
+    };
+
+    const onPageHide = (): void => {
+      if (!readOnly) {
+        void flushSave();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
   });
 </script>
 
@@ -222,9 +635,16 @@
           class="chk mob-ed-chk"
           class:checked={isCompleted}
           class:canceled={isCanceled}
+          disabled={readOnly}
           aria-pressed={isCompleted}
           aria-label={`Toggle "${task.title}"`}
-          onclick={() => void onToggleComplete(task.id)}
+          onclick={() => {
+            if (readOnly) return;
+            const capturedId = task.id;
+            void flushSave().then((ok) => {
+              if (ok) return onToggleComplete(capturedId);
+            });
+          }}
         ></button>
       </div>
 
@@ -236,19 +656,35 @@
           data-testid="inline-task-editor-input"
           aria-label="Edit task title"
           value={draftTitle}
+          readonly={readOnly}
+          disabled={readOnly}
+          onfocus={handleTitleFocus}
           oninput={(event) => {
-            draftTitle = readTitleField(event.currentTarget);
-            scheduleSave();
+            if (readOnly) return;
+            const nextTitle = readTitleField(event.currentTarget);
+            const activeScope = trackedDraftScope || draftScope || getDraftScope();
+            const activeTaskId = trackedTaskId || task.id;
+            const titlePending = hasPendingFieldSave(activeScope, activeTaskId, 'title');
+            if (nextTitle === draftTitle && titlePending) return;
+            draftTitle = nextTitle;
+            const titleStorageKey = resolveFieldDraftKey(
+              makeDraftKey('task', activeTaskId, 'title', activeScope),
+            );
+            const titleBase = titlePending ? task.title : lastCommittedTitle;
+            titleDraftToken = saveFieldDraft(
+              titleStorageKey,
+              draftTitle,
+              titleBase,
+              titleDraftToken,
+            );
+            titleDraftKey = titleDraftToken ? titleStorageKey : null;
           }}
-          onblur={() => void flushSave()}
+          onblur={() => void handleTitleBlur()}
           onkeydown={(event) => {
             if (event.isComposing) return;
-            if (event.key === 'Enter') {
+            if (event.key === 'Enter' || event.key === 'Escape') {
               event.preventDefault();
               void handleDone();
-            } else if (event.key === 'Escape') {
-              event.preventDefault();
-              void handleCancel();
             } else {
               handleTitleArrowDown(event, titleMirrorEl, notesWrapEl);
             }
@@ -260,26 +696,34 @@
       </div>
     </div>
 
-    <div class="mob-ed-notes" bind:this={notesWrapEl}>
+    <div
+      class="mob-ed-notes"
+      bind:this={notesWrapEl}
+      onfocusin={handleNotesFocusIn}
+    >
       {#if notesSlot}
-        {@render notesSlot({
-          task,
-          notes: draftNotes,
-          onChangeNotes: (value) => {
-            draftNotes = value;
-            scheduleSave();
-          },
-          onBlurNotes: () => void flushSave(),
-        })}
+        {#key `${draftScope ?? ''}:${task.id}`}
+          {@render notesSlot({
+            task,
+            notes: draftNotes,
+            readOnly,
+            onFocusNotes: handleNotesFocus,
+            onChangeNotes: handleNotesInput,
+            onBlurNotes: (nextValue) => void handleNotesBlur(nextValue),
+          })}
+        {/key}
       {:else}
         <textarea
           class="mob-ed-notes-area"
           rows="2"
           placeholder="Notes"
           aria-label="Task notes"
-          bind:value={draftNotes}
-          oninput={scheduleSave}
-          onblur={() => void flushSave()}
+          value={draftNotes}
+          readonly={readOnly}
+          disabled={readOnly}
+          onfocus={handleNotesFocus}
+          oninput={(event) => handleNotesInput((event.currentTarget as HTMLTextAreaElement).value)}
+          onblur={() => void handleNotesBlur()}
         ></textarea>
       {/if}
     </div>
@@ -376,7 +820,21 @@
         type="button"
         class="mob-ed-cancel"
         data-testid="inline-task-editor-cancel"
-        onclick={() => void handleCancel()}
+        onpointerdown={(event) => {
+          event.preventDefault();
+          canceling = true;
+        }}
+        onmousedown={(event) => {
+          event.preventDefault();
+          canceling = true;
+        }}
+        onpointercancel={() => {
+          canceling = false;
+        }}
+        onpointerleave={() => {
+          canceling = false;
+        }}
+        onclick={handleCancel}
       >
         Cancel
       </button>
@@ -417,8 +875,20 @@
     {projects}
     {headings}
     currentParent={task.parent}
-    onMove={(parent, processing) => onMoveTask(task.id, parent, processing)}
-    onCreateProjectAndMove={(title) => onCreateProjectAndMove(task.id, title)}
+    onMove={(parent, processing) => {
+      const capturedId = task.id;
+      if (!hasDirtyContent()) return onMoveTask(capturedId, parent, processing);
+      return flushSave().then((ok) => {
+        if (ok) return onMoveTask(capturedId, parent, processing);
+      });
+    }}
+    onCreateProjectAndMove={(title) => {
+      const capturedId = task.id;
+      if (!hasDirtyContent()) return onCreateProjectAndMove(capturedId, title);
+      return flushSave().then((ok) => {
+        if (ok) return onCreateProjectAndMove(capturedId, title);
+      });
+    }}
     onClose={() => (activePicker = null)}
   />
 
@@ -464,9 +934,10 @@
         class="surface-action-row"
         data-testid="mob-act-evening"
         onclick={async () => {
+          const capturedId = task.id;
           actionsSheetOpen = false;
-          await flushSave();
-          await onSelectWhen(task.id, { scheduled: todayIso }, !plan?.evening_intent);
+          if (!(await flushSave())) return;
+          await onSelectWhen(capturedId, { scheduled: todayIso }, !plan?.evening_intent);
         }}
       >
         <span class="surface-action-lead">
@@ -480,9 +951,10 @@
         class="surface-action-row"
         data-testid="mob-act-duplicate"
         onclick={async () => {
+          const capturedId = task.id;
           actionsSheetOpen = false;
-          await flushSave();
-          await onDuplicate(task.id);
+          if (!(await flushSave())) return;
+          await onDuplicate(capturedId);
         }}
       >
         <span class="surface-action-lead">
@@ -496,10 +968,11 @@
         class="surface-action-row"
         data-testid="mob-act-convert"
         onclick={async () => {
+          const capturedId = task.id;
           actionsSheetOpen = false;
-          await flushSave();
+          if (!(await flushSave())) return;
           onClose();
-          await onConvertToProject(task.id);
+          await onConvertToProject(capturedId);
         }}
       >
         <span class="surface-action-lead">
@@ -513,9 +986,10 @@
         class="surface-action-row"
         data-testid="mob-act-cancel"
         onclick={async () => {
+          const capturedId = task.id;
           actionsSheetOpen = false;
-          await flushSave();
-          await onToggleCancel(task.id);
+          if (!(await flushSave())) return;
+          await onToggleCancel(capturedId);
         }}
       >
         <span class="surface-action-lead">
@@ -529,10 +1003,11 @@
         class="surface-action-row danger"
         data-testid="mob-act-trash"
         onclick={async () => {
+          const capturedId = task.id;
           actionsSheetOpen = false;
-          await flushSave();
+          if (!(await flushSave())) return;
           onClose();
-          await onTrash(task.id);
+          await onTrash(capturedId);
         }}
       >
         <span class="surface-action-lead">

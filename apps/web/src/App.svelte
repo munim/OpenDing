@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from 'svelte';
+  import { clearAllFieldDrafts, createScopedSaveQueue, setDraftScope } from './lib/drafts';
   import {
     ChecklistEditor,
     extractChecklistItems,
@@ -435,6 +436,10 @@
         });
       });
     }
+  });
+
+  $effect(() => {
+    setDraftScope(activeUserId || 'local');
   });
 
   $effect(() => {
@@ -1234,6 +1239,7 @@
   }
 
   async function handleWipeLocalCache(): Promise<void> {
+    clearAllFieldDrafts();
     if (!engineClient || !engineReady) return;
     await engineClient.importJson(JSON.stringify(createEmptySnapshot()));
     sharingStore.clear();
@@ -1407,23 +1413,88 @@
     return err instanceof Error ? err.message : String(err);
   }
 
-  async function handleProjectNotesChange(notes: string): Promise<void> {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || activeRouteReadOnly) return;
+  const projectSaveQueue = createScopedSaveQueue();
+
+  function canEditProject(projectId: string): boolean {
+    const targetProject = projectById[projectId];
+    if (!targetProject) return false;
+    return (
+      sharingStore.getUserRole('project', projectId, activeUserId, targetProject.area_id) !==
+      'viewer'
+    );
+  }
+
+  async function executeSaveProjectContent(
+    projectId: string,
+    patch: { title?: string; notes?: string },
+  ): Promise<boolean> {
+    if (!engineClient || !engineReady) return false;
+    const targetProject = projectById[projectId];
+    if (!targetProject) return false;
+    if (!canEditProject(projectId)) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return false;
+    }
+    const nextTitle =
+      patch.title !== undefined && patch.title !== targetProject.title ? patch.title : null;
+    const nextNotes =
+      patch.notes !== undefined && patch.notes !== targetProject.notes ? patch.notes : null;
+    if (nextTitle === null && nextNotes === null) return true;
     try {
       await engineClient.dispatch({
         type: 'update_project',
-        project_id: activeRoute.id,
-        title: null,
-        notes,
+        project_id: projectId,
+        title: nextTitle,
+        notes: nextNotes,
         area_id: 'unchanged',
         planning: null,
         deadline: 'unchanged',
         evening_intent: null,
       });
       await refreshSnapshot();
+      return true;
     } catch (err) {
-      toast.show(`Notes save failed: ${formatError(err)}`);
+      toast.show(
+        nextTitle !== null
+          ? `Rename failed: ${formatError(err)}`
+          : `Notes save failed: ${formatError(err)}`,
+      );
+      throw err;
     }
+  }
+
+  function handleSaveProjectTitle(
+    projectId: string,
+    title: string,
+    originScope?: string,
+  ): Promise<boolean> {
+    return projectSaveQueue.enqueue(
+      projectId,
+      () => executeSaveProjectContent(projectId, { title }),
+      originScope,
+    );
+  }
+
+  function handleSaveProjectNotes(
+    projectId: string,
+    notes: string,
+    originScope?: string,
+  ): Promise<boolean> {
+    return projectSaveQueue.enqueue(
+      projectId,
+      () => executeSaveProjectContent(projectId, { notes }),
+      originScope,
+    );
+  }
+
+  function handleProjectNotesChange(
+    notes: string,
+    projectId?: string,
+    originScope?: string,
+  ): Promise<boolean> {
+    const targetId = projectId ?? (activeRoute.kind === 'project' ? activeRoute.id : null);
+    if (!targetId) return Promise.resolve(false);
+    return handleSaveProjectNotes(targetId, notes, originScope);
   }
 
   async function handleMobileProjectAction(action: MobileProjectAction): Promise<void> {
@@ -1730,20 +1801,26 @@
     }
   }
 
-  async function handleSaveTaskContent(
+  const taskSaveQueue = createScopedSaveQueue();
+
+  async function executeSaveTaskContent(
     taskId: string,
-    patch: { title: string; notes: string },
-  ): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
+    patch: { title?: string; notes?: string },
+  ): Promise<boolean> {
+    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return false;
     const prev = allTasks.find((t) => t.id === taskId);
-    if (!prev) return;
-    if (prev.title === patch.title && prev.notes === patch.notes) return;
+    if (!prev) return false;
+    const nextTitle =
+      patch.title !== undefined && patch.title !== prev.title ? patch.title : null;
+    const nextNotes =
+      patch.notes !== undefined && patch.notes !== prev.notes ? patch.notes : null;
+    if (nextTitle === null && nextNotes === null) return true;
     try {
       await engineClient.dispatch({
         type: 'update_task_content',
         task_id: taskId,
-        title: patch.title,
-        notes: patch.notes,
+        title: nextTitle,
+        notes: nextNotes,
         assignee_id: 'unchanged',
         source_url: 'unchanged',
       });
@@ -1753,17 +1830,31 @@
           {
             type: 'update_task_content',
             task_id: taskId,
-            title: prev.title,
-            notes: prev.notes,
+            title: nextTitle !== null ? prev.title : null,
+            notes: nextNotes !== null ? prev.notes : null,
             assignee_id: 'unchanged',
             source_url: 'unchanged',
           },
         ],
       });
       await refreshSnapshot();
+      return true;
     } catch (err) {
       toast.show(`Save failed: ${formatError(err)}`);
+      throw err;
     }
+  }
+
+  function handleSaveTaskContent(
+    taskId: string,
+    patch: { title?: string; notes?: string },
+    originScope?: string,
+  ): Promise<boolean> {
+    return taskSaveQueue.enqueue(
+      taskId,
+      () => executeSaveTaskContent(taskId, patch),
+      originScope,
+    );
   }
 
   async function handleEditorSelectWhen(
@@ -4021,6 +4112,7 @@
   <ChecklistEditor
     taskId={slot.task.id}
     items={checklistByTask[slot.task.id] ?? []}
+    orderEntries={allOrderEntries}
     {engineClient}
     onMutated={refreshSnapshot}
   />
@@ -4033,10 +4125,10 @@
     placeholder="Notes"
     ariaLabel="Task notes"
     testId="task-editor-notes"
+    onFocus={slot.onFocusNotes}
     onChange={slot.onChangeNotes}
     onCommit={(next) => {
-      slot.onChangeNotes(next);
-      slot.onBlurNotes();
+      slot.onBlurNotes(next);
     }}
   />
 {/snippet}
@@ -4063,6 +4155,7 @@
       repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
       isShared={taskSharing.isShared}
       readOnly={taskSharing.readOnly}
+      draftScope={activeUserId || 'local'}
       shareMembers={taskSharing.members}
       onSelectAssignee={handleEditorSelectAssignee}
       onSaveContent={handleSaveTaskContent}
@@ -4150,6 +4243,7 @@
       checklistItems={checklistByTask[ctx.task.id] ?? []}
       reminder={reminderByTask.get(ctx.task.id)}
       repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
+      draftScope={activeUserId || 'local'}
       onSaveContent={handleSaveTaskContent}
       onToggleComplete={handleToggleComplete}
       onSelectWhen={handleEditorSelectWhen}
@@ -4377,6 +4471,8 @@
               completedCount={mobileHeaderStats.completed}
               totalCount={mobileHeaderStats.total}
               project={activeMobileProject}
+              projectReadOnly={activeRouteReadOnly}
+              draftScope={activeUserId || 'local'}
               tags={mobileTagItems}
               tagsOpen={mobileShell.tagsStripOpen}
               activeTag={mobileShell.activeTag}
@@ -4386,7 +4482,8 @@
                 cancelEditingTask();
                 mobileShell.selectTag(tag);
               }}
-              onProjectNotesChange={(notes) => void handleProjectNotesChange(notes)}
+              onProjectNotesChange={(notes, projectId, originScope) =>
+                handleProjectNotesChange(notes, projectId, originScope)}
               onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
             />
 
@@ -4679,8 +4776,12 @@
             orderEntries={allOrderEntries}
             {todayIso}
             userId={activeUserId || undefined}
+            draftScope={activeUserId || 'local'}
             {engineClient}
             onMutated={refreshSnapshot}
+            {canEditProject}
+            onSaveProjectTitle={handleSaveProjectTitle}
+            onSaveProjectNotes={handleSaveProjectNotes}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}

@@ -1,18 +1,36 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import {
+    clearFieldDraftByKey,
+    getDraftScope,
+    loadFieldDraftWithMeta,
+    makeDraftKey,
+    resolveFieldDraftKey,
+    saveFieldDraft,
+  } from '../../lib/drafts';
 
   interface Props {
+    projectId?: string;
     notes?: string;
     expanded?: boolean;
+    readOnly?: boolean;
+    draftScope?: string;
     placeholder?: string;
-    onNotesChange?: (nextNotes: string) => void;
+    onNotesChange?: (
+      nextNotes: string,
+      projectId?: string,
+      originScope?: string,
+    ) => boolean | void | Promise<boolean | void>;
     onExpandedChange?: (expanded: boolean) => void;
     onEditingChange?: (editing: boolean) => void;
   }
 
   let {
-    notes = $bindable(''),
+    projectId,
+    notes = '',
     expanded = $bindable(false),
+    readOnly = false,
+    draftScope,
     placeholder = 'Write project description or notes…',
     onNotesChange,
     onExpandedChange,
@@ -20,6 +38,195 @@
   }: Props = $props();
 
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
+  let trackedProjectKey = $state<string | null>(null);
+  let trackedDraftScope = '';
+  let trackedProjectId: string | undefined = undefined;
+  let trackedReadOnly = false;
+  let draftNotes = $state('');
+  let lastCommittedNotes = $state('');
+  let notesFocused = $state(false);
+  let notesDraftKey: string | null = null;
+  let notesDraftToken: string | null = null;
+  const pendingSavesByFieldKey: Record<string, number> = {};
+  const pendingSavesByProject: Record<string, Promise<boolean>> = {};
+
+  function fieldPendingKey(scope: string, key: string): string {
+    return `${scope}:${key}:notes`;
+  }
+
+  function getPendingCount(scope: string, key: string): number {
+    return pendingSavesByFieldKey[fieldPendingKey(scope, key)] ?? 0;
+  }
+
+  function adjustPendingCount(scope: string, key: string, delta: number): void {
+    const k = fieldPendingKey(scope, key);
+    const next = (pendingSavesByFieldKey[k] ?? 0) + delta;
+    if (next <= 0) {
+      delete pendingSavesByFieldKey[k];
+    } else {
+      pendingSavesByFieldKey[k] = next;
+    }
+  }
+
+  function commitExplicitNotes(
+    targetProjectKey: string,
+    targetProjectId: string | undefined,
+    nextNotes: string,
+    prevBaseline: string,
+    capturedKey: string | null,
+    capturedToken: string | null,
+    capturedScope: string,
+  ): boolean | Promise<boolean> {
+    adjustPendingCount(capturedScope, targetProjectKey, 1);
+    const releasePending = (): void => {
+      adjustPendingCount(capturedScope, targetProjectKey, -1);
+    };
+    const onSuccess = (): boolean => {
+      releasePending();
+      if (capturedKey && capturedToken) {
+        clearFieldDraftByKey(capturedKey, capturedToken);
+        if (trackedProjectKey === targetProjectKey && notesDraftToken === capturedToken) {
+          notesDraftKey = null;
+          notesDraftToken = null;
+        }
+      }
+      return true;
+    };
+    const onError = (): boolean => {
+      releasePending();
+      if (trackedProjectKey === targetProjectKey && lastCommittedNotes === nextNotes) {
+        lastCommittedNotes = prevBaseline;
+      }
+      return false;
+    };
+    try {
+      const result =
+        draftScope !== undefined
+          ? onNotesChange?.(nextNotes, targetProjectId, capturedScope)
+          : onNotesChange?.(nextNotes, targetProjectId);
+      if (result && typeof (result as PromiseLike<boolean | void>).then === 'function') {
+        const prevForProj = pendingSavesByProject[targetProjectKey];
+        const savePromise = Promise.resolve(result).then(
+          (ok) => (ok === false ? onError() : onSuccess()),
+          () => onError(),
+        );
+        const tracked = (
+          prevForProj
+            ? prevForProj.then(
+                (prevOk) => savePromise.then((currOk) => prevOk && currOk),
+                () => savePromise.then(() => false),
+              )
+            : savePromise
+        ).finally(() => {
+          if (pendingSavesByProject[targetProjectKey] === tracked) {
+            delete pendingSavesByProject[targetProjectKey];
+          }
+        });
+        pendingSavesByProject[targetProjectKey] = tracked;
+        return tracked;
+      }
+      if (result === false) {
+        return onError();
+      }
+      return onSuccess();
+    } catch {
+      return onError();
+    }
+  }
+
+  function flushNotesNow(): Promise<boolean> {
+    const targetKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
+    if (readOnly) return pendingSavesByProject[targetKey] ?? Promise.resolve(true);
+    const targetProjectId = trackedProjectId;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
+    const nextNotes = draftNotes;
+    const prevBaseline = lastCommittedNotes;
+    if (nextNotes === prevBaseline) {
+      return pendingSavesByProject[targetKey] ?? Promise.resolve(true);
+    }
+    const capturedKey = notesDraftKey;
+    const capturedToken = notesDraftToken;
+    lastCommittedNotes = nextNotes;
+    const res = commitExplicitNotes(
+      targetKey,
+      targetProjectId,
+      nextNotes,
+      prevBaseline,
+      capturedKey,
+      capturedToken,
+      capturedScope,
+    );
+    return Promise.resolve(res);
+  }
+
+  $effect(() => {
+    const nextProjectId = projectId;
+    const nextKey = nextProjectId ?? '__anonymous__';
+    const incomingNotes = notes;
+    const currentReadOnly = readOnly;
+    const currentScope = draftScope ?? getDraftScope();
+
+    const scopeChanged = trackedDraftScope !== '' && trackedDraftScope !== currentScope;
+    if (trackedProjectKey !== nextKey || scopeChanged) {
+      const prevKey = untrack(() => trackedProjectKey);
+      const prevProjectId = trackedProjectId;
+      const prevReadOnly = trackedReadOnly;
+      const prevScope = trackedDraftScope || currentScope;
+      if (prevKey !== null && !prevReadOnly && !scopeChanged) {
+        const prevNotes = untrack(() => draftNotes);
+        const prevBaseline = untrack(() => lastCommittedNotes);
+        if (prevNotes !== prevBaseline) {
+          void commitExplicitNotes(
+            prevKey,
+            prevProjectId,
+            prevNotes,
+            prevBaseline,
+            notesDraftKey,
+            notesDraftToken,
+            prevScope,
+          );
+        }
+      }
+
+      trackedProjectKey = nextKey;
+      trackedDraftScope = currentScope;
+      trackedProjectId = nextProjectId;
+      trackedReadOnly = currentReadOnly;
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      notesFocused = !currentReadOnly && Boolean(textareaEl && activeEl === textareaEl);
+      lastCommittedNotes = incomingNotes;
+
+      const recovered =
+        nextProjectId && !currentReadOnly
+          ? loadFieldDraftWithMeta(
+              makeDraftKey('project', nextProjectId, 'notes', currentScope),
+              incomingNotes,
+            )
+          : null;
+      draftNotes = recovered?.value ?? incomingNotes;
+      notesDraftKey = recovered?.storageKey ?? null;
+      notesDraftToken = recovered?.token ?? null;
+      return;
+    }
+
+    trackedReadOnly = currentReadOnly;
+    if (currentReadOnly) {
+      notesFocused = false;
+      draftNotes = incomingNotes;
+      lastCommittedNotes = incomingNotes;
+      notesDraftKey = null;
+      notesDraftToken = null;
+      return;
+    }
+
+    const isFocused = untrack(() => notesFocused);
+    const curDraft = untrack(() => draftNotes);
+    const curBaseline = untrack(() => lastCommittedNotes);
+    if (!isFocused && curDraft === curBaseline && incomingNotes !== curBaseline) {
+      draftNotes = incomingNotes;
+      lastCommittedNotes = incomingNotes;
+    }
+  });
 
   $effect(() => {
     if (!expanded) {
@@ -32,12 +239,18 @@
   });
 
   async function toggleExpanded(): Promise<void> {
+    if (expanded) {
+      await flushNotesNow();
+    }
     expanded = !expanded;
     onExpandedChange?.(expanded);
     if (expanded) {
       await tick();
-      textareaEl?.focus();
+      if (!readOnly) {
+        textareaEl?.focus();
+      }
     } else {
+      notesFocused = false;
       onEditingChange?.(false);
     }
   }
@@ -47,14 +260,75 @@
     expanded = true;
     onExpandedChange?.(true);
     await tick();
-    textareaEl?.focus();
+    if (!readOnly) {
+      textareaEl?.focus();
+    }
   }
 
   function handleInput(event: Event): void {
+    if (readOnly) return;
     const target = event.currentTarget as HTMLTextAreaElement;
-    notes = target.value;
-    onNotesChange?.(notes);
+    const nextValue = target.value;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
+    const pending = getPendingCount(activeScope, activeKey) > 0;
+    if (nextValue === draftNotes && pending) return;
+    draftNotes = nextValue;
+    if (trackedProjectId) {
+      const storageKey = resolveFieldDraftKey(
+        makeDraftKey('project', trackedProjectId, 'notes', activeScope),
+      );
+      const base = pending ? notes : lastCommittedNotes;
+      notesDraftToken = saveFieldDraft(storageKey, draftNotes, base, notesDraftToken);
+      notesDraftKey = notesDraftToken ? storageKey : null;
+    }
   }
+
+  function handleFocus(): void {
+    if (readOnly) return;
+    notesFocused = true;
+    onEditingChange?.(true);
+  }
+
+  async function handleBlur(): Promise<void> {
+    notesFocused = false;
+    onEditingChange?.(false);
+    if (readOnly) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
+    const activeKey = trackedProjectKey ?? (projectId ?? '__anonymous__');
+    if (draftNotes === lastCommittedNotes) {
+      if (getPendingCount(activeScope, activeKey) > 0) return;
+      // Clean blur: adopt latest remote notes and clear owned draft.
+      draftNotes = notes;
+      lastCommittedNotes = notes;
+      if (notesDraftKey && notesDraftToken) {
+        clearFieldDraftByKey(notesDraftKey, notesDraftToken);
+      }
+      notesDraftKey = null;
+      notesDraftToken = null;
+      return;
+    }
+    await flushNotesNow();
+  }
+
+  onMount(() => {
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'hidden' && !readOnly) {
+        void flushNotesNow();
+      }
+    };
+    const onPageHide = (): void => {
+      if (!readOnly) {
+        void flushNotesNow();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  });
 </script>
 
 <div
@@ -68,12 +342,14 @@
       class="proj-notes-editor"
       data-testid="mob-proj-notes-editor"
       rows="4"
-      value={notes}
+      value={draftNotes}
+      readonly={readOnly}
+      disabled={readOnly}
       {placeholder}
       aria-label="Project notes"
       oninput={handleInput}
-      onfocus={() => onEditingChange?.(true)}
-      onblur={() => onEditingChange?.(false)}
+      onfocus={handleFocus}
+      onblur={() => void handleBlur()}
     ></textarea>
   {:else}
     <button
@@ -83,8 +359,8 @@
       aria-label="Expand project notes"
       onclick={() => void expandFromPreview()}
     >
-      <span class="proj-notes-fade" class:is-empty={!notes.trim()}>
-        {notes.trim() || placeholder}
+      <span class="proj-notes-fade" class:is-empty={!draftNotes.trim()}>
+        {draftNotes.trim() || placeholder}
       </span>
     </button>
   {/if}
