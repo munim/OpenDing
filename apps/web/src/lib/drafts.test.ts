@@ -266,5 +266,17 @@ describe('drafts local crash-recovery helper', () => {
     await expect(pBlock).resolves.toBe('first');
     await expect(pCrossScope).rejects.toThrow(/scope changed/i);
     expect(events).not.toContain('must-not-run');
+
+    // Explicit originScope rejects even when account switched BEFORE enqueue was called
+    const pStaleOrigin = queue.enqueue(
+      't-3',
+      async () => {
+        events.push('stale-origin-must-not-run');
+        return 'bad';
+      },
+      'acct-1',
+    );
+    await expect(pStaleOrigin).rejects.toThrow(/scope changed/i);
+    expect(events).not.toContain('stale-origin-must-not-run');
   });
 });

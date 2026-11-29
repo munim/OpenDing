@@ -598,10 +598,14 @@ describe('ChecklistEditor', () => {
         makeStep('c2', 'Second', false, 't1', 2),
         makeStep('c1', 'First', true, 't1', 1),
       ],
+      orderEntries: [
+        { context: { checklist: 't1' }, item_id: 'c2', position: '00001000', updated_at: 2 },
+        { context: { checklist: 't1' }, item_id: 'c1', position: '00002000', updated_at: 2 },
+      ],
       engineClient: client,
     });
 
-    // Multiline paste into c1 must compute order keys against remote [c2, c1] order
+    // Multiline paste into c1 writes order keys ONLY for the 2 newly pasted steps (never rewriting c1/c2)
     await fireEvent.paste(c1Input, {
       clipboardData: {
         getData: () => '- Pasted A\n- Pasted B',
@@ -612,10 +616,10 @@ describe('ChecklistEditor', () => {
       const reorders = dispatched.filter(
         (a) => (a as unknown as { type: string }).type === 'reorder_item',
       ) as Array<{ item_id: string; position: string }>;
-      expect(reorders).toHaveLength(4);
-      // Remote order c2 before c1 is preserved, with pasted steps placed after c1
-      expect(reorders[0]?.item_id).toBe('c2');
-      expect(reorders[1]?.item_id).toBe('c1');
+      expect(reorders).toHaveLength(2);
+      expect(reorders.some((r) => r.item_id === 'c1' || r.item_id === 'c2')).toBe(false);
+      // Both pasted steps sort strictly after c1 ('00002000') in ascending order
+      expect('00002000' < reorders[0]!.position).toBe(true);
       expect(reorders[0]!.position < reorders[1]!.position).toBe(true);
     });
 
@@ -714,12 +718,18 @@ describe('ChecklistEditor', () => {
       },
     });
 
-    // While first upsert is STILL awaiting, a concurrent remote reorder [c2, c1] arrives!
+    // While first upsert is STILL awaiting, a snapshot arrives containing [c2, c1, newAnchor]
+    // (simulating both a remote reorder AND the post-upsert snapshot already including newAnchor at the end!)
     await rerender({
       taskId: 't1',
       items: [
         makeStep('c2', 'Second', false, 't1', 2),
         makeStep('c1', 'First', false, 't1', 1),
+        makeStep(newAnchorId, 'Anchor Line', false, 't1', 3),
+      ],
+      orderEntries: [
+        { context: { checklist: 't1' }, item_id: 'c2', position: '00001000', updated_at: 2 },
+        { context: { checklist: 't1' }, item_id: 'c1', position: '00002000', updated_at: 2 },
       ],
       engineClient: client,
     });
@@ -731,9 +741,13 @@ describe('ChecklistEditor', () => {
       const reorders = dispatched.filter(
         (a) => (a as unknown as { type: string }).type === 'reorder_item',
       ) as Array<{ item_id: string; position: string }>;
-      // All 4 items (c2, c1, newly created anchor, and second pasted line) must be ordered!
-      expect(reorders).toHaveLength(4);
-      expect(reorders.map((r) => r.item_id).slice(0, 3)).toEqual(['c2', 'c1', newAnchorId]);
+      // Only newly created anchor + second pasted line receive order keys (existing c2/c1 untouched!)
+      expect(reorders).toHaveLength(2);
+      expect(reorders.some((r) => r.item_id === 'c1' || r.item_id === 'c2')).toBe(false);
+      expect(reorders[0]?.item_id).toBe(newAnchorId);
+      // Positioned strictly after c1 ('00002000') in ascending order
+      expect('00002000' < reorders[0]!.position).toBe(true);
+      expect(reorders[0]!.position < reorders[1]!.position).toBe(true);
     });
   });
 });

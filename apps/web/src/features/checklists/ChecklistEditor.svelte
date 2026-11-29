@@ -1,7 +1,8 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
-  import type { EngineClient } from '../../lib/engine/client';
+  import type { EngineClient, OrderEntry } from '../../lib/engine/client';
   import {
+    buildOrderKeysBetween,
     buildSequenceOrderKeys,
     dispatchDeleteChecklistItem,
     dispatchReorderChecklistItem,
@@ -25,6 +26,7 @@
   interface Props {
     taskId: string;
     items?: ChecklistItemEntity[];
+    orderEntries?: readonly OrderEntry[];
     engineClient?: EngineClient | null;
     onMutated?: () => void | Promise<void>;
     onChange?: (items: ChecklistItemEntity[]) => void;
@@ -33,6 +35,7 @@
   let {
     taskId,
     items = $bindable([]),
+    orderEntries = [],
     engineClient = null,
     onMutated,
     onChange,
@@ -264,6 +267,71 @@
     return null;
   }
 
+  function getChecklistOrderPositions(capturedTaskId: string): Record<string, string> {
+    const posById: Record<string, string> = {};
+    for (const entry of orderEntries) {
+      if (
+        typeof entry.context === 'object' &&
+        entry.context !== null &&
+        'checklist' in entry.context &&
+        entry.context.checklist === capturedTaskId
+      ) {
+        posById[entry.item_id] = entry.position;
+      }
+    }
+    return posById;
+  }
+
+  async function persistInsertedStepsOrder(
+    insertedSteps: readonly DraftStep[],
+    anchorStepId: string | null,
+    insertAtStartWhenNoAnchor: boolean,
+    liveBase: readonly ChecklistItemEntity[],
+    capturedTaskId: string,
+  ): Promise<boolean> {
+    const persistableNew = insertedSteps.filter((s) => s.persisted && s.text.trim().length > 0);
+    if (persistableNew.length === 0) return false;
+
+    const insertedIdMap: Record<string, true> = {};
+    for (const s of persistableNew) {
+      insertedIdMap[s.id] = true;
+    }
+    const existingLive = liveBase.filter((item) => !insertedIdMap[item.id]);
+    const posById = getChecklistOrderPositions(capturedTaskId);
+    const keyForExisting = (idx: number): string => {
+      const item = existingLive[idx]!;
+      return posById[item.id] ?? String((idx + 1) * 1000).padStart(8, '0');
+    };
+
+    let prevKey: string | null = null;
+    let nextKey: string | null = null;
+    if (anchorStepId !== null) {
+      const anchorIdx = existingLive.findIndex((item) => item.id === anchorStepId);
+      if (anchorIdx >= 0) {
+        prevKey = keyForExisting(anchorIdx);
+        nextKey = anchorIdx + 1 < existingLive.length ? keyForExisting(anchorIdx + 1) : null;
+      } else if (existingLive.length > 0) {
+        prevKey = keyForExisting(existingLive.length - 1);
+      }
+    } else if (insertAtStartWhenNoAnchor) {
+      nextKey = existingLive.length > 0 ? keyForExisting(0) : null;
+    } else if (existingLive.length > 0) {
+      prevKey = keyForExisting(existingLive.length - 1);
+    }
+
+    const keys = buildOrderKeysBetween(prevKey, nextKey, persistableNew.length);
+    let anyDispatched = false;
+    for (let i = 0; i < persistableNew.length; i += 1) {
+      const res = await dispatchReorderChecklistItem(engineClient, {
+        taskId: capturedTaskId,
+        itemId: persistableNew[i]!.id,
+        position: keys[i]!,
+      });
+      if (res.dispatched) anyDispatched = true;
+    }
+    return anyDispatched;
+  }
+
   async function commitStepText(step: DraftStep, baselineOverride?: string): Promise<void> {
     const capturedTaskId = taskId;
     const capturedStepId = step.id;
@@ -312,15 +380,13 @@
         }
         if (res.dispatched) {
           if (wasNew) {
-            const orderSource = liveBaseForOrder
-              ? buildMergedOrderForInsertion(
-                  prevPersistedId,
-                  [step],
-                  liveBaseForOrder,
-                  prevPersistedId === null,
-                )
-              : steps;
-            await persistOrder(orderSource, capturedTaskId);
+            await persistInsertedStepsOrder(
+              [step],
+              prevPersistedId,
+              prevPersistedId === null,
+              liveBaseForOrder ?? items,
+              capturedTaskId,
+            );
           }
           await onMutated?.();
         }
@@ -480,6 +546,9 @@
     const now = Date.now();
     const next = [...steps];
     const current = next[index];
+    const anchorWasNew = Boolean(
+      current && (!current.persisted || !items.some((item) => item.id === current.id)),
+    );
     const prevPersistedId = findNearestPersistedBefore(next, index);
     const insertStart = index + 1;
     let remaining = lines;
@@ -531,33 +600,35 @@
     }
 
     if (trackedTaskId === capturedTaskId) {
-      // Read the CURRENT live items prop AFTER awaiting upserts so concurrent remote
-      // reorders are never overwritten, and include a newly created anchor step.
+      // Read the CURRENT live items prop AFTER awaiting upserts; position ONLY newly inserted
+      // steps (plus newly created anchor) using fractional midpoint keys without rewriting
+      // existing untouched steps' order keys.
       const hadDeferred = deferredItems !== null;
       const liveBaseAfterAwait = deferredItems ?? items;
-      const anchorInLive = Boolean(
-        current && liveBaseAfterAwait.some((item) => item.id === current.id),
-      );
       const insertedSteps =
-        current && !anchorInLive && current.text.trim()
-          ? [current, ...created]
-          : created;
-      const anchorId = anchorInLive ? (current?.id ?? null) : prevPersistedId;
-      const insertAtStart = !anchorInLive && prevPersistedId === null;
-      const orderForPersist = buildMergedOrderForInsertion(
-        anchorId,
-        insertedSteps,
-        liveBaseAfterAwait,
-        insertAtStart,
-      );
+        current && anchorWasNew && current.text.trim() ? [current, ...created] : created;
+      const anchorId = anchorWasNew ? prevPersistedId : (current?.id ?? null);
+      const insertAtStart = anchorWasNew && prevPersistedId === null;
 
       if (hadDeferred) {
-        deferredItems = toEntities(orderForPersist);
+        const merged = buildMergedOrderForInsertion(
+          anchorId,
+          insertedSteps,
+          liveBaseAfterAwait,
+          insertAtStart,
+        );
+        deferredItems = toEntities(merged);
       } else {
         emitLocal();
       }
       if (anyDispatched) {
-        await persistOrder(orderForPersist, capturedTaskId);
+        await persistInsertedStepsOrder(
+          insertedSteps,
+          anchorId,
+          insertAtStart,
+          liveBaseAfterAwait,
+          capturedTaskId,
+        );
         await onMutated?.();
       }
       const lastTarget = created[created.length - 1] ?? current;
@@ -603,14 +674,14 @@
     if (trackedTaskId === capturedTaskId) {
       const hadDeferred = deferredItems !== null;
       const liveBaseAfterAwait = deferredItems ?? items;
-      const orderForPersist = buildMergedOrderForInsertion(null, created, liveBaseAfterAwait);
       if (hadDeferred) {
-        deferredItems = toEntities(orderForPersist);
+        const merged = buildMergedOrderForInsertion(null, created, liveBaseAfterAwait);
+        deferredItems = toEntities(merged);
       } else {
         emitLocal();
       }
       if (anyDispatched) {
-        await persistOrder(orderForPersist, capturedTaskId);
+        await persistInsertedStepsOrder(created, null, false, liveBaseAfterAwait, capturedTaskId);
         await onMutated?.();
       }
     } else if (anyDispatched) {

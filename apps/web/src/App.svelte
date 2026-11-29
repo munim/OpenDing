@@ -1463,22 +1463,38 @@
     }
   }
 
-  function handleSaveProjectTitle(projectId: string, title: string): Promise<boolean> {
-    return projectSaveQueue.enqueue(projectId, () =>
-      executeSaveProjectContent(projectId, { title }),
+  function handleSaveProjectTitle(
+    projectId: string,
+    title: string,
+    originScope?: string,
+  ): Promise<boolean> {
+    return projectSaveQueue.enqueue(
+      projectId,
+      () => executeSaveProjectContent(projectId, { title }),
+      originScope,
     );
   }
 
-  function handleSaveProjectNotes(projectId: string, notes: string): Promise<boolean> {
-    return projectSaveQueue.enqueue(projectId, () =>
-      executeSaveProjectContent(projectId, { notes }),
+  function handleSaveProjectNotes(
+    projectId: string,
+    notes: string,
+    originScope?: string,
+  ): Promise<boolean> {
+    return projectSaveQueue.enqueue(
+      projectId,
+      () => executeSaveProjectContent(projectId, { notes }),
+      originScope,
     );
   }
 
-  function handleProjectNotesChange(notes: string, projectId?: string): Promise<boolean> {
+  function handleProjectNotesChange(
+    notes: string,
+    projectId?: string,
+    originScope?: string,
+  ): Promise<boolean> {
     const targetId = projectId ?? (activeRoute.kind === 'project' ? activeRoute.id : null);
     if (!targetId) return Promise.resolve(false);
-    return handleSaveProjectNotes(targetId, notes);
+    return handleSaveProjectNotes(targetId, notes, originScope);
   }
 
   async function handleMobileProjectAction(action: MobileProjectAction): Promise<void> {
@@ -1832,8 +1848,13 @@
   function handleSaveTaskContent(
     taskId: string,
     patch: { title?: string; notes?: string },
+    originScope?: string,
   ): Promise<boolean> {
-    return taskSaveQueue.enqueue(taskId, () => executeSaveTaskContent(taskId, patch));
+    return taskSaveQueue.enqueue(
+      taskId,
+      () => executeSaveTaskContent(taskId, patch),
+      originScope,
+    );
   }
 
   async function handleEditorSelectWhen(
@@ -4091,6 +4112,7 @@
   <ChecklistEditor
     taskId={slot.task.id}
     items={checklistByTask[slot.task.id] ?? []}
+    orderEntries={allOrderEntries}
     {engineClient}
     onMutated={refreshSnapshot}
   />
@@ -4103,10 +4125,10 @@
     placeholder="Notes"
     ariaLabel="Task notes"
     testId="task-editor-notes"
+    onFocus={slot.onFocusNotes}
     onChange={slot.onChangeNotes}
     onCommit={(next) => {
-      slot.onChangeNotes(next);
-      slot.onBlurNotes();
+      slot.onBlurNotes(next);
     }}
   />
 {/snippet}
@@ -4133,6 +4155,7 @@
       repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
       isShared={taskSharing.isShared}
       readOnly={taskSharing.readOnly}
+      draftScope={activeUserId || 'local'}
       shareMembers={taskSharing.members}
       onSelectAssignee={handleEditorSelectAssignee}
       onSaveContent={handleSaveTaskContent}
@@ -4220,6 +4243,7 @@
       checklistItems={checklistByTask[ctx.task.id] ?? []}
       reminder={reminderByTask.get(ctx.task.id)}
       repeatTemplate={resolveTaskRepeatTemplate(ctx.task)}
+      draftScope={activeUserId || 'local'}
       onSaveContent={handleSaveTaskContent}
       onToggleComplete={handleToggleComplete}
       onSelectWhen={handleEditorSelectWhen}
@@ -4448,6 +4472,7 @@
               totalCount={mobileHeaderStats.total}
               project={activeMobileProject}
               projectReadOnly={activeRouteReadOnly}
+              draftScope={activeUserId || 'local'}
               tags={mobileTagItems}
               tagsOpen={mobileShell.tagsStripOpen}
               activeTag={mobileShell.activeTag}
@@ -4457,7 +4482,8 @@
                 cancelEditingTask();
                 mobileShell.selectTag(tag);
               }}
-              onProjectNotesChange={(notes, projectId) => handleProjectNotesChange(notes, projectId)}
+              onProjectNotesChange={(notes, projectId, originScope) =>
+                handleProjectNotesChange(notes, projectId, originScope)}
               onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
             />
 
@@ -4750,6 +4776,7 @@
             orderEntries={allOrderEntries}
             {todayIso}
             userId={activeUserId || undefined}
+            draftScope={activeUserId || 'local'}
             {engineClient}
             onMutated={refreshSnapshot}
             {canEditProject}

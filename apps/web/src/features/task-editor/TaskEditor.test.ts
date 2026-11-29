@@ -316,9 +316,11 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     repeatTemplate?: RepeatTemplateEntity;
     debounceMs?: number;
     readOnly?: boolean;
+    draftScope?: string;
     onSaveContent?: (
       taskId: string,
       patch: { title?: string; notes?: string },
+      originScope?: string,
     ) => boolean | void | Promise<boolean | void>;
     onDuplicate?: (taskId: string) => void | Promise<void>;
   } = {}) {
@@ -359,6 +361,7 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
         repeatTemplate: overrides.repeatTemplate,
         debounceMs: overrides.debounceMs ?? 250,
         readOnly: overrides.readOnly ?? false,
+        ...(overrides.draftScope !== undefined ? { draftScope: overrides.draftScope } : {}),
         ...callbacks,
       },
     });
@@ -1269,6 +1272,93 @@ describe('TaskEditorCard & 6 Floating Pickers', () => {
     expect(failView.callbacks.onClose).not.toHaveBeenCalled();
 
     clearFieldDraft(makeDraftKey('task', 't-abort', 'title'));
+  });
+
+  it('resets drafts on account scope switch without flushing old account, preserves pending notes draft on second blur, and isolates per-task failures', async () => {
+    // 1. Account scope switch resets draft cleanly and never flushes previous account's draft
+    const scopeSave = vi.fn();
+    const scopeView = renderEditor({
+      task: makeTask({ id: 't-shared', title: 'Shared title', notes: 'Base' }),
+      draftScope: 'acct-a',
+      onSaveContent: scopeSave,
+    });
+    const scopeTitle = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    await fireEvent.focus(scopeTitle);
+    await fireEvent.input(scopeTitle, { target: { value: 'Acct A private edit' } });
+
+    await scopeView.view.rerender({
+      task: makeTask({ id: 't-shared', title: 'Shared title', notes: 'Base' }),
+      draftScope: 'acct-b',
+    });
+    expect(scopeSave).not.toHaveBeenCalled();
+    expect(scopeTitle.value).toBe('Shared title');
+    clearFieldDraft(makeDraftKey('task', 't-shared', 'title', 'acct-a'));
+    scopeView.view.unmount();
+
+    // 2. Second blur on notes (even with spurious onChange of same text) preserves pending draft
+    let resolveNotes!: (ok: boolean) => void;
+    const notesSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveNotes = resolve;
+        }),
+    );
+    const notesView = renderEditor({
+      task: makeTask({ id: 't-md-blur', title: 'Task', notes: 'Base notes' }),
+      onSaveContent: notesSave,
+    });
+    const notesEl = screen.getByTestId('task-editor-notes') as HTMLTextAreaElement;
+    await fireEvent.focus(notesEl);
+    await fireEvent.input(notesEl, { target: { value: 'Pending md notes' } });
+    const firstNotesBlur = fireEvent.blur(notesEl);
+
+    // Focus, fire input with same text (simulating MarkdownNotes onCommit->onChange), and blur again
+    await fireEvent.focus(notesEl);
+    await fireEvent.input(notesEl, { target: { value: 'Pending md notes' } });
+    await fireEvent.blur(notesEl);
+    expect(loadFieldDraft(makeDraftKey('task', 't-md-blur', 'notes'), 'Base notes')).toBe(
+      'Pending md notes',
+    );
+
+    resolveNotes(true);
+    await firstNotesBlur;
+    await vi.waitFor(() =>
+      expect(loadFieldDraft(makeDraftKey('task', 't-md-blur', 'notes'), 'Base notes')).toBeNull(),
+    );
+    notesView.view.unmount();
+
+    // 3. Failed save for Task A does NOT block actions on Task B after switching tasks
+    let rejectTaskA!: (err: Error) => void;
+    const perTaskSave = vi.fn((id: string) => {
+      if (id === 't-a') {
+        return new Promise<boolean>((_res, rej) => {
+          rejectTaskA = rej;
+        });
+      }
+      return Promise.resolve(true);
+    });
+    const onDuplicate = vi.fn();
+    const switchView = renderEditor({
+      task: makeTask({ id: 't-a', title: 'Task A', notes: '' }),
+      onSaveContent: perTaskSave,
+      onDuplicate,
+    });
+    const switchTitle = screen.getByTestId('task-editor-title') as HTMLTextAreaElement;
+    await fireEvent.focus(switchTitle);
+    await fireEvent.input(switchTitle, { target: { value: 'Task A failing edit' } });
+
+    // Switch to Task B -> starts failing save for Task A
+    await switchView.view.rerender({
+      task: makeTask({ id: 't-b', title: 'Task B', notes: '' }),
+    });
+    rejectTaskA(new Error('Task A save failed'));
+    await Promise.resolve();
+
+    // Duplicate on Task B succeeds cleanly, unblocked by Task A's failure
+    await fireEvent.keyDown(screen.getByTestId('task-editor-card'), { key: 'd', metaKey: true });
+    await vi.waitFor(() => expect(onDuplicate).toHaveBeenCalledWith('t-b'));
+
+    clearFieldDraft(makeDraftKey('task', 't-a', 'title'));
   });
 });
 

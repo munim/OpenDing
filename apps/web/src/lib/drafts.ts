@@ -17,7 +17,7 @@ export interface LoadedFieldDraft {
 }
 
 export interface ScopedSaveQueue {
-  enqueue<T>(entityId: string, runner: () => Promise<T>): Promise<T>;
+  enqueue<T>(entityId: string, runner: () => Promise<T>, originScope?: string): Promise<T>;
 }
 
 const memoryFallback = new Map<string, string>();
@@ -243,11 +243,12 @@ export function loadFieldDraft(key: string, persistedValue: string): string | nu
 export function createScopedSaveQueue(): ScopedSaveQueue {
   const queues: Record<string, Promise<void>> = {};
   return {
-    enqueue<T>(entityId: string, runner: () => Promise<T>): Promise<T> {
-      const originScope = getDraftScope();
+    enqueue<T>(entityId: string, runner: () => Promise<T>, originScope?: string): Promise<T> {
+      const expectedScope =
+        originScope !== undefined ? normalizeScope(originScope) : getDraftScope();
       const prev = queues[entityId] ?? Promise.resolve();
       const run = prev.then(() => {
-        if (getDraftScope() !== originScope) {
+        if (getDraftScope() !== expectedScope) {
           throw new Error('Save aborted: active account scope changed');
         }
         return runner();

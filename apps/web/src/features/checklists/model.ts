@@ -106,6 +106,77 @@ export function buildSequenceOrderKeys(count: number): string[] {
   return keys;
 }
 
+const ORDER_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz';
+const ORDER_BASE = ORDER_ALPHABET.length;
+
+function orderCharRank(ch: string | undefined, fallback: number): number {
+  if (ch === undefined) return fallback;
+  const idx = ORDER_ALPHABET.indexOf(ch);
+  return idx === -1 ? fallback : idx;
+}
+
+/**
+ * Generates a lexicographic order key strictly between `prev` and `next`
+ * without requiring existing neighbors' keys to be rewritten.
+ */
+export function midpointOrderKey(prev: string | null, next: string | null): string {
+  const effectiveNext = prev !== null && next !== null && prev >= next ? null : next;
+  const a = prev ?? '';
+  if (effectiveNext === null) {
+    if (!a) return '00001000';
+    if (/^\d{8}$/.test(a)) {
+      const num = Number.parseInt(a, 10);
+      if (num + 1000 <= 99_999_000) {
+        return String(num + 1000).padStart(8, '0');
+      }
+    }
+    return `${a}i`;
+  }
+  const b = effectiveNext;
+  const maxLen = Math.max(a.length, b.length) + 1;
+  let prefix = '';
+  for (let i = 0; i < maxLen; i += 1) {
+    const lo = i < a.length ? orderCharRank(a[i], 0) : 0;
+    const hi = i < b.length ? orderCharRank(b[i], ORDER_BASE) : ORDER_BASE;
+    if (lo === hi) {
+      prefix += a[i] ?? ORDER_ALPHABET[0]!;
+      continue;
+    }
+    if (hi - lo > 1) {
+      return prefix + ORDER_ALPHABET[Math.floor((lo + hi) / 2)]!;
+    }
+    prefix += ORDER_ALPHABET[lo]!;
+    for (let j = i + 1; j <= a.length; j += 1) {
+      const tailLo = j < a.length ? orderCharRank(a[j], 0) : 0;
+      if (tailLo < ORDER_BASE - 1) {
+        return prefix + ORDER_ALPHABET[Math.floor((tailLo + ORDER_BASE) / 2)]!;
+      }
+      prefix += ORDER_ALPHABET[ORDER_BASE - 1]!;
+    }
+    return `${prefix}i`;
+  }
+  return `${a}i`;
+}
+
+/**
+ * Generates `count` strictly ascending order keys between `prev` and `next`.
+ */
+export function buildOrderKeysBetween(
+  prev: string | null,
+  next: string | null,
+  count: number,
+): string[] {
+  if (count <= 0) return [];
+  const keys: string[] = [];
+  let cursor = prev;
+  for (let i = 0; i < count; i += 1) {
+    const key = midpointOrderKey(cursor, next);
+    keys.push(key);
+    cursor = key;
+  }
+  return keys;
+}
+
 /**
  * Splits a multi-line pasted block into cleaned checklist step strings,
  * stripping common list prefixes (`- `, `* `, `• `, `[ ] `, `[x] `, `1. `, `2) `).

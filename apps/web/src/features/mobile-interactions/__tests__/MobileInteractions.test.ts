@@ -693,4 +693,88 @@ describe('M1-11 Mobile Interactions components', () => {
     expect(onMobClose).not.toHaveBeenCalled();
     clearFieldDraft(makeDraftKey('task', 't-mob-abort', 'title'));
   });
+
+  it('MobileTaskEditor keeps editor open when Done save fails, clears newer draft on Cancel while older save is pending, and isolates per-task failures', async () => {
+    // 1. Done stays open when flushSave fails
+    const failDoneSave = vi.fn(async () => false);
+    const onCloseDone = vi.fn();
+    const doneView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-done-fail', title: 'Start', notes: '' }),
+      onSaveContent: failDoneSave,
+      onClose: onCloseDone,
+    });
+    const doneInput = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.input(doneInput, { target: { value: 'Will fail on Done' } });
+    await fireEvent.click(screen.getByTestId('inline-task-editor-done'));
+    await vi.waitFor(() => expect(failDoneSave).toHaveBeenCalledTimes(1));
+    expect(onCloseDone).not.toHaveBeenCalled();
+    expect(loadFieldDraft(makeDraftKey('task', 't-mob-done-fail', 'title'), 'Start')).toBe(
+      'Will fail on Done',
+    );
+    clearFieldDraft(makeDraftKey('task', 't-mob-done-fail', 'title'));
+    doneView.unmount();
+
+    // 2. Cancel clears a newer uncommitted draft even while an older revision save is still pending
+    let resolveRev1!: (ok: boolean) => void;
+    const revSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveRev1 = resolve;
+        }),
+    );
+    const onCloseCancel = vi.fn();
+    const cancelView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-cancel-rev', title: 'Base', notes: '' }),
+      onSaveContent: revSave,
+      onClose: onCloseCancel,
+    });
+    const revInput = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.focus(revInput);
+    await fireEvent.input(revInput, { target: { value: 'Rev 1 pending' } });
+    const blurRev1 = fireEvent.blur(revInput);
+
+    // While Rev 1 is STILL in flight, user types Rev 2 and clicks Cancel
+    await fireEvent.focus(revInput);
+    await fireEvent.input(revInput, { target: { value: 'Rev 2 canceled' } });
+    const cancelBtn = screen.getByTestId('inline-task-editor-cancel');
+    await fireEvent.pointerDown(cancelBtn);
+    await fireEvent.blur(revInput);
+    await fireEvent.click(cancelBtn);
+
+    expect(onCloseCancel).toHaveBeenCalledTimes(1);
+    // Newer uncommitted Rev 2 draft MUST be cleared immediately on Cancel
+    expect(loadFieldDraft(makeDraftKey('task', 't-mob-cancel-rev', 'title'), 'Base')).toBeNull();
+    resolveRev1(true);
+    await blurRev1;
+    cancelView.unmount();
+
+    // 3. Failed save on Task A does NOT block actions on Task B
+    let resolveFailA!: (ok: boolean) => void;
+    const perTaskSave = vi.fn((id: string) => {
+      if (id === 't-mob-a') {
+        return new Promise<boolean>((resolve) => {
+          resolveFailA = resolve;
+        });
+      }
+      return Promise.resolve(true);
+    });
+    const onDuplicate = vi.fn();
+    const switchView = renderMobileEditor({
+      task: makeTask({ id: 't-mob-a', title: 'Mob A', notes: '' }),
+      onSaveContent: perTaskSave,
+      onDuplicate,
+    });
+    const switchInput = screen.getByTestId('inline-task-editor-input');
+    await fireEvent.input(switchInput, { target: { value: 'Mob A failing' } });
+    await switchView.rerender({
+      task: makeTask({ id: 't-mob-b', title: 'Mob B', notes: '' }),
+    });
+    resolveFailA(false);
+    await Promise.resolve();
+
+    await fireEvent.click(screen.getByTestId('mob-task-actions-trigger'));
+    await fireEvent.click(screen.getByTestId('mob-act-duplicate'));
+    await vi.waitFor(() => expect(onDuplicate).toHaveBeenCalledWith('t-mob-b'));
+    clearFieldDraft(makeDraftKey('task', 't-mob-a', 'title'));
+  });
 });

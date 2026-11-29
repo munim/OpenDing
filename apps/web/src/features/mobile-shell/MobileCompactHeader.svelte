@@ -13,6 +13,7 @@
     totalCount?: number;
     project?: MobileProjectItem | null;
     projectReadOnly?: boolean;
+    draftScope?: string;
     tags?: readonly MobileTagItem[];
     tagsOpen?: boolean;
     activeTag?: string | null;
@@ -23,6 +24,7 @@
     onProjectNotesChange?: (
       notes: string,
       projectId?: string,
+      originScope?: string,
     ) => boolean | void | Promise<boolean | void>;
     onEditingChange?: (editing: boolean) => void;
   }
@@ -35,6 +37,7 @@
     totalCount = 0,
     project = null,
     projectReadOnly = false,
+    draftScope,
     tags = [],
     tagsOpen = false,
     activeTag = null,
@@ -116,6 +119,7 @@
       projectId={project.id}
       notes={project.notes ?? ''}
       readOnly={projectReadOnly}
+      {draftScope}
       onNotesChange={onProjectNotesChange}
       {onEditingChange}
     />

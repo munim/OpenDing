@@ -2,6 +2,7 @@
   import { onMount, tick, untrack, type Snippet } from 'svelte';
   import {
     clearFieldDraftByKey,
+    getDraftScope,
     loadFieldDraftWithMeta,
     makeDraftKey,
     resolveFieldDraftKey,
@@ -69,16 +70,19 @@
     orderEntries?: readonly OrderEntry[];
     todayIso: string;
     userId?: string;
+    draftScope?: string;
     engineClient?: EngineClient | null;
     onMutated?: () => void | Promise<void>;
     canEditProject?: (projectId: string) => boolean;
     onSaveProjectTitle?: (
       projectId: string,
       title: string,
+      originScope?: string,
     ) => boolean | void | Promise<boolean | void>;
     onSaveProjectNotes?: (
       projectId: string,
       notes: string,
+      originScope?: string,
     ) => boolean | void | Promise<boolean | void>;
     onToggleComplete?: (taskId: string) => void;
     onSelectTag?: (tagName: string) => void;
@@ -104,6 +108,7 @@
     orderEntries = [],
     todayIso,
     userId,
+    draftScope,
     engineClient = null,
     onMutated,
     canEditProject,
@@ -123,6 +128,7 @@
 
   // Inline UI states (zero modal <dialog>)
   let trackedProjectId = $state<string | null>(null);
+  let trackedDraftScope = '';
   let trackedReadOnly = false;
   let editingTitle = $state(false);
   let titleFocused = $state(false);
@@ -175,15 +181,19 @@
     const incomingTitle = project?.title ?? '';
     const incomingNotes = project?.notes ?? '';
     const nextReadOnly = isReadOnly;
+    const currentScope = draftScope ?? getDraftScope();
 
-    if (trackedProjectId !== nextId) {
+    const scopeChanged = trackedDraftScope !== '' && trackedDraftScope !== currentScope;
+    if (trackedProjectId !== nextId || scopeChanged) {
       const prevId = untrack(() => trackedProjectId);
       const prevReadOnly = trackedReadOnly;
-      const canEditPrev = prevId
-        ? canEditProject
-          ? canEditProject(prevId)
-          : !prevReadOnly
-        : false;
+      const prevScope = trackedDraftScope || currentScope;
+      const canEditPrev =
+        !scopeChanged && prevId
+          ? canEditProject
+            ? canEditProject(prevId)
+            : !prevReadOnly
+          : false;
       if (prevId && canEditPrev) {
         const prevNotes = untrack(() => notesDraft);
         const prevNotesBase = untrack(() => notesBaseline);
@@ -195,6 +205,7 @@
             prevNotesBase,
             notesDraftKey,
             notesDraftToken,
+            prevScope,
           );
         }
         const wasEditingTitle = untrack(() => editingTitle);
@@ -208,12 +219,14 @@
             prevTitleBase,
             titleDraftKey,
             titleDraftToken,
+            prevScope,
             false,
           );
         }
       }
 
       trackedProjectId = nextId;
+      trackedDraftScope = currentScope;
       trackedReadOnly = nextReadOnly;
       editingTitle = false;
       titleFocused = false;
@@ -234,7 +247,10 @@
       notesBaseline = incomingNotes;
       const recoveredNotes =
         nextId && !nextReadOnly
-          ? loadFieldDraftWithMeta(makeDraftKey('project', nextId, 'notes'), incomingNotes)
+          ? loadFieldDraftWithMeta(
+              makeDraftKey('project', nextId, 'notes', currentScope),
+              incomingNotes,
+            )
           : null;
       notesDraft = recoveredNotes?.value ?? incomingNotes;
       notesDraftKey = recoveredNotes?.storageKey ?? null;
@@ -401,9 +417,10 @@
 
   function startTitleEdit(): void {
     if (!activeProject || isReadOnly) return;
+    const activeScope = trackedDraftScope || draftScope || getDraftScope();
     titleBaseline = activeProject.title;
     const recovered = loadFieldDraftWithMeta(
-      makeDraftKey('project', activeProject.id, 'title'),
+      makeDraftKey('project', activeProject.id, 'title', activeScope),
       activeProject.title,
     );
     titleDraft = recovered?.value ?? activeProject.title;
@@ -420,6 +437,7 @@
     prevBaseline: string,
     capturedKey: string | null,
     capturedToken: string | null,
+    capturedScope: string,
     showToast = true,
   ): Promise<void> {
     if (canEditProject && !canEditProject(capturedProjectId)) {
@@ -432,7 +450,10 @@
     try {
       let persisted = false;
       if (onSaveProjectTitle) {
-        const res = await onSaveProjectTitle(capturedProjectId, cleanTitle);
+        const res =
+          draftScope !== undefined
+            ? await onSaveProjectTitle(capturedProjectId, cleanTitle, capturedScope)
+            : await onSaveProjectTitle(capturedProjectId, cleanTitle);
         persisted = res !== false;
       } else {
         const dispatched = await dispatchUpdateProject(engineClient, {
@@ -480,6 +501,7 @@
     const baseline = titleBaseline;
     const capturedKey = titleDraftKey;
     const capturedToken = titleDraftToken;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     const clean = titleDraft.trim();
     editingTitle = false;
     titleFocused = false;
@@ -503,6 +525,7 @@
       baseline,
       capturedKey,
       capturedToken,
+      capturedScope,
       true,
     );
   }
@@ -512,12 +535,16 @@
   }
 
   function handleNotesChange(nextNotes: string): void {
+    if (nextNotes === notesDraft && notesPendingSaves > 0) return;
     notesDraft = nextNotes;
     if (activeProject && !isReadOnly) {
+      if (notesPendingSaves > 0 && nextNotes === notesBaseline) return;
+      const activeScope = trackedDraftScope || draftScope || getDraftScope();
       const storageKey = resolveFieldDraftKey(
-        makeDraftKey('project', activeProject.id, 'notes'),
+        makeDraftKey('project', activeProject.id, 'notes', activeScope),
       );
-      notesDraftToken = saveFieldDraft(storageKey, nextNotes, notesBaseline, notesDraftToken);
+      const base = notesPendingSaves > 0 ? activeProject.notes : notesBaseline;
+      notesDraftToken = saveFieldDraft(storageKey, nextNotes, base, notesDraftToken);
       notesDraftKey = notesDraftToken ? storageKey : null;
     }
   }
@@ -529,6 +556,7 @@
     prevBaseline: string,
     capturedKey: string | null,
     capturedToken: string | null,
+    capturedScope: string,
   ): Promise<void> {
     if (canEditProject && !canEditProject(capturedProjectId)) {
       return;
@@ -541,7 +569,10 @@
     try {
       let persisted = false;
       if (onSaveProjectNotes) {
-        const res = await onSaveProjectNotes(capturedProjectId, nextNotes);
+        const res =
+          draftScope !== undefined
+            ? await onSaveProjectNotes(capturedProjectId, nextNotes, capturedScope)
+            : await onSaveProjectNotes(capturedProjectId, nextNotes);
         persisted = res !== false;
       } else {
         const dispatched = await dispatchUpdateProject(engineClient, {
@@ -586,6 +617,7 @@
     const baseline = notesBaseline;
     const capturedKey = notesDraftKey;
     const capturedToken = notesDraftToken;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     if (nextNotes === baseline) {
       if (notesPendingSaves > 0) return;
       // Clean blur: adopt latest remote project.notes and clear owned draft.
@@ -605,6 +637,7 @@
       baseline,
       capturedKey,
       capturedToken,
+      capturedScope,
     );
   }
 
@@ -612,6 +645,7 @@
     if (isReadOnly || !activeProject) return;
     const capturedProjectId = activeProject.id;
     const targetProject = activeProject;
+    const capturedScope = trackedDraftScope || draftScope || getDraftScope();
     if (notesDraft !== notesBaseline) {
       void commitProjectNotes(
         capturedProjectId,
@@ -620,6 +654,7 @@
         notesBaseline,
         notesDraftKey,
         notesDraftToken,
+        capturedScope,
       );
     }
     if (editingTitle) {
@@ -632,6 +667,7 @@
           titleBaseline,
           titleDraftKey,
           titleDraftToken,
+          capturedScope,
           false,
         );
       }
@@ -1013,15 +1049,13 @@
             onfocus={() => (titleFocused = true)}
             oninput={() => {
               if (activeProject && !isReadOnly) {
+                if (titlePendingSaves > 0 && titleDraft === titleBaseline) return;
+                const activeScope = trackedDraftScope || draftScope || getDraftScope();
                 const storageKey = resolveFieldDraftKey(
-                  makeDraftKey('project', activeProject.id, 'title'),
+                  makeDraftKey('project', activeProject.id, 'title', activeScope),
                 );
-                titleDraftToken = saveFieldDraft(
-                  storageKey,
-                  titleDraft,
-                  titleBaseline,
-                  titleDraftToken,
-                );
+                const base = titlePendingSaves > 0 ? activeProject.title : titleBaseline;
+                titleDraftToken = saveFieldDraft(storageKey, titleDraft, base, titleDraftToken);
                 titleDraftKey = titleDraftToken ? storageKey : null;
               }
             }}
