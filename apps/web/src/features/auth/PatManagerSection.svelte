@@ -408,13 +408,21 @@
 
   .pat-input,
   .pat-select {
-    padding: 7px 10px;
+    height: 34px;
     border-radius: 8px;
     border: 1px solid var(--line);
-    background: var(--input);
+    background-color: var(--input);
     color: var(--ink);
     font-size: 13px;
     box-sizing: border-box;
+  }
+
+  .pat-input {
+    padding: 0 10px;
+  }
+
+  .pat-select {
+    padding: 0 28px 0 10px;
   }
 
   .scope-fieldset {

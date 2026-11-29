@@ -637,12 +637,20 @@
 
   .field input,
   .field select {
-    padding: 7px 9px;
+    height: 34px;
     border-radius: 7px;
-    border: 1px solid var(--border);
-    background: var(--bg);
+    border: 1px solid var(--border, var(--card-border));
+    background-color: var(--bg, var(--input));
     color: var(--ink);
     font-size: 13px;
+  }
+
+  .field input {
+    padding: 0 9px;
+  }
+
+  .field select {
+    padding: 0 28px 0 9px;
   }
 
   .form-actions {

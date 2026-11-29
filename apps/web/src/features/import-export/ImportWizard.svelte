@@ -561,10 +561,11 @@
   }
 
   .control-select {
-    padding: 7px 10px;
+    height: 36px;
+    padding: 0 30px 0 10px;
     border-radius: 8px;
     border: 1px solid var(--card-border);
-    background: var(--input);
+    background-color: var(--input);
     color: var(--ink);
     font-size: 13px;
   }

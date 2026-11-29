@@ -6,7 +6,7 @@
 
   interface Props {
     store?: AuthStore;
-    onOpenAuth?: () => void;
+    onOpenAuth?: (tab?: 'signin' | 'signup') => void;
     onWipeLocalCache?: () => Promise<void> | void;
   }
 
@@ -33,6 +33,21 @@
       void store.discoverProviders();
     } else {
       sectionError = store.error;
+    }
+  }
+
+  function openAuthWithDraft(tab: 'signin' | 'signup'): void {
+    sectionError = null;
+    if (serverUrlDraft.trim() && serverUrlDraft.trim() !== store.serverUrl) {
+      if (!store.setServerUrl(serverUrlDraft)) {
+        sectionError = store.error;
+        return;
+      }
+    }
+    if (onOpenAuth) {
+      onOpenAuth(tab);
+    } else {
+      store.openAuthSheet(tab);
     }
   }
 
@@ -347,17 +362,19 @@
       <button
         type="button"
         class="acct-primary-btn"
-        data-testid="account-signin-btn"
-        onclick={() => {
-          if (onOpenAuth) {
-            onOpenAuth();
-          } else {
-            store.openAuthSheet();
-          }
-        }}
+        data-testid="account-signup-btn"
+        onclick={() => openAuthWithDraft('signup')}
       >
         <Icon name="user" size={14.5} />
-        <span>Sign In / Connect Server</span>
+        <span>Create Server Account</span>
+      </button>
+      <button
+        type="button"
+        class="acct-secondary-btn"
+        data-testid="account-signin-btn"
+        onclick={() => openAuthWithDraft('signin')}
+      >
+        <span>Sign In to Server</span>
       </button>
     </div>
   {/if}
@@ -699,6 +716,8 @@
   .signin-cta-row {
     display: flex;
     align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   @media (max-width: 600px) {

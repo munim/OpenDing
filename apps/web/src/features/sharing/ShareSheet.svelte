@@ -481,28 +481,45 @@
   .share-input {
     flex: 1;
     min-width: 130px;
-    padding: 6.5px 9px;
+    height: 34px;
+    padding: 0 9px;
     border-radius: 7px;
     border: 1px solid var(--line);
-    background: var(--input);
+    background-color: var(--input);
     color: var(--ink);
     font-size: 12.8px;
     box-sizing: border-box;
   }
 
-  .share-select,
-  .member-role-select {
-    padding: 6px 8px;
+  .share-select {
+    height: 34px;
+    padding: 0 28px 0 9px;
     border-radius: 7px;
     border: 1px solid var(--line);
-    background: var(--input);
+    background-color: var(--input);
     color: var(--ink);
-    font-size: 12.2px;
+    font-size: 12.4px;
+  }
+
+  .member-role-select {
+    min-height: 28px;
+    height: 28px;
+    padding: 0 24px 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background-color: var(--input);
+    background-position: right 7px center;
+    color: var(--ink);
+    font-size: 12px;
   }
 
   .share-primary-btn,
   .share-secondary-btn {
-    padding: 6.5px 11px;
+    height: 34px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 11px;
     border-radius: 7px;
     font-size: 12.4px;
     font-weight: 560;

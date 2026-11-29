@@ -7,6 +7,7 @@
 
   interface Props {
     store?: AuthStore;
+    initialTab?: 'signin' | 'signup';
     title?: string;
     subtitle?: string;
     showOfflineButton?: boolean;
@@ -17,8 +18,9 @@
 
   let {
     store = defaultAuthStore,
+    initialTab,
     title = 'Connect to OpenDing Server',
-    subtitle = 'Sign in to sync devices and collaborate on shared Areas or Projects.',
+    subtitle = 'Sign in or create an account to sync devices and collaborate on shared Areas or Projects.',
     showOfflineButton = true,
     onAuthenticated,
     onContinueOffline,
@@ -39,6 +41,13 @@
   let localError = $state<string | null>(null);
   let serverChecked = $state(false);
   let destroyed = false;
+
+  $effect(() => {
+    const requested = initialTab ?? store.authSheetInitialTab;
+    if (requested === 'signin' || requested === 'signup') {
+      tab = requested;
+    }
+  });
 
   onDestroy(() => {
     destroyed = true;
@@ -64,7 +73,9 @@
 
   async function discoverServer(): Promise<void> {
     localError = null;
-    if (!store.setServerUrl(serverUrlInput)) {
+    const candidate = serverUrlInput.trim() || store.serverUrl;
+    serverUrlInput = candidate;
+    if (!store.setServerUrl(candidate)) {
       localError = store.error;
       return;
     }
@@ -184,10 +195,14 @@
       </button>
     </div>
     {#if serverChecked && store.providers}
-      <span class="server-hint" data-testid="auth-server-status">
+      <span class="server-hint is-ok" data-testid="auth-server-status">
         Connected · {store.providers.bootstrap_required
           ? 'First user becomes admin'
           : `Signup: ${store.providers.signup_policy.replace('_', ' ')}`}
+      </span>
+    {:else if serverChecked && store.providersError}
+      <span class="server-hint is-warn" data-testid="auth-server-unreachable">
+        {store.providersError}
       </span>
     {/if}
   </div>
@@ -299,8 +314,12 @@
         bind:value={password}
         autocomplete={tab === 'signin' ? 'current-password' : 'new-password'}
         placeholder="••••••••••••"
+        minlength={tab === 'signup' ? 8 : undefined}
         required
       />
+      {#if tab === 'signup'}
+        <span class="server-hint">At least 8 characters. Your local tasks will sync after sign-up.</span>
+      {/if}
     </div>
 
     {#if tab === 'signup' && needsInviteToken}
@@ -471,6 +490,14 @@
   .server-hint {
     font-size: 11.5px;
     color: var(--muted);
+  }
+
+  .server-hint.is-ok {
+    color: var(--mint);
+  }
+
+  .server-hint.is-warn {
+    color: var(--danger);
   }
 
   .oidc-wrap {

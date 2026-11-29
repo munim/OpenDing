@@ -45,7 +45,7 @@
     onImported: () => Promise<void> | void;
     onApplyUpdate?: () => void;
     onDownloadFile?: (filename: string, content: string, mimeType: string) => void;
-    onOpenAuth?: () => void;
+    onOpenAuth?: (tab?: 'signin' | 'signup') => void;
     onWipeLocalCache?: () => Promise<void> | void;
     showDesktopHotkeys?: boolean;
     showDesktopUpdater?: boolean;

@@ -1,7 +1,10 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fetchViaTauriHttpProxy } from '../../../lib/engine/tauri-http-proxy';
+import { SyncHttpTransport, SyncNetworkError } from '../../../lib/sync/transport';
 import {
   AccountSettingsSection,
+  AuthApiClient,
   AuthScreen,
   AuthStore,
   PatManagerSection,
@@ -325,5 +328,151 @@ describe('PatManagerSection', () => {
       expect(revokedIds).toContain('tok-new');
       expect(screen.queryByTestId('pat-item-tok-new')).not.toBeInTheDocument();
     });
+  });
+
+  it('allows creating a new server account directly from local-only mode', async () => {
+    const newUser = makeUser({ email: 'newuser@example.com', username: 'newuser', display_name: 'New User' });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/providers')) {
+        return jsonResponse(makeProviders({ signup_policy: 'open', bootstrap_required: true }));
+      }
+      if (url.endsWith('/api/v1/auth/register') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { email: string; password: string };
+        expect(body.email).toBe('newuser@example.com');
+        expect(body.password).toBe('SuperSecret123!');
+        return jsonResponse({ user: newUser, expires_at_ms: Date.now() + 3_600_000 }, 201);
+      }
+      return jsonResponse({ code: 'not_found', message: 'not found' }, 404);
+    });
+
+    const store = new AuthStore(fetchMock as typeof fetch);
+    store.reset('http://127.0.0.1:8080');
+    const onOpenAuth = vi.fn((tab?: 'signin' | 'signup') => store.openAuthSheet(tab));
+
+    render(AccountSettingsSection, { props: { store, onOpenAuth } });
+    expect(screen.getByTestId('account-status-badge')).toHaveTextContent('Local-only');
+
+    await fireEvent.click(screen.getByTestId('account-signup-btn'));
+    expect(onOpenAuth).toHaveBeenCalledWith('signup');
+    expect(store.authSheetOpen).toBe(true);
+    expect(store.authSheetInitialTab).toBe('signup');
+
+    cleanup();
+
+    const onAuthenticated = vi.fn();
+    render(AuthScreen, { props: { store, onAuthenticated } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('auth-tab-signup')).toHaveAttribute('aria-selected', 'true');
+    });
+
+    await fireEvent.input(screen.getByTestId('auth-email'), {
+      target: { value: 'newuser@example.com' },
+    });
+    await fireEvent.input(screen.getByTestId('auth-password'), {
+      target: { value: 'SuperSecret123!' },
+    });
+    await fireEvent.click(screen.getByTestId('auth-submit-btn'));
+
+    await waitFor(() => {
+      expect(onAuthenticated).toHaveBeenCalledWith(newUser);
+      expect(store.isAuthenticated).toBe(true);
+    });
+  });
+
+  it('surfaces clean server-not-running message and handles non-JSON HTML responses gracefully', async () => {
+    const htmlFetch = vi.fn(
+      async () =>
+        new Response('<!doctype html><html></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        }),
+    );
+    const htmlStore = new AuthStore(htmlFetch as typeof fetch);
+    htmlStore.reset('http://localhost:5173');
+    const providers = await htmlStore.discoverProviders();
+    expect(providers).toBeNull();
+    expect(htmlStore.providersError).toContain('did not return a valid OpenDing API response');
+
+    const proxyErrorFetch = vi.fn(async () =>
+      jsonResponse(
+        {
+          code: 'server_unreachable',
+          message:
+            'OpenDing server is not running at http://127.0.0.1:8080. Start it with `cargo run -p opending-server` or enter your running OpenDing server URL.',
+        },
+        502,
+      ),
+    );
+    const proxyStore = new AuthStore(proxyErrorFetch as typeof fetch);
+    proxyStore.reset('http://localhost:5173');
+    render(AuthScreen, { props: { store: proxyStore } });
+
+    const warning = await screen.findByTestId('auth-server-unreachable');
+    expect(warning).toHaveTextContent('OpenDing server is not running at http://127.0.0.1:8080');
+  });
+
+  it('surfaces invalid API response errors directly on AuthScreen', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response('<!doctype html><html><body>SPA</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+    );
+    const store = new AuthStore(fetchMock as typeof fetch);
+    store.reset('http://localhost:5173');
+
+    render(AuthScreen, { props: { store } });
+    const warning = await screen.findByTestId('auth-server-unreachable');
+    expect(warning).toHaveTextContent('did not return a valid OpenDing API response');
+  });
+
+  it('handles 204 null-body status and invalid statuses cleanly through Tauri HTTP proxy', async () => {
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce({ status: 204, status_text: 'No Content', body: '' })
+      .mockResolvedValueOnce({ status: 200, status_text: 'OK', body: '{"latest_seq":3,"ops":[]}' })
+      .mockResolvedValueOnce({ status: 0, status_text: 'Connection failed', body: '' });
+
+    const win = window as unknown as {
+      __TAURI_INTERNALS__?: { invoke?: typeof invoke };
+    };
+    const prev = win.__TAURI_INTERNALS__;
+    win.__TAURI_INTERNALS__ = { invoke };
+
+    try {
+      const api = new AuthApiClient({ getBaseUrl: () => 'http://127.0.0.1:8080' });
+      await expect(api.logout()).resolves.toBeUndefined();
+
+      const transport = new SyncHttpTransport();
+      const pulled = await transport.pullOps({ baseUrl: 'http://127.0.0.1:8080' }, 0, 50);
+      expect(pulled).toEqual({ latest_seq: 3, ops: [] });
+
+      await expect(
+        transport.pullOps({ baseUrl: 'http://127.0.0.1:8080' }, 0, 50),
+      ).rejects.toBeInstanceOf(SyncNetworkError);
+
+      // Direct null-body Response check for 204
+      invoke.mockResolvedValueOnce({ status: 204, status_text: 'No Content', body: '' });
+      const res204 = await fetchViaTauriHttpProxy('http://127.0.0.1:8080/api/v1/auth/logout', {
+        method: 'POST',
+        headers: { 'X-Custom': '1' },
+      });
+      expect(res204?.status).toBe(204);
+      expect(invoke).toHaveBeenLastCalledWith('auth_http_request', {
+        payload: expect.objectContaining({
+          method: 'POST',
+          url: 'http://127.0.0.1:8080/api/v1/auth/logout',
+          headers: expect.objectContaining({ 'x-custom': '1' }),
+        }),
+      });
+    } finally {
+      if (prev === undefined) {
+        delete win.__TAURI_INTERNALS__;
+      } else {
+        win.__TAURI_INTERNALS__ = prev;
+      }
+    }
   });
 });

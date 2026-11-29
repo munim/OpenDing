@@ -88,10 +88,12 @@ export class AuthStore {
   tokens = $state<PersonalTokenSummary[]>([]);
   loading = $state(false);
   providersLoading = $state(false);
+  providersError = $state<string | null>(null);
   tokensLoading = $state(false);
   error = $state<string | null>(null);
   oidcLinkedProvider = $state<string | null>(null);
   authSheetOpen = $state(false);
+  authSheetInitialTab = $state<'signin' | 'signup'>('signin');
 
   private api: AuthApiClient;
   private sessionClearedListeners: Array<() => void> = [];
@@ -143,8 +145,10 @@ export class AuthStore {
     return true;
   }
 
-  openAuthSheet(): void {
+  openAuthSheet(tab: 'signin' | 'signup' = 'signin'): void {
     this.error = null;
+    this.providersError = null;
+    this.authSheetInitialTab = tab;
     this.authSheetOpen = true;
   }
 
@@ -159,6 +163,7 @@ export class AuthStore {
     this.tokens = [];
     this.oidcLinkedProvider = null;
     this.error = null;
+    this.providersError = null;
     this.authSheetOpen = false;
     persistStorage(AUTH_MODE_KEY, 'local-only');
     this.notifySessionCleared();
@@ -166,12 +171,18 @@ export class AuthStore {
 
   async discoverProviders(): Promise<AuthProvidersResponse | null> {
     this.providersLoading = true;
+    this.providersError = null;
     try {
       const result = await this.api.getProviders();
       this.providers = result;
+      this.providersError = null;
       return result;
-    } catch {
+    } catch (err) {
       this.providers = null;
+      this.providersError =
+        err instanceof Error
+          ? err.message
+          : `Unable to reach OpenDing server at ${this.serverUrl}.`;
       return null;
     } finally {
       this.providersLoading = false;
@@ -405,10 +416,12 @@ export class AuthStore {
     this.tokens = [];
     this.loading = false;
     this.providersLoading = false;
+    this.providersError = null;
     this.tokensLoading = false;
     this.error = null;
     this.oidcLinkedProvider = null;
     this.authSheetOpen = false;
+    this.authSheetInitialTab = 'signin';
   }
 }
 

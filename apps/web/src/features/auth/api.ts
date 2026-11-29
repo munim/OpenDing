@@ -1,3 +1,4 @@
+import { fetchViaTauriHttpProxy, hasTauriHttpProxy } from '../../lib/engine/tauri-http-proxy';
 import {
   AuthApiError,
   type ApiErrorBody,
@@ -39,7 +40,12 @@ export function normalizeServerUrl(raw: string): string {
 export function getDefaultServerUrl(): string {
   if (typeof window !== 'undefined' && window.location?.origin) {
     const origin = window.location.origin;
-    if (origin && origin !== 'null') {
+    if (
+      origin &&
+      origin !== 'null' &&
+      /^https?:\/\//i.test(origin) &&
+      !/^https?:\/\/tauri\.localhost(?::\d+)?$/i.test(origin)
+    ) {
       return origin.replace(/\/+$/, '');
     }
   }
@@ -76,9 +82,11 @@ async function parseErrorResponse(response: Response): Promise<AuthApiError> {
 export class AuthApiClient {
   private readonly getBaseUrl: () => string;
   private readonly fetchImpl: FetchLike;
+  private readonly hasCustomFetch: boolean;
 
   constructor(options: AuthApiClientOptions) {
     this.getBaseUrl = options.getBaseUrl;
+    this.hasCustomFetch = Boolean(options.fetchImpl);
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   }
 
@@ -88,6 +96,7 @@ export class AuthApiClient {
   }
 
   private async requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const url = this.buildUrl(path);
     const headers = new Headers(init.headers);
     if (init.body !== undefined && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
@@ -96,13 +105,25 @@ export class AuthApiClient {
 
     let response: Response;
     try {
-      response = await this.fetchImpl(this.buildUrl(path), {
-        ...init,
-        credentials: 'include',
-        headers,
-      });
+      if (!this.hasCustomFetch && hasTauriHttpProxy()) {
+        const proxied = await fetchViaTauriHttpProxy(url, {
+          method: init.method ?? 'GET',
+          body: typeof init.body === 'string' ? init.body : undefined,
+          headers,
+        });
+        if (!proxied) {
+          throw new Error('Tauri HTTP proxy unavailable');
+        }
+        response = proxied;
+      } else {
+        response = await this.fetchImpl(url, {
+          ...init,
+          credentials: 'include',
+          headers,
+        });
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to reach server';
+      const msg = err instanceof Error ? err.message : String(err || 'Unable to reach server');
       throw new AuthApiError(0, 'network_error', msg);
     }
 
@@ -118,7 +139,15 @@ export class AuthApiClient {
     if (!text) {
       return undefined as T;
     }
-    return JSON.parse(text) as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new AuthApiError(
+        response.status,
+        'invalid_response',
+        `Server at ${normalizeServerUrl(this.getBaseUrl())} did not return a valid OpenDing API response.`,
+      );
+    }
   }
 
   getProviders(): Promise<AuthProvidersResponse> {
