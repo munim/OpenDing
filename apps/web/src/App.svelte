@@ -5240,8 +5240,6 @@
     background: var(--accent-soft);
     box-shadow: inset 0 0 0 1px var(--select-border);
     border-radius: 7px;
-    padding-left: 6px;
-    padding-right: 6px;
   }
 
   :global(body.is-dragging-task .evening-inline-add) {

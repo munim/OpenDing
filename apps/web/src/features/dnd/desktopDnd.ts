@@ -4,6 +4,8 @@ import type { AppRoute } from '../views/router.svelte';
 
 export const DND_MIME_TYPE = 'text/opending-task-id';
 
+const HEADING_DROP_TARGET_SELECTOR = '.sec-head, .proj-sec-head, [data-heading-dropzone]';
+
 /**
  * Interactive descendants inside a draggable task row that must never initiate
  * a row drag on click or minor pointer jitter (while row body and `.te-drag-grip`
@@ -306,13 +308,17 @@ export function desktopDnd(
     dragOriginBlocked = false;
   }
 
-  function findHeadingId(secHead: HTMLElement): string | null {
-    const groupEl = secHead.closest<HTMLElement>('[data-testid^="project-heading-section-"]');
+  function findHeadingId(headingTarget: HTMLElement): string | null {
+    const groupEl = headingTarget.closest<HTMLElement>(
+      '[data-heading-id], [data-testid^="project-heading-section-"]',
+    );
+    if (groupEl?.hasAttribute('data-heading-readonly')) return null;
+    if (groupEl?.dataset.headingId) return groupEl.dataset.headingId;
     const testId = groupEl?.dataset.testid;
     if (testId && testId.startsWith('project-heading-section-')) {
       return testId.slice('project-heading-section-'.length);
     }
-    const titleEl = secHead.querySelector<HTMLElement>('h2.project-heading');
+    const titleEl = headingTarget.querySelector<HTMLElement>('h2.project-heading');
     if (!titleEl) return null;
     const title = titleEl.textContent?.trim();
     if (!title) return null;
@@ -403,16 +409,16 @@ export function desktopDnd(
 
     clearRowIndicator();
 
-    const secHead = target.closest<HTMLElement>('.sec-head, .proj-sec-head');
-    if (secHead && options.onDropHeading && findHeadingId(secHead)) {
+    const headingTarget = target.closest<HTMLElement>(HEADING_DROP_TARGET_SELECTOR);
+    if (headingTarget && options.onDropHeading && findHeadingId(headingTarget)) {
       event.preventDefault();
       if (event.dataTransfer) {
         event.dataTransfer.dropEffect = 'move';
       }
-      if (hoveredHeadingEl !== secHead) {
+      if (hoveredHeadingEl !== headingTarget) {
         clearHeadingIndicator();
-        hoveredHeadingEl = secHead;
-        secHead.classList.add('drop-target-active');
+        hoveredHeadingEl = headingTarget;
+        headingTarget.classList.add('drop-target-active');
       }
       return;
     }
@@ -421,10 +427,14 @@ export function desktopDnd(
   }
 
   function handleDragLeave(event: DragEvent): void {
-    const related = event.relatedTarget as Node | null;
-    if (related && node.contains(related)) return;
-    clearRowIndicator();
-    clearHeadingIndicator();
+    const related = toElement(event.relatedTarget);
+    if (!node.contains(related)) clearRowIndicator();
+    if (
+      hoveredHeadingEl?.contains(toElement(event.target)) &&
+      !hoveredHeadingEl.contains(related)
+    ) {
+      clearHeadingIndicator();
+    }
   }
 
   function handleDrop(event: DragEvent): void {
@@ -468,9 +478,9 @@ export function desktopDnd(
       }
     }
 
-    const secHead = target?.closest<HTMLElement>('.sec-head, .proj-sec-head') ?? null;
-    if (secHead && options.onDropHeading) {
-      const headingId = findHeadingId(secHead);
+    const headingTarget = target?.closest<HTMLElement>(HEADING_DROP_TARGET_SELECTOR);
+    if (headingTarget && options.onDropHeading) {
+      const headingId = findHeadingId(headingTarget);
       const draggedIds = parseTransferTaskIds(event.dataTransfer);
       if (headingId && draggedIds.length > 0) {
         event.preventDefault();
