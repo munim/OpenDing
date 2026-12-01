@@ -876,11 +876,17 @@
   }
 
   $effect(() => {
-    if (editingTaskId && !viewTasks.some((task) => task.id === editingTaskId)) {
-      cancelEditingTask();
+    if (editingTaskId) {
+      const editedTask = viewTasks.find((task) => task.id === editingTaskId);
+      if (!editedTask || (activeRoute.kind !== 'logbook' && editedTask.logged_at !== null)) {
+        cancelEditingTask();
+      }
     }
-    if (mobileFocusedTaskId && !viewTasks.some((task) => task.id === mobileFocusedTaskId)) {
-      mobileFocusedTaskId = null;
+    if (mobileFocusedTaskId) {
+      const focusedTask = viewTasks.find((task) => task.id === mobileFocusedTaskId);
+      if (!focusedTask || (activeRoute.kind !== 'logbook' && focusedTask.logged_at !== null)) {
+        mobileFocusedTaskId = null;
+      }
     }
   });
 
@@ -907,7 +913,13 @@
   });
 
   $effect(() => {
-    const valid = new Set(allTasks.filter((t) => t.trashed_at === null).map((t) => t.id));
+    const valid = new Set(
+      allTasks
+        .filter(
+          (t) => t.trashed_at === null && (activeRoute.kind === 'logbook' || t.logged_at === null),
+        )
+        .map((t) => t.id),
+    );
     selectionStore.prune(valid);
   });
 
@@ -957,6 +969,14 @@
         task_ids: [taskId],
         project_ids: [],
       });
+      if (activeRoute.kind !== 'logbook') {
+        if (editingTaskId === taskId) {
+          cancelEditingTask();
+        }
+        if (selectionStore.isSelected(taskId)) {
+          selectionStore.toggle(taskId);
+        }
+      }
       let undoEntry: UndoEntry | undefined;
       if (wasOpen) {
         undoEntry = {
@@ -1487,6 +1507,14 @@
             task_ids: [taskId],
             project_ids: [],
           });
+          if (activeRoute.kind !== 'logbook') {
+            if (editingTaskId === taskId) {
+              cancelEditingTask();
+            }
+            if (selectionStore.isSelected(taskId)) {
+              selectionStore.toggle(taskId);
+            }
+          }
         }
         inverseActions.push({ type: 'reopen_task', task_id: taskId });
       }
@@ -2469,21 +2497,51 @@
     if (!task) return;
     const wasCanceled = task.lifecycle.status === 'canceled';
     try {
+      const inverseActions: ExtendedDomainAction[] = [];
       if (wasCanceled) {
         await engineClient.dispatch({ type: 'reopen_task', task_id: taskId });
+        inverseActions.push({ type: 'cancel_task', task_id: taskId });
+        if (task.logged_at !== null) {
+          inverseActions.push({
+            type: 'log_completed',
+            task_ids: [taskId],
+            project_ids: [],
+          });
+        }
       } else {
         await engineClient.dispatch({ type: 'cancel_task', task_id: taskId });
+        if (logMode === 'immediate') {
+          await engineClient.dispatch({
+            type: 'log_completed',
+            task_ids: [taskId],
+            project_ids: [],
+          });
+          if (activeRoute.kind !== 'logbook') {
+            if (editingTaskId === taskId) {
+              cancelEditingTask();
+            }
+            if (selectionStore.isSelected(taskId)) {
+              selectionStore.toggle(taskId);
+            }
+          }
+        }
+        inverseActions.push({ type: 'reopen_task', task_id: taskId });
       }
-      undoStack.push({
-        label: wasCanceled ? 'reopen task' : 'cancel task',
-        inverseActions: [
-          wasCanceled
-            ? { type: 'cancel_task', task_id: taskId }
-            : { type: 'reopen_task', task_id: taskId },
-        ],
-      });
+      const undoEntry: UndoEntry = {
+        label: wasCanceled ? `reopen "${task.title}"` : `cancel "${task.title}"`,
+        inverseActions,
+      };
+      undoStack.push(undoEntry);
+      bumpUndo();
       await refreshSnapshot();
-      toast.show(wasCanceled ? `Reopened "${task.title}"` : `Canceled "${task.title}"`);
+      toast.show(wasCanceled ? `Reopened "${task.title}"` : `Canceled "${task.title}"`, {
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            void handleUndoEntry(undoEntry);
+          },
+        },
+      });
     } catch (err) {
       toast.show(`Update failed: ${formatError(err)}`);
     }

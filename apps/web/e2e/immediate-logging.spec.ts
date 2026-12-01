@@ -100,6 +100,20 @@ test('desktop immediate logging default across views, triggers, clean Undo, and 
   await expect(card).toBeHidden();
   await expect(editorChkRow).toHaveCount(0);
 
+  // Stale selection & editingTaskId must be cleared: Mod+K does not reopen the logged task,
+  // and typing still triggers type-to-search Quick Find.
+  await page.keyboard.press(`${modKey}+k`);
+  await expect(editorChkRow).toHaveCount(0);
+  if (await page.getByTestId('command-palette').isVisible()) {
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('command-palette')).toBeHidden();
+  }
+  await page.keyboard.press('q');
+  await expect(page.getByTestId('command-palette')).toBeVisible();
+  await expect(page.getByTestId('command-palette-input')).toHaveValue('q');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('command-palette')).toBeHidden();
+
   await captureToday('Editor ModK Task');
   const editorModKRow = page
     .getByTestId('today-flat-list')
@@ -277,6 +291,44 @@ test('phone immediate logging default, mobile batch complete + Undo, and Setting
   await page.getByTestId('toast').locator('.toast-action').click();
   await expect(singleRow).toBeVisible();
   await expect(singleRow).not.toHaveClass(/completed/);
+
+  // 2b. MobileTaskEditor checkbox closes editor, restores mobile-tabbar, logs task, and toast Undo restores it
+  await captureTodayMobile('Mobile Editor Immediate');
+  const editorRow = page
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Mobile Editor Immediate' });
+  await expect(editorRow).toBeVisible();
+
+  await editorRow.locator('.mob-title').click();
+  await editorRow.locator('.mob-title').click();
+  const mobileEditor = page.getByTestId('inline-task-editor');
+  await expect(mobileEditor).toBeVisible();
+  await expect(page.getByTestId('mobile-tabbar')).toBeHidden();
+
+  await mobileEditor.locator('button.mob-ed-chk').click();
+  await expect(mobileEditor).toBeHidden();
+  await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
+  await expect(editorRow).toHaveCount(0);
+
+  await page.getByTestId('toast').locator('.toast-action').click();
+  await expect(editorRow).toBeVisible();
+  await expect(editorRow).not.toHaveClass(/completed/);
+
+  // Complete again inside MobileTaskEditor and confirm it landed in Logbook
+  await editorRow.locator('.mob-title').click();
+  await editorRow.locator('.mob-title').click();
+  await expect(mobileEditor).toBeVisible();
+  await mobileEditor.locator('button.mob-ed-chk').click();
+  await expect(mobileEditor).toBeHidden();
+  await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
+  await expect(editorRow).toHaveCount(0);
+
+  await page.getByTestId('mobile-menu').click();
+  await expect(page.getByTestId('mobile-lists-drawer')).toBeVisible();
+  await page.getByTestId('drawer-nav-logbook').click();
+  await expect(page.getByTestId('logbook-view')).toContainText('Mobile Editor Immediate');
+  await page.getByTestId('mtab-today').click();
+  await expect(page.getByTestId('today-view')).toBeVisible();
 
   // 3. Mobile multi-select batch complete immediately logs + toast Undo restores both
   await captureTodayMobile('Mobile Batch Immediate');
