@@ -23,6 +23,7 @@
     type TagEntity,
     type TaskRowContext,
   } from './model';
+  import InlineTaskComposer from './InlineTaskComposer.svelte';
   import TagFilterBar from './TagFilterBar.svelte';
   import TaskRow from './TaskRow.svelte';
 
@@ -41,6 +42,10 @@
     todayIso: string;
     userId?: string;
     processedItems?: readonly ProcessedInboxItem[];
+    inlineCreateOpen?: boolean;
+    onCreateInlineTask?: (title: string) => Promise<boolean | void> | boolean | void;
+    onOpenInlineCreate?: () => void;
+    onCloseInlineCreate?: () => void;
     onToggleComplete?: (taskId: string) => void;
     onScheduleTask?: (
       taskId: string,
@@ -64,6 +69,10 @@
     todayIso,
     userId,
     processedItems = [],
+    inlineCreateOpen,
+    onCreateInlineTask,
+    onOpenInlineCreate,
+    onCloseInlineCreate,
     onToggleComplete,
     onScheduleTask,
     onDismissProcessed,
@@ -76,6 +85,25 @@
   let selectedTagIds = $state<string[]>([]);
   let editingTaskId = $state<string | null>(null);
   let naturalInput = $state('');
+  let localInlineOpen = $state(false);
+
+  const isInlineCreateOpen = $derived(
+    inlineCreateOpen !== undefined ? inlineCreateOpen : localInlineOpen,
+  );
+
+  function openInlineCreate(): void {
+    if (inlineCreateOpen === undefined) {
+      localInlineOpen = true;
+    }
+    onOpenInlineCreate?.();
+  }
+
+  function closeInlineCreate(): void {
+    if (inlineCreateOpen === undefined) {
+      localInlineOpen = false;
+    }
+    onCloseInlineCreate?.();
+  }
 
   const planByTask = $derived(buildPlanMap(plans, userId));
   const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
@@ -264,6 +292,31 @@
     </ul>
   {/if}
 
+  {#if onCreateInlineTask}
+    <div class="inline-create-slot">
+      {#if isInlineCreateOpen}
+        <InlineTaskComposer
+          open={true}
+          placeholder="New Inbox to-do…"
+          ariaLabel="New Inbox to-do"
+          testId="inbox-inline-composer"
+          onCreate={onCreateInlineTask}
+          onClose={closeInlineCreate}
+        />
+      {:else}
+        <button
+          type="button"
+          class="inline-create-trigger"
+          data-testid="inbox-inline-create-btn"
+          onclick={openInlineCreate}
+        >
+          <Icon name="plus" size={14} />
+          <span>New To-Do</span>
+        </button>
+      {/if}
+    </div>
+  {/if}
+
   {#if processedItems.length > 0}
     <div class="inbox-processed-banner" data-testid="inbox-processed-banner" role="status">
       <div class="processed-copy">
@@ -434,5 +487,26 @@
     color: var(--accent);
     padding: 3px 8px;
     flex: none;
+  }
+
+  .inline-create-slot {
+    margin-top: 8px;
+  }
+
+  .inline-create-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px 5px 2px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted);
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .inline-create-trigger:hover {
+    background: var(--row-hover);
+    color: var(--ink);
   }
 </style>

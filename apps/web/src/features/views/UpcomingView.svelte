@@ -31,6 +31,7 @@
     type TagEntity,
     type TaskRowContext,
   } from './model';
+  import InlineTaskComposer from './InlineTaskComposer.svelte';
   import TagFilterBar from './TagFilterBar.svelte';
   import TaskRow from './TaskRow.svelte';
 
@@ -46,7 +47,7 @@
     todayIso: string;
     userId?: string;
     onToggleComplete?: (taskId: string) => void;
-    onPlanOnDate?: (dateIso: string, title: string) => void | Promise<void>;
+    onPlanOnDate?: (dateIso: string, title: string) => Promise<boolean | void> | boolean | void;
     onDropOnDate?: (dateIso: string, taskIds: string[]) => void;
     onSelectTag?: (tagName: string) => void;
     onOpenProject?: (projectId: string) => void;
@@ -76,7 +77,6 @@
 
   let selectedTagIds = $state<string[]>([]);
   let planningDateIso = $state<string | null>(null);
-  let draftTitle = $state('');
   let dragOverDate = $state<string | null>(null);
 
   const planByTask = $derived(buildPlanMap(plans, userId));
@@ -222,15 +222,6 @@
     }
   }
 
-  async function submitPlan(dateIso: string, event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    const trimmed = draftTitle.trim();
-    if (!trimmed || !onPlanOnDate) return;
-    await onPlanOnDate(dateIso, trimmed);
-    draftTitle = '';
-    planningDateIso = null;
-  }
-
   $effect(() =>
     onTaskDragCleanup(() => {
       dragOverDate = null;
@@ -319,7 +310,6 @@
               data-testid={`upcoming-plan-here-${day.offset}`}
               onclick={() => {
                 planningDateIso = planningDateIso === day.iso ? null : day.iso;
-                draftTitle = '';
               }}
             >
               + Plan here
@@ -327,33 +317,22 @@
           {/if}
         </div>
 
-        {#if planningDateIso === day.iso}
-          <form
-            class="plan-inline-form"
-            data-testid={`upcoming-plan-form-${day.offset}`}
-            onsubmit={(e) => void submitPlan(day.iso, e)}
-          >
-            <input
-              type="text"
-              class="plan-inline-input"
-              data-testid={`upcoming-plan-input-${day.offset}`}
+        {#if planningDateIso === day.iso && onPlanOnDate}
+          <div class="plan-inline-wrap">
+            <InlineTaskComposer
+              open={true}
               placeholder={`Plan a task for ${day.heading}…`}
-              bind:value={draftTitle}
-              autocomplete="off"
-              onkeydown={(e) => {
-                if (e.key === 'Escape') {
-                  e.stopPropagation();
+              ariaLabel={`Plan a task for ${day.heading}`}
+              testId={`upcoming-plan-form-${day.offset}`}
+              inputTestId={`upcoming-plan-input-${day.offset}`}
+              onCreate={(title) => onPlanOnDate(day.iso, title)}
+              onClose={() => {
+                if (planningDateIso === day.iso) {
                   planningDateIso = null;
                 }
               }}
             />
-            <button type="submit" class="btn-primary plan-save" disabled={!draftTitle.trim()}>
-              Add
-            </button>
-            <button type="button" class="plan-cancel" onclick={() => (planningDateIso = null)}>
-              Cancel
-            </button>
-          </form>
+          </div>
         {/if}
 
         {#each day.events as ev (ev.id)}
@@ -529,29 +508,8 @@
     opacity: 1;
   }
 
-  .plan-inline-form {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+  .plan-inline-wrap {
     margin: 6px 0 8px;
-  }
-
-  .plan-inline-input {
-    flex: 1;
-    min-width: 0;
-    font-size: 13px;
-    padding: 5px 9px;
-  }
-
-  .plan-save {
-    font-size: 12px;
-    padding: 5px 11px;
-  }
-
-  .plan-cancel {
-    font-size: 12px;
-    color: var(--muted);
-    padding: 5px 8px;
   }
 
   .up-cal-strip {

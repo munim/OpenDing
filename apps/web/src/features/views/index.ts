@@ -1,5 +1,6 @@
 export { default as AnytimeView } from './AnytimeView.svelte';
 export { default as InboxView, type ProcessedInboxItem } from './InboxView.svelte';
+export { default as InlineTaskComposer } from './InlineTaskComposer.svelte';
 export { default as LogbookView } from './LogbookView.svelte';
 export { default as SomedayView } from './SomedayView.svelte';
 export { default as SpecialViews, type SpecialRoute } from './SpecialViews.svelte';
