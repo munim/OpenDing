@@ -9,6 +9,7 @@ import type {
 } from '../../lib/engine/client';
 import type { ExtendedDomainAction } from '../task-editor/model';
 import type { TaskUndoStack, UndoEntry } from '../task-editor/undo';
+import type { LogMode } from '../views/model';
 
 export interface BatchContext {
   client: EngineClient;
@@ -16,6 +17,7 @@ export interface BatchContext {
   tasks: readonly Task[];
   planByTask: ReadonlyMap<string, UserTaskPlan>;
   userId: string;
+  logMode?: LogMode;
 }
 
 export interface BatchExecutionResult {
@@ -199,14 +201,18 @@ export async function executeBatchMove(
 /**
  * Batch `Done`: completes all open selected tasks (or reopens all if every
  * selected task is already completed) as a single logical undo step.
+ * When `logMode` is `'immediate'` (default), completed tasks are immediately
+ * logged via `log_completed`; Undo atomically reopens & unlogs those tasks.
  */
 export async function executeBatchComplete(
   ctx: BatchContext,
   taskIds: readonly string[],
+  logMode?: LogMode,
 ): Promise<BatchExecutionResult & { completed: boolean }> {
   const matched = resolveMatchedTasks(taskIds, ctx.tasks);
   if (matched.length === 0) return { affectedCount: 0, label: '', completed: true };
 
+  const effectiveLogMode: LogMode = logMode ?? ctx.logMode ?? 'immediate';
   const openTasks = matched.filter((t) => t.lifecycle.status !== 'completed');
   const shouldComplete = openTasks.length > 0;
   const targets = shouldComplete ? openTasks : matched;
@@ -238,13 +244,35 @@ export async function executeBatchComplete(
     }
   }
 
+  if (shouldComplete && effectiveLogMode === 'immediate') {
+    forward.push({
+      type: 'log_completed',
+      task_ids: targets.map((t) => t.id),
+      project_ids: [],
+    });
+  }
+
+  const inverseActions = inverse.reverse();
+  if (!shouldComplete) {
+    const previouslyLoggedIds = targets
+      .filter((t) => t.logged_at !== null)
+      .map((t) => t.id);
+    if (previouslyLoggedIds.length > 0) {
+      inverseActions.push({
+        type: 'log_completed',
+        task_ids: previouslyLoggedIds,
+        project_ids: [],
+      });
+    }
+  }
+
   const label = shouldComplete
     ? `complete ${pluralizeItems(targets.length)}`
     : `reopen ${pluralizeItems(targets.length)}`;
 
   await runAtomicBatch(ctx.client, ctx.undoStack, forward, {
     label,
-    inverseActions: inverse.reverse(),
+    inverseActions,
   });
   return { affectedCount: targets.length, label, completed: shouldComplete };
 }

@@ -77,7 +77,7 @@
     todayIso,
     userId,
     groupByProject = $bindable(false),
-    logMode = $bindable<LogMode>('manual'),
+    logMode = $bindable<LogMode>('immediate'),
     calendarVisible = $bindable(true),
     calendarEvents = [],
     inlineCreateOpen,

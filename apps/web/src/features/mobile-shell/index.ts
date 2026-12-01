@@ -5,7 +5,12 @@ export { default as MobileQuickEntrySheet } from './MobileQuickEntrySheet.svelte
 export { default as MobileTabBar } from './MobileTabBar.svelte';
 export { default as MobileTopBar } from './MobileTopBar.svelte';
 export { default as MobileViewOptionsSheet } from './MobileViewOptionsSheet.svelte';
-export { MobileShellStore, mobileShell } from './mobileShellStore.svelte';
+export {
+  LOG_MODE_STORAGE_KEY,
+  MobileShellStore,
+  mobileShell,
+  readStoredLogMode,
+} from './mobileShellStore.svelte';
 export {
   MOBILE_SMART_LISTS,
   type MobileAreaItem,

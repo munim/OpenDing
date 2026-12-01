@@ -327,6 +327,18 @@ describe('ProjectView (v57)', () => {
               t.id === action.task_id ? { ...t, lifecycle: { status: 'completed', at: 500 } } : t,
             ),
           };
+        } else if (action.type === 'log_completed') {
+          const taskIds = new Set(action.task_ids);
+          const projectIds = new Set(action.project_ids);
+          currentSnap = {
+            ...currentSnap,
+            projects: currentSnap.projects.map((p) =>
+              projectIds.has(p.id) && p.logged_at === null ? { ...p, logged_at: 600 } : p,
+            ),
+            tasks: currentSnap.tasks.map((t) =>
+              taskIds.has(t.id) && t.logged_at === null ? { ...t, logged_at: 600 } : t,
+            ),
+          };
         }
         return {
           op: { meta: { op_id: 'op', actor_id: 'u1', actor_type: 'human', timestamp_ms: 500 }, action, synced: false },
@@ -375,17 +387,38 @@ describe('ProjectView (v57)', () => {
     expect(dispatched).toContainEqual({ type: 'complete_project', project_id: 'p1' });
     expect(dispatched).toContainEqual({ type: 'complete_task', task_id: 't1', completed_by: 'u1' });
     expect(dispatched).toContainEqual({ type: 'complete_task', task_id: 't2', completed_by: 'u1' });
+    expect(dispatched).toContainEqual({
+      type: 'log_completed',
+      task_ids: ['t1', 't2'],
+      project_ids: ['p1'],
+    });
     expect(dispatched.some((a) => a.type === 'complete_task' && a.task_id === 't3')).toBe(false);
     expect(currentSnap.projects[0]?.lifecycle.status).toBe('completed');
+    expect(currentSnap.projects[0]?.logged_at).toBe(600);
     expect(currentSnap.tasks[0]?.lifecycle.status).toBe('completed');
+    expect(currentSnap.tasks[0]?.logged_at).toBe(600);
     expect(currentSnap.tasks[1]?.lifecycle.status).toBe('completed');
+    expect(currentSnap.tasks[1]?.logged_at).toBe(600);
+    expect(currentSnap.tasks[2]?.logged_at).toBeNull();
 
-    // Undo via saved pre-completion snapshot restores project AND cascaded child tasks
+    // Undo via saved pre-completion snapshot restores project AND cascaded child tasks (open & unlogged)
     expect(result.previousSnapshotJson).not.toBeNull();
     await client.importJson(result.previousSnapshotJson!);
     expect(currentSnap.projects[0]?.lifecycle.status).toBe('open');
+    expect(currentSnap.projects[0]?.logged_at).toBeNull();
     expect(currentSnap.tasks[0]?.lifecycle.status).toBe('open');
+    expect(currentSnap.tasks[0]?.logged_at).toBeNull();
     expect(currentSnap.tasks[1]?.lifecycle.status).toBe('open');
+    expect(currentSnap.tasks[1]?.logged_at).toBeNull();
+
+    // Explicit manual logMode completes project and child tasks without dispatching log_completed
+    dispatched.length = 0;
+    const manualRes = await dispatchCompleteProject(client, 'p1', 'manual');
+    expect(manualRes.dispatched).toBe(true);
+    expect(dispatched.some((a) => a.type === 'log_completed')).toBe(false);
+    expect(currentSnap.projects[0]?.lifecycle.status).toBe('completed');
+    expect(currentSnap.projects[0]?.logged_at).toBeNull();
+    expect(currentSnap.tasks[0]?.logged_at).toBeNull();
   });
 
   it('protects focused project title, notes, and heading rename from remote updates, recovers notes draft, and flushes on visibilitychange/pagehide & switch', async () => {

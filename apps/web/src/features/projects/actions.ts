@@ -15,6 +15,7 @@ import {
   getTaskProjectId,
   isTaskOpen,
   type HeadingEntity,
+  type LogMode,
 } from '../views/model';
 import {
   dispatchUpsertChecklistItem,
@@ -185,6 +186,7 @@ export async function dispatchUpdateProject(
 export async function dispatchCompleteProject(
   engineClient: EngineClient | null | undefined,
   projectId: string,
+  logMode: LogMode = 'immediate',
 ): Promise<{
   dispatched: boolean;
   previousSnapshotJson: string | null;
@@ -221,6 +223,36 @@ export async function dispatchCompleteProject(
       completed_by: completedBy,
     });
     cascadedTaskIds.push(task.id);
+  }
+
+  if (logMode === 'immediate') {
+    const taskIdsToLog = new Set<string>(cascadedTaskIds);
+    if (Array.isArray(afterSnap.tasks)) {
+      for (const task of afterSnap.tasks) {
+        if (
+          !task.trashed_at &&
+          task.logged_at === null &&
+          task.lifecycle.status !== 'open' &&
+          getTaskProjectId(task) === projectId
+        ) {
+          taskIdsToLog.add(task.id);
+        }
+      }
+    }
+    const afterProject = Array.isArray(afterSnap.projects)
+      ? afterSnap.projects.find((p) => p.id === projectId)
+      : undefined;
+    const projectIdsToLog =
+      !afterProject || (afterProject.trashed_at === null && afterProject.logged_at === null)
+        ? [projectId]
+        : [];
+    if (taskIdsToLog.size > 0 || projectIdsToLog.length > 0) {
+      await engineClient.dispatch({
+        type: 'log_completed',
+        task_ids: Array.from(taskIdsToLog),
+        project_ids: projectIdsToLog,
+      });
+    }
   }
 
   return { dispatched: true, previousSnapshotJson, cascadedTaskIds };
