@@ -71,6 +71,7 @@ export interface PaletteSearchInput {
   areas: readonly Area[];
   tags: readonly TagEntity[];
   checklistItems: readonly ChecklistItemEntity[];
+  archivedHeadingIds?: ReadonlySet<string>;
   todayIso: string;
   userId?: string;
   resolvedTheme: 'paper' | 'graphite';

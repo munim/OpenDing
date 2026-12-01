@@ -1,7 +1,8 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../lib/drafts';
+import { toast } from '../../lib/ui/toastStore.svelte';
 import type {
   Area,
   DomainAction,
@@ -12,6 +13,7 @@ import type {
   UserTaskPlan,
 } from '../../lib/engine/client';
 import type { HeadingEntity, TagEntity } from '../views/model';
+import { TaskUndoStack, type UndoEntry } from '../task-editor/undo';
 import AreaView from './AreaView.svelte';
 import ProjectView from './ProjectView.svelte';
 
@@ -1146,6 +1148,298 @@ describe('ProjectView (v57)', () => {
     h1Header.dispatchEvent(makeDragEvent('dragend'));
     await tick();
     expect(document.body).not.toHaveClass('is-dragging-heading');
+  });
+
+  it('contains open, completed, canceled, and someday tasks inside Archived headings (N), excludes them from unheaded/later/effort, registers atomic undo, and hides Unarchive for viewers', async () => {
+    const project = makeProject({ id: 'p-arch', title: 'Archive Containment' });
+    const initialHeadings: HeadingEntity[] = [
+      { id: 'h-keep', project_id: 'p-arch', title: 'Active Phase', archived_at: null, created_at: 100 },
+      { id: 'h-old', project_id: 'p-arch', title: 'Legacy Phase', archived_at: null, created_at: 200 },
+    ];
+    const tasks: Task[] = [
+      makeTask({
+        id: 't-unheaded',
+        title: 'Unheaded open',
+        effort_minutes: 15,
+        parent: { project: { project_id: 'p-arch', heading_id: null } },
+      }),
+      makeTask({
+        id: 't-keep',
+        title: 'Active heading open',
+        effort_minutes: 20,
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-keep' } },
+      }),
+      makeTask({
+        id: 't-arch-open',
+        title: 'Legacy open task',
+        effort_minutes: 45,
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-old' } },
+      }),
+      makeTask({
+        id: 't-arch-done',
+        title: 'Legacy completed task',
+        lifecycle: { status: 'completed', at: 500 },
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-old' } },
+      }),
+      makeTask({
+        id: 't-arch-canceled',
+        title: 'Legacy canceled task',
+        lifecycle: { status: 'canceled', at: 600 },
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-old' } },
+      }),
+      makeTask({
+        id: 't-arch-later',
+        title: 'Legacy someday task',
+        effort_minutes: 30,
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-old' } },
+      }),
+    ];
+    const plans: UserTaskPlan[] = [
+      {
+        user_id: 'u1',
+        task_id: 't-arch-later',
+        planning: 'someday',
+        evening_intent: false,
+        today_order: null,
+        updated_at: 1,
+      },
+    ];
+
+    const { client, dispatched } = makeMockEngine();
+    const pushedUndo: UndoEntry[] = [];
+    const onUndoEntry = vi.fn();
+    const onMutated = vi.fn();
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        project,
+        tasks,
+        plans,
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings: initialHeadings,
+        todayIso: TODAY,
+        userId: 'u1',
+        engineClient: client,
+        onMutated,
+        onPushUndo: (entry) => pushedUndo.push(entry),
+        onUndoEntry,
+      },
+    });
+
+    // Before archive: effort includes legacy open + legacy someday (15 + 20 + 45 + 30 = 1h 50m)
+    expect(screen.getByTestId('proj-effort-sum')).toHaveTextContent('1h 50m');
+    expect(screen.queryByTestId('project-archived-headings-section')).not.toBeInTheDocument();
+
+    // Archive h-old -> dispatches archive_heading and registers single atomic undo entry
+    await fireEvent.click(screen.getByTestId('archive-heading-h-old'));
+    await waitFor(() =>
+      expect(dispatched).toContainEqual({
+        type: 'archive_heading',
+        heading_id: 'h-old',
+      }),
+    );
+    expect(pushedUndo).toEqual([
+      {
+        label: 'archive heading "Legacy Phase"',
+        inverseActions: [{ type: 'unarchive_heading', heading_id: 'h-old' }],
+      },
+    ]);
+    expect(toast.current?.text).toBe('Archived heading "Legacy Phase"');
+    expect(toast.current?.action?.label).toBe('Undo');
+    toast.current?.action?.onClick();
+    expect(onUndoEntry).toHaveBeenCalledTimes(1);
+    expect(onUndoEntry).toHaveBeenCalledWith(pushedUndo[0]);
+    toast.dismiss();
+
+    // Simulate snapshot update with h-old archived
+    const archivedHeadingsState: HeadingEntity[] = [
+      initialHeadings[0]!,
+      { ...initialHeadings[1]!, archived_at: 999 },
+    ];
+    await rerender({
+      project,
+      tasks,
+      plans,
+      projects: [project],
+      areas: [],
+      tags: [],
+      headings: archivedHeadingsState,
+      todayIso: TODAY,
+      userId: 'u1',
+      engineClient: client,
+      onMutated,
+      onPushUndo: (entry) => pushedUndo.push(entry),
+      onUndoEntry,
+    });
+
+    // Active heading stays; archived heading disappears; NO archived tasks spill into unheaded or Later
+    expect(screen.getByTestId('project-heading-section-h-keep')).toBeInTheDocument();
+    expect(screen.queryByTestId('project-heading-section-h-old')).not.toBeInTheDocument();
+    const unheadedList = screen.getByTestId('project-unheaded-list');
+    expect(unheadedList).toHaveTextContent('Unheaded open');
+    expect(unheadedList).not.toHaveTextContent('Legacy open task');
+    expect(unheadedList).not.toHaveTextContent('Legacy completed task');
+    expect(unheadedList).not.toHaveTextContent('Legacy canceled task');
+    expect(unheadedList).not.toHaveTextContent('Legacy someday task');
+    expect(screen.queryByTestId('project-later-section')).not.toBeInTheDocument();
+
+    // Effort sum excludes archived-heading tasks (15 + 20 = 35m)
+    expect(screen.getByTestId('proj-effort-sum')).toHaveTextContent('35m');
+
+    // Collapsible "Archived headings (1)" section is collapsed by default
+    const toggleBtn = screen.getByTestId('toggle-archived-headings');
+    expect(toggleBtn).toHaveTextContent('Archived headings (1)');
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('project-archived-headings-list')).not.toBeInTheDocument();
+
+    // Expand -> renders archived heading, task count, all 4 contained tasks, and Unarchive button
+    await fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('archived-heading-title-h-old')).toHaveTextContent('Legacy Phase');
+    expect(screen.getByTestId('archived-heading-count-h-old')).toHaveTextContent('4 tasks');
+    expect(screen.getByTestId('archived-heading-task-t-arch-open')).toHaveTextContent('Legacy open task');
+    expect(screen.getByTestId('archived-heading-task-t-arch-done')).toHaveTextContent('Legacy completed task');
+    expect(screen.getByTestId('archived-heading-task-t-arch-canceled')).toHaveTextContent('Legacy canceled task');
+    expect(screen.getByTestId('archived-heading-task-t-arch-later')).toHaveTextContent('Legacy someday task');
+
+    // Click Unarchive -> dispatches unarchive_heading and pushes inverse archive_heading undo
+    dispatched.length = 0;
+    pushedUndo.length = 0;
+    await fireEvent.click(screen.getByTestId('unarchive-heading-h-old'));
+    await waitFor(() =>
+      expect(dispatched).toContainEqual({
+        type: 'unarchive_heading',
+        heading_id: 'h-old',
+      }),
+    );
+    expect(pushedUndo).toEqual([
+      {
+        label: 'unarchive heading "Legacy Phase"',
+        inverseActions: [{ type: 'archive_heading', heading_id: 'h-old' }],
+      },
+    ]);
+
+    // Viewer role hides Unarchive button while still allowing inspection of archived headings
+    await rerender({
+      project,
+      tasks,
+      plans,
+      projects: [project],
+      areas: [],
+      tags: [],
+      headings: archivedHeadingsState,
+      todayIso: TODAY,
+      userId: 'u1',
+      engineClient: client,
+      shareRole: 'viewer',
+    });
+    expect(screen.getByTestId('archived-heading-section-h-old')).toBeInTheDocument();
+    expect(screen.queryByTestId('unarchive-heading-h-old')).not.toBeInTheDocument();
+  });
+
+  it('excludes trashed and logged tasks from archived-heading-tasks-* while keeping logged tasks in Logged disclosure, and binds toast Undo to the specific heading entry', async () => {
+    const project = makeProject({ id: 'p-arch-edge', title: 'Archive Edge Cases' });
+    const headings: HeadingEntity[] = [
+      { id: 'h-active', project_id: 'p-arch-edge', title: 'Current', archived_at: null, created_at: 100 },
+      { id: 'h-arch', project_id: 'p-arch-edge', title: 'Archived Phase', archived_at: 500, created_at: 200 },
+    ];
+    const tasks: Task[] = [
+      makeTask({
+        id: 't-arch-open',
+        title: 'Still archived open',
+        parent: { project: { project_id: 'p-arch-edge', heading_id: 'h-arch' } },
+      }),
+      makeTask({
+        id: 't-arch-trashed',
+        title: 'Trashed archived task',
+        trashed_at: 700,
+        parent: { project: { project_id: 'p-arch-edge', heading_id: 'h-arch' } },
+      }),
+      makeTask({
+        id: 't-arch-logged',
+        title: 'Logged archived task',
+        lifecycle: { status: 'completed', at: 600 },
+        logged_at: 650,
+        parent: { project: { project_id: 'p-arch-edge', heading_id: 'h-arch' } },
+      }),
+    ];
+
+    const { client, dispatched } = makeMockEngine();
+    const undoStack = new TaskUndoStack();
+
+    render(ProjectView, {
+      props: {
+        project,
+        tasks,
+        plans: [],
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings,
+        todayIso: TODAY,
+        userId: 'u1',
+        engineClient: client,
+        onPushUndo: (entry) => undoStack.push(entry),
+        onUndoEntry: async (entry) => {
+          await undoStack.undoEntry(client, entry);
+        },
+      },
+    });
+
+    // (a) Expand archived headings: only the unlogged non-trashed task is listed under archived-heading-tasks-h-arch
+    await fireEvent.click(screen.getByTestId('toggle-archived-headings'));
+    const archivedTasksEl = screen.getByTestId('archived-heading-tasks-h-arch');
+    expect(screen.getByTestId('archived-heading-count-h-arch')).toHaveTextContent('1 task');
+    expect(archivedTasksEl).toHaveTextContent('Still archived open');
+    expect(archivedTasksEl).not.toHaveTextContent('Trashed archived task');
+    expect(archivedTasksEl).not.toHaveTextContent('Logged archived task');
+
+    // Logged task under archived heading stays in project Logged disclosure
+    await fireEvent.click(screen.getByTestId('toggle-logged'));
+    const loggedList = screen.getByTestId('project-logged-list');
+    expect(loggedList).toHaveTextContent('Logged archived task');
+    expect(loggedList).not.toHaveTextContent('Trashed archived task');
+
+    // (b) Archive h-active, then push an unrelated newer undo entry before clicking toast Undo
+    await fireEvent.click(screen.getByTestId('archive-heading-h-active'));
+    await waitFor(() =>
+      expect(dispatched).toContainEqual({ type: 'archive_heading', heading_id: 'h-active' }),
+    );
+    const newerEntry: UndoEntry = {
+      label: 'edit unrelated task',
+      inverseActions: [
+        {
+          type: 'update_task_content',
+          task_id: 't-other',
+          title: 'Before edit',
+          notes: '',
+          assignee_id: 'unchanged',
+          source_url: 'unchanged',
+        },
+      ],
+    };
+    undoStack.push(newerEntry);
+
+    dispatched.length = 0;
+    const undoToastClick = toast.current?.action?.onClick;
+    expect(undoToastClick).toBeTypeOf('function');
+    undoToastClick?.();
+
+    // Toast Undo dispatches ONLY unarchive_heading for h-active, NOT newerEntry
+    await waitFor(() =>
+      expect(dispatched).toEqual([{ type: 'unarchive_heading', heading_id: 'h-active' }]),
+    );
+    expect(undoStack.peek()).toBe(newerEntry);
+
+    // Clicking the same toast Undo again is a no-op (prevents double-undo)
+    dispatched.length = 0;
+    undoToastClick?.();
+    await tick();
+    expect(dispatched).toEqual([]);
+    expect(undoStack.peek()).toBe(newerEntry);
+    toast.dismiss();
   });
 });
 

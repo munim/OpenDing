@@ -110,7 +110,7 @@
   const areaById = $derived(new Map(areas.map((a) => [a.id, a])));
   const tagById = $derived(new Map(tags.map((t) => [t.id, t])));
 
-  const inboxScope = $derived(tasks.filter(isTaskInInbox));
+  const inboxScope = $derived(tasks.filter((task) => isTaskInInbox(task)));
   const availableTags = $derived(
     collectScopeTags(inboxScope, tags, projectById, areaById),
   );

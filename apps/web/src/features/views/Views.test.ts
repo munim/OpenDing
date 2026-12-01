@@ -10,7 +10,21 @@ import SpecialViews from './SpecialViews.svelte';
 import TodayView from './TodayView.svelte';
 import TrashView from './TrashView.svelte';
 import UpcomingView from './UpcomingView.svelte';
-import type { RepeatTemplateEntity, TagEntity } from './model';
+import {
+  buildArchivedHeadingIdSet,
+  computeProjectProgress,
+  groupTasksByHierarchy,
+  isTaskEvening,
+  isTaskInAnytime,
+  isTaskInArchivedHeading,
+  isTaskInInbox,
+  isTaskInSomeday,
+  isTaskInToday,
+  isTaskInUpcoming,
+  type HeadingEntity,
+  type RepeatTemplateEntity,
+  type TagEntity,
+} from './model';
 
 const TODAY = '2026-11-27';
 
@@ -703,5 +717,89 @@ describe('Rapid consecutive inline task creation across views', () => {
     expect(screen.queryByTestId('area-inline-create-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('area-inline-composer')).not.toBeInTheDocument();
     areaViewer.unmount();
+  });
+});
+
+describe('Archived heading visibility selectors & SpecialViews containment', () => {
+  it('excludes tasks in archived headings across model selectors, progress, hierarchy, and SpecialViews', () => {
+    const headings: HeadingEntity[] = [
+      { id: 'h-active', project_id: 'p-web', title: 'Active', archived_at: null },
+      { id: 'h-archived', project_id: 'p-web', title: 'Archived', archived_at: 1_700_000_000_000 },
+    ];
+    const archivedIds = buildArchivedHeadingIdSet(headings);
+    expect([...archivedIds]).toEqual(['h-archived']);
+
+    const activeTask = makeTask({
+      id: 't-active',
+      title: 'Visible active task',
+      deadline: '2026-11-29',
+      tag_ids: ['tag-design'],
+      parent: { project: { project_id: 'p-web', heading_id: 'h-active' } },
+    });
+    const archivedToday = makeTask({
+      id: 't-arch-today',
+      title: 'Hidden today task',
+      deadline: '2026-11-28',
+      tag_ids: ['tag-design'],
+      parent: { project: { project_id: 'p-web', heading_id: 'h-archived' } },
+    });
+    const archivedInbox = makeTask({
+      id: 't-arch-inbox',
+      title: 'Hidden inbox task',
+      processing: 'inbox',
+      parent: { project: { project_id: 'p-web', heading_id: 'h-archived' } },
+    });
+    const archivedUpcoming = makeTask({
+      id: 't-arch-upcoming',
+      title: 'Hidden upcoming task',
+      parent: { project: { project_id: 'p-web', heading_id: 'h-archived' } },
+    });
+    const archivedSomeday = makeTask({
+      id: 't-arch-someday',
+      title: 'Hidden someday task',
+      parent: { project: { project_id: 'p-web', heading_id: 'h-archived' } },
+    });
+
+    const todayPlan = makePlan('t-arch-today', { scheduled: TODAY }, true);
+    const activePlan = makePlan('t-active', { scheduled: TODAY }, true);
+    const upcomingPlan = makePlan('t-arch-upcoming', { scheduled: '2026-11-28' }, false);
+    const somedayPlan = makePlan('t-arch-someday', 'someday', false);
+
+    expect(isTaskInArchivedHeading(activeTask, archivedIds)).toBe(false);
+    expect(isTaskInArchivedHeading(archivedToday, archivedIds)).toBe(true);
+
+    expect(isTaskInInbox(archivedInbox, archivedIds)).toBe(false);
+    expect(isTaskInToday(activeTask, activePlan, TODAY, archivedIds)).toBe(true);
+    expect(isTaskInToday(archivedToday, todayPlan, TODAY, archivedIds)).toBe(false);
+    expect(isTaskEvening(archivedToday, todayPlan, TODAY, archivedIds)).toBe(false);
+    expect(isTaskInAnytime(activeTask, activePlan, TODAY, archivedIds)).toBe(true);
+    expect(isTaskInAnytime(archivedToday, todayPlan, TODAY, archivedIds)).toBe(false);
+    expect(isTaskInUpcoming(archivedUpcoming, upcomingPlan, TODAY, archivedIds)).toBe(false);
+    expect(isTaskInSomeday(archivedSomeday, somedayPlan, archivedIds)).toBe(false);
+
+    const allTasks = [activeTask, archivedToday, archivedInbox, archivedUpcoming, archivedSomeday];
+    const progress = computeProjectProgress('p-web', allTasks, archivedIds);
+    expect(progress).toEqual({ completed: 0, open: 1, total: 1, ratio: 0 });
+
+    const grouped = groupTasksByHierarchy(allTasks, areas, projects, allTasks, archivedIds);
+    expect(grouped.groups).toHaveLength(1);
+    expect(grouped.groups[0]!.tasks.map((t) => t.id)).toEqual(['t-active']);
+
+    // SpecialViews (deadlines & project fallback) exclude archived-heading tasks
+    const deadlinesView = render(SpecialViews, {
+      props: {
+        route: { kind: 'deadlines' },
+        tasks: allTasks,
+        plans: [activePlan, todayPlan, upcomingPlan, somedayPlan],
+        projects,
+        areas,
+        tags,
+        headings,
+        todayIso: TODAY,
+      },
+    });
+    expect(screen.getByText('Visible active task')).toBeInTheDocument();
+    expect(screen.queryByText('Hidden today task')).not.toBeInTheDocument();
+    deadlinesView.unmount();
   });
 });
