@@ -54,9 +54,8 @@ describe('first-line checkbox alignment', () => {
     expect(chip).toContain('block-size: 18px;');
     expect(chip).toContain('line-height: 1;');
     expect(chip).toContain('margin-block-start: calc((var(--task-title-line-height) - 18px) / 2);');
-    expect(declarations(mobileRow, '.mob-overdue-dot')).toContain(
-      'margin-block-start: calc((var(--task-title-line-height) - 7px) / 2);',
-    );
+    expect(mobileRow).not.toContain('mob-overdue-dot');
+    expect(mobileRow).toContain('class="mob-overdue-pill"');
   });
 
   it.each([

@@ -857,4 +857,78 @@ describe('M1-11 Mobile Interactions components', () => {
     clearFieldDraft(makeDraftKey('task', taskA.id, 'title'));
     clearFieldDraft(makeDraftKey('task', taskB.id, 'title'));
   });
+
+  it('MobileTaskRow renders carried-over age pill and subtle overdue tint matching desktop, distinct from deadline badge, and suppresses closed/logged/trashed tasks', () => {
+    // 1. Carried over from yesterday -> Yesterday age pill + overdue tint, no legacy dot
+    const yestTask = makeTask({ id: 'mob-ov-1', title: 'Call architect' });
+    const yestPlan = makePlan('mob-ov-1', { planning: { scheduled: '2026-11-26' } });
+    const yestView = render(MobileTaskRow, {
+      props: {
+        context: { ...makeContext(yestTask, yestPlan), isOverdue: true },
+        todayIso: TODAY,
+      },
+    });
+    const yestRow = screen.getByTestId('engine-task-row');
+    expect(yestRow).toHaveClass('is-overdue');
+    expect(yestRow).toHaveAttribute('data-overdue', 'true');
+    expect(yestView.container.querySelector('.mob-overdue-dot')).toBeNull();
+    const yestPill = screen.getByTestId('mob-overdue-pill');
+    expect(yestPill).toHaveTextContent('Yesterday');
+    expect(yestPill).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
+    yestView.unmount();
+
+    // 2. Both past start date (3d overdue) and past deadline (1d overdue) display cleanly
+    const bothTask = makeTask({
+      id: 'mob-ov-2',
+      title: 'Renew passport',
+      deadline: '2026-11-26',
+    });
+    const bothPlan = makePlan('mob-ov-2', { planning: { scheduled: '2026-11-24' } });
+    const bothView = render(MobileTaskRow, {
+      props: {
+        context: { ...makeContext(bothTask, bothPlan), isOverdue: true },
+        todayIso: TODAY,
+      },
+    });
+    expect(screen.getByTestId('mob-overdue-pill')).toHaveTextContent('3d overdue');
+    const dlFlag = screen.getByTestId('mob-dl-flag');
+    expect(dlFlag).toHaveClass('urgent');
+    expect(dlFlag).toHaveTextContent('1d overdue');
+    bothView.unmount();
+
+    // 3. Scheduled today -> no overdue pill or tint
+    const todayTask = makeTask({ id: 'mob-ov-3', title: 'Plan sprint' });
+    const todayPlan = makePlan('mob-ov-3', { planning: { scheduled: TODAY } });
+    const todayView = render(MobileTaskRow, {
+      props: {
+        context: makeContext(todayTask, todayPlan),
+        todayIso: TODAY,
+      },
+    });
+    expect(screen.getByTestId('engine-task-row')).not.toHaveClass('is-overdue');
+    expect(screen.queryByTestId('mob-overdue-pill')).not.toBeInTheDocument();
+    todayView.unmount();
+
+    // 4. Completed, canceled, logged, and trashed tasks NEVER show overdue pill, deadline flag, or tint
+    for (const suppressed of [
+      makeTask({ id: 'mob-sup-1', deadline: '2026-11-24', lifecycle: { status: 'completed', at: 5 } }),
+      makeTask({ id: 'mob-sup-2', deadline: '2026-11-24', lifecycle: { status: 'canceled', at: 5 } }),
+      makeTask({ id: 'mob-sup-3', deadline: '2026-11-24', logged_at: 5 }),
+      makeTask({ id: 'mob-sup-4', deadline: '2026-11-24', trashed_at: 5 }),
+    ]) {
+      const plan = makePlan(suppressed.id, { planning: { scheduled: '2026-11-20' } });
+      const view = render(MobileTaskRow, {
+        props: {
+          context: { ...makeContext(suppressed, plan), isOverdue: true },
+          todayIso: TODAY,
+        },
+      });
+      const rowEl = screen.getByTestId('engine-task-row');
+      expect(rowEl).not.toHaveClass('is-overdue');
+      expect(rowEl).not.toHaveAttribute('data-overdue');
+      expect(screen.queryByTestId('mob-overdue-pill')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('mob-dl-flag')).not.toBeInTheDocument();
+      view.unmount();
+    }
+  });
 });

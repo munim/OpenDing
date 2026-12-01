@@ -12,7 +12,10 @@ import {
   absorbLiveTitleTokens,
   buildMoveDestinations,
   buildTagTree,
+  computeCarriedOverBadge,
   computeDeadlineBadge,
+  computeTaskOverdueState,
+  diffIsoDateDays,
   flattenTagTree,
   getDescendantTagIds,
   splitDirectAndInheritedTags,
@@ -143,6 +146,78 @@ describe('task-editor pure model helpers', () => {
       label: '2026-12-15',
       tone: 'normal',
     });
+    expect(computeDeadlineBadge('invalid-date', TODAY)).toBeNull();
+  });
+
+  it('computes carried-over start-date age and overdue state safely across boundaries and lifecycle states', () => {
+    const openTask = makeTask({ id: 't-open' });
+
+    // Boundary: scheduled today or in the future -> not carried over
+    expect(computeCarriedOverBadge(openTask, makePlan({ planning: { scheduled: TODAY } }), TODAY)).toBeNull();
+    expect(computeCarriedOverBadge(openTask, makePlan({ planning: { scheduled: '2026-11-28' } }), TODAY)).toBeNull();
+    expect(computeCarriedOverBadge(openTask, makePlan({ planning: 'active' }), TODAY)).toBeNull();
+    expect(computeCarriedOverBadge(openTask, undefined, TODAY)).toBeNull();
+
+    // 1 day overdue -> "Yesterday", >=2 days -> "Nd overdue"
+    expect(
+      computeCarriedOverBadge(openTask, makePlan({ planning: { scheduled: '2026-11-26' } }), TODAY),
+    ).toMatchObject({
+      startDaysOverdue: 1,
+      scheduledIso: '2026-11-26',
+      label: 'Yesterday',
+    });
+    expect(
+      computeCarriedOverBadge(openTask, makePlan({ planning: { scheduled: '2026-11-25' } }), TODAY),
+    ).toMatchObject({
+      startDaysOverdue: 2,
+      scheduledIso: '2026-11-25',
+      label: '2d overdue',
+    });
+    expect(
+      computeCarriedOverBadge(openTask, makePlan({ planning: { scheduled: '2026-11-22' } }), TODAY),
+    ).toMatchObject({
+      startDaysOverdue: 5,
+      label: '5d overdue',
+    });
+
+    // DST / year-boundary / invalid ISO date safety
+    expect(diffIsoDateDays('2026-03-09', '2026-03-07')).toBe(2);
+    expect(diffIsoDateDays('2027-01-01', '2026-12-31')).toBe(1);
+    expect(diffIsoDateDays('2026-02-30', TODAY)).toBeNull();
+    expect(computeCarriedOverBadge(openTask, makePlan({ planning: { scheduled: '2026-02-30' } }), TODAY)).toBeNull();
+
+    // Distinguishes carried-over start date vs missed deadline when both or either occur
+    const bothTask = makeTask({ id: 't-both', deadline: '2026-11-24' });
+    const bothState = computeTaskOverdueState(
+      bothTask,
+      makePlan({ task_id: 't-both', planning: { scheduled: '2026-11-26' } }),
+      TODAY,
+    );
+    expect(bothState).toMatchObject({
+      startDaysOverdue: 1,
+      isDeadlineOverdue: true,
+      deadlineDaysOverdue: 3,
+      isOverdue: true,
+    });
+    expect(bothState.carriedOver?.label).toBe('Yesterday');
+
+    // Completed, canceled, logged, and trashed tasks NEVER compute as overdue
+    const pastPlan = makePlan({ planning: { scheduled: '2026-11-20' } });
+    for (const suppressed of [
+      makeTask({ deadline: '2026-11-21', lifecycle: { status: 'completed', at: 100 } }),
+      makeTask({ deadline: '2026-11-21', lifecycle: { status: 'canceled', at: 100 } }),
+      makeTask({ deadline: '2026-11-21', logged_at: 100 }),
+      makeTask({ deadline: '2026-11-21', trashed_at: 100 }),
+    ]) {
+      expect(computeCarriedOverBadge(suppressed, pastPlan, TODAY)).toBeNull();
+      expect(computeTaskOverdueState(suppressed, pastPlan, TODAY)).toEqual({
+        carriedOver: null,
+        startDaysOverdue: 0,
+        isDeadlineOverdue: false,
+        deadlineDaysOverdue: 0,
+        isOverdue: false,
+      });
+    }
   });
 
   it('splits direct and inherited tags with zero duplicates', () => {
@@ -301,6 +376,106 @@ describe('TaskRow (v54 spine-aligned)', () => {
     expect(onToggleComplete).toHaveBeenCalledWith('t-row');
     await fireEvent.keyDown(row, { key: 'Enter' });
     expect(onExpand).toHaveBeenCalledWith('t-row');
+  });
+
+  it('highlights carried-over tasks with age pill alongside distinct deadline badge, and suppresses closed/logged/trashed tasks', () => {
+    const yesterdayTask = makeTask({ id: 't-yest', title: 'Follow up with vendor' });
+    const yestView = render(TaskRowSlotHarness, {
+      props: {
+        context: {
+          task: yesterdayTask,
+          plan: makePlan({ task_id: 't-yest', planning: { scheduled: '2026-11-26' } }),
+          tags: [],
+          isEvening: false,
+          isOverdue: true,
+          isToday: true,
+        },
+        todayIso: TODAY,
+        checklistItems: [],
+      },
+    });
+    const yestRow = screen.getByTestId('engine-task-row');
+    expect(yestRow).toHaveClass('is-overdue');
+    expect(yestRow).toHaveAttribute('data-overdue', 'true');
+    const yestPill = screen.getByTestId('row-overdue-age-t-yest');
+    expect(yestPill).toHaveTextContent('Yesterday');
+    expect(yestPill).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
+    yestView.unmount();
+
+    // Both past start date and past deadline display cleanly side-by-side
+    const bothTask = makeTask({
+      id: 't-both',
+      title: 'Submit tax filing',
+      deadline: '2026-11-25',
+    });
+    const bothView = render(TaskRowSlotHarness, {
+      props: {
+        context: {
+          task: bothTask,
+          plan: makePlan({ task_id: 't-both', planning: { scheduled: '2026-11-22' } }),
+          tags: [],
+          isEvening: false,
+          isOverdue: true,
+          isToday: true,
+        },
+        todayIso: TODAY,
+        checklistItems: [],
+      },
+    });
+    expect(screen.getByTestId('row-overdue-age-t-both')).toHaveTextContent('5d overdue');
+    const dlFlag = screen.getByTestId('row-deadline-t-both');
+    expect(dlFlag).toHaveClass('is-overdue');
+    expect(dlFlag).toHaveTextContent('2d overdue');
+    bothView.unmount();
+
+    // Scheduled today -> no carried-over age pill, no overdue tint
+    const todayTask = makeTask({ id: 't-today', title: 'Ship patch' });
+    const todayView = render(TaskRowSlotHarness, {
+      props: {
+        context: {
+          task: todayTask,
+          plan: makePlan({ task_id: 't-today', planning: { scheduled: TODAY } }),
+          tags: [],
+          isEvening: false,
+          isOverdue: false,
+          isToday: true,
+        },
+        todayIso: TODAY,
+        checklistItems: [],
+      },
+    });
+    expect(screen.getByTestId('engine-task-row')).not.toHaveClass('is-overdue');
+    expect(screen.queryByTestId('row-overdue-age-t-today')).not.toBeInTheDocument();
+    todayView.unmount();
+
+    // Completed, canceled, logged, and trashed tasks NEVER render overdue styling or age pill
+    for (const [idx, task] of [
+      makeTask({ id: 't-sup-1', deadline: '2026-11-24', lifecycle: { status: 'completed', at: 100 } }),
+      makeTask({ id: 't-sup-2', deadline: '2026-11-24', lifecycle: { status: 'canceled', at: 100 } }),
+      makeTask({ id: 't-sup-3', deadline: '2026-11-24', logged_at: 100 }),
+      makeTask({ id: 't-sup-4', deadline: '2026-11-24', trashed_at: 100 }),
+    ].entries()) {
+      const view = render(TaskRowSlotHarness, {
+        props: {
+          context: {
+            task,
+            plan: makePlan({ task_id: task.id, planning: { scheduled: '2026-11-20' } }),
+            tags: [],
+            isEvening: false,
+            isOverdue: true,
+            isToday: true,
+          },
+          todayIso: TODAY,
+          checklistItems: [],
+        },
+      });
+      const rowEl = screen.getByTestId('engine-task-row');
+      expect(rowEl, `suppressed case ${idx}`).not.toHaveClass('is-overdue');
+      expect(rowEl, `suppressed case ${idx}`).not.toHaveAttribute('data-overdue');
+      expect(screen.queryByTestId(`row-overdue-age-${task.id}`)).not.toBeInTheDocument();
+      expect(screen.queryByTestId(`row-deadline-${task.id}`)).not.toBeInTheDocument();
+      view.unmount();
+    }
   });
 });
 
