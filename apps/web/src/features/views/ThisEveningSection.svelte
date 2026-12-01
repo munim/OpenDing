@@ -9,6 +9,7 @@
     parseTransferTaskIds,
   } from '../dnd';
   import { formatEffort, isTaskClosed, type TaskRowContext } from './model';
+  import InlineTaskComposer from './InlineTaskComposer.svelte';
   import TaskRow from './TaskRow.svelte';
 
   interface Props {
@@ -17,7 +18,7 @@
     onToggleComplete?: (taskId: string) => void;
     onPullFromDaytime?: (taskId: string) => void | Promise<void>;
     onMoveToDaytime?: (taskId: string) => void | Promise<void>;
-    onCreateEveningTask?: (title: string) => void | Promise<void>;
+    onCreateEveningTask?: (title: string) => Promise<boolean | void> | boolean | void;
     onDropTask?: (taskIds: string[]) => void;
     onSelectTag?: (tagName: string) => void;
     onOpenProject?: (projectId: string) => void;
@@ -40,8 +41,6 @@
   }: Props = $props();
 
   let pullTrayOpen = $state(false);
-  let draftTitle = $state('');
-  let creating = $state(false);
   let dragHover = $state(false);
 
   const openEveningEffort = $derived(
@@ -52,19 +51,6 @@
   );
 
   const effortLabel = $derived(formatEffort(openEveningEffort));
-
-  async function handleInlineCreate(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    const trimmed = draftTitle.trim();
-    if (!trimmed || creating || !onCreateEveningTask) return;
-    creating = true;
-    try {
-      await onCreateEveningTask(trimmed);
-      draftTitle = '';
-    } finally {
-      creating = false;
-    }
-  }
 
   $effect(() =>
     onTaskDragCleanup(() => {
@@ -203,25 +189,17 @@
   {/if}
 
   {#if onCreateEveningTask}
-    <form
-      class="evening-inline-add"
-      data-testid="evening-inline-form"
-      onsubmit={handleInlineCreate}
-    >
-      <span class="evening-plus" aria-hidden="true">
-        <Icon name="plus" size={14} />
-      </span>
-      <input
-        type="text"
-        class="evening-inline-input"
-        data-testid="evening-inline-input"
-        placeholder="New evening to-do…"
-        bind:value={draftTitle}
-        disabled={creating}
-        autocomplete="off"
-        aria-label="New evening to-do"
-      />
-    </form>
+    <InlineTaskComposer
+      open={true}
+      autoFocus={false}
+      variant="quiet"
+      placeholder="New evening to-do…"
+      ariaLabel="New evening to-do"
+      testId="evening-inline-form"
+      inputTestId="evening-inline-input"
+      onCreate={onCreateEveningTask}
+      onClose={() => {}}
+    />
   {/if}
 </section>
 
@@ -353,47 +331,6 @@
   .pull-chip-effort {
     opacity: 0.72;
     font-size: 11px;
-  }
-
-  .evening-inline-add {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 7px 4px 2px 0;
-    opacity: 0.72;
-    transition: opacity 0.15s ease;
-  }
-
-  .evening-inline-add:hover,
-  .evening-inline-add:focus-within {
-    opacity: 1;
-  }
-
-  .evening-plus {
-    width: var(--spine-col);
-    display: inline-flex;
-    align-items: center;
-    justify-content: flex-start;
-    color: var(--muted);
-    flex: none;
-  }
-
-  .evening-inline-input {
-    flex: 1;
-    border: 0;
-    background: transparent;
-    padding: 2px 0;
-    font-size: 13.5px;
-    color: var(--ink);
-    min-width: 140px;
-  }
-
-  .evening-inline-input:focus-visible {
-    outline: none;
-  }
-
-  .evening-inline-input::placeholder {
-    color: var(--muted-faint);
   }
 
   .move-daytime-btn {

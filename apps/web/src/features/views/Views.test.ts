@@ -1,6 +1,8 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
+import AreaView from '../projects/AreaView.svelte';
 import AnytimeView from './AnytimeView.svelte';
 import InboxView from './InboxView.svelte';
 import LogbookView from './LogbookView.svelte';
@@ -465,5 +467,234 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
     expect(screen.getByTestId('views-row-overdue-age-ord-2')).toHaveTextContent('3d overdue');
     expect(screen.queryByTestId('views-row-overdue-age-ord-1')).not.toBeInTheDocument();
     anytimeView.unmount();
+  });
+});
+
+describe('Rapid consecutive inline task creation across views', () => {
+  it('retains focus across consecutive Enter entries in ThisEveningSection and exits cleanly on Escape / empty Enter', async () => {
+    let resolveCreate!: () => void;
+    const onCreateEveningTask = vi.fn(
+      () =>
+        new Promise<void>((res) => {
+          resolveCreate = res;
+        }),
+    );
+
+    render(TodayView, {
+      props: {
+        tasks: [],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+        onCreateEveningTask,
+      },
+    });
+
+    const eveInput = screen.getByTestId('evening-inline-input') as HTMLInputElement;
+    eveInput.focus();
+    expect(document.activeElement).toBe(eveInput);
+
+    await fireEvent.input(eveInput, { target: { value: 'Stretch 10m' } });
+    await fireEvent.keyDown(eveInput, { key: 'Enter' });
+    expect(eveInput).not.toBeDisabled();
+    expect(document.activeElement).toBe(eveInput);
+    resolveCreate();
+    await waitFor(() => expect(eveInput).not.toHaveAttribute('aria-busy'));
+    await tick();
+
+    expect(document.activeElement).toBe(eveInput);
+    expect(eveInput.value).toBe('');
+
+    await fireEvent.input(eveInput, { target: { value: 'Read 20 pages' } });
+    await fireEvent.keyDown(eveInput, { key: 'Enter' });
+    resolveCreate();
+    await waitFor(() => expect(eveInput).not.toHaveAttribute('aria-busy'));
+    await tick();
+
+    expect(onCreateEveningTask).toHaveBeenNthCalledWith(1, 'Stretch 10m');
+    expect(onCreateEveningTask).toHaveBeenNthCalledWith(2, 'Read 20 pages');
+    expect(document.activeElement).toBe(eveInput);
+
+    // Empty Enter exits focus cleanly
+    await fireEvent.keyDown(eveInput, { key: 'Enter' });
+    expect(document.activeElement).not.toBe(eveInput);
+
+    // Escape exits focus cleanly and clears draft
+    eveInput.focus();
+    await fireEvent.input(eveInput, { target: { value: 'Discard' } });
+    await fireEvent.keyDown(eveInput, { key: 'Escape' });
+    expect(eveInput.value).toBe('');
+    expect(document.activeElement).not.toBe(eveInput);
+  });
+
+  it('keeps UpcomingView day composer open and focused across consecutive Enter entries and closes on Escape / empty Enter', async () => {
+    const onPlanOnDate = vi.fn(async () => {});
+
+    render(UpcomingView, {
+      props: {
+        tasks: [],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+        onPlanOnDate,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('upcoming-plan-here-2'));
+    const input = screen.getByTestId('upcoming-plan-input-2') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(input));
+
+    await fireEvent.input(input, { target: { value: 'Order coffee beans' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(onPlanOnDate).toHaveBeenCalledWith('2026-11-29', 'Order coffee beans'));
+    await tick();
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('');
+
+    await fireEvent.input(input, { target: { value: 'Water plants' } });
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(onPlanOnDate).toHaveBeenCalledWith('2026-11-29', 'Water plants'));
+    await tick();
+    expect(document.activeElement).toBe(input);
+
+    // Empty Enter closes the day composer
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.queryByTestId('upcoming-plan-form-2')).not.toBeInTheDocument();
+
+    // Re-open and close via Escape
+    await fireEvent.click(screen.getByTestId('upcoming-plan-here-2'));
+    const reopened = screen.getByTestId('upcoming-plan-input-2') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(reopened));
+    await fireEvent.keyDown(reopened, { key: 'Escape' });
+    expect(screen.queryByTestId('upcoming-plan-form-2')).not.toBeInTheDocument();
+  });
+
+  it('exposes optional InlineTaskComposer seam across InboxView, TodayView, AnytimeView, and AreaView', async () => {
+    // 1. InboxView (uncontrolled trigger -> consecutive Enter -> Escape)
+    const onCreateInbox = vi.fn(async () => {});
+    const inbox = render(InboxView, {
+      props: {
+        tasks: [],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+        onCreateInlineTask: onCreateInbox,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('inbox-inline-create-btn'));
+    const inboxInput = screen.getByTestId('inbox-inline-composer-input') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(inboxInput));
+    await fireEvent.input(inboxInput, { target: { value: 'Inbox one' } });
+    await fireEvent.keyDown(inboxInput, { key: 'Enter' });
+    await waitFor(() => expect(onCreateInbox).toHaveBeenCalledWith('Inbox one'));
+    await tick();
+    expect(document.activeElement).toBe(inboxInput);
+    await fireEvent.input(inboxInput, { target: { value: 'Inbox two' } });
+    await fireEvent.keyDown(inboxInput, { key: 'Enter' });
+    await waitFor(() => expect(onCreateInbox).toHaveBeenCalledWith('Inbox two'));
+    await fireEvent.keyDown(inboxInput, { key: 'Escape' });
+    expect(screen.queryByTestId('inbox-inline-composer')).not.toBeInTheDocument();
+    inbox.unmount();
+
+    // 2. TodayView (controlled inlineCreateOpen + onCloseInlineCreate)
+    const onCreateToday = vi.fn(async () => {});
+    const onCloseToday = vi.fn();
+    const today = render(TodayView, {
+      props: {
+        tasks: [],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+        inlineCreateOpen: true,
+        onCreateInlineTask: onCreateToday,
+        onCloseInlineCreate: onCloseToday,
+      },
+    });
+
+    const todayInput = screen.getByTestId('today-inline-composer-input') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(todayInput));
+    await fireEvent.input(todayInput, { target: { value: 'Today sprint' } });
+    await fireEvent.keyDown(todayInput, { key: 'Enter' });
+    await waitFor(() => expect(onCreateToday).toHaveBeenCalledWith('Today sprint'));
+    await tick();
+    expect(document.activeElement).toBe(todayInput);
+    await fireEvent.keyDown(todayInput, { key: 'Enter' });
+    expect(onCloseToday).toHaveBeenCalledTimes(1);
+    today.unmount();
+
+    // 3. AnytimeView (uncontrolled)
+    const onCreateAnytime = vi.fn(async () => {});
+    const anytime = render(AnytimeView, {
+      props: {
+        tasks: [],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+        onCreateInlineTask: onCreateAnytime,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('anytime-inline-create-btn'));
+    const anytimeInput = screen.getByTestId('anytime-inline-composer-input') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(anytimeInput));
+    await fireEvent.input(anytimeInput, { target: { value: 'Refactor build' } });
+    await fireEvent.keyDown(anytimeInput, { key: 'Enter' });
+    await waitFor(() => expect(onCreateAnytime).toHaveBeenCalledWith('Refactor build'));
+    await tick();
+    expect(document.activeElement).toBe(anytimeInput);
+    anytime.unmount();
+
+    // 4. AreaView (uncontrolled + respects viewer read-only)
+    const onCreateArea = vi.fn(async () => {});
+    const areaEditable = render(AreaView, {
+      props: {
+        area: areas[0],
+        tasks: [],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+        onCreateInlineTask: onCreateArea,
+      },
+    });
+
+    await fireEvent.click(screen.getByTestId('area-inline-create-btn'));
+    const areaInput = screen.getByTestId('area-inline-composer-input') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(areaInput));
+    await fireEvent.input(areaInput, { target: { value: 'Area loose task' } });
+    await fireEvent.keyDown(areaInput, { key: 'Enter' });
+    await waitFor(() => expect(onCreateArea).toHaveBeenCalledWith('Area loose task'));
+    await tick();
+    expect(document.activeElement).toBe(areaInput);
+    areaEditable.unmount();
+
+    const areaViewer = render(AreaView, {
+      props: {
+        area: areas[0],
+        tasks: [],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+        shareRole: 'viewer',
+        onCreateInlineTask: onCreateArea,
+      },
+    });
+    expect(screen.queryByTestId('area-inline-create-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('area-inline-composer')).not.toBeInTheDocument();
+    areaViewer.unmount();
   });
 });
