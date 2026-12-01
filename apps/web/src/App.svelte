@@ -26,6 +26,7 @@
     MobileTopBar,
     MobileViewOptionsSheet,
     mobileShell,
+    readStoredLogMode,
     type MobileAreaItem,
     type MobileProjectAction,
     type MobileProjectItem,
@@ -47,7 +48,7 @@
     validateBackupJson,
     type PreferenceCategory,
   } from './features/preferences';
-  import { AreaView, ProjectView } from './features/projects';
+  import { AreaView, dispatchCompleteProject, ProjectView } from './features/projects';
   import {
     OfflineStatusBadge,
     pwaStore,
@@ -322,24 +323,9 @@
     trash: 0,
   });
 
-  function readStoredLogMode(): LogMode {
-    if (typeof window === 'undefined') return 'manual';
-    try {
-      const saved = window.localStorage.getItem('opending-log-mode');
-      if (saved === 'manual' || saved === 'immediate') return saved;
-    } catch {
-      // Ignore restricted storage
-    }
-    return 'manual';
-  }
-
   function setLogMode(next: LogMode): void {
     logMode = next;
-    try {
-      window.localStorage.setItem('opending-log-mode', next);
-    } catch {
-      // Ignore restricted storage
-    }
+    mobileShell.setLogMode(next);
   }
 
   let groupTodayByProject = $state(false);
@@ -347,12 +333,7 @@
   let calendarVisible = $state(true);
 
   $effect(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      window.localStorage.setItem('opending-log-mode', logMode);
-    } catch {
-      // Ignore restricted storage
-    }
+    mobileShell.setLogMode(logMode);
   });
   let processedInboxItems = $state<ProcessedInboxItem[]>([]);
 
@@ -895,11 +876,17 @@
   }
 
   $effect(() => {
-    if (editingTaskId && !viewTasks.some((task) => task.id === editingTaskId)) {
-      cancelEditingTask();
+    if (editingTaskId) {
+      const editedTask = viewTasks.find((task) => task.id === editingTaskId);
+      if (!editedTask || (activeRoute.kind !== 'logbook' && editedTask.logged_at !== null)) {
+        cancelEditingTask();
+      }
     }
-    if (mobileFocusedTaskId && !viewTasks.some((task) => task.id === mobileFocusedTaskId)) {
-      mobileFocusedTaskId = null;
+    if (mobileFocusedTaskId) {
+      const focusedTask = viewTasks.find((task) => task.id === mobileFocusedTaskId);
+      if (!focusedTask || (activeRoute.kind !== 'logbook' && focusedTask.logged_at !== null)) {
+        mobileFocusedTaskId = null;
+      }
     }
   });
 
@@ -926,7 +913,13 @@
   });
 
   $effect(() => {
-    const valid = new Set(allTasks.filter((t) => t.trashed_at === null).map((t) => t.id));
+    const valid = new Set(
+      allTasks
+        .filter(
+          (t) => t.trashed_at === null && (activeRoute.kind === 'logbook' || t.logged_at === null),
+        )
+        .map((t) => t.id),
+    );
     selectionStore.prune(valid);
   });
 
@@ -962,8 +955,9 @@
     if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
+    const wasOpen = task.lifecycle.status === 'open';
     try {
-      if (task.lifecycle.status === 'open') {
+      if (wasOpen) {
         await engineClient.dispatch({
           type: 'complete_task',
           task_id: taskId,
@@ -975,8 +969,37 @@
         task_ids: [taskId],
         project_ids: [],
       });
+      if (activeRoute.kind !== 'logbook') {
+        if (editingTaskId === taskId) {
+          cancelEditingTask();
+        }
+        if (selectionStore.isSelected(taskId)) {
+          selectionStore.toggle(taskId);
+        }
+      }
+      let undoEntry: UndoEntry | undefined;
+      if (wasOpen) {
+        undoEntry = {
+          label: `complete "${task.title}"`,
+          inverseActions: [{ type: 'reopen_task', task_id: taskId }],
+        };
+        undoStack.push(undoEntry);
+        bumpUndo();
+      }
       await refreshSnapshot();
-      toast.show(`Completed & logged "${task.title}"`);
+      toast.show(
+        `Completed & logged "${task.title}"`,
+        undoEntry
+          ? {
+              action: {
+                label: 'Undo',
+                onClick: () => {
+                  void handleUndoEntry(undoEntry);
+                },
+              },
+            }
+          : undefined,
+      );
     } catch (err) {
       toast.show(`Complete & log failed: ${formatError(err)}`);
     }
@@ -1139,29 +1162,31 @@
   }
 
   async function handleMobileBatchComplete(): Promise<void> {
-    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
+    const ctx = getBatchContext();
+    if (!ctx || mobileSelectedIds.length === 0) return;
     const ids = filterEditableTaskIds(mobileSelectedIds);
     if (ids.length === 0) return;
     try {
-      for (const taskId of ids) {
-        const task = allTasks.find((t) => t.id === taskId);
-        if (!task || task.lifecycle.status === 'completed') continue;
-        await engineClient.dispatch({
-          type: 'complete_task',
-          task_id: taskId,
-          completed_by: getCurrentActorId(),
-        });
-      }
-      if (logMode === 'immediate') {
-        await engineClient.dispatch({
-          type: 'log_completed',
-          task_ids: ids,
-          project_ids: [],
-        });
-      }
+      const result = await executeBatchComplete(ctx, ids, logMode);
+      if (result.affectedCount === 0) return;
+      const undoEntry = undoStack.peek();
+      bumpUndo();
       await refreshSnapshot();
       exitMobileSelectMode();
-      toast.show(`Completed ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'}`);
+      const verb = result.completed ? 'Completed' : 'Reopened';
+      toast.show(
+        `${verb} ${result.affectedCount} ${result.affectedCount === 1 ? 'task' : 'tasks'}`,
+        undoEntry
+          ? {
+              action: {
+                label: 'Undo',
+                onClick: () => {
+                  void handleUndoEntry(undoEntry);
+                },
+              },
+            }
+          : undefined,
+      );
     } catch (err) {
       toast.show(`Batch complete failed: ${formatError(err)}`);
     }
@@ -1453,14 +1478,28 @@
     const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     const isCompleted = task.lifecycle.status === 'completed';
+    const actorId = getCurrentActorId();
     try {
+      const inverseActions: ExtendedDomainAction[] = [];
       if (isCompleted) {
         await engineClient.dispatch({ type: 'reopen_task', task_id: taskId });
+        inverseActions.push({
+          type: 'complete_task',
+          task_id: taskId,
+          completed_by: task.completed_by ?? actorId,
+        });
+        if (task.logged_at !== null) {
+          inverseActions.push({
+            type: 'log_completed',
+            task_ids: [taskId],
+            project_ids: [],
+          });
+        }
       } else {
         await engineClient.dispatch({
           type: 'complete_task',
           task_id: taskId,
-          completed_by: getCurrentActorId(),
+          completed_by: actorId,
         });
         if (logMode === 'immediate') {
           await engineClient.dispatch({
@@ -1468,14 +1507,29 @@
             task_ids: [taskId],
             project_ids: [],
           });
+          if (activeRoute.kind !== 'logbook') {
+            if (editingTaskId === taskId) {
+              cancelEditingTask();
+            }
+            if (selectionStore.isSelected(taskId)) {
+              selectionStore.toggle(taskId);
+            }
+          }
         }
+        inverseActions.push({ type: 'reopen_task', task_id: taskId });
       }
+      const undoEntry: UndoEntry = {
+        label: isCompleted ? `reopen "${task.title}"` : `complete "${task.title}"`,
+        inverseActions,
+      };
+      undoStack.push(undoEntry);
+      bumpUndo();
       await refreshSnapshot();
       toast.show(isCompleted ? `Reopened "${task.title}"` : `Completed "${task.title}"`, {
         action: {
           label: 'Undo',
           onClick: () => {
-            void handleToggleComplete(taskId);
+            void handleUndoEntry(undoEntry);
           },
         },
       });
@@ -1613,12 +1667,31 @@
         await refreshSnapshot();
         toast.show(`Duplicated "${project.title}"`);
       } else if (action === 'complete-project') {
-        await engineClient.dispatch({
-          type: 'complete_project',
-          project_id: project.id,
-        });
-        await refreshSnapshot();
-        toast.show(`Completed "${project.title}"`);
+        const { dispatched, previousSnapshotJson } = await dispatchCompleteProject(
+          engineClient,
+          project.id,
+          logMode,
+        );
+        if (dispatched) {
+          await refreshSnapshot();
+          toast.show(
+            `Completed "${project.title}"`,
+            previousSnapshotJson
+              ? {
+                  duration: 6000,
+                  action: {
+                    label: 'Undo',
+                    onClick: () => {
+                      if (!engineClient) return;
+                      void engineClient
+                        .importJson(previousSnapshotJson)
+                        .then(() => refreshSnapshot());
+                    },
+                  },
+                }
+              : undefined,
+          );
+        }
       } else if (action === 'trash-project') {
         navigateTo({ kind: 'today' });
         toast.show(`Moved "${project.title}" to Trash`);
@@ -1671,6 +1744,7 @@
       tasks: allTasks,
       planByTask,
       userId: getCurrentActorId(),
+      logMode,
     };
   }
 
@@ -2423,21 +2497,51 @@
     if (!task) return;
     const wasCanceled = task.lifecycle.status === 'canceled';
     try {
+      const inverseActions: ExtendedDomainAction[] = [];
       if (wasCanceled) {
         await engineClient.dispatch({ type: 'reopen_task', task_id: taskId });
+        inverseActions.push({ type: 'cancel_task', task_id: taskId });
+        if (task.logged_at !== null) {
+          inverseActions.push({
+            type: 'log_completed',
+            task_ids: [taskId],
+            project_ids: [],
+          });
+        }
       } else {
         await engineClient.dispatch({ type: 'cancel_task', task_id: taskId });
+        if (logMode === 'immediate') {
+          await engineClient.dispatch({
+            type: 'log_completed',
+            task_ids: [taskId],
+            project_ids: [],
+          });
+          if (activeRoute.kind !== 'logbook') {
+            if (editingTaskId === taskId) {
+              cancelEditingTask();
+            }
+            if (selectionStore.isSelected(taskId)) {
+              selectionStore.toggle(taskId);
+            }
+          }
+        }
+        inverseActions.push({ type: 'reopen_task', task_id: taskId });
       }
-      undoStack.push({
-        label: wasCanceled ? 'reopen task' : 'cancel task',
-        inverseActions: [
-          wasCanceled
-            ? { type: 'cancel_task', task_id: taskId }
-            : { type: 'reopen_task', task_id: taskId },
-        ],
-      });
+      const undoEntry: UndoEntry = {
+        label: wasCanceled ? `reopen "${task.title}"` : `cancel "${task.title}"`,
+        inverseActions,
+      };
+      undoStack.push(undoEntry);
+      bumpUndo();
       await refreshSnapshot();
-      toast.show(wasCanceled ? `Reopened "${task.title}"` : `Canceled "${task.title}"`);
+      toast.show(wasCanceled ? `Reopened "${task.title}"` : `Canceled "${task.title}"`, {
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            void handleUndoEntry(undoEntry);
+          },
+        },
+      });
     } catch (err) {
       toast.show(`Update failed: ${formatError(err)}`);
     }
@@ -2728,12 +2832,28 @@
     const editableIds = filterEditableTaskIds(selectionStore.ids);
     if (editableIds.length === 0) return;
     try {
-      const result = await executeBatchComplete(ctx, editableIds);
+      const result = await executeBatchComplete(ctx, editableIds, logMode);
       if (result.affectedCount === 0) return;
+      const undoEntry = undoStack.peek();
+      if (result.completed && logMode === 'immediate') {
+        selectionStore.clear();
+      }
       bumpUndo();
       await refreshSnapshot();
       const verb = result.completed ? 'Completed' : 'Reopened';
-      toast.show(`${verb} ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`);
+      toast.show(
+        `${verb} ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`,
+        undoEntry
+          ? {
+              action: {
+                label: 'Undo',
+                onClick: () => {
+                  void handleUndoEntry(undoEntry);
+                },
+              },
+            }
+          : undefined,
+      );
     } catch (err) {
       toast.show(`Update failed: ${formatError(err)}`);
     }
@@ -4920,6 +5040,7 @@
             checklistItems={allChecklistItems}
             orderEntries={allOrderEntries}
             {todayIso}
+            {logMode}
             userId={activeUserId || undefined}
             draftScope={activeUserId || 'local'}
             editingNotice={activeProjId

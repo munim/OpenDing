@@ -105,10 +105,11 @@ test.describe('Issue #57 Categorized Settings Modal', () => {
         .poll(() => page.evaluate(() => document.documentElement.dataset.theme))
         .toBe(themeId);
 
-      await page.getByTestId('pref-log-immediate').click();
       await expect(page.getByTestId('pref-active-log-mode')).toHaveText('immediate');
       await page.getByTestId('pref-log-manual').click();
       await expect(page.getByTestId('pref-active-log-mode')).toHaveText('manual');
+      await page.getByTestId('pref-log-immediate').click();
+      await expect(page.getByTestId('pref-active-log-mode')).toHaveText('immediate');
 
       // 4. Category navigation & primary button hover preservation against base.css:57
       await page.getByTestId('pref-cat-account').click();

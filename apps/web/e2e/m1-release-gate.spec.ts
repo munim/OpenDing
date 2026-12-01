@@ -338,18 +338,14 @@ test.describe('Milestone 1 Exit Gate', () => {
       await assertZeroOverflowAndNoDialogs(page);
     }
 
-    // Complete a task in Today and manually log it to Logbook
+    // Complete a task in Today — immediately logs to Logbook in default immediate mode
     await navigateBuiltIn(page, isPhone, 'today');
     const eveningRow = page
       .getByTestId('engine-task-row')
       .filter({ hasText: 'Ship release checklist' })
       .first();
     await eveningRow.locator('button.chk, button.mob-chk').first().click();
-
-    const logSweepBtn = page.getByTestId('today-log-completed');
-    if (await logSweepBtn.isVisible().catch(() => false)) {
-      await logSweepBtn.click();
-    }
+    await expect(eveningRow).toHaveCount(0);
 
     // 3. Open Preferences & Data Hub
     await openPreferences(page, isPhone);
@@ -365,11 +361,12 @@ test.describe('Milestone 1 Exit Gate', () => {
       .poll(() => page.evaluate(() => document.documentElement.dataset.theme))
       .toBe('paper');
 
-    // Switch logging policy
-    await page.getByTestId('pref-log-immediate').click();
+    // Switch logging policy (defaults to immediate)
     await expect(page.getByTestId('pref-active-log-mode')).toHaveText('immediate');
     await page.getByTestId('pref-log-manual').click();
     await expect(page.getByTestId('pref-active-log-mode')).toHaveText('manual');
+    await page.getByTestId('pref-log-immediate').click();
+    await expect(page.getByTestId('pref-active-log-mode')).toHaveText('immediate');
 
     // Switch to Data & Import category for backup export/restore
     await page.getByTestId('pref-cat-data').click();

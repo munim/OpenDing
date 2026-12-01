@@ -336,9 +336,10 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
       }),
     ).toBeVisible();
 
-    // Short swipe left -> Complete
+    // Short swipe left -> Complete (immediately logs to Logbook in default immediate mode)
     await swipeRow(alphaRow, -76);
-    await expect(alphaRow).toHaveClass(/completed/);
+    await expect(page.getByTestId('toast')).toContainText('Completed');
+    await expect(alphaRow).toHaveCount(0);
 
     // Deep swipe left -> Complete & Log
     await swipeRow(gammaRow, -136);
@@ -453,7 +454,7 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
     await expect(page.locator('body')).not.toHaveClass(/mob-select-mode/);
     await expect(
       page.getByTestId('engine-task-row').filter({ hasText: 'Beta swipe evening' }),
-    ).toHaveClass(/completed/);
+    ).toHaveCount(0);
 
     // 6. 7-Day Upcoming Quick-Jump Strip (v51)
     await page.getByTestId('mtab-upcoming').click();

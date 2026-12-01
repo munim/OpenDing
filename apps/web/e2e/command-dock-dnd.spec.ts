@@ -54,14 +54,12 @@ test('desktop Command Palette (⌘K v59), Continue Search Deep Search, type-to-s
   await page.getByTestId('today-status-strip').click();
   await expect(card).toBeHidden();
 
-  // Complete & log "Retire legacy cluster" into Logbook
+  // Complete "Retire legacy cluster" — immediately logs to Logbook in default immediate mode
   const legacyRow = page
     .getByTestId('today-flat-list')
     .getByTestId('engine-task-row')
     .filter({ hasText: 'Retire legacy cluster' });
   await legacyRow.locator('button.chk').click();
-  await expect(page.getByTestId('log-completed-btn')).toBeVisible();
-  await page.getByTestId('log-completed-btn').click();
   await expect(page.getByTestId('today-flat-list')).not.toContainText('Retire legacy cluster');
 
   // 1. Open Command Palette via ⌘K (or Ctrl+K on Linux CI)

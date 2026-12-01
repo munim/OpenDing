@@ -64,6 +64,7 @@
     isTaskOverdue,
     parseNaturalDateHint,
     type HeadingEntity,
+    type LogMode,
     type TagEntity,
     type TaskRowContext,
   } from '../views/model';
@@ -95,6 +96,7 @@
     checklistItems?: readonly ChecklistItemEntity[];
     orderEntries?: readonly OrderEntry[];
     todayIso: string;
+    logMode?: LogMode;
     userId?: string;
     draftScope?: string;
     engineClient?: EngineClient | null;
@@ -138,6 +140,7 @@
     checklistItems = [],
     orderEntries = [],
     todayIso,
+    logMode = 'immediate',
     userId,
     draftScope,
     engineClient = null,
@@ -1525,6 +1528,7 @@
       const { dispatched, previousSnapshotJson } = await dispatchCompleteProject(
         engineClient,
         activeProject.id,
+        logMode,
       );
       if (dispatched) {
         await onMutated?.();
