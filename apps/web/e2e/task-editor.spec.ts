@@ -456,17 +456,26 @@ test('carried-over age pill, distinct red past-deadline badge, and completion cl
   ]);
   expect(pastDlColor).not.toBe(futureDlColor);
 
-  // Completing the overdue task clears row overdue styling, age pill, and red deadline emphasis
+  // Completing the overdue task immediately logs it to Logbook and clears overdue styling
   await missedRow.locator('button.chk').click();
-  await expect(missedRow).not.toHaveClass(/is-overdue/);
-  await expect(missedRow).not.toHaveAttribute('data-overdue', 'true');
-  await expect(missedRow).not.toHaveAttribute('data-carried-over', 'true');
-  await expect(missedRow.locator('[data-testid^="row-overdue-age-"]')).toHaveCount(0);
-  await expect(missedRow.locator('[data-testid^="row-deadline-"]')).toHaveCount(0);
+  await expect(missedRow).toHaveCount(0);
 
-  // Open carried-over task retains its overdue styling
+  // Open carried-over task retains its overdue styling in Today
   await expect(yesterdayRow).toHaveClass(/is-overdue/);
   await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('Yesterday');
+
+  // Verify the logged task in Logbook has no overdue styling, age pill, or red deadline emphasis
+  await page.getByTestId('nav-logbook').click();
+  await expect(page.getByTestId('logbook-view')).toBeVisible();
+  const loggedMissedRow = page
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Carry over missed deadline task' });
+  await expect(loggedMissedRow).toBeVisible();
+  await expect(loggedMissedRow).not.toHaveClass(/is-overdue/);
+  await expect(loggedMissedRow).not.toHaveAttribute('data-overdue', 'true');
+  await expect(loggedMissedRow).not.toHaveAttribute('data-carried-over', 'true');
+  await expect(loggedMissedRow.locator('[data-testid^="row-overdue-age-"]')).toHaveCount(0);
+  await expect(loggedMissedRow.locator('[data-testid^="row-deadline-"]')).toHaveCount(0);
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);

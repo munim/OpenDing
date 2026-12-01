@@ -62,13 +62,18 @@ test('persists WASM + IndexedDB tasks across full browser reload with zero exter
   await expect(reloadedRow).toContainText('20m');
   await expect(reloadedRow).toContainText('2026-12-15');
 
-  // Complete task, reload again, and confirm completion persists in IndexedDB.
+  // Complete task (immediately logs to Logbook by default), reload again, and confirm it persists in IndexedDB.
   await reloadedRow.locator('button.chk').click();
-  await expect(reloadedRow).toHaveClass(/completed/);
+  await expect(reloadedRow).toHaveCount(0);
 
   await page.reload();
   await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
-  await inboxNav.click();
+  if (testInfo.project.name === 'desktop') {
+    await page.getByTestId('nav-logbook').click();
+  } else {
+    await page.getByTestId('mtab-lists').click();
+    await page.getByTestId('drawer-nav-logbook').click();
+  }
   await expect(page.getByTestId('engine-task-row').filter({ hasText: taskTitle })).toHaveClass(
     /completed/,
   );

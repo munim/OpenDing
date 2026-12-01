@@ -86,8 +86,9 @@ test.describe('M1-10 Mobile Shell', () => {
       .filter({ hasText: 'Verify mobile spine rhythm' });
     await expect(todayRow).toBeVisible();
 
-    // Toast positioned cleanly above tabbar without overlap or horizontal clipping + Undo works
+    // Toast positioned cleanly above tabbar without overlap or horizontal clipping + Undo restores unlogged task
     await todayRow.locator('button.chk').click();
+    await expect(todayRow).toHaveCount(0);
     const toastEl = page.getByTestId('toast');
     await expect(toastEl).toBeVisible();
     const toastBox = await toastEl.boundingBox();
@@ -96,6 +97,7 @@ test.describe('M1-10 Mobile Shell', () => {
     expect(toastBox!.x).toBeGreaterThanOrEqual(0);
     expect(toastBox!.x + toastBox!.width).toBeLessThanOrEqual(390);
     await toastEl.locator('.toast-action').click();
+    await expect(todayRow).toBeVisible();
     await expect(todayRow).not.toHaveClass(/completed/);
 
     // Create a real tag via Manage Tags in drawer, then verify tag chips stay hidden until [#] toggled
