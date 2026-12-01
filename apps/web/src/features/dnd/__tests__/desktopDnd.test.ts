@@ -1,7 +1,9 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import appSource from '../../../App.svelte?raw';
-import type { OrderEntry, Task } from '../../../lib/engine/client';
+import type { OrderEntry, Project, Task } from '../../../lib/engine/client';
+import ProjectView from '../../projects/ProjectView.svelte';
 import projectViewSource from '../../projects/ProjectView.svelte?raw';
 import Sidebar from '../../sidebar/Sidebar.svelte';
 import {
@@ -11,18 +13,22 @@ import {
   computeReorderPositions,
   desktopDnd,
   DND_MIME_TYPE,
+  finishTaskDrag,
   generateKeyBetween,
   generateNKeysBetween,
   isValidOrderKey,
   parseTransferTaskIds,
   prepareTaskDragTransfer,
   resolveDragTaskIds,
+  resolveHeadingDropTarget,
   resolveOrderContextForRoute,
+  setActiveDragIds,
   sortTasksByOrderContext,
 } from '../index';
 
 afterEach(() => {
   cleanup();
+  finishTaskDrag();
   clearActiveDragIds();
 });
 
@@ -229,7 +235,10 @@ describe('desktopDnd helpers & DOM action', () => {
           <li data-testid="engine-task-row" data-task-id="t2">Task 2</li>
         </ul>
       </div>
-      <div class="sec-head"><h2 class="project-heading">Milestone A</h2></div>
+      <div class="proj-heading-group">
+        <div class="sec-head"><h2 class="project-heading">Milestone A</h2></div>
+        <p class="quiet-hint" data-heading-dropzone>No active tasks under this heading.</p>
+      </div>
     `;
     document.body.appendChild(container);
 
@@ -237,6 +246,7 @@ describe('desktopDnd helpers & DOM action', () => {
     const row2 = container.querySelector<HTMLElement>('[data-task-id="t2"]')!;
     const eveningSection = container.querySelector<HTMLElement>('[data-drop-evening="1"]')!;
     const secHead = container.querySelector<HTMLElement>('.sec-head')!;
+    const headingDropzone = container.querySelector<HTMLElement>('[data-heading-dropzone]')!;
 
     row2.getBoundingClientRect = () =>
       ({ top: 100, bottom: 140, height: 40, left: 0, right: 300, width: 300, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
@@ -301,7 +311,7 @@ describe('desktopDnd helpers & DOM action', () => {
     eveningSection.dispatchEvent(sectionDrop);
     expect(onInnerSectionDrop).toHaveBeenCalledTimes(1);
 
-    // Drag onto project heading section header
+    // Heading title bar (.sec-head) must NOT highlight or accept drops
     const start2 = new Event('dragstart', { bubbles: true, cancelable: true });
     Object.defineProperty(start2, 'dataTransfer', { value: mockDt });
     row1.dispatchEvent(start2);
@@ -309,11 +319,24 @@ describe('desktopDnd helpers & DOM action', () => {
     const overHead = new MouseEvent('dragover', { bubbles: true, cancelable: true });
     Object.defineProperty(overHead, 'dataTransfer', { value: mockDt });
     secHead.dispatchEvent(overHead);
-    expect(secHead.classList.contains('drop-target-active')).toBe(true);
+    expect(overHead.defaultPrevented).toBe(false);
+    expect(secHead.classList.contains('drop-target-active')).toBe(false);
 
     const dropHead = new MouseEvent('drop', { bubbles: true, cancelable: true });
     Object.defineProperty(dropHead, 'dataTransfer', { value: mockDt });
     secHead.dispatchEvent(dropHead);
+    expect(onDropHeading).not.toHaveBeenCalled();
+
+    // Drag onto empty heading body ([data-heading-dropzone]) resolves heading and accepts drop
+    const overZone = new MouseEvent('dragover', { bubbles: true, cancelable: true });
+    Object.defineProperty(overZone, 'dataTransfer', { value: mockDt });
+    headingDropzone.dispatchEvent(overZone);
+    expect(overZone.defaultPrevented).toBe(true);
+    expect(headingDropzone.classList.contains('drop-target-active')).toBe(true);
+
+    const dropZone = new MouseEvent('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(dropZone, 'dataTransfer', { value: mockDt });
+    headingDropzone.dispatchEvent(dropZone);
     expect(onDropHeading).toHaveBeenCalledWith({
       draggedIds: ['t1'],
       headingId: 'h1',
@@ -323,13 +346,16 @@ describe('desktopDnd helpers & DOM action', () => {
     container.remove();
   });
 
-  it('highlights an empty heading header or hint and clears the highlight when the task leaves or drops', () => {
+  it('disallows heading headers as drop targets, highlights empty heading dropzones, and clears highlight on leave or drop', () => {
     const container = document.createElement('div');
     const hintCopy = 'No active tasks under this heading.';
     container.innerHTML = `
       <div data-testid="engine-task-row" data-task-id="t1" draggable="true">Task 1</div>
       <div class="proj-heading-group" data-heading-id="h1">
-        <div class="sec-head proj-sec-head"><h2>Launch</h2></div>
+        <div class="sec-head proj-sec-head">
+          <h2>Launch</h2>
+          <span data-heading-dropzone>Nested header child</span>
+        </div>
         <p class="quiet-hint" data-heading-dropzone>${hintCopy}</p>
       </div>
     `;
@@ -338,7 +364,8 @@ describe('desktopDnd helpers & DOM action', () => {
     const group = container.querySelector('.proj-heading-group')!;
     const header = group.querySelector('.proj-sec-head')!;
     const title = header.querySelector('h2')!;
-    const hint = group.querySelector('[data-heading-dropzone]')!;
+    const nestedHeaderDropzone = header.querySelector('[data-heading-dropzone]')!;
+    const hint = group.querySelector('p[data-heading-dropzone]')!;
     const onDropHeading = vi.fn();
     const onReorderRow = vi.fn();
     const action = desktopDnd(container, { getSelectedIds: () => [], onDropHeading, onReorderRow });
@@ -357,13 +384,21 @@ describe('desktopDnd helpers & DOM action', () => {
       drag('dragstart', row);
       expect(hint).not.toHaveClass('drop-target-active');
 
-      drag('dragenter', title);
-      drag('dragleave', header, title);
-      expect(header).toHaveClass('drop-target-active');
+      // Heading title bar (even with nested [data-heading-dropzone]) is strictly excluded
+      expect(resolveHeadingDropTarget(header)).toBeNull();
+      expect(resolveHeadingDropTarget(title)).toBeNull();
+      expect(resolveHeadingDropTarget(nestedHeaderDropzone)).toBeNull();
+      expect(drag('dragenter', title).defaultPrevented).toBe(false);
+      expect(drag('dragover', header).defaultPrevented).toBe(false);
+      expect(drag('dragover', nestedHeaderDropzone).defaultPrevented).toBe(false);
+      expect(header).not.toHaveClass('drop-target-active');
+      expect(nestedHeaderDropzone).not.toHaveClass('drop-target-active');
+      expect(drag('drop', header).defaultPrevented).toBe(false);
+      expect(drag('drop', nestedHeaderDropzone).defaultPrevented).toBe(false);
+      expect(onDropHeading).not.toHaveBeenCalled();
 
       expect(drag('dragover', hint).defaultPrevented).toBe(true);
       expect(taskTransfer.dropEffect).toBe('move');
-      drag('dragleave', title, hint);
       expect(header).not.toHaveClass('drop-target-active');
       expect(hint).toHaveClass('drop-target-active');
       expect(hint.textContent).toBe(hintCopy);
@@ -402,15 +437,184 @@ describe('desktopDnd helpers & DOM action', () => {
     }
   });
 
-  it('uses paint-only styles for active heading headers and empty hint dropzones', () => {
-    // JSDOM cannot measure geometry; guard the CSS properties changed by the drag class.
-    const headerStyle = appSource.match(
-      /:global\(\.sec-head\.drop-target-active\),\s*:global\(\.proj-sec-head\.drop-target-active\)\s*\{([^}]+)\}/,
-    )?.[1];
-    const hintStyle = projectViewSource.match(/\.quiet-hint:global\(\.drop-target-active\)\s*\{([^}]+)\}/)?.[1];
+  it('removes heading header drop-target styling and uses paint-only styles for empty heading dropzones', () => {
+    // Heading title bars must not carry drop-target highlight rules.
+    expect(appSource).not.toMatch(/\.sec-head\.drop-target-active/);
+    expect(appSource).not.toMatch(/\.proj-sec-head\.drop-target-active/);
+    expect(projectViewSource).not.toMatch(/\.proj-sec-head\.drop-target-active/);
 
-    expect(headerStyle?.match(/[\w-]+(?=:)/g)).toEqual(['background', 'box-shadow', 'border-radius']);
-    expect(hintStyle?.match(/[\w-]+(?=:)/g)).toEqual(['background', 'outline-color']);
+    // JSDOM cannot measure geometry; guard the CSS properties changed by drag classes for zero layout shift.
+    const readyStyle = projectViewSource.match(/\.quiet-hint\.heading-drop-ready\s*\{([^}]+)\}/)?.[1];
+    const activeStyle = projectViewSource.match(/\.quiet-hint:global\(\.drop-target-active\)\s*\{([^}]+)\}/)?.[1];
+
+    expect(readyStyle?.match(/[\w-]+(?=:)/g)).toEqual(['color', 'background', 'outline-color']);
+    expect(activeStyle?.match(/[\w-]+(?=:)/g)).toEqual(['color', 'background', 'outline-color']);
+  });
+
+  it('shows "Drop here" in empty project headings during active task drag, respects read-only, and cleans up on end/drop', async () => {
+    const project: Project = {
+      id: 'p1',
+      title: 'Website Refresh',
+      notes: '',
+      area_id: null,
+      planning: 'active',
+      deadline: null,
+      evening_intent: false,
+      lifecycle: { status: 'open' },
+      logged_at: null,
+      trashed_at: null,
+      tag_ids: [],
+      created_by: 'u1',
+      updated_by: 'u1',
+      created_at: 1,
+      updated_at: 1,
+    };
+    const headings = [
+      { id: 'h-nonempty', project_id: 'p1', title: 'Design', archived_at: null },
+      { id: 'h-empty', project_id: 'p1', title: 'Launch', archived_at: null },
+    ];
+    const tasks: Task[] = [
+      {
+        ...makeTask('t-root', 'Top-level task'),
+        parent: { project: { project_id: 'p1', heading_id: null } },
+      },
+      {
+        ...makeTask('t-design', 'Wireframe'),
+        parent: { project: { project_id: 'p1', heading_id: 'h-nonempty' } },
+      },
+    ];
+
+    const onDropHeading = vi.fn();
+    const onReorderRow = vi.fn();
+    const { container, rerender } = render(ProjectView, {
+      props: {
+        project,
+        tasks,
+        plans: [],
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings,
+        todayIso: '2026-11-29',
+        userId: 'u1',
+        shareRole: 'editor',
+      },
+    });
+    const action = desktopDnd(container, {
+      getSelectedIds: () => [],
+      getProjectHeadings: () => headings,
+      onReorderRow,
+      onDropHeading,
+    });
+
+    const emptySection = screen.getByTestId('project-heading-section-h-empty');
+    const emptyHeader = emptySection.querySelector<HTMLElement>('.proj-sec-head')!;
+    const emptyDropzone = emptySection.querySelector<HTMLElement>('[data-heading-dropzone]')!;
+    const nonEmptyRow = screen
+      .getByTestId('project-heading-section-h-nonempty')
+      .querySelector<HTMLElement>('[data-testid="engine-task-row"][data-task-id="t-design"]')!;
+    const rootRow = container.querySelector<HTMLElement>(
+      '[data-testid="engine-task-row"][data-task-id="t-root"]',
+    )!;
+    nonEmptyRow.getBoundingClientRect = () =>
+      ({ top: 100, bottom: 140, height: 40, left: 0, right: 300, width: 300, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+
+    const store: Record<string, string> = {};
+    const dt = {
+      types: [DND_MIME_TYPE],
+      setData: (type: string, val: string) => {
+        store[type] = val;
+      },
+      getData: (type: string) => store[type] ?? '',
+      effectAllowed: 'move',
+      dropEffect: 'move',
+    };
+    const dispatch = (type: string, target: Element, clientY = 120) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientY });
+      Object.defineProperty(ev, 'dataTransfer', { value: dt });
+      target.dispatchEvent(ev);
+      return ev;
+    };
+
+    try {
+      // Idle state
+      expect(emptyDropzone).toHaveTextContent('No active tasks under this heading.');
+      expect(emptyDropzone).not.toHaveClass('heading-drop-ready');
+
+      // Active task drag shows "Drop here"
+      dispatch('dragstart', rootRow);
+      await tick();
+      expect(emptyDropzone).toHaveTextContent('Drop here');
+      expect(emptyDropzone).toHaveClass('heading-drop-ready');
+
+      // Dragging over heading header does not highlight or drop
+      expect(dispatch('dragover', emptyHeader).defaultPrevented).toBe(false);
+      expect(emptyHeader).not.toHaveClass('drop-target-active');
+      dispatch('drop', emptyHeader);
+      expect(onDropHeading).not.toHaveBeenCalled();
+
+      // Dragging over and dropping onto empty heading body assigns to heading and cleans up
+      expect(dispatch('dragover', emptyDropzone).defaultPrevented).toBe(true);
+      expect(emptyDropzone).toHaveClass('drop-target-active');
+      expect(dispatch('drop', emptyDropzone).defaultPrevented).toBe(true);
+      await tick();
+      expect(onDropHeading).toHaveBeenCalledExactlyOnceWith({
+        draggedIds: ['t-root'],
+        headingId: 'h-empty',
+      });
+      expect(emptyDropzone).toHaveTextContent('No active tasks under this heading.');
+      expect(emptyDropzone).not.toHaveClass('heading-drop-ready');
+      expect(emptyDropzone).not.toHaveClass('drop-target-active');
+
+      // Non-empty heading still accepts drops onto its task row
+      dispatch('dragstart', rootRow);
+      await tick();
+      expect(dispatch('dragover', nonEmptyRow, 132).defaultPrevented).toBe(true);
+      expect(dispatch('drop', nonEmptyRow, 132).defaultPrevented).toBe(true);
+      await tick();
+      expect(onReorderRow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          draggedIds: ['t-root'],
+          targetTaskId: 't-design',
+          edge: 'below',
+        }),
+      );
+      expect(emptyDropzone).toHaveTextContent('No active tasks under this heading.');
+
+      // Canceling drag via dragend reverts "Drop here"
+      dispatch('dragstart', rootRow);
+      await tick();
+      expect(emptyDropzone).toHaveTextContent('Drop here');
+      dispatch('dragend', rootRow);
+      await tick();
+      expect(emptyDropzone).toHaveTextContent('No active tasks under this heading.');
+      expect(emptyDropzone).not.toHaveClass('heading-drop-ready');
+
+      // Read-only (viewer) project never shows "Drop here" or accepts drops
+      await rerender({
+        project,
+        tasks,
+        plans: [],
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings,
+        todayIso: '2026-11-29',
+        userId: 'u1',
+        shareRole: 'viewer',
+      });
+      setActiveDragIds(['t-root']);
+      document.body.classList.add('is-dragging-task');
+      await tick();
+      expect(emptyDropzone).toHaveTextContent('No active tasks under this heading.');
+      expect(emptyDropzone).not.toHaveClass('heading-drop-ready');
+      expect(dispatch('dragover', emptyDropzone).defaultPrevented).toBe(false);
+      expect(emptyDropzone).not.toHaveClass('drop-target-active');
+      expect(dispatch('drop', emptyDropzone).defaultPrevented).toBe(false);
+      expect(onDropHeading).toHaveBeenCalledTimes(1);
+    } finally {
+      action.destroy();
+    }
   });
 
   it('transfers multi-selected batch IDs to Sidebar drop targets and resolves heading-section IDs', async () => {
@@ -457,11 +661,13 @@ describe('desktopDnd helpers & DOM action', () => {
     await fireEvent.drop(somedayItem, { dataTransfer: dt });
     expect(onDropTask).toHaveBeenCalledWith({ kind: 'someday' }, ['t1', 't2', 't3']);
 
-    // ProjectView heading section drop resolves heading ID from data-testid="project-heading-section-<id>"
+    // ProjectView heading body drop resolves heading ID from data-testid="project-heading-section-<id>"
+    // while heading header (.proj-sec-head) rejects drops
     const container = document.createElement('div');
     container.innerHTML = `
       <div class="proj-heading-group" data-testid="project-heading-section-h-launch">
         <div class="sec-head proj-sec-head"><h2 class="project-heading">Launch</h2></div>
+        <p class="quiet-hint" data-heading-dropzone>No active tasks under this heading.</p>
       </div>
     `;
     document.body.appendChild(container);
@@ -475,6 +681,12 @@ describe('desktopDnd helpers & DOM action', () => {
     const dropHead = new MouseEvent('drop', { bubbles: true, cancelable: true });
     Object.defineProperty(dropHead, 'dataTransfer', { value: dt });
     secHead.dispatchEvent(dropHead);
+    expect(onDropHeading).not.toHaveBeenCalled();
+
+    const dropzone = container.querySelector<HTMLElement>('[data-heading-dropzone]')!;
+    const dropBody = new MouseEvent('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(dropBody, 'dataTransfer', { value: dt });
+    dropzone.dispatchEvent(dropBody);
     expect(onDropHeading).toHaveBeenCalledWith({
       draggedIds: ['t1', 't2', 't3'],
       headingId: 'h-launch',

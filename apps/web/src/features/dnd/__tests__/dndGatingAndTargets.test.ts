@@ -811,4 +811,51 @@ describe('Web DnD consumer targets (Sidebar, Today/Evening, ImportWizard)', () =
     expect(dropzone.classList.contains('drag-active')).toBe(false);
     expect(await screen.findByText(/Selected: tasks\.md/)).toBeInTheDocument();
   });
+
+  it('excludes .sec-head and .proj-sec-head from heading drop targets while accepting [data-heading-dropzone]', () => {
+    const container = document.createElement('div');
+    container.innerHTML = `
+      <div class="proj-heading-group" data-heading-id="h-phase">
+        <div class="sec-head proj-sec-head">
+          <h2 class="project-heading">Phase 2</h2>
+          <button type="button" class="archive-heading-btn">Archive heading</button>
+        </div>
+        <p class="quiet-hint" data-heading-dropzone>No active tasks under this heading.</p>
+      </div>
+    `;
+    document.body.appendChild(container);
+    const onDropHeading = vi.fn();
+    const action = desktopDnd(container, {
+      getSelectedIds: () => ['t1'],
+      onReorderRow: vi.fn(),
+      onDropHeading,
+    });
+
+    try {
+      const { dt } = makeMockDataTransfer({
+        types: [DND_MIME_TYPE],
+        store: { [DND_MIME_TYPE]: 't1' },
+      });
+      const header = container.querySelector<HTMLElement>('.proj-sec-head')!;
+      const headingBtn = container.querySelector<HTMLElement>('.archive-heading-btn')!;
+      const dropzone = container.querySelector<HTMLElement>('[data-heading-dropzone]')!;
+
+      expect(dispatchDrag(header, 'dragover', dt).defaultPrevented).toBe(false);
+      expect(dispatchDrag(headingBtn, 'dragover', dt).defaultPrevented).toBe(false);
+      expect(header.classList.contains('drop-target-active')).toBe(false);
+      expect(dispatchDrag(header, 'drop', dt).defaultPrevented).toBe(false);
+      expect(onDropHeading).not.toHaveBeenCalled();
+
+      expect(dispatchDrag(dropzone, 'dragover', dt).defaultPrevented).toBe(true);
+      expect(dropzone.classList.contains('drop-target-active')).toBe(true);
+      expect(dispatchDrag(dropzone, 'drop', dt).defaultPrevented).toBe(true);
+      expect(onDropHeading).toHaveBeenCalledExactlyOnceWith({
+        draggedIds: ['t1'],
+        headingId: 'h-phase',
+      });
+    } finally {
+      action.destroy();
+      container.remove();
+    }
+  });
 });

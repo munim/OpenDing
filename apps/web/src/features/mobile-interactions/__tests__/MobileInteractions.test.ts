@@ -427,7 +427,7 @@ describe('M1-11 Mobile Interactions components', () => {
       group.removeAttribute('data-heading-readonly');
 
       await move(header.querySelector('h2')!, 240);
-      expect(header).toHaveClass('drop-target-active');
+      expect(header).not.toHaveClass('drop-target-active');
       await move(hint, 280);
       expect(header).not.toHaveClass('drop-target-active');
       expect(hint).toHaveClass('drop-target-active');
