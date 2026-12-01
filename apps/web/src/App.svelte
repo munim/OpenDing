@@ -339,6 +339,23 @@
 
   const todayIso = $derived(localTodayIso());
   const activeRoute = $derived(viewRouter.current);
+  let inlineCreateOpen = $state(false);
+  const activeRouteKey = $derived(
+    activeRoute.kind === 'project' || activeRoute.kind === 'area'
+      ? `${activeRoute.kind}:${activeRoute.id}`
+      : activeRoute.kind === 'global-tag'
+        ? `global-tag:${activeRoute.tag}`
+        : activeRoute.kind,
+  );
+  let trackedInlineRouteKey = '';
+
+  $effect(() => {
+    const key = activeRouteKey;
+    if (key !== trackedInlineRouteKey) {
+      trackedInlineRouteKey = key;
+      inlineCreateOpen = false;
+    }
+  });
 
   const projectById = $derived(
     Object.fromEntries(allProjects.map((p) => [p.id, p])) as Record<string, Project>,
@@ -409,6 +426,12 @@
       return sharingStore.getUserRole('area', r.id, activeUserId) === 'viewer';
     }
     return false;
+  });
+
+  $effect(() => {
+    if (activeRouteReadOnly) {
+      inlineCreateOpen = false;
+    }
   });
 
   function getCurrentActorId(): string {
@@ -1239,6 +1262,7 @@
   }
 
   function navigateTo(route: AppRoute): void {
+    inlineCreateOpen = false;
     tagManagerOpen = false;
     shortcutsHubOpen = false;
     preferencesOpen = false;
@@ -1371,6 +1395,21 @@
     }
   }
 
+  const INLINE_CREATE_ROUTE_KINDS = new Set<AppRoute['kind']>([
+    'inbox',
+    'today',
+    'anytime',
+    'project',
+    'area',
+  ]);
+
+  type InlineCreateContext =
+    | { kind: 'inbox' }
+    | { kind: 'today' }
+    | { kind: 'anytime' }
+    | { kind: 'project'; projectId: string; headingId: string | null }
+    | { kind: 'area'; areaId: string };
+
   async function focusQuickCapture(): Promise<void> {
     if (viewport.isMobile) {
       mobileShell.quickEntryOpen = true;
@@ -1381,6 +1420,87 @@
       await tick();
     }
     captureInputEl?.focus();
+  }
+
+  async function openNewInlineTask(): Promise<void> {
+    if (viewport.isMobile) {
+      mobileShell.quickEntryOpen = true;
+      return;
+    }
+    const route = viewRouter.current;
+    if ((route.kind === 'project' || route.kind === 'area') && blockReadOnlyRoute()) {
+      return;
+    }
+    if (
+      !inviteToken &&
+      !tagManagerOpen &&
+      !shortcutsHubOpen &&
+      INLINE_CREATE_ROUTE_KINDS.has(route.kind)
+    ) {
+      cancelEditingTask();
+      if (inlineCreateOpen) {
+        await tick();
+        document
+          .querySelector<HTMLInputElement>('[data-testid$="-inline-composer-input"]')
+          ?.focus();
+      } else {
+        inlineCreateOpen = true;
+      }
+      return;
+    }
+    await focusQuickCapture();
+  }
+
+  async function handleCreateInlineTask(
+    title: string,
+    context: InlineCreateContext,
+  ): Promise<boolean> {
+    const clean = title.trim();
+    if (!clean || !engineClient || !engineReady) return false;
+    if ((context.kind === 'project' || context.kind === 'area') && blockReadOnlyRoute()) {
+      return false;
+    }
+    const taskId = crypto.randomUUID();
+    const processing = context.kind === 'inbox' ? 'inbox' : 'processed';
+    const parent: TaskParent | null =
+      context.kind === 'project'
+        ? { project: { project_id: context.projectId, heading_id: context.headingId } }
+        : context.kind === 'area'
+          ? { area: context.areaId }
+          : null;
+
+    try {
+      await engineClient.dispatch({
+        type: 'create_task',
+        task_id: taskId,
+        title: clean,
+        notes: '',
+        processing,
+        parent,
+        deadline: null,
+        effort_minutes: null,
+        assignee_id: null,
+        source_url: null,
+        tag_ids: [],
+      });
+
+      if (context.kind === 'today') {
+        await engineClient.dispatch({
+          type: 'assign_personal_plan',
+          user_id: getCurrentActorId(),
+          task_id: taskId,
+          planning: { scheduled: todayIso },
+          evening_intent: false,
+          today_order: 'unchanged',
+        });
+      }
+
+      await refreshSnapshot();
+      return true;
+    } catch (err) {
+      toast.show(`Save failed: ${formatError(err)}`);
+      return false;
+    }
   }
 
   async function submitQuickEntry(rawInput: string): Promise<void> {
@@ -1780,8 +1900,8 @@
     await moveTasksToTodaySlot([taskId], false);
   }
 
-  async function handleCreateEveningTask(title: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
+  async function handleCreateEveningTask(title: string): Promise<boolean> {
+    if (!engineClient || !engineReady) return false;
     const taskId = crypto.randomUUID();
     try {
       await engineClient.dispatch({
@@ -1807,8 +1927,10 @@
       });
       await refreshSnapshot();
       toast.show(`Added "${title}" to This Evening`);
+      return true;
     } catch (err) {
       toast.show(`Save failed: ${formatError(err)}`);
+      return false;
     }
   }
 
@@ -3883,9 +4005,11 @@
         !editingTaskId &&
         !preferencesOpen &&
         getSurfaceStackSize() === 0 &&
-        (selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen),
+        (inlineCreateOpen || selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen),
       handler: () => {
-        if (selectionStore.hasSelection) {
+        if (inlineCreateOpen) {
+          inlineCreateOpen = false;
+        } else if (selectionStore.hasSelection) {
           selectionStore.clear();
         } else if (shortcutsHubOpen) {
           shortcutsHubOpen = false;
@@ -3943,7 +4067,7 @@
         id: 'new-task',
         keys: 'Mod+n',
         when: noOverlayOpen,
-        handler: () => void focusQuickCapture(),
+        handler: () => void openNewInlineTask(),
       });
 
       keyboard.register({
@@ -3962,7 +4086,7 @@
               Boolean(rowTask?.trashed_at),
           });
         },
-        handler: () => void focusQuickCapture(),
+        handler: () => void openNewInlineTask(),
       });
 
       keyboard.register({
@@ -4913,6 +5037,10 @@
             {todayIso}
             userId={activeUserId || undefined}
             processedItems={processedInboxItems}
+            {inlineCreateOpen}
+            onOpenInlineCreate={() => (inlineCreateOpen = true)}
+            onCloseInlineCreate={() => (inlineCreateOpen = false)}
+            onCreateInlineTask={(title) => handleCreateInlineTask(title, { kind: 'inbox' })}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onScheduleTask={handleInboxSchedule}
             onDismissProcessed={() => (processedInboxItems = [])}
@@ -4934,6 +5062,10 @@
             bind:logMode
             bind:calendarVisible
             calendarEvents={effectiveCalendarEvents}
+            {inlineCreateOpen}
+            onOpenInlineCreate={() => (inlineCreateOpen = true)}
+            onCloseInlineCreate={() => (inlineCreateOpen = false)}
+            onCreateInlineTask={(title) => handleCreateInlineTask(title, { kind: 'today' })}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onMoveToEvening={handleMoveToEvening}
             onMoveToDaytime={handleMoveToDaytime}
@@ -4976,6 +5108,10 @@
             tags={allTags}
             {todayIso}
             userId={activeUserId || undefined}
+            {inlineCreateOpen}
+            onOpenInlineCreate={() => (inlineCreateOpen = true)}
+            onCloseInlineCreate={() => (inlineCreateOpen = false)}
+            onCreateInlineTask={(title) => handleCreateInlineTask(title, { kind: 'anytime' })}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
@@ -5049,6 +5185,17 @@
             onBeginEditing={(id, field) => syncRuntime.presence.beginEditing('project', id, field)}
             onEndEditing={(id) => syncRuntime.presence.endEditing('project', id)}
             {engineClient}
+            {inlineCreateOpen}
+            onOpenInlineCreate={() => (inlineCreateOpen = true)}
+            onCloseInlineCreate={() => (inlineCreateOpen = false)}
+            onCreateInlineTask={activeProj
+              ? (title, headingId) =>
+                  handleCreateInlineTask(title, {
+                    kind: 'project',
+                    projectId: activeProj.id,
+                    headingId: headingId ?? null,
+                  })
+              : undefined}
             onMutated={refreshSnapshot}
             onPushUndo={handlePushUndo}
             onUndoEntry={handleUndoEntry}
@@ -5088,6 +5235,16 @@
             {todayIso}
             userId={activeUserId || undefined}
             {engineClient}
+            {inlineCreateOpen}
+            onOpenInlineCreate={() => (inlineCreateOpen = true)}
+            onCloseInlineCreate={() => (inlineCreateOpen = false)}
+            onCreateInlineTask={activeAreaObj
+              ? (title) =>
+                  handleCreateInlineTask(title, {
+                    kind: 'area',
+                    areaId: activeAreaObj.id,
+                  })
+              : undefined}
             onMutated={refreshSnapshot}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
@@ -5171,7 +5328,7 @@
         currentPlanning={primarySelectedPlan?.planning}
         currentEvening={primarySelectedPlan?.evening_intent ?? false}
         currentParent={primarySelectedTask?.parent ?? null}
-        onNewTask={focusQuickCapture}
+        onNewTask={openNewInlineTask}
         onCreateHeading={handleCreateHeading}
         onBatchWhen={handleBatchWhen}
         onBatchClearWhen={handleBatchClearWhen}

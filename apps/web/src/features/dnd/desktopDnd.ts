@@ -20,6 +20,7 @@ export const HEADING_DRAG_BLOCKED_SELECTOR = [
   'option',
   'form',
   '.archive-heading-btn',
+  '.heading-add-task-btn',
   '.rename-save-btn',
   '[contenteditable="true"]',
   '[contenteditable=""]',
