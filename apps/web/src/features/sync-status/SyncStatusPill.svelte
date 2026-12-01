@@ -17,6 +17,7 @@
     nowMs?: number;
     onSyncNow?: () => void | Promise<void>;
     onClearRejected?: () => void | Promise<void>;
+    onSignIn?: (tab?: 'signin' | 'signup') => void;
   }
 
   let {
@@ -30,6 +31,7 @@
     nowMs,
     onSyncNow,
     onClearRejected,
+    onSignIn,
   }: Props = $props();
 
   let popoverOpen = $state(false);
@@ -130,6 +132,7 @@
   {nowMs}
   {onSyncNow}
   {onClearRejected}
+  {onSignIn}
 />
 
 <style>

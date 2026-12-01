@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Area, Project, Task, ViewCounts } from '../../lib/engine/client';
 import Sidebar from './Sidebar.svelte';
 
@@ -108,6 +108,10 @@ const tasks: Task[] = [
 ];
 
 describe('Sidebar & InlineListCreator', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
   it('renders system counts, crimson overdue dot, ProgressPie, and collapsible areas', async () => {
     const onNavigate = vi.fn();
     render(Sidebar, {
@@ -241,5 +245,69 @@ describe('Sidebar & InlineListCreator', () => {
     await fireEvent.drop(todayItem, { dataTransfer });
 
     expect(onDropTask).toHaveBeenCalledWith({ kind: 'today' }, ['t-open']);
+  });
+
+  it('renders footer Sign in, Re-sign in, and signed-in account triggers when onOpenAuth is provided', async () => {
+    const baseProps = {
+      activeRoute: { kind: 'today' } as const,
+      counts: baseCounts,
+      areas,
+      projects,
+      tasks,
+      onNavigate: vi.fn(),
+      onOpenQuickFind: vi.fn(),
+      onCreateProject: vi.fn(),
+      onCreateArea: vi.fn(),
+      onToggleTheme: vi.fn(),
+      onOpenManageTags: vi.fn(),
+      onOpenShortcuts: vi.fn(),
+      onOpenPreferences: vi.fn(),
+    };
+
+    // Omitted when onOpenAuth not passed
+    render(Sidebar, { props: baseProps });
+    expect(screen.queryByTestId('sidebar-account-trigger')).not.toBeInTheDocument();
+    cleanup();
+
+    // Local-only -> Sign in
+    const onOpenAuth = vi.fn();
+    render(Sidebar, {
+      props: {
+        ...baseProps,
+        authAccount: { mode: 'local-only' },
+        onOpenAuth,
+      },
+    });
+    const localBtn = screen.getByTestId('sidebar-account-trigger');
+    expect(localBtn).toHaveAttribute('data-auth-state', 'local');
+    expect(screen.getByTestId('sidebar-account-label')).toHaveTextContent('Sign in');
+    await fireEvent.click(localBtn);
+    expect(onOpenAuth).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    // Auth expired -> Re-sign in
+    render(Sidebar, {
+      props: {
+        ...baseProps,
+        authAccount: { mode: 'auth-expired', expired: true },
+        onOpenAuth,
+      },
+    });
+    const expiredBtn = screen.getByTestId('sidebar-account-trigger');
+    expect(expiredBtn).toHaveAttribute('data-auth-state', 'expired');
+    expect(screen.getByTestId('sidebar-account-label')).toHaveTextContent('Re-sign in');
+    cleanup();
+
+    // Authenticated -> display name + email
+    render(Sidebar, {
+      props: {
+        ...baseProps,
+        authAccount: { mode: 'authenticated', displayName: 'Alice', email: 'alice@example.com' },
+        onOpenAuth,
+      },
+    });
+    const signedInBtn = screen.getByTestId('sidebar-account-trigger');
+    expect(signedInBtn).toHaveAttribute('data-auth-state', 'signed-in');
+    expect(screen.getByTestId('sidebar-account-label')).toHaveTextContent('Alice');
   });
 });
