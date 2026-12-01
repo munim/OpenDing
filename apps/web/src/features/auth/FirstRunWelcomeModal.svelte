@@ -245,8 +245,13 @@
     color: #fff;
   }
 
-  .welcome-btn.is-primary:hover {
-    opacity: 0.94;
+  :global([data-theme='graphite']) .welcome-btn.is-primary {
+    color: #0b1220;
+  }
+
+  .welcome-btn.is-primary:hover:not(:disabled) {
+    background: var(--accent);
+    filter: brightness(0.95);
   }
 
   .welcome-btn.is-secondary {
@@ -274,6 +279,11 @@
     color: #fff;
   }
 
+  :global([data-theme='graphite']) .welcome-btn.is-primary .welcome-btn-ico {
+    background: rgba(11, 18, 32, 0.14);
+    color: #0b1220;
+  }
+
   .welcome-btn.is-secondary .welcome-btn-ico {
     background: var(--input);
     color: var(--muted);
@@ -299,6 +309,10 @@
 
   .welcome-btn.is-primary .welcome-btn-hint {
     color: rgba(255, 255, 255, 0.84);
+  }
+
+  :global([data-theme='graphite']) .welcome-btn.is-primary .welcome-btn-hint {
+    color: rgba(11, 18, 32, 0.82);
   }
 
   .welcome-btn.is-secondary .welcome-btn-hint {

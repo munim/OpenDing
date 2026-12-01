@@ -397,9 +397,47 @@ test.describe('Issue #56 Login UX, First-Run Welcome & In-Place Auth Recovery', 
     const syncPill = page.getByTestId('sync-status-pill');
     await expect(syncPill).toHaveAttribute('data-sync-state', 'local_only');
     await syncPill.click();
-    await expect(page.getByTestId('sync-diag-signin-btn')).toBeVisible();
-    await page.getByTestId('sync-diag-signin-btn').click();
+    const syncSignInBtn = page.getByTestId('sync-diag-signin-btn');
+    await expect(syncSignInBtn).toBeVisible();
+
+    // Hover preserves accent background (not base.css --row-hover) and Graphite Dark uses high-contrast ink
+    const syncBgBeforeHover = await syncSignInBtn.evaluate(
+      (el) => getComputedStyle(el).backgroundColor,
+    );
+    await syncSignInBtn.hover();
+    await expect(syncSignInBtn).toHaveCSS('background-color', syncBgBeforeHover);
+    expect(syncBgBeforeHover).toMatch(/^rgb\(/);
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = 'graphite';
+    });
+    await syncSignInBtn.hover();
+    await expect(syncSignInBtn).toHaveCSS('background-color', 'rgb(91, 154, 255)');
+    await expect(syncSignInBtn).toHaveCSS('color', 'rgb(11, 18, 32)');
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = 'paper';
+    });
+
+    await syncSignInBtn.click();
     await expect(page.getByTestId('auth-screen')).toBeVisible();
+
+    // Verify auth-submit-btn preserves accent background on hover and dark-theme contrast
+    const authSubmitBtn = page.getByTestId('auth-submit-btn');
+    const authBgBeforeHover = await authSubmitBtn.evaluate(
+      (el) => getComputedStyle(el).backgroundColor,
+    );
+    await authSubmitBtn.hover();
+    await expect(authSubmitBtn).toHaveCSS('background-color', authBgBeforeHover);
+    expect(authBgBeforeHover).toMatch(/^rgb\(/);
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = 'graphite';
+    });
+    await authSubmitBtn.hover();
+    await expect(authSubmitBtn).toHaveCSS('background-color', 'rgb(91, 154, 255)');
+    await expect(authSubmitBtn).toHaveCSS('color', 'rgb(11, 18, 32)');
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = 'paper';
+    });
+
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('auth-screen')).toHaveCount(0);
 
@@ -535,13 +573,25 @@ test.describe('Issue #56 Login UX, First-Run Welcome & In-Place Auth Recovery', 
     });
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
-    await page.addInitScript(() => {
-      window.localStorage.setItem('opending-first-run-completed', '1');
-    });
-
     await setupLoginUxBackend(page);
     await page.goto('/');
     await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+    // First-run welcome card sits cleanly above the bottom mobile tab bar without overlap
+    const welcome = page.getByTestId('first-run-welcome-modal');
+    const tabbar = page.getByTestId('mobile-tabbar');
+    await expect(welcome).toBeVisible();
+    await expect(tabbar).toBeVisible();
+    const [welcomeBox, tabbarBox] = await Promise.all([
+      welcome.boundingBox(),
+      tabbar.boundingBox(),
+    ]);
+    expect(welcomeBox).not.toBeNull();
+    expect(tabbarBox).not.toBeNull();
+    expect(welcomeBox!.y + welcomeBox!.height).toBeLessThanOrEqual(tabbarBox!.y);
+
+    await page.getByTestId('first-run-continue-local').click();
+    await expect(welcome).toHaveCount(0);
 
     await page.getByTestId('mob-more-btn').click();
     await expect(page.getByTestId('options-surface')).toBeVisible();
