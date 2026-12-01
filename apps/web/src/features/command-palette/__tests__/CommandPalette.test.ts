@@ -245,6 +245,89 @@ describe('command-palette search (Stage 1 & Stage 2 Deep Search)', () => {
     expect(logS2.entries.some((e) => e.taskId === 't-logged' && e.meta === 'Logbook')).toBe(true);
   });
 
+  it('excludes unlogged archived-heading tasks from search and project progress while preserving logged tasks for deep Logbook search', () => {
+    const archivedHeadingIds = new Set(['h-archived']);
+    const tasks: Task[] = [
+      makeTask({
+        id: 't-active',
+        title: 'Visible launch step',
+        parent: { project: { project_id: 'proj-apollo', heading_id: null } },
+      }),
+      makeTask({
+        id: 't-arch-open',
+        title: 'Hidden archived phantom',
+        notes: 'secret archived note token',
+        parent: { project: { project_id: 'proj-apollo', heading_id: 'h-archived' } },
+      }),
+      makeTask({
+        id: 't-arch-done-unlogged',
+        title: 'Hidden archived finished',
+        lifecycle: { status: 'completed', at: 1700000000000 },
+        logged_at: null,
+        parent: { project: { project_id: 'proj-apollo', heading_id: 'h-archived' } },
+      }),
+      makeTask({
+        id: 't-arch-logged',
+        title: 'Logged archived milestone',
+        notes: 'historical archived log entry',
+        lifecycle: { status: 'completed', at: 1700000000000 },
+        logged_at: 1700000000000,
+        parent: { project: { project_id: 'proj-apollo', heading_id: 'h-archived' } },
+      }),
+    ];
+
+    const base = {
+      scope: 'all' as const,
+      tasks,
+      plans: [],
+      projects: SAMPLE_PROJECTS,
+      areas: SAMPLE_AREAS,
+      tags: SAMPLE_TAGS,
+      checklistItems: [],
+      archivedHeadingIds,
+      todayIso: TODAY,
+      userId: 'user-1',
+      resolvedTheme: 'paper' as const,
+      focusMode: false,
+      unloggedCompletedCount: 0,
+    };
+
+    // Project progress in palette excludes unlogged archived-heading tasks (only 1 open task, ratio 0)
+    const projResult = buildPaletteEntries({ ...base, scope: 'lists', query: 'Apollo', deepSearch: false });
+    const projEntry = projResult.entries.find((e) => e.id === 'project:proj-apollo');
+    expect(projEntry?.meta).toBe('Project · 1 open');
+    expect(projEntry?.progressPie).toBe(0);
+
+    // Stage 1 and Stage 2 Deep Search exclude unlogged archived-heading tasks (open & completed)
+    expect(
+      buildPaletteEntries({ ...base, query: 'phantom', deepSearch: false }).entries.some(
+        (e) => e.taskId === 't-arch-open',
+      ),
+    ).toBe(false);
+    expect(
+      buildPaletteEntries({ ...base, query: 'secret archived', deepSearch: true }).entries.some(
+        (e) => e.taskId === 't-arch-open',
+      ),
+    ).toBe(false);
+    expect(
+      buildPaletteEntries({ ...base, query: 'Hidden archived finished', deepSearch: true }).entries.some(
+        (e) => e.taskId === 't-arch-done-unlogged',
+      ),
+    ).toBe(false);
+
+    // Logged task under archived heading is excluded in Stage 1, but preserved in Stage 2 Deep Search
+    expect(
+      buildPaletteEntries({ ...base, query: 'Logged archived milestone', deepSearch: false }).entries.some(
+        (e) => e.taskId === 't-arch-logged',
+      ),
+    ).toBe(false);
+    expect(
+      buildPaletteEntries({ ...base, query: 'Logged archived milestone', deepSearch: true }).entries.some(
+        (e) => e.taskId === 't-arch-logged' && e.meta === 'Logbook',
+      ),
+    ).toBe(true);
+  });
+
   it('resolves routes for tasks across Inbox, Today, Project, Upcoming, Someday, and Logbook', () => {
     expect(resolveTaskRoute(makeTask({ id: 'a', title: 'A', processing: 'inbox' }), undefined, TODAY)).toEqual({
       kind: 'inbox',

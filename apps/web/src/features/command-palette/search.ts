@@ -8,6 +8,7 @@ import {
   getTaskScheduledDate,
   isTaskClosed,
   isTaskEvening,
+  isTaskInArchivedHeading,
   isTaskInInbox,
   isTaskInToday,
 } from '../views/model';
@@ -134,7 +135,7 @@ export function buildPaletteEntries(input: PaletteSearchInput): {
       const notesMatch =
         input.deepSearch && Boolean(q) && proj.notes.toLowerCase().includes(q);
       if (titleMatch || notesMatch) {
-        const prog = computeProjectProgress(proj.id, input.tasks);
+        const prog = computeProjectProgress(proj.id, input.tasks, input.archivedHeadingIds);
         const isLoggedProj = proj.logged_at !== null || proj.lifecycle.status !== 'open';
         entries.push({
           id: `project:${proj.id}`,
@@ -212,6 +213,9 @@ export function buildPaletteEntries(input: PaletteSearchInput): {
   if (want('tasks') && (q.length > 0 || input.scope === 'tasks')) {
     const pool = input.tasks.filter((task) => {
       if (task.trashed_at !== null) return false;
+      if (task.logged_at === null && isTaskInArchivedHeading(task, input.archivedHeadingIds)) {
+        return false;
+      }
       if (input.deepSearch) return true;
       return !isTaskClosed(task) && task.logged_at === null;
     });

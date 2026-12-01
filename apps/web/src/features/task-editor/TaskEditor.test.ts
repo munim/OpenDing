@@ -275,6 +275,47 @@ describe('task-editor pure model helpers', () => {
     expect(stack.canUndo).toBe(false);
   });
 
+  it('undoes a specific entry via undoEntry without popping newer entries and ignores duplicate undo', async () => {
+    const dispatch = vi.fn().mockResolvedValue({});
+    const mockClient = { dispatch } as unknown as EngineClient;
+    const stack = new TaskUndoStack();
+    const headingEntry = {
+      label: 'archive heading "Old"',
+      inverseActions: [{ type: 'unarchive_heading' as const, heading_id: 'h-1' }],
+    };
+    const newerEntry = {
+      label: 'edit title',
+      inverseActions: [
+        {
+          type: 'update_task_content' as const,
+          task_id: 't-1',
+          title: 'Original',
+          notes: '',
+          assignee_id: 'unchanged' as const,
+          source_url: 'unchanged' as const,
+        },
+      ],
+    };
+    stack.push(headingEntry);
+    stack.push(newerEntry);
+
+    // Targeted undo pops headingEntry only; newerEntry stays on stack
+    expect(await stack.undoEntry(mockClient, headingEntry)).toBe('archive heading "Old"');
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledWith({ type: 'unarchive_heading', heading_id: 'h-1' });
+    expect(stack.peek()).toBe(newerEntry);
+
+    // Second targeted undo for the same entry is a no-op
+    expect(await stack.undoEntry(mockClient, headingEntry)).toBeNull();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    // Top-of-stack undo still undoes newerEntry; targeted undo afterwards is also a no-op
+    expect(await stack.undo(mockClient)).toBe('edit title');
+    expect(await stack.undoEntry(mockClient, newerEntry)).toBeNull();
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(stack.canUndo).toBe(false);
+  });
+
   it('emits unvisited cycle nodes as roots in buildTagTree and computes descendants safely', () => {
     const cyclicTags: TagEntity[] = [
       { id: 'c-a', name: 'alpha', parent_id: 'c-b', shortcut_slot: null },

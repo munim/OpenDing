@@ -774,7 +774,7 @@
       meta: 'Logbook',
       icon: 'check-circle',
       run: () => {
-        const unlogged = allTasks
+        const unlogged = activeAllTasks
           .filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
           .map((t) => t.id);
         if (unlogged.length > 0) {
@@ -787,7 +787,8 @@
   ]);
 
   const unloggedCompletedCount = $derived(
-    allTasks.filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open').length,
+    activeAllTasks.filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
+      .length,
   );
 
   const primarySelectedTask = $derived.by(() => {
@@ -1873,6 +1874,20 @@
       bumpUndo();
       await refreshSnapshot();
       if (label) {
+        toast.show(`Undid ${label}`);
+      }
+    } catch (err) {
+      toast.show(`Undo failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleUndoEntry(entry: UndoEntry): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    try {
+      const label = await undoStack.undoEntry(engineClient, entry);
+      bumpUndo();
+      if (label) {
+        await refreshSnapshot();
         toast.show(`Undid ${label}`);
       }
     } catch (err) {
@@ -3182,7 +3197,7 @@
         toggleFocusMode();
         break;
       case 'log-completed': {
-        const unlogged = allTasks
+        const unlogged = activeAllTasks
           .filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
           .map((t) => t.id);
         if (unlogged.length > 0) {
@@ -3699,7 +3714,7 @@
       id: 'log-completed-sweep',
       keys: 'Mod+Shift+y',
       handler: () => {
-        const unlogged = allTasks
+        const unlogged = activeAllTasks
           .filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
           .map((t) => t.id);
         if (unlogged.length > 0) {
@@ -4690,7 +4705,7 @@
           {#if activeRoute.kind === 'upcoming'}
             <MobileUpcomingStrip
               {todayIso}
-              tasks={viewTasks}
+              tasks={activeViewTasks}
               plans={allPlans}
               repeatTemplates={allRepeatTemplates}
               calendarEvents={effectiveCalendarEvents}
@@ -4915,7 +4930,7 @@
             {engineClient}
             onMutated={refreshSnapshot}
             onPushUndo={handlePushUndo}
-            onUndo={handleUndo}
+            onUndoEntry={handleUndoEntry}
             {canEditProject}
             onSaveProjectTitle={handleSaveProjectTitle}
             onSaveProjectNotes={handleSaveProjectNotes}
@@ -5100,6 +5115,7 @@
     projects={allProjects}
     areas={allAreas}
     tags={allTags}
+    {archivedHeadingIds}
     commands={mobileSearchCommands}
     onNavigate={navigateTo}
     onSelectTask={(task) => void handleMobileSearchSelectTask(task)}
@@ -5115,6 +5131,7 @@
     areas={allAreas}
     tags={allTags}
     checklistItems={allChecklistItems}
+    {archivedHeadingIds}
     {todayIso}
     userId={activeUserId || undefined}
     resolvedTheme={theme.resolved}

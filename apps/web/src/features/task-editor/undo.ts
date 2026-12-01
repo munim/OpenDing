@@ -36,6 +36,17 @@ export class TaskUndoStack {
     return entry.label;
   }
 
+  async undoEntry(client: EngineClient, target: UndoEntry): Promise<string | null> {
+    const index = this.entries.lastIndexOf(target);
+    if (index === -1) return null;
+    const [entry] = this.entries.splice(index, 1);
+    if (!entry) return null;
+    for (const action of entry.inverseActions) {
+      await client.dispatch(action as DomainAction);
+    }
+    return entry.label;
+  }
+
   clear(): void {
     this.entries = [];
   }

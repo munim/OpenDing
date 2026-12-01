@@ -4,7 +4,7 @@
   import Icon from '../../lib/icons/Icon.svelte';
   import type { IconName } from '../../lib/icons/icons';
   import FloatingSurface from '../../lib/ui/FloatingSurface.svelte';
-  import type { AppRoute, TagEntity } from '../views';
+  import { isTaskInArchivedHeading, type AppRoute, type TagEntity } from '../views';
 
   export type MobileSearchScope = 'all' | 'lists' | 'todos' | 'tags' | 'commands';
 
@@ -32,6 +32,7 @@
     projects: readonly Project[];
     areas: readonly Area[];
     tags: readonly TagEntity[];
+    archivedHeadingIds?: ReadonlySet<string>;
     commands?: readonly MobileSearchCommand[];
     onNavigate: (route: AppRoute) => void;
     onSelectTask: (task: Task) => void;
@@ -45,6 +46,7 @@
     projects,
     areas,
     tags,
+    archivedHeadingIds,
     commands = [],
     onNavigate,
     onSelectTask,
@@ -157,7 +159,11 @@
       }));
 
     const todoItems: SearchResultItem[] = tasks
-      .filter((t) => !t.trashed_at)
+      .filter(
+        (t) =>
+          !t.trashed_at &&
+          (t.logged_at !== null || !isTaskInArchivedHeading(t, archivedHeadingIds)),
+      )
       .map((task) => ({
         key: `todo:${task.id}`,
         scope: 'todos',

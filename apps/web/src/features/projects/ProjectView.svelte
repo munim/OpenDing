@@ -123,7 +123,7 @@
     onBeginEditing?: (projectId: string, field?: string) => void;
     onEndEditing?: (projectId: string) => void;
     onPushUndo?: (entry: UndoEntry) => void;
-    onUndo?: () => void | Promise<void>;
+    onUndoEntry?: (entry: UndoEntry) => void | Promise<void>;
     taskRow?: Snippet<[TaskRowContext]>;
   }
 
@@ -158,7 +158,7 @@
     onBeginEditing,
     onEndEditing,
     onPushUndo,
-    onUndo,
+    onUndoEntry,
     taskRow,
   }: Props = $props();
 
@@ -1262,7 +1262,7 @@
         );
       }
       if (!opts?.fromUndo) {
-        onPushUndo?.({
+        const undoEntry: UndoEntry = {
           label: `archive heading "${heading.title}"`,
           inverseActions: [
             {
@@ -1270,15 +1270,18 @@
               heading_id: heading.id,
             },
           ],
-        });
+        };
+        onPushUndo?.(undoEntry);
+        let fallbackUndone = false;
         toast.show(`Archived heading "${heading.title}"`, {
           duration: 5000,
           action: {
             label: 'Undo',
             onClick: () => {
-              if (onUndo) {
-                void onUndo();
-              } else {
+              if (onUndoEntry) {
+                void onUndoEntry(undoEntry);
+              } else if (!fallbackUndone) {
+                fallbackUndone = true;
                 void handleUnarchiveHeading(heading, { fromUndo: true });
               }
             },
@@ -1306,7 +1309,7 @@
         );
       }
       if (!opts?.fromUndo) {
-        onPushUndo?.({
+        const undoEntry: UndoEntry = {
           label: `unarchive heading "${heading.title}"`,
           inverseActions: [
             {
@@ -1314,15 +1317,18 @@
               heading_id: heading.id,
             },
           ],
-        });
+        };
+        onPushUndo?.(undoEntry);
+        let fallbackUndone = false;
         toast.show(`Unarchived heading "${heading.title}"`, {
           duration: 5000,
           action: {
             label: 'Undo',
             onClick: () => {
-              if (onUndo) {
-                void onUndo();
-              } else {
+              if (onUndoEntry) {
+                void onUndoEntry(undoEntry);
+              } else if (!fallbackUndone) {
+                fallbackUndone = true;
                 void handleArchiveHeading(heading, { fromUndo: true });
               }
             },

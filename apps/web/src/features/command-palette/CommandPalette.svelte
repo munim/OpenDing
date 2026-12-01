@@ -24,6 +24,7 @@
     areas: readonly Area[];
     tags: readonly TagEntity[];
     checklistItems: readonly ChecklistItemEntity[];
+    archivedHeadingIds?: ReadonlySet<string>;
     todayIso: string;
     userId?: string;
     resolvedTheme: 'paper' | 'graphite';
@@ -44,6 +45,7 @@
     areas,
     tags,
     checklistItems,
+    archivedHeadingIds,
     todayIso,
     userId,
     resolvedTheme,
@@ -75,6 +77,7 @@
       areas,
       tags,
       checklistItems,
+      archivedHeadingIds,
       todayIso,
       userId,
       resolvedTheme,
