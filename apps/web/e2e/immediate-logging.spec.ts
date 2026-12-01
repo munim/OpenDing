@@ -46,9 +46,11 @@ test('desktop immediate logging default across views, triggers, clean Undo, and 
   await page.getByTestId('preferences-close').click();
 
   const captureInActiveView = async (rawInput: string): Promise<void> => {
-    const input = page.getByTestId('quick-capture-input');
-    await input.fill(rawInput);
-    await page.getByTestId('quick-capture-submit').click();
+    await page.getByTestId('quick-entry-trigger').click();
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await page.getByTestId('qe-title').fill(rawInput);
+    await page.getByTestId('qe-save').click();
+    await expect(page.getByTestId('qe-card')).toBeHidden();
   };
 
   const captureToday = async (title: string): Promise<void> => {

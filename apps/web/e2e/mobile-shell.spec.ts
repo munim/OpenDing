@@ -245,7 +245,8 @@ test.describe('M1-10 Mobile Shell', () => {
     await expect(page.getByTestId('workspace-sheet')).toBeVisible();
     await expect(page.getByTestId('focus-toggle')).toBeVisible();
     await expect(page.getByTestId('quick-find-trigger')).toBeVisible();
-    await expect(page.getByTestId('quick-capture-input')).toBeVisible();
+    await expect(page.getByTestId('quick-entry-trigger')).toBeVisible();
+    await expect(page.getByTestId('quick-capture-input')).toHaveCount(0);
     await expect(page.getByTestId('mobile-topbar')).toHaveCount(0);
     await expect(page.getByTestId('mobile-tabbar')).toHaveCount(0);
 

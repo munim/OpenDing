@@ -7,11 +7,16 @@ async function getModKey(page: Page): Promise<'Meta' | 'Control'> {
   return isMac ? 'Meta' : 'Control';
 }
 
+async function captureViaQuickEntry(page: Page, title: string): Promise<void> {
+  await page.getByTestId('quick-entry-trigger').click();
+  await expect(page.getByTestId('qe-card')).toBeVisible();
+  await page.getByTestId('qe-title').fill(title);
+  await page.getByTestId('qe-title').press('Enter');
+  await expect(page.getByTestId('qe-card')).toBeHidden();
+}
+
 async function captureTodayTask(page: Page, title: string): Promise<void> {
-  await page.getByTestId('schedule-popover-trigger').click();
-  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
-  await page.getByTestId('quick-capture-input').fill(title);
-  await page.getByTestId('quick-capture-submit').click();
+  await captureViaQuickEntry(page, title);
   await expect(page.getByTestId('today-flat-list')).toContainText(title);
 }
 
@@ -324,12 +329,10 @@ test('desktop project heading DnD: empty heading Drop here, zero layout shift, h
   await page.getByTestId('rc-save').click();
   await expect(page.getByTestId('special-view-project')).toContainText('Heading DnD Launch');
 
-  await page.getByTestId('quick-capture-input').fill('First heading task');
-  await page.getByTestId('quick-capture-submit').click();
+  await captureViaQuickEntry(page, 'First heading task');
   await expect(page.getByTestId('project-unheaded-list')).toContainText('First heading task');
 
-  await page.getByTestId('quick-capture-input').fill('Second heading task');
-  await page.getByTestId('quick-capture-submit').click();
+  await captureViaQuickEntry(page, 'Second heading task');
   await expect(page.getByTestId('project-unheaded-list')).toContainText('Second heading task');
 
   await page.getByTestId('proj-add-heading-inline').click();
@@ -483,8 +486,7 @@ test('desktop project heading reorder DnD: moves heading with grouped tasks, pre
 
   // 3. Add 2 tasks to Discovery and 2 tasks to Build (preserve relative order inside each)
   for (const title of ['Disc Task 1', 'Disc Task 2', 'Build Task 1', 'Build Task 2']) {
-    await page.getByTestId('quick-capture-input').fill(title);
-    await page.getByTestId('quick-capture-submit').click();
+    await captureViaQuickEntry(page, title);
     await expect(page.getByTestId('project-unheaded-list')).toContainText(title);
   }
 

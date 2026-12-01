@@ -95,8 +95,11 @@ for (const themeCase of THEMES) {
     await expect(page.getByTestId('inbox-view')).toBeVisible();
     await assertZeroOverflowAndNoDialogs(page);
 
-    await page.getByTestId('quick-capture-input').fill('Triage QA checklist');
-    await page.getByTestId('quick-capture-submit').click();
+    await page.getByTestId('quick-entry-trigger').click();
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await page.getByTestId('qe-title').fill('Triage QA checklist');
+    await page.getByTestId('qe-title').press('Enter');
+    await expect(page.getByTestId('qe-card')).toBeHidden();
     await expect(page.getByTestId('inbox-task-list')).toContainText('Triage QA checklist');
     await expect(page.getByTestId('nav-count-inbox')).toHaveText('1');
 

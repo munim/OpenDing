@@ -507,8 +507,11 @@ test.describe('Issue #56 Login UX, First-Run Welcome & In-Place Auth Recovery', 
 
     // Create a task in Inbox and sync it
     await page.getByTestId('nav-inbox').click();
-    await page.getByTestId('quick-capture-input').fill('Draft launch brief');
-    await page.getByTestId('quick-capture-submit').click();
+    await page.getByTestId('quick-entry-trigger').click();
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await page.getByTestId('qe-title').fill('Draft launch brief');
+    await page.getByTestId('qe-title').press('Enter');
+    await expect(page.getByTestId('qe-card')).toBeHidden();
     const row = page.getByTestId('engine-task-row').filter({ hasText: 'Draft launch brief' });
     await expect(row).toBeVisible();
     await expect(syncPill).toHaveAttribute('data-sync-state', 'synced');

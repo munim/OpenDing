@@ -1,6 +1,22 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 const THEMES = ['paper', 'graphite'] as const;
+
+async function captureInActiveView(
+  page: Page,
+  rawTitle: string,
+  options?: { when?: 'someday' },
+): Promise<void> {
+  await page.getByTestId('quick-entry-trigger').click();
+  await expect(page.getByTestId('qe-card')).toBeVisible();
+  if (options?.when === 'someday') {
+    await page.getByTestId('qe-when-pill').click();
+    await page.getByTestId('qe-when-someday').click();
+  }
+  await page.getByTestId('qe-title').fill(rawTitle);
+  await page.getByTestId('qe-save').click();
+  await expect(page.getByTestId('qe-card')).toBeHidden();
+}
 
 for (const themeId of THEMES) {
   test(`v57 project header, spine-aligned live markdown notes, inline checklist peek, and area health cards in ${themeId}`, async ({
@@ -40,8 +56,7 @@ for (const themeId of THEMES) {
     await page.keyboard.press('Escape');
 
     // Create a loose Area task
-    await page.getByTestId('quick-capture-input').fill('Audit quarterly roadmap');
-    await page.getByTestId('quick-capture-submit').click();
+    await captureInActiveView(page, 'Audit quarterly roadmap');
     await expect(page.getByTestId('area-loose-list')).toContainText('Audit quarterly roadmap');
 
     // Create a second project that will be parked in Someday
@@ -63,21 +78,16 @@ for (const themeId of THEMES) {
     await expect(page.getByTestId('special-view-project')).toContainText('Calm Release');
 
     // 2. Add project tasks: 2 active (with effort) + 1 someday (goes into Later)
-    await page.getByTestId('quick-capture-input').fill('Polish release notes ~30m');
-    await page.getByTestId('quick-capture-submit').click();
+    await captureInActiveView(page, 'Polish release notes ~30m');
     await expect(page.getByTestId('project-unheaded-list')).toContainText('Polish release notes');
 
-    await page.getByTestId('quick-capture-input').fill('Verify installer checksum ~15m');
-    await page.getByTestId('quick-capture-submit').click();
+    await captureInActiveView(page, 'Verify installer checksum ~15m');
     await expect(page.getByTestId('project-unheaded-list')).toContainText(
       'Verify installer checksum',
     );
 
     // Add a Someday task to verify collapsible Later section
-    await page.getByTestId('schedule-popover-trigger').click();
-    await page.getByTestId('schedule-surface').getByRole('button', { name: 'Someday' }).click();
-    await page.getByTestId('quick-capture-input').fill('Post-launch retrospective');
-    await page.getByTestId('quick-capture-submit').click();
+    await captureInActiveView(page, 'Post-launch retrospective', { when: 'someday' });
 
     await expect(page.getByTestId('toggle-later')).toBeVisible();
     await expect(page.getByTestId('project-later-list')).toHaveCount(0);
@@ -333,12 +343,9 @@ for (const themeId of THEMES) {
     const projectId = await page.getByTestId('special-view-project').getAttribute('data-project-id');
     expect(projectId).toBeTruthy();
 
-    await page.getByTestId('quick-capture-input').fill('Stay unheaded task');
-    await page.getByTestId('quick-capture-submit').click();
-    await page.getByTestId('quick-capture-input').fill('Archive candidate alpha');
-    await page.getByTestId('quick-capture-submit').click();
-    await page.getByTestId('quick-capture-input').fill('Archive candidate beta');
-    await page.getByTestId('quick-capture-submit').click();
+    await captureInActiveView(page, 'Stay unheaded task');
+    await captureInActiveView(page, 'Archive candidate alpha');
+    await captureInActiveView(page, 'Archive candidate beta');
     await expect(page.getByTestId('project-unheaded-list')).toContainText('Archive candidate beta');
 
     await page.getByTestId('proj-add-heading-inline').click();

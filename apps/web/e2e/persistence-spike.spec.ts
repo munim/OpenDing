@@ -36,10 +36,20 @@ test('persists WASM + IndexedDB tasks across full browser reload with zero exter
   expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(false);
 
   const taskTitle = 'Persist across browser reload';
-  const input = page.getByTestId('quick-capture-input');
-  await expect(input).toBeEnabled();
-  await input.fill(`${taskTitle} ~20m !2026-12-15`);
-  await page.getByTestId('quick-capture-submit').click();
+  if (testInfo.project.name === 'desktop') {
+    await page.getByTestId('nav-inbox').click();
+    await expect(page.getByTestId('inbox-view')).toBeVisible();
+    await page.getByTestId('quick-entry-trigger').click();
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await page.getByTestId('qe-title').fill(`${taskTitle} ~20m !2026-12-15`);
+    await page.getByTestId('qe-save').click();
+    await expect(page.getByTestId('qe-card')).toBeHidden();
+  } else {
+    const input = page.getByTestId('quick-capture-input');
+    await expect(input).toBeEnabled();
+    await input.fill(`${taskTitle} ~20m !2026-12-15`);
+    await page.getByTestId('quick-capture-submit').click();
+  }
 
   // Task created via opending-wasm + committed durably to IndexedDB appears in Inbox.
   const persistedRow = page.getByTestId('engine-task-row').filter({ hasText: taskTitle });
