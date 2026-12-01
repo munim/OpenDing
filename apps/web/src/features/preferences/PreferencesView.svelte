@@ -3,6 +3,11 @@
   import { localTodayIso } from '../../lib/engine/client';
   import { isTauriRuntime } from '../../lib/engine/factory';
   import { theme, type ThemeMode } from '../../lib/ui/theme.svelte';
+  import {
+    getSurfaceStackSize,
+    registerSurfaceLayer,
+    wasSurfaceJustDismissed,
+  } from '../../lib/ui/surfaceStack';
   import { toast } from '../../lib/ui/toastStore.svelte';
   import { viewport } from '../../lib/ui/viewport.svelte';
   import type { LogMode } from '../views/model';
@@ -122,6 +127,7 @@
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let dialogEl = $state<HTMLDivElement | null>(null);
+  let layerDepth = $state(0);
   let exportBusy = $state(false);
   let importBusy = $state(false);
   let importError = $state<string | null>(null);
@@ -170,6 +176,7 @@
   );
 
   const isModal = $derived(presentation === 'modal');
+  const modalZIndex = $derived(44 + layerDepth * 2);
 
   function handleClose(): void {
     if (onClose) {
@@ -179,8 +186,16 @@
     }
   }
 
+  function handleModalEscape(): void {
+    if (searchQuery.trim().length > 0) {
+      searchQuery = '';
+      return;
+    }
+    handleClose();
+  }
+
   function handleBackdropClick(event: MouseEvent): void {
-    if (event.target === event.currentTarget) {
+    if (event.target === event.currentTarget && !wasSurfaceJustDismissed()) {
       handleClose();
     }
   }
@@ -265,25 +280,32 @@
       dialogEl.focus();
     }
 
+    const registration = registerSurfaceLayer({
+      id: Symbol('PreferencesModal'),
+      close: handleClose,
+      onEscape: handleModalEscape,
+      containsTarget: (target) =>
+        target instanceof Node && dialogEl !== null && dialogEl.contains(target),
+      containsAnchor: () => false,
+    });
+    layerDepth = registration.getDepth();
+
+    // Fallback for Escape events dispatched directly on window (e.g. unit tests)
     const onWindowKeydown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && !event.defaultPrevented) {
+      if (
+        event.key === 'Escape' &&
+        !event.defaultPrevented &&
+        getSurfaceStackSize() <= layerDepth + 1
+      ) {
         event.preventDefault();
-        if (
-          searchInputEl &&
-          typeof document !== 'undefined' &&
-          document.activeElement === searchInputEl &&
-          searchQuery.trim().length > 0
-        ) {
-          searchQuery = '';
-          return;
-        }
-        handleClose();
+        handleModalEscape();
       }
     };
 
     window.addEventListener('keydown', onWindowKeydown);
 
     return () => {
+      registration.unregister();
       window.removeEventListener('keydown', onWindowKeydown);
       if (previouslyFocused && typeof document !== 'undefined' && document.contains(previouslyFocused)) {
         previouslyFocused.focus();
@@ -688,7 +710,7 @@
 {/snippet}
 
 {#snippet shellContent()}
-  <aside class="prefs-sidebar" aria-label="Settings navigation">
+  <nav class="prefs-sidebar" aria-label="Settings navigation">
     <div class="sidebar-top">
       <div class="sidebar-brand">
         {#if !isModal}
@@ -786,7 +808,7 @@
         </button>
       {/each}
     </div>
-  </aside>
+  </nav>
 
   <div
     id="preferences-content-pane"
@@ -943,6 +965,7 @@
 {#if isModal}
   <div
     class="prefs-backdrop"
+    style:z-index={modalZIndex}
     data-testid="preferences-backdrop"
     role="presentation"
     onclick={handleBackdropClick}
@@ -975,7 +998,7 @@
   .prefs-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 60;
+    z-index: 44;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1463,6 +1486,41 @@
   .pref-primary-btn:hover:not(:disabled) {
     filter: brightness(0.95);
     background: var(--accent);
+  }
+
+  .prefs-shell :global(
+      :is(
+          .acct-primary-btn,
+          .pat-primary-btn,
+          .push-primary-btn,
+          .cal-primary-btn,
+          .email-primary-btn,
+          .wh-primary-btn,
+          .mcp-primary-btn,
+          .wizard-primary-btn,
+          .pref-primary-btn
+        ):hover:not(:disabled)
+    ) {
+    background: var(--accent);
+    filter: brightness(0.95);
+  }
+
+  :global([data-theme='graphite'])
+    .prefs-shell
+    :global(
+      :is(
+        .acct-primary-btn,
+        .pat-primary-btn,
+        .push-primary-btn,
+        .cal-primary-btn,
+        .email-primary-btn,
+        .wh-primary-btn,
+        .mcp-primary-btn,
+        .wizard-primary-btn,
+        .pref-primary-btn
+      )
+    ) {
+    color: #0b1220;
   }
 
   .pref-secondary-btn {

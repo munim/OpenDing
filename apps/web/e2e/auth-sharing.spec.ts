@@ -561,6 +561,7 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
 
   // 1. User A (Alice) opens Preferences, signs in via AuthScreen, and manages a scoped PAT
   await openPreferences(page, isPhone);
+  await page.getByTestId('pref-cat-account').click();
   await expect(page.getByTestId('account-status-badge')).toHaveText('Local-only');
   await expectZeroOverflow(page);
 
@@ -589,7 +590,8 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
   await page.getByTestId('pat-revoke-tok-1').click();
   await expect(page.getByTestId('pat-item-tok-1')).toHaveCount(0);
 
-  await page.getByTestId('preferences-back').click();
+  await page.getByTestId('preferences-close').click();
+  await expect(page.getByTestId('preferences-view')).toHaveCount(0);
 
   // 2. User A creates a Project, verifies zero member count before sharing, adds task & plans into Alice's Today
   await createProject(page, isPhone, 'Shared Roadmap');
@@ -665,6 +667,7 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
   // Also verify Graphite Dark theme parity on Preferences + Account & PAT sections
   await page.getByTestId('pref-theme-graphite').click();
   await expectZeroOverflow(page);
+  await page.getByTestId('pref-cat-account').click();
   await page.getByTestId('account-signout-btn').click();
   await expect(page.getByTestId('account-status-badge')).toHaveText('Local-only');
 
@@ -673,7 +676,8 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
   await page.getByTestId('auth-password').fill('bob-secret-password');
   await page.getByTestId('auth-submit-btn').click();
   await expect(page.getByTestId('account-display-name')).toHaveText('Bob');
-  await page.getByTestId('preferences-back').click();
+  await page.getByTestId('preferences-close').click();
+  await expect(page.getByTestId('preferences-view')).toHaveCount(0);
 
   // 5. Verify User A's Today schedule NEVER appears in User B's Today!
   await openToday(page, isPhone);
