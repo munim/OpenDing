@@ -301,3 +301,142 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
+
+test('desktop project heading DnD: empty heading Drop here, zero layout shift, header exclusion, and non-empty heading row drop', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Desktop 1360x880 check only');
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+  // 1. Create a project with tasks and an empty heading
+  await page.getByTestId('new-list-trigger').click();
+  await page.getByTestId('rc-name').fill('Heading DnD Launch');
+  await page.getByTestId('rc-save').click();
+  await expect(page.getByTestId('special-view-project')).toContainText('Heading DnD Launch');
+
+  await page.getByTestId('quick-capture-input').fill('First heading task');
+  await page.getByTestId('quick-capture-submit').click();
+  await expect(page.getByTestId('project-unheaded-list')).toContainText('First heading task');
+
+  await page.getByTestId('quick-capture-input').fill('Second heading task');
+  await page.getByTestId('quick-capture-submit').click();
+  await expect(page.getByTestId('project-unheaded-list')).toContainText('Second heading task');
+
+  await page.getByTestId('proj-add-heading-inline').click();
+  await expect(page.getByTestId('inline-heading-form')).toBeVisible();
+  await page.getByTestId('inline-heading-input').fill('Launch Gate');
+  await page.getByTestId('inline-heading-submit').click();
+
+  const headingSection = page.locator('[data-testid^="project-heading-section-"]').first();
+  const headingHeader = headingSection.locator('.proj-sec-head');
+  const headingDropzone = headingSection.locator('[data-heading-dropzone]');
+  await expect(headingSection).toBeVisible();
+  await expect(headingDropzone).toHaveText('No active tasks under this heading.');
+  await expect(headingDropzone).not.toHaveClass(/heading-drop-ready/);
+  await expect(headingDropzone).not.toHaveClass(/drop-target-active/);
+
+  const unheadedList = page.getByTestId('project-unheaded-list');
+  const firstRow = unheadedList
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'First heading task' });
+  const firstRowTitle = firstRow.locator('.spine-title');
+
+  // Measure empty heading dropzone geometry before drag
+  const beforeDropzoneBox = await headingDropzone.boundingBox();
+  expect(beforeDropzoneBox).not.toBeNull();
+
+  // 2 & 3. Start dragging first task over .proj-sec-head:
+  // - Empty heading body shows "Drop here" with .heading-drop-ready and zero layout shift
+  // - .proj-sec-head is excluded (no .drop-target-active, drop does not move task)
+  const firstRowBox = (await firstRowTitle.boundingBox())!;
+  const headerBox = (await headingHeader.boundingBox())!;
+
+  await page.mouse.move(
+    firstRowBox.x + firstRowBox.width / 2,
+    firstRowBox.y + firstRowBox.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(headerBox.x + headerBox.width / 2, headerBox.y + headerBox.height / 2, {
+    steps: 8,
+  });
+
+  await expect(page.locator('body')).toHaveClass(/is-dragging-task/);
+  await expect(headingDropzone).toHaveText('Drop here');
+  await expect(headingDropzone).toHaveClass(/heading-drop-ready/);
+  await expect(headingHeader).not.toHaveClass(/drop-target-active/);
+  await expect(headingDropzone).not.toHaveClass(/drop-target-active/);
+
+  const duringDragDropzoneBox = await headingDropzone.boundingBox();
+  expect(duringDragDropzoneBox).not.toBeNull();
+  expect(Math.abs(duringDragDropzoneBox!.height - beforeDropzoneBox!.height)).toBeLessThanOrEqual(
+    0.5,
+  );
+  expect(Math.abs(duringDragDropzoneBox!.y - beforeDropzoneBox!.y)).toBeLessThanOrEqual(0.5);
+
+  // Release onto .proj-sec-head — must NOT move task into heading and must clean up prompt
+  await page.mouse.up();
+  await expect(page.locator('body')).not.toHaveClass(/is-dragging-task/);
+  await expect(headingDropzone).toHaveText('No active tasks under this heading.');
+  await expect(headingDropzone).not.toHaveClass(/heading-drop-ready/);
+  await expect(headingHeader).not.toHaveClass(/drop-target-active/);
+  await expect(headingSection.getByTestId('engine-task-row')).toHaveCount(0);
+  await expect(unheadedList.getByTestId('engine-task-row')).toHaveCount(2);
+
+  // 4a. Drag first task onto [data-heading-dropzone] — highlights active dropzone and moves task in
+  const freshFirstBox = (await firstRowTitle.boundingBox())!;
+  const dropzoneBox = (await headingDropzone.boundingBox())!;
+  await page.mouse.move(
+    freshFirstBox.x + freshFirstBox.width / 2,
+    freshFirstBox.y + freshFirstBox.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    dropzoneBox.x + dropzoneBox.width / 2,
+    dropzoneBox.y + dropzoneBox.height / 2,
+    { steps: 8 },
+  );
+
+  await expect(headingDropzone).toHaveText('Drop here');
+  await expect(headingDropzone).toHaveClass(/heading-drop-ready/);
+  await expect(headingDropzone).toHaveClass(/drop-target-active/);
+
+  const activeDropzoneBox = await headingDropzone.boundingBox();
+  expect(activeDropzoneBox).not.toBeNull();
+  expect(Math.abs(activeDropzoneBox!.height - beforeDropzoneBox!.height)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(activeDropzoneBox!.y - beforeDropzoneBox!.y)).toBeLessThanOrEqual(0.5);
+
+  await page.mouse.up();
+  await expect(page.locator('body')).not.toHaveClass(/is-dragging-task/);
+  await expect(headingSection.getByTestId('engine-task-row')).toHaveCount(1);
+  await expect(headingSection).toContainText('First heading task');
+  await expect(headingDropzone).toHaveCount(0);
+  await expect(unheadedList.getByTestId('engine-task-row')).toHaveCount(1);
+
+  // 4b. Drop second task onto the existing task row inside the non-empty heading
+  const secondRow = unheadedList
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Second heading task' });
+  const headedFirstRow = headingSection
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'First heading task' });
+
+  await secondRow.dragTo(headedFirstRow);
+  await expect(headingSection.getByTestId('engine-task-row')).toHaveCount(2);
+  await expect(headingSection).toContainText('First heading task');
+  await expect(headingSection).toContainText('Second heading task');
+  await expect(unheadedList).toHaveCount(0);
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
