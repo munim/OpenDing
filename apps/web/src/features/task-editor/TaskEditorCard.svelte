@@ -1159,7 +1159,11 @@
 
   function isTargetInsideFloatingSurface(target: EventTarget | null): boolean {
     if (!(target instanceof Element)) return false;
-    return Boolean(target.closest('.float-popover, .float-sheet, .surface-scrim'));
+    return Boolean(
+      target.closest(
+        '.float-popover, .float-sheet, .surface-scrim, [data-testid="sync-status-pill"], [data-testid="sidebar-account-trigger"]',
+      ),
+    );
   }
 
   onMount(() => {

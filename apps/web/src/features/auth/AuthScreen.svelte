@@ -1085,6 +1085,15 @@
     cursor: pointer;
   }
 
+  :global([data-theme='graphite']) .auth-primary-btn {
+    color: #0b1220;
+  }
+
+  .auth-primary-btn:hover:not(:disabled) {
+    background: var(--accent);
+    filter: brightness(0.95);
+  }
+
   .auth-primary-btn:disabled {
     opacity: 0.6;
     cursor: not-allowed;

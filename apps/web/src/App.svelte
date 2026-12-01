@@ -56,7 +56,7 @@
     wrapEngineWithQuotaMonitor,
     type SwController,
   } from './features/pwa';
-  import { Sidebar, type SidebarDropTarget } from './features/sidebar';
+  import { Sidebar, type SidebarAuthAccount, type SidebarDropTarget } from './features/sidebar';
   import { SyncStatusPill } from './features/sync-status';
   import {
     buildRepeatCadence,
@@ -137,7 +137,7 @@
     type HeadingDropPayload,
     type RowReorderPayload,
   } from './features/dnd';
-  import { AuthScreen, authStore } from './features/auth';
+  import { AuthScreen, authStore, FirstRunWelcomeModal } from './features/auth';
   import {
     CALENDAR_UPDATED_EVENT,
     fetchCalendarAgendaEvents,
@@ -169,7 +169,7 @@
   } from './lib/engine';
   import Icon from './lib/icons/Icon.svelte';
   import type { IconName } from './lib/icons/icons';
-  import { readBootstrapRemoteSyncConfig, syncRuntime } from './lib/sync';
+  import { readBootstrapRemoteSyncConfig, syncRuntime, type SyncState } from './lib/sync';
   import {
     canTriggerNewBelowSelection,
     createDesktopKeyAdapter,
@@ -360,8 +360,56 @@
   const areaById = $derived(
     Object.fromEntries(allAreas.map((a) => [a.id, a])) as Record<string, Area>,
   );
-  const activeUserId = $derived(authStore.user?.id || engineUserId);
+  let lastAuthenticatedUserId = $state<string | null>(null);
+
+  $effect(() => {
+    if (authStore.user) {
+      lastAuthenticatedUserId = authStore.user.id;
+    } else if (authStore.isLocalOnly) {
+      lastAuthenticatedUserId = null;
+    }
+  });
+
+  const activeUserId = $derived(
+    authStore.user?.id ||
+      (authStore.isAuthExpired ? lastAuthenticatedUserId : null) ||
+      engineUserId,
+  );
   const presenceUserId = $derived(authStore.user?.id || activeUserId || null);
+  const effectiveSyncState = $derived<SyncState>(
+    syncRuntime.status.kind === 'local_only' && authStore.isAuthExpired
+      ? {
+          kind: 'auth_expired',
+          pendingOps: syncRuntime.pendingOps,
+          lastSyncedAt: syncRuntime.lastSyncedAt,
+          message:
+            authStore.error || 'Your session expired. Sign in again to resume syncing.',
+        }
+      : syncRuntime.status,
+  );
+  const sidebarAuthAccount = $derived<SidebarAuthAccount>({
+    mode:
+      syncRuntime.status.kind === 'auth_expired' || authStore.mode === 'auth-expired'
+        ? 'auth-expired'
+        : authStore.mode,
+    email: authStore.user?.email ?? null,
+    displayName: authStore.user?.display_name ?? null,
+    expired: authStore.mode === 'auth-expired' || syncRuntime.status.kind === 'auth_expired',
+  });
+  const showFirstRunWelcome = $derived(
+    engineReady &&
+      !hasBootstrapSyncOverride &&
+      !authStore.hasCompletedFirstRun &&
+      authStore.mode === 'local-only' &&
+      !authStore.authSheetOpen &&
+      !inviteToken &&
+      !preferencesOpen &&
+      !shortcutsHubOpen &&
+      !tagManagerOpen &&
+      allTasks.length === 0 &&
+      allProjects.length === 0 &&
+      allAreas.length === 0,
+  );
   const planByTask = $derived(buildPlanMap(allPlans, activeUserId || undefined));
   const sharedResourceKeys = $derived(sharingStore.getSharedResourceKeys(allProjects));
 
@@ -3161,10 +3209,52 @@
     }
   });
 
+  function openAuthFromEntry(tab: 'signin' | 'signup' = 'signin'): void {
+    optionsOpen = false;
+    nestedThemeOpen = false;
+    drawerOpen = false;
+    mobileShell.closeDrawer();
+    const reason =
+      authStore.mode === 'auth-expired' || syncRuntime.status.kind === 'auth_expired'
+        ? 'auth-expired'
+        : 'default';
+    authStore.openAuthSheet(tab, reason);
+  }
+
+  function handleSidebarAccountClick(): void {
+    if (authStore.mode === 'auth-expired' || syncRuntime.status.kind === 'auth_expired') {
+      openAuthFromEntry('signin');
+      return;
+    }
+    if (authStore.isAuthenticated) {
+      openPreferencesView();
+      return;
+    }
+    openAuthFromEntry('signin');
+  }
+
+  let prevSyncStatusKind: SyncState['kind'] = 'local_only';
+
+  $effect(() => {
+    const status = syncRuntime.status;
+    const enteredAuthExpired =
+      status.kind === 'auth_expired' && prevSyncStatusKind !== 'auth_expired';
+    prevSyncStatusKind = status.kind;
+    if (enteredAuthExpired) {
+      const message = status.message;
+      untrack(() => {
+        if (authStore.mode === 'authenticated') {
+          authStore.markSessionExpired(message);
+        }
+      });
+    }
+  });
+
   $effect(() => {
     if (!engineReady || hasBootstrapSyncOverride) return;
     const signedInUser = authStore.isAuthenticated ? authStore.user : null;
     const serverUrl = authStore.serverUrl;
+    const isExpired = authStore.isAuthExpired;
     if (signedInUser && serverUrl) {
       const nextKey = `${signedInUser.id}@${serverUrl}`;
       if (wiredAuthSyncKey !== nextKey) {
@@ -3186,8 +3276,10 @@
             mergeLocalOnSignIn: true,
           });
         })();
+      } else if (syncRuntime.status.kind === 'auth_expired') {
+        void syncRuntime.triggerSync();
       }
-    } else if (wiredAuthSyncKey !== null) {
+    } else if (!isExpired && wiredAuthSyncKey !== null) {
       wiredAuthSyncKey = null;
       void syncRuntime.configureRemote(null);
     }
@@ -4367,10 +4459,12 @@
       onOpenShortcuts={() => openShortcutsHub()}
       onOpenPreferences={toggleOptions}
       onDropTask={(target, ids) => void handleSidebarDrop(target, ids)}
+      authAccount={sidebarAuthAccount}
+      onOpenAuth={handleSidebarAccountClick}
     >
       {#snippet syncStatus()}
         <SyncStatusPill
-          syncState={syncRuntime.status}
+          syncState={effectiveSyncState}
           pendingOps={syncRuntime.pendingOps}
           lastSyncedAt={syncRuntime.lastSyncedAt}
           transport={syncRuntime.transport}
@@ -4378,6 +4472,7 @@
           remoteConfigured={syncRuntime.remoteConfigured}
           onSyncNow={() => syncRuntime.triggerSync()}
           onClearRejected={() => syncRuntime.clearRejectedOps()}
+          onSignIn={(tab) => openAuthFromEntry(tab)}
         />
       {/snippet}
     </Sidebar>
@@ -5120,7 +5215,7 @@
     {#snippet syncStatus()}
       <SyncStatusPill
         variant="row"
-        syncState={syncRuntime.status}
+        syncState={effectiveSyncState}
         pendingOps={syncRuntime.pendingOps}
         lastSyncedAt={syncRuntime.lastSyncedAt}
         transport={syncRuntime.transport}
@@ -5128,6 +5223,7 @@
         remoteConfigured={syncRuntime.remoteConfigured}
         onSyncNow={() => syncRuntime.triggerSync()}
         onClearRejected={() => syncRuntime.clearRejectedOps()}
+        onSignIn={(tab) => openAuthFromEntry(tab)}
       />
     {/snippet}
   </MobileViewOptionsSheet>
@@ -5336,13 +5432,31 @@
 <FloatingSurface
   bind:open={authStore.authSheetOpen}
   align="center"
-  label="Sign in to OpenDing Server"
-  mobileTitle="Sign In"
+  label={authStore.authSheetReason === 'auth-expired' || authStore.isAuthExpired
+    ? 'Session Expired — Sign In'
+    : 'Sign in to OpenDing Server'}
+  mobileTitle={authStore.authSheetReason === 'auth-expired' || authStore.isAuthExpired
+    ? 'Re-sign In'
+    : 'Sign In'}
   testId="auth-sheet-surface"
+  onClose={() => authStore.closeAuthSheet()}
 >
   <AuthScreen
-    onAuthenticated={() => {
-      toast.show(`Signed in as ${authStore.user?.display_name ?? 'user'}`);
+    reason={authStore.authSheetReason}
+    onAuthenticated={(user) => {
+      const wasExpired = syncRuntime.status.kind === 'auth_expired';
+      toast.show(
+        wasExpired
+          ? `Signed in as ${user.display_name} — resuming sync`
+          : `Signed in as ${user.display_name}`,
+      );
+      if (
+        !hasBootstrapSyncOverride &&
+        syncRuntime.remoteConfigured &&
+        wiredAuthSyncKey === `${user.id}@${authStore.serverUrl}`
+      ) {
+        void syncRuntime.triggerSync();
+      }
       void refreshSnapshot();
     }}
     onContinueOffline={() => {
@@ -5350,6 +5464,17 @@
     }}
   />
 </FloatingSurface>
+
+<FirstRunWelcomeModal
+  open={showFirstRunWelcome}
+  onSignIn={() => {
+    authStore.dismissFirstRun();
+    openAuthFromEntry('signin');
+  }}
+  onContinueLocally={() => {
+    authStore.dismissFirstRun();
+  }}
+/>
 
 <Toast />
 

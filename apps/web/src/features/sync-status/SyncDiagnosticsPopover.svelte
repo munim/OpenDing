@@ -411,15 +411,25 @@
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
-    transition: opacity 0.12s ease;
+    transition: opacity 0.12s ease, filter 0.12s ease;
   }
 
-  .sync-auth-btn:hover {
-    opacity: 0.92;
+  :global([data-theme='graphite']) .sync-auth-btn {
+    color: #0b1220;
+  }
+
+  .sync-auth-btn:hover:not(:disabled) {
+    background: var(--accent);
+    filter: brightness(0.95);
   }
 
   .sync-auth-btn.is-expired {
     background: var(--danger);
+  }
+
+  .sync-auth-btn.is-expired:hover:not(:disabled) {
+    background: var(--danger);
+    filter: brightness(0.95);
   }
 
   .sync-auth-btn:focus-visible {
