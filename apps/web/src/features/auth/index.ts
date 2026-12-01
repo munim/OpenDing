@@ -1,14 +1,21 @@
 export {
   AuthApiClient,
   getDefaultServerUrl,
+  hasAutoDetectedServerUrl,
   isValidServerUrl,
   normalizeServerUrl,
   type AuthApiClientOptions,
   type FetchLike,
 } from './api';
-export { authStore, AuthStore, type LoginOutcome } from './authStore.svelte';
+export {
+  authStore,
+  AuthStore,
+  type AuthSheetReason,
+  type LoginOutcome,
+} from './authStore.svelte';
 export { default as AccountSettingsSection } from './AccountSettingsSection.svelte';
 export { default as AuthScreen } from './AuthScreen.svelte';
+export { default as FirstRunWelcomeModal } from './FirstRunWelcomeModal.svelte';
 export { default as PatManagerSection } from './PatManagerSection.svelte';
 export {
   AuthApiError,
@@ -30,6 +37,7 @@ export {
   type PasskeyLoginFinishRequest,
   type PasskeyLoginStartRequest,
   type PasskeyLoginStartResponse,
+  type PasskeyProviderInfo,
   type PasskeyRegisterFinishRequest,
   type PasskeyRegisterFinishResponse,
   type PasskeyRegisterStartResponse,

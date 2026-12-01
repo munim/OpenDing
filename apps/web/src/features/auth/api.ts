@@ -37,7 +37,7 @@ export function normalizeServerUrl(raw: string): string {
   return trimmed.replace(/\/+$/, '');
 }
 
-export function getDefaultServerUrl(): string {
+export function hasAutoDetectedServerUrl(): boolean {
   if (typeof window !== 'undefined' && window.location?.origin) {
     const origin = window.location.origin;
     if (
@@ -46,8 +46,15 @@ export function getDefaultServerUrl(): string {
       /^https?:\/\//i.test(origin) &&
       !/^https?:\/\/tauri\.localhost(?::\d+)?$/i.test(origin)
     ) {
-      return origin.replace(/\/+$/, '');
+      return true;
     }
+  }
+  return false;
+}
+
+export function getDefaultServerUrl(): string {
+  if (hasAutoDetectedServerUrl() && typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin.replace(/\/+$/, '');
   }
   return 'http://127.0.0.1:8080';
 }

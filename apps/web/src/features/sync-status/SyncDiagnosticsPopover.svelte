@@ -18,6 +18,7 @@
     nowMs?: number;
     onSyncNow?: () => void | Promise<void>;
     onClearRejected?: () => void | Promise<void>;
+    onSignIn?: (tab?: 'signin' | 'signup') => void;
     onClose?: () => void;
   }
 
@@ -33,6 +34,7 @@
     nowMs,
     onSyncNow,
     onClearRejected,
+    onSignIn,
     onClose,
   }: Props = $props();
 
@@ -92,6 +94,12 @@
   function handleSyncNow(): void {
     if (syncNowDisabled) return;
     void onSyncNow?.();
+  }
+
+  function handleSignIn(): void {
+    open = false;
+    onClose?.();
+    onSignIn?.('signin');
   }
 </script>
 
@@ -181,6 +189,25 @@
     {/if}
 
     <div class="sync-diag-actions">
+      {#if onSignIn && syncState.kind === 'local_only'}
+        <button
+          type="button"
+          class="sync-auth-btn"
+          data-testid="sync-diag-signin-btn"
+          onclick={handleSignIn}
+        >
+          Sign in
+        </button>
+      {:else if onSignIn && syncState.kind === 'auth_expired'}
+        <button
+          type="button"
+          class="sync-auth-btn is-expired"
+          data-testid="sync-diag-resignin-btn"
+          onclick={handleSignIn}
+        >
+          Re-sign in
+        </button>
+      {/if}
       <button
         type="button"
         class="sync-now-btn"
@@ -370,7 +397,34 @@
 
   .sync-diag-actions {
     display: flex;
-    justify-content: flex-end;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .sync-auth-btn {
+    width: 100%;
+    height: 32px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: var(--accent);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.12s ease;
+  }
+
+  .sync-auth-btn:hover {
+    opacity: 0.92;
+  }
+
+  .sync-auth-btn.is-expired {
+    background: var(--danger);
+  }
+
+  .sync-auth-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
   }
 
   .sync-now-btn {

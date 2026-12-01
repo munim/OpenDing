@@ -27,6 +27,13 @@
     | { kind: 'area'; id: string }
     | { kind: 'project'; id: string };
 
+  export interface SidebarAuthAccount {
+    mode: string;
+    email?: string | null;
+    displayName?: string | null;
+    expired?: boolean;
+  }
+
   interface SystemNavSpec {
     kind: BuiltInViewKind;
     label: string;
@@ -60,6 +67,8 @@
     onOpenPreferences: (anchor: HTMLElement | null) => void;
     onDropTask?: (target: SidebarDropTarget, taskIds: string[]) => void;
     syncStatus?: Snippet;
+    authAccount?: SidebarAuthAccount;
+    onOpenAuth?: () => void;
   }
 
   let {
@@ -80,6 +89,8 @@
     onOpenPreferences,
     onDropTask,
     syncStatus,
+    authAccount,
+    onOpenAuth,
   }: Props = $props();
 
   let creatorOpen = $state(false);
@@ -87,6 +98,27 @@
   let dragOverKey = $state<string | null>(null);
 
   const activeKey = $derived(routeKey(activeRoute));
+
+  const isAuthExpired = $derived(
+    Boolean(authAccount?.expired || authAccount?.mode === 'auth-expired'),
+  );
+  const isSignedIn = $derived(
+    !isAuthExpired &&
+      authAccount?.mode === 'authenticated' &&
+      Boolean(authAccount.displayName || authAccount.email),
+  );
+  const accountLabel = $derived.by(() => {
+    if (isAuthExpired) return 'Re-sign in';
+    if (isSignedIn) return authAccount?.displayName || authAccount?.email || 'Account';
+    return 'Sign in';
+  });
+  const accountSubLabel = $derived.by(() => {
+    if (isAuthExpired) return 'Session expired';
+    if (isSignedIn && authAccount?.displayName && authAccount?.email) {
+      return authAccount.email;
+    }
+    return null;
+  });
 
   const activeProjects = $derived(projects.filter(isProjectActive));
   const looseProjects = $derived(activeProjects.filter((p) => p.area_id === null));
@@ -438,6 +470,45 @@
     </div>
   {/if}
 
+  {#if onOpenAuth}
+    <div class="rail-account-foot" data-testid="sidebar-account-footer">
+      <button
+        type="button"
+        class="sidebar-account-btn"
+        class:is-expired={isAuthExpired}
+        class:is-signed-in={isSignedIn}
+        data-testid="sidebar-account-trigger"
+        data-auth-state={isAuthExpired ? 'expired' : isSignedIn ? 'signed-in' : 'local'}
+        title={isAuthExpired
+          ? 'Session expired — sign in again'
+          : isSignedIn
+            ? `${accountLabel}${accountSubLabel ? ` (${accountSubLabel})` : ''}`
+            : 'Sign in to OpenDing Server'}
+        aria-label={isAuthExpired
+          ? 'Re-sign in to OpenDing Server'
+          : isSignedIn
+            ? `Account: ${accountLabel}`
+            : 'Sign in to OpenDing Server'}
+        onclick={onOpenAuth}
+      >
+        <span class="sidebar-account-ico" aria-hidden="true">
+          <Icon name="user" size={14.5} />
+        </span>
+        <span class="sidebar-account-text">
+          <span class="sidebar-account-label" data-testid="sidebar-account-label">
+            {accountLabel}
+          </span>
+          {#if accountSubLabel}
+            <span class="sidebar-account-sub">{accountSubLabel}</span>
+          {/if}
+        </span>
+        {#if isAuthExpired}
+          <span class="sidebar-account-dot" aria-hidden="true"></span>
+        {/if}
+      </button>
+    </div>
+  {/if}
+
   <div class="rail-foot">
     <button
       type="button"
@@ -665,6 +736,90 @@
   .rail-sync-foot {
     padding: 4px 0;
     border-top: 1px solid var(--rail-border);
+  }
+
+  .rail-account-foot {
+    padding: 4px 0;
+    border-top: 1px solid var(--rail-border);
+  }
+
+  .sidebar-account-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 30px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12.2px;
+    font-weight: 540;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .sidebar-account-btn:hover {
+    background: var(--rail-hover);
+    color: var(--ink);
+  }
+
+  .sidebar-account-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+
+  .sidebar-account-btn.is-signed-in {
+    color: var(--ink-soft);
+  }
+
+  .sidebar-account-btn.is-expired {
+    color: var(--danger);
+  }
+
+  .sidebar-account-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+
+  .sidebar-account-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+    line-height: 1.2;
+  }
+
+  .sidebar-account-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sidebar-account-sub {
+    font-size: 10.8px;
+    font-weight: 450;
+    color: var(--muted-faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sidebar-account-btn.is-expired .sidebar-account-sub {
+    color: var(--danger);
+    opacity: 0.85;
+  }
+
+  .sidebar-account-dot {
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 999px;
+    background: var(--danger);
+    flex: none;
   }
 
   .new-list-btn {

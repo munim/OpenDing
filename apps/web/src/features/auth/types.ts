@@ -11,7 +11,7 @@ export type UserRole = 'admin' | 'member';
 
 export type AuthActorType = 'human' | 'agent' | 'integration';
 
-export type AuthMode = 'local-only' | 'authenticated';
+export type AuthMode = 'local-only' | 'authenticated' | 'auth-expired';
 
 export const PAT_SCOPES = [
   'read',
@@ -79,11 +79,16 @@ export interface OidcProviderInfo {
   display_name?: string;
 }
 
+export interface PasskeyProviderInfo {
+  enabled: boolean;
+}
+
 export interface AuthProvidersResponse {
   local: LocalProviderInfo;
   signup_policy: SignupPolicy;
   bootstrap_required: boolean;
   oidc: OidcProviderInfo;
+  passkeys?: PasskeyProviderInfo;
 }
 
 export interface RegisterRequest {

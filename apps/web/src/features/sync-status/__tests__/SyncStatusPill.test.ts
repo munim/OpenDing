@@ -130,5 +130,48 @@ describe('SyncStatusPill & SyncDiagnosticsPopover', () => {
     await fireEvent.click(screen.getByTestId('sync-status-pill'));
     expect(screen.getByTestId('sync-diag-headline')).toHaveTextContent('Local only');
     expect(screen.getByTestId('sync-now-button')).toBeDisabled();
+    expect(screen.queryByTestId('sync-diag-signin-btn')).not.toBeInTheDocument();
+  });
+
+  it('renders Sign in CTA in local_only state and Re-sign in CTA in auth_expired state when onSignIn is provided', async () => {
+    const onSignIn = vi.fn();
+
+    render(SyncStatusPill, {
+      syncState: { kind: 'local_only' },
+      pendingOps: 0,
+      lastSyncedAt: null,
+      transport: 'disconnected',
+      remoteConfigured: false,
+      onSignIn,
+    });
+
+    await fireEvent.click(screen.getByTestId('sync-status-pill'));
+    const signInBtn = screen.getByTestId('sync-diag-signin-btn');
+    expect(signInBtn).toHaveTextContent('Sign in');
+    await fireEvent.click(signInBtn);
+    expect(onSignIn).toHaveBeenCalledWith('signin');
+
+    cleanup();
+
+    const onReSignIn = vi.fn();
+    render(SyncStatusPill, {
+      syncState: {
+        kind: 'auth_expired',
+        pendingOps: 2,
+        lastSyncedAt: null,
+        message: 'Session expired',
+      },
+      pendingOps: 2,
+      lastSyncedAt: null,
+      transport: 'disconnected',
+      remoteConfigured: true,
+      onSignIn: onReSignIn,
+    });
+
+    await fireEvent.click(screen.getByTestId('sync-status-pill'));
+    const reSignInBtn = screen.getByTestId('sync-diag-resignin-btn');
+    expect(reSignInBtn).toHaveTextContent('Re-sign in');
+    await fireEvent.click(reSignInBtn);
+    expect(onReSignIn).toHaveBeenCalledWith('signin');
   });
 });

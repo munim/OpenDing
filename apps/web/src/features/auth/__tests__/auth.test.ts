@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchViaTauriHttpProxy } from '../../../lib/engine/tauri-http-proxy';
 import { SyncHttpTransport, SyncNetworkError } from '../../../lib/sync/transport';
 import {
@@ -7,6 +7,7 @@ import {
   AuthApiClient,
   AuthScreen,
   AuthStore,
+  FirstRunWelcomeModal,
   PatManagerSection,
   type AuthProvidersResponse,
   type PersonalTokenSummary,
@@ -474,5 +475,411 @@ describe('PatManagerSection', () => {
         win.__TAURI_INTERNALS__ = prev;
       }
     }
+  });
+});
+
+function createMemoryStorage(): Storage {
+  const data = new Map<string, string>();
+  return {
+    get length() {
+      return data.size;
+    },
+    clear() {
+      data.clear();
+    },
+    getItem(key: string) {
+      return data.has(key) ? (data.get(key) ?? null) : null;
+    },
+    key(index: number) {
+      return Array.from(data.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      data.delete(key);
+    },
+    setItem(key: string, value: string) {
+      data.set(key, String(value));
+    },
+  };
+}
+
+describe('AuthStore m51 UX enhancements', () => {
+  const originalLocalStorageDesc = Object.getOwnPropertyDescriptor(window, 'localStorage');
+
+  beforeEach(() => {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      value: createMemoryStorage(),
+    });
+  });
+
+  afterEach(() => {
+    if (originalLocalStorageDesc) {
+      Object.defineProperty(window, 'localStorage', originalLocalStorageDesc);
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('preserves auth-expired state and serverUrl on 401 instead of flipping to local-only', async () => {
+    const user = makeUser();
+    let authed = true;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/login')) {
+        return jsonResponse({ user, expires_at_ms: Date.now() + 60_000 });
+      }
+      if (url.endsWith('/api/v1/auth/me')) {
+        if (authed) return jsonResponse(user);
+        return jsonResponse({ code: 'unauthorized', message: 'Session expired' }, 401);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const store = new AuthStore(fetchMock as typeof fetch);
+    store.setServerUrl('https://sync.example.com');
+    await store.login({ email: 'alice@example.com', password: 'secret' });
+    expect(store.mode).toBe('authenticated');
+
+    // Simulate expired session cookie -> 401
+    authed = false;
+    const profile = await store.checkSession();
+    expect(profile).toBeNull();
+    expect(store.mode).toBe('auth-expired');
+    expect(store.isAuthExpired).toBe(true);
+    expect(store.sessionExpired).toBe(true);
+    expect(store.isLocalOnly).toBe(false);
+    expect(store.serverUrl).toBe('https://sync.example.com');
+    expect(window.localStorage.getItem('opending-auth-mode')).toBe('auth-expired');
+
+    // Restoring session on reload still sees auth-expired and tries checkSession
+    const reloaded = new AuthStore(fetchMock as typeof fetch);
+    await reloaded.restoreSessionIfPreviouslySignedIn();
+    expect(reloaded.mode).toBe('auth-expired');
+    expect(reloaded.serverUrl).toBe('https://sync.example.com');
+
+    // Explicit continueLocalOnly transitions to local-only
+    store.continueLocalOnly();
+    expect(store.mode).toBe('local-only');
+    expect(store.isLocalOnly).toBe(true);
+    expect(store.isAuthExpired).toBe(false);
+    expect(window.localStorage.getItem('opending-auth-mode')).toBe('local-only');
+  });
+
+  it('ignores stale discoverProviders responses when serverUrl changes mid-flight', async () => {
+    const slowResolvers: Array<(res: Response) => void> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://slow.example.com')) {
+        return new Promise<Response>((resolve) => {
+          slowResolvers.push(resolve);
+        });
+      }
+      if (url.startsWith('https://fast.example.com')) {
+        return Promise.resolve(
+          jsonResponse(
+            makeProviders({
+              oidc: { enabled: true, provider: 'fast', display_name: 'Fast SSO' },
+            }),
+          ),
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const store = new AuthStore(fetchMock as typeof fetch);
+    store.setServerUrl('https://slow.example.com');
+    const slowPromise = store.discoverProviders();
+
+    store.setServerUrl('https://fast.example.com');
+    const fastResult = await store.discoverProviders();
+    expect(fastResult?.oidc.display_name).toBe('Fast SSO');
+
+    // Now resolve the stale slow request — it must NOT clobber the newer providers
+    slowResolvers[0]?.(
+      jsonResponse(
+        makeProviders({
+          oidc: { enabled: true, provider: 'stale', display_name: 'Stale SSO' },
+        }),
+      ),
+    );
+    await slowPromise;
+    expect(store.providers?.oidc.display_name).toBe('Fast SSO');
+  });
+
+  it('persists first-run completion helper cleanly', () => {
+    window.localStorage.clear();
+    const store = new AuthStore();
+    expect(store.hasCompletedFirstRun).toBe(false);
+
+    store.dismissFirstRun();
+    expect(store.hasCompletedFirstRun).toBe(true);
+    expect(window.localStorage.getItem('opending-first-run-completed')).toBe('1');
+
+    const freshStore = new AuthStore();
+    expect(freshStore.hasCompletedFirstRun).toBe(true);
+
+    freshStore.resetFirstRun();
+    expect(freshStore.hasCompletedFirstRun).toBe(false);
+  });
+
+  it('signs in with WebAuthn passkey and handles NotAllowedError cancellation cleanly', async () => {
+    const user = makeUser({ passkey_count: 2 });
+    const enc = new TextEncoder();
+    const rawIdBytes = new Uint8Array([1, 2, 3, 4]);
+    const clientDataBytes = enc.encode('{"type":"webauthn.get"}');
+    const authDataBytes = new Uint8Array([9, 8, 7]);
+    const sigBytes = new Uint8Array([4, 5, 6]);
+
+    let finishPayload: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/passkeys/login/start')) {
+        return jsonResponse({
+          challenge_id: 'chg-1',
+          challenge: 'AQIDBA',
+          rp_id: 'tasks.example.com',
+          allow_credentials: ['AQIDBA'],
+        });
+      }
+      if (url.endsWith('/api/v1/auth/passkeys/login/finish')) {
+        finishPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return jsonResponse({ user, expires_at_ms: Date.now() + 3_600_000 });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const getMock = vi.fn().mockResolvedValue({
+      id: 'AQIDBA',
+      rawId: rawIdBytes.buffer,
+      response: {
+        clientDataJSON: clientDataBytes.buffer,
+        authenticatorData: authDataBytes.buffer,
+        signature: sigBytes.buffer,
+      },
+    });
+
+    const prevCreds = navigator.credentials;
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: { get: getMock },
+    });
+
+    try {
+      const store = new AuthStore(fetchMock as typeof fetch);
+      store.reset('https://tasks.example.com');
+      const result = await store.loginPasskey('alice@example.com');
+      expect(result.email).toBe('alice@example.com');
+      expect(store.isAuthenticated).toBe(true);
+      expect(getMock).toHaveBeenCalledTimes(1);
+      expect(finishPayload).toMatchObject({
+        challenge_id: 'chg-1',
+        credential_id: 'AQIDBA',
+      });
+
+      // Cancellation via NotAllowedError yields friendly error
+      const cancelErr = new Error('User canceled');
+      cancelErr.name = 'NotAllowedError';
+      getMock.mockRejectedValueOnce(cancelErr);
+      await expect(store.loginPasskey()).rejects.toThrow('canceled or timed out');
+      expect(store.error).toContain('canceled or timed out');
+    } finally {
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: prevCreds,
+      });
+    }
+  });
+});
+
+describe('AuthScreen m51 smart URL, passkey, visibility toggle & expired banner', () => {
+  const originalLocalStorageDesc = Object.getOwnPropertyDescriptor(window, 'localStorage');
+
+  beforeEach(() => {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      value: createMemoryStorage(),
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    if (originalLocalStorageDesc) {
+      Object.defineProperty(window, 'localStorage', originalLocalStorageDesc);
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('collapses known server URL behind Change server toggle, auto-discovers on edit, and toggles password visibility', async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.startsWith('https://new.example.com/api/v1/auth/providers')) {
+        return jsonResponse(
+          makeProviders({
+            oidc: { enabled: true, provider: 'corp', display_name: 'Corp SSO' },
+          }),
+        );
+      }
+      return jsonResponse(makeProviders());
+    });
+
+    const store = new AuthStore(fetchMock as typeof fetch);
+    store.setServerUrl('https://remembered.example.com');
+
+    render(AuthScreen, { props: { store, reason: 'auth-expired' } });
+
+    // Auth-expired banner visible
+    expect(screen.getByTestId('auth-expired-banner')).toHaveTextContent('session expired');
+
+    // Collapsed server URL display shown; explicit URL input hidden until toggled
+    expect(screen.getByTestId('auth-server-compact')).toBeInTheDocument();
+    expect(screen.getByTestId('auth-server-display')).toHaveTextContent(
+      'https://remembered.example.com',
+    );
+    expect(screen.queryByTestId('auth-server-url')).not.toBeInTheDocument();
+
+    // Password input starts masked with proper autocomplete and toggles cleanly
+    const pwInput = screen.getByTestId('auth-password') as HTMLInputElement;
+    expect(pwInput.type).toBe('password');
+    expect(pwInput.getAttribute('autocomplete')).toBe('current-password');
+    expect(screen.getByTestId('auth-email').getAttribute('autocomplete')).toBe('username');
+
+    await fireEvent.click(screen.getByTestId('auth-password-toggle'));
+    expect(pwInput.type).toBe('text');
+    await fireEvent.click(screen.getByTestId('auth-password-toggle'));
+    expect(pwInput.type).toBe('password');
+
+    // Switch to signup tab -> proper email/new-password autocomplete
+    await fireEvent.click(screen.getByTestId('auth-tab-signup'));
+    expect(screen.getByTestId('auth-email').getAttribute('autocomplete')).toBe('email');
+    expect(screen.getByTestId('auth-password').getAttribute('autocomplete')).toBe('new-password');
+
+    // Expand server URL editor and change server -> auto-discovers without manual Check button
+    await fireEvent.click(screen.getByTestId('auth-change-server'));
+    const serverInput = screen.getByTestId('auth-server-url');
+    await fireEvent.input(serverInput, { target: { value: 'https://new.example.com' } });
+    await fireEvent.blur(serverInput);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('auth-oidc-btn')).toHaveTextContent('Continue with Corp SSO');
+    });
+    expect(requestedUrls).toContain('https://new.example.com/api/v1/auth/providers');
+  });
+
+  it('wires Sign in with Passkey button when WebAuthn and server support passkeys, and hides when disabled', async () => {
+    const user = makeUser();
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/providers')) {
+        return jsonResponse(makeProviders({ passkeys: { enabled: true } }));
+      }
+      if (url.endsWith('/api/v1/auth/passkeys/login/start')) {
+        return jsonResponse({
+          challenge_id: 'chg-ui',
+          challenge: 'AQIDBA',
+          rp_id: 'tasks.example.com',
+          allow_credentials: [],
+        });
+      }
+      if (url.endsWith('/api/v1/auth/passkeys/login/finish')) {
+        return jsonResponse({ user, expires_at_ms: Date.now() + 3_600_000 });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const prevCreds = navigator.credentials;
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: {
+        get: vi.fn().mockResolvedValue({
+          id: 'cred-1',
+          rawId: new Uint8Array([1, 2, 3]).buffer,
+          response: {
+            clientDataJSON: enc.encode('{}').buffer,
+            authenticatorData: new Uint8Array([1]).buffer,
+            signature: new Uint8Array([2]).buffer,
+          },
+        }),
+      },
+    });
+
+    try {
+      const store = new AuthStore(fetchMock as typeof fetch);
+      store.reset('https://tasks.example.com');
+      const onAuthenticated = vi.fn();
+
+      render(AuthScreen, { props: { store, onAuthenticated } });
+
+      const passkeyBtn = await screen.findByTestId('auth-passkey-btn');
+      expect(passkeyBtn).toHaveTextContent('Sign in with Passkey');
+      await fireEvent.click(passkeyBtn);
+
+      await waitFor(() => {
+        expect(onAuthenticated).toHaveBeenCalledWith(user);
+        expect(store.isAuthenticated).toBe(true);
+      });
+
+      cleanup();
+
+      // Hidden when server explicitly advertises passkeys: { enabled: false }
+      const disabledFetch = vi.fn(async () =>
+        jsonResponse(makeProviders({ passkeys: { enabled: false } })),
+      );
+      const disabledStore = new AuthStore(disabledFetch as typeof fetch);
+      disabledStore.reset('https://tasks.example.com');
+      render(AuthScreen, { props: { store: disabledStore } });
+
+      await screen.findByTestId('auth-server-status');
+      expect(screen.queryByTestId('auth-passkey-btn')).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: prevCreds,
+      });
+    }
+  });
+});
+
+describe('FirstRunWelcomeModal', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('renders Sign in to server and Continue locally actions and handles Escape dismiss', async () => {
+    const onSignIn = vi.fn();
+    const onContinueLocally = vi.fn();
+
+    render(FirstRunWelcomeModal, {
+      props: { open: true, onSignIn, onContinueLocally },
+    });
+
+    expect(screen.getByTestId('first-run-welcome-modal')).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId('first-run-sign-in'));
+    expect(onSignIn).toHaveBeenCalledTimes(1);
+
+    cleanup();
+
+    render(FirstRunWelcomeModal, {
+      props: { open: true, onSignIn, onContinueLocally },
+    });
+    await fireEvent.click(screen.getByTestId('first-run-continue-local'));
+    expect(onContinueLocally).toHaveBeenCalledTimes(1);
+
+    cleanup();
+
+    const onEscLocal = vi.fn();
+    render(FirstRunWelcomeModal, {
+      props: { open: true, onSignIn, onContinueLocally: onEscLocal },
+    });
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onEscLocal).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not render when closed', () => {
+    render(FirstRunWelcomeModal, {
+      props: { open: false, onSignIn: vi.fn(), onContinueLocally: vi.fn() },
+    });
+    expect(screen.queryByTestId('first-run-welcome-modal')).not.toBeInTheDocument();
   });
 });

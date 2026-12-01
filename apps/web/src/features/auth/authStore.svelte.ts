@@ -1,6 +1,7 @@
 import {
   AuthApiClient,
   getDefaultServerUrl,
+  hasAutoDetectedServerUrl,
   isValidServerUrl,
   normalizeServerUrl,
   type FetchLike,
@@ -21,6 +22,17 @@ import {
 
 const SERVER_URL_KEY = 'opending-server-url';
 const AUTH_MODE_KEY = 'opending-auth-mode';
+const FIRST_RUN_COMPLETED_KEY = 'opending-first-run-completed';
+
+function hasStoredServerUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const saved = window.localStorage.getItem(SERVER_URL_KEY);
+    return Boolean(saved && isValidServerUrl(saved));
+  } catch {
+    return false;
+  }
+}
 
 function readStoredServerUrl(): string {
   if (typeof window === 'undefined') return getDefaultServerUrl();
@@ -40,16 +52,39 @@ function readStoredAuthMode(): AuthMode {
   try {
     const saved = window.localStorage.getItem(AUTH_MODE_KEY);
     if (saved === 'authenticated') return 'authenticated';
+    if (saved === 'auth-expired') return 'auth-expired';
   } catch {
     // Ignore restricted storage
   }
   return 'local-only';
 }
 
+function readStoredFirstRunCompleted(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (window.localStorage.getItem(FIRST_RUN_COMPLETED_KEY) === '1') {
+      return true;
+    }
+    const savedMode = window.localStorage.getItem(AUTH_MODE_KEY);
+    return savedMode === 'authenticated' || savedMode === 'auth-expired';
+  } catch {
+    return false;
+  }
+}
+
 function persistStorage(key: string, value: string): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore restricted storage
+  }
+}
+
+function removeStorage(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
   } catch {
     // Ignore restricted storage
   }
@@ -75,13 +110,33 @@ function arrayBufferToBase64Url(buffer: ArrayBuffer): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+function formatPasskeyError(err: unknown, fallback: string): Error {
+  if (err instanceof AuthApiError) {
+    return err;
+  }
+  if (err instanceof Error) {
+    if (err.name === 'NotAllowedError' || err.name === 'AbortError') {
+      return new Error('Passkey sign-in was canceled or timed out.');
+    }
+    if (err.name === 'SecurityError') {
+      return new Error('Passkeys require a trusted HTTPS or localhost origin.');
+    }
+    return err;
+  }
+  return new Error(fallback);
+}
+
 export type LoginOutcome =
   | { status: 'authenticated'; user: UserProfileResponse }
   | { status: 'mfa_required'; message: string };
 
+export type AuthSheetReason = 'default' | 'auth-expired';
+
 export class AuthStore {
   mode = $state<AuthMode>('local-only');
   serverUrl = $state<string>(readStoredServerUrl());
+  hasRememberedServerUrl = $state<boolean>(hasStoredServerUrl());
+  hasCompletedFirstRun = $state<boolean>(readStoredFirstRunCompleted());
   user = $state<UserProfileResponse | null>(null);
   expiresAtMs = $state<number | null>(null);
   providers = $state<AuthProvidersResponse | null>(null);
@@ -94,15 +149,25 @@ export class AuthStore {
   oidcLinkedProvider = $state<string | null>(null);
   authSheetOpen = $state(false);
   authSheetInitialTab = $state<'signin' | 'signup'>('signin');
+  authSheetReason = $state<AuthSheetReason>('default');
 
   private api: AuthApiClient;
   private sessionClearedListeners: Array<() => void> = [];
+  private discoverSeq = 0;
 
   constructor(fetchImpl?: FetchLike) {
     this.api = new AuthApiClient({
       getBaseUrl: () => this.serverUrl,
       fetchImpl,
     });
+  }
+
+  static isPasskeySupported(): boolean {
+    return (
+      typeof navigator !== 'undefined' &&
+      Boolean(navigator.credentials) &&
+      typeof navigator.credentials.get === 'function'
+    );
   }
 
   onSessionCleared(listener: () => void): () => void {
@@ -122,8 +187,24 @@ export class AuthStore {
     return this.mode === 'authenticated' && this.user !== null;
   }
 
+  get isAuthExpired(): boolean {
+    return this.mode === 'auth-expired';
+  }
+
+  get sessionExpired(): boolean {
+    return this.mode === 'auth-expired';
+  }
+
   get isLocalOnly(): boolean {
-    return !this.isAuthenticated;
+    return this.mode === 'local-only';
+  }
+
+  get hasAutoDetectedServerUrl(): boolean {
+    return hasAutoDetectedServerUrl();
+  }
+
+  get hasKnownServerUrl(): boolean {
+    return this.hasRememberedServerUrl || this.hasAutoDetectedServerUrl;
   }
 
   configureFetch(fetchImpl?: FetchLike): void {
@@ -139,21 +220,49 @@ export class AuthStore {
       return false;
     }
     const normalized = normalizeServerUrl(url);
+    const changed = normalized !== this.serverUrl;
     this.serverUrl = normalized;
+    this.hasRememberedServerUrl = true;
     this.error = null;
+    if (changed) {
+      this.providers = null;
+      this.providersError = null;
+    }
     persistStorage(SERVER_URL_KEY, normalized);
     return true;
   }
 
-  openAuthSheet(tab: 'signin' | 'signup' = 'signin'): void {
+  dismissFirstRun(): void {
+    this.hasCompletedFirstRun = true;
+    persistStorage(FIRST_RUN_COMPLETED_KEY, '1');
+  }
+
+  resetFirstRun(): void {
+    this.hasCompletedFirstRun = false;
+    removeStorage(FIRST_RUN_COMPLETED_KEY);
+  }
+
+  openAuthSheet(tab: 'signin' | 'signup' = 'signin', reason?: AuthSheetReason): void {
     this.error = null;
     this.providersError = null;
     this.authSheetInitialTab = tab;
+    this.authSheetReason = reason ?? (this.mode === 'auth-expired' ? 'auth-expired' : 'default');
     this.authSheetOpen = true;
   }
 
   closeAuthSheet(): void {
     this.authSheetOpen = false;
+    this.authSheetReason = 'default';
+  }
+
+  markSessionExpired(message?: string): void {
+    this.user = null;
+    this.expiresAtMs = null;
+    this.mode = 'auth-expired';
+    if (message) {
+      this.error = message;
+    }
+    persistStorage(AUTH_MODE_KEY, 'auth-expired');
   }
 
   continueLocalOnly(): void {
@@ -165,27 +274,46 @@ export class AuthStore {
     this.error = null;
     this.providersError = null;
     this.authSheetOpen = false;
+    this.authSheetReason = 'default';
+    this.dismissFirstRun();
     persistStorage(AUTH_MODE_KEY, 'local-only');
     this.notifySessionCleared();
   }
 
-  async discoverProviders(): Promise<AuthProvidersResponse | null> {
+  async discoverProviders(urlOverride?: string): Promise<AuthProvidersResponse | null> {
+    if (urlOverride !== undefined) {
+      if (!this.setServerUrl(urlOverride)) {
+        this.providers = null;
+        this.providersError = this.error;
+        return null;
+      }
+    }
+    const requestId = ++this.discoverSeq;
+    const targetUrl = this.serverUrl;
     this.providersLoading = true;
     this.providersError = null;
     try {
       const result = await this.api.getProviders();
+      if (requestId !== this.discoverSeq || this.serverUrl !== targetUrl) {
+        return null;
+      }
       this.providers = result;
       this.providersError = null;
       return result;
     } catch (err) {
+      if (requestId !== this.discoverSeq || this.serverUrl !== targetUrl) {
+        return null;
+      }
       this.providers = null;
       this.providersError =
         err instanceof Error
           ? err.message
-          : `Unable to reach OpenDing server at ${this.serverUrl}.`;
+          : `Unable to reach OpenDing server at ${targetUrl}.`;
       return null;
     } finally {
-      this.providersLoading = false;
+      if (requestId === this.discoverSeq) {
+        this.providersLoading = false;
+      }
     }
   }
 
@@ -195,27 +323,45 @@ export class AuthStore {
    * of 401 console errors.
    */
   async restoreSessionIfPreviouslySignedIn(): Promise<UserProfileResponse | null> {
-    if (readStoredAuthMode() !== 'authenticated') {
+    const storedMode = readStoredAuthMode();
+    if (storedMode !== 'authenticated' && storedMode !== 'auth-expired') {
       return null;
+    }
+    if (storedMode === 'auth-expired') {
+      this.mode = 'auth-expired';
     }
     return this.checkSession();
   }
 
   async checkSession(): Promise<UserProfileResponse | null> {
     this.loading = true;
+    const storedMode = readStoredAuthMode();
+    const hadServerSession =
+      this.mode === 'authenticated' ||
+      this.mode === 'auth-expired' ||
+      storedMode === 'authenticated' ||
+      storedMode === 'auth-expired';
     try {
       const profile = await this.api.getMe();
       this.user = profile;
       this.mode = 'authenticated';
       this.error = null;
+      this.dismissFirstRun();
       persistStorage(AUTH_MODE_KEY, 'authenticated');
       return profile;
     } catch (err) {
       if (err instanceof AuthApiError && err.status === 401) {
         this.user = null;
-        this.mode = 'local-only';
-        persistStorage(AUTH_MODE_KEY, 'local-only');
-        this.notifySessionCleared();
+        this.expiresAtMs = null;
+        if (hadServerSession) {
+          this.mode = 'auth-expired';
+          persistStorage(AUTH_MODE_KEY, 'auth-expired');
+        } else {
+          this.mode = 'local-only';
+          persistStorage(AUTH_MODE_KEY, 'local-only');
+        }
+      } else if (storedMode === 'auth-expired') {
+        this.mode = 'auth-expired';
       }
       return null;
     } finally {
@@ -232,6 +378,8 @@ export class AuthStore {
       this.expiresAtMs = session.expires_at_ms;
       this.mode = 'authenticated';
       this.authSheetOpen = false;
+      this.authSheetReason = 'default';
+      this.dismissFirstRun();
       persistStorage(AUTH_MODE_KEY, 'authenticated');
       return { status: 'authenticated', user: session.user };
     } catch (err) {
@@ -240,6 +388,71 @@ export class AuthStore {
       }
       this.error = err instanceof Error ? err.message : 'Sign-in failed.';
       throw err;
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  async loginPasskey(email?: string): Promise<UserProfileResponse> {
+    if (!AuthStore.isPasskeySupported()) {
+      const err = new Error('WebAuthn passkeys are not supported in this browser.');
+      this.error = err.message;
+      throw err;
+    }
+
+    this.loading = true;
+    this.error = null;
+    try {
+      const cleanEmail = email?.trim();
+      const start = await this.api.passkeyLoginStart(cleanEmail ? { email: cleanEmail } : {});
+
+      const publicKey: PublicKeyCredentialRequestOptions = {
+        challenge: base64UrlToUint8Array(start.challenge) as unknown as BufferSource,
+        rpId: start.rp_id,
+        userVerification: 'preferred',
+        ...(start.allow_credentials.length > 0
+          ? {
+              allowCredentials: start.allow_credentials.map((id) => ({
+                type: 'public-key' as const,
+                id: base64UrlToUint8Array(id) as unknown as BufferSource,
+              })),
+            }
+          : {}),
+      };
+
+      const credential = (await navigator.credentials.get({
+        publicKey,
+      })) as PublicKeyCredential | null;
+      if (!credential) {
+        throw new Error('Passkey sign-in was canceled.');
+      }
+
+      const assertion = credential.response as AuthenticatorAssertionResponse;
+      const credentialId =
+        credential.rawId && credential.rawId.byteLength > 0
+          ? arrayBufferToBase64Url(credential.rawId)
+          : credential.id;
+
+      const session = await this.api.passkeyLoginFinish({
+        challenge_id: start.challenge_id,
+        credential_id: credentialId,
+        client_data_json: arrayBufferToBase64Url(assertion.clientDataJSON),
+        authenticator_data: arrayBufferToBase64Url(assertion.authenticatorData),
+        signature: arrayBufferToBase64Url(assertion.signature),
+      });
+
+      this.user = session.user;
+      this.expiresAtMs = session.expires_at_ms;
+      this.mode = 'authenticated';
+      this.authSheetOpen = false;
+      this.authSheetReason = 'default';
+      this.dismissFirstRun();
+      persistStorage(AUTH_MODE_KEY, 'authenticated');
+      return session.user;
+    } catch (err) {
+      const formatted = formatPasskeyError(err, 'Passkey sign-in failed.');
+      this.error = formatted.message;
+      throw formatted;
     } finally {
       this.loading = false;
     }
@@ -254,6 +467,8 @@ export class AuthStore {
       this.expiresAtMs = session.expires_at_ms;
       this.mode = 'authenticated';
       this.authSheetOpen = false;
+      this.authSheetReason = 'default';
+      this.dismissFirstRun();
       persistStorage(AUTH_MODE_KEY, 'authenticated');
       return session.user;
     } catch (err) {
@@ -299,6 +514,7 @@ export class AuthStore {
       this.tokens = [];
       this.oidcLinkedProvider = null;
       this.mode = 'local-only';
+      this.authSheetReason = 'default';
       persistStorage(AUTH_MODE_KEY, 'local-only');
       this.notifySessionCleared();
       if (options.wipeLocalCache && options.onWipeLocalCache) {
@@ -408,8 +624,11 @@ export class AuthStore {
 
   /** Test helper to reset store to clean local-only defaults. */
   reset(serverUrl = getDefaultServerUrl()): void {
+    this.discoverSeq += 1;
     this.mode = 'local-only';
     this.serverUrl = normalizeServerUrl(serverUrl);
+    this.hasRememberedServerUrl = hasStoredServerUrl();
+    this.hasCompletedFirstRun = readStoredFirstRunCompleted();
     this.user = null;
     this.expiresAtMs = null;
     this.providers = null;
@@ -422,6 +641,7 @@ export class AuthStore {
     this.oidcLinkedProvider = null;
     this.authSheetOpen = false;
     this.authSheetInitialTab = 'signin';
+    this.authSheetReason = 'default';
   }
 }
 
