@@ -228,6 +228,7 @@ async function registerUserViaUi(
   user: { email: string; username: string; displayName: string; password: string },
 ): Promise<void> {
   await openPreferences(page, isPhone);
+  await page.getByTestId('pref-cat-account').click();
   await page.getByTestId('account-signin-btn').click();
   await expect(page.getByTestId('auth-screen')).toBeVisible();
 
@@ -246,7 +247,8 @@ async function registerUserViaUi(
     timeout: 15_000,
   });
   await expect(page.getByTestId('account-display-name')).toHaveText(user.displayName);
-  await page.getByTestId('preferences-back').click();
+  await page.getByTestId('preferences-close').click();
+  await expect(page.getByTestId('preferences-view')).toHaveCount(0);
 }
 
 async function createProject(page: Page, isPhone: boolean, title: string): Promise<void> {

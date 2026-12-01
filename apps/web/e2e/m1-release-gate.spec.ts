@@ -371,6 +371,10 @@ test.describe('Milestone 1 Exit Gate', () => {
     await page.getByTestId('pref-log-manual').click();
     await expect(page.getByTestId('pref-active-log-mode')).toHaveText('manual');
 
+    // Switch to Data & Import category for backup export/restore
+    await page.getByTestId('pref-cat-data').click();
+    await expect(page.getByTestId('pref-panel-data')).toBeVisible();
+
     // Export JSON Backup and inspect downloaded bytes
     const [jsonDownload] = await Promise.all([
       page.waitForEvent('download'),
@@ -444,8 +448,9 @@ test.describe('Milestone 1 Exit Gate', () => {
     await page.getByTestId('pref-import-confirm').click();
     await expect(page.getByTestId('pref-import-preview')).toHaveCount(0);
 
-    // Back out of Preferences and verify restored task survives page reload
-    await page.getByTestId('preferences-back').click();
+    // Close Preferences modal and verify restored task survives page reload
+    await page.getByTestId('preferences-close').click();
+    await expect(page.getByTestId('preferences-view')).toHaveCount(0);
     await navigateBuiltIn(page, isPhone, 'inbox');
     await expect(page.getByTestId('inbox-view')).toContainText('Restored sentinel task');
 
@@ -476,6 +481,8 @@ test.describe('Milestone 1 Exit Gate', () => {
     });
 
     await openPreferences(page, isPhone);
+    await page.getByTestId('pref-cat-data').click();
+    await expect(page.getByTestId('pref-panel-data')).toBeVisible();
 
     // Read the active IndexedDB user_id so personal plans match the logged-in local actor.
     const currentUserId = await page.evaluate(async () => {
@@ -512,8 +519,10 @@ test.describe('Milestone 1 Exit Gate', () => {
     await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
 
     await openPreferences(page, isPhone);
+    await page.getByTestId('pref-cat-data').click();
     await expect(page.getByTestId('pref-workspace-stats')).toContainText('1000 tasks');
-    await page.getByTestId('preferences-back').click();
+    await page.getByTestId('preferences-close').click();
+    await expect(page.getByTestId('preferences-view')).toHaveCount(0);
 
     // Navigate to Today (120 tasks) and verify scroll works cleanly without overflow or errors
     await navigateBuiltIn(page, isPhone, 'today');
@@ -577,74 +586,86 @@ test.describe('Milestone 1 Exit Gate', () => {
       await openPreferences(page, isPhone);
       await assertZeroOverflowAndNoDialogs(page);
 
-      const contrastReport = await page.evaluate(() => {
-        function parseRgba(css: string): [number, number, number, number] {
-          const match = css.match(/rgba?\(([^)]+)\)/);
-          if (!match) return [0, 0, 0, 0];
-          const parts = match[1].split(',').map((s) => Number.parseFloat(s.trim()));
-          return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0, parts[3] ?? 1];
-        }
-
-        function composite(
-          fg: [number, number, number, number],
-          bg: [number, number, number],
-        ): [number, number, number] {
-          const a = fg[3];
-          return [
-            fg[0] * a + bg[0] * (1 - a),
-            fg[1] * a + bg[1] * (1 - a),
-            fg[2] * a + bg[2] * (1 - a),
-          ];
-        }
-
-        function effectiveBg(el: HTMLElement): [number, number, number] {
-          const layers: Array<[number, number, number, number]> = [];
-          let cur: HTMLElement | null = el;
-          while (cur) {
-            const c = parseRgba(getComputedStyle(cur).backgroundColor);
-            if (c[3] > 0) layers.push(c);
-            cur = cur.parentElement;
+      const auditTargets = async (
+        targets: Array<{ label: string; selector: string; minRatio: number }>,
+      ) =>
+        page.evaluate((entries) => {
+          function parseRgba(css: string): [number, number, number, number] {
+            const match = css.match(/rgba?\(([^)]+)\)/);
+            if (!match) return [0, 0, 0, 0];
+            const parts = match[1].split(',').map((s) => Number.parseFloat(s.trim()));
+            return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0, parts[3] ?? 1];
           }
-          let rgb: [number, number, number] = [255, 255, 255];
-          for (let i = layers.length - 1; i >= 0; i -= 1) {
-            rgb = composite(layers[i], rgb);
-          }
-          return rgb;
-        }
 
-        function luminance([r, g, b]: [number, number, number]): number {
-          const lin = [r, g, b].map((v) => {
-            const s = v / 255;
-            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          function composite(
+            fg: [number, number, number, number],
+            bg: [number, number, number],
+          ): [number, number, number] {
+            const a = fg[3];
+            return [
+              fg[0] * a + bg[0] * (1 - a),
+              fg[1] * a + bg[1] * (1 - a),
+              fg[2] * a + bg[2] * (1 - a),
+            ];
+          }
+
+          function effectiveBg(el: HTMLElement): [number, number, number] {
+            const layers: Array<[number, number, number, number]> = [];
+            let cur: HTMLElement | null = el;
+            while (cur) {
+              const c = parseRgba(getComputedStyle(cur).backgroundColor);
+              if (c[3] > 0) layers.push(c);
+              cur = cur.parentElement;
+            }
+            let rgb: [number, number, number] = [255, 255, 255];
+            for (let i = layers.length - 1; i >= 0; i -= 1) {
+              rgb = composite(layers[i], rgb);
+            }
+            return rgb;
+          }
+
+          function luminance([r, g, b]: [number, number, number]): number {
+            const lin = [r, g, b].map((v) => {
+              const s = v / 255;
+              return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+            });
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+          }
+
+          function ratio(fg: [number, number, number], bg: [number, number, number]): number {
+            const l1 = luminance(fg);
+            const l2 = luminance(bg);
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          }
+
+          return entries.map((t) => {
+            const el = document.querySelector<HTMLElement>(t.selector);
+            if (!el) return { ...t, found: false, ratio: 0 };
+            const bg = effectiveBg(el);
+            const fgRgba = parseRgba(getComputedStyle(el).color);
+            const fg = composite(fgRgba, bg);
+            return { ...t, found: true, ratio: Number(ratio(fg, bg).toFixed(2)) };
           });
-          return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
-        }
+        }, targets);
 
-        function ratio(fg: [number, number, number], bg: [number, number, number]): number {
-          const l1 = luminance(fg);
-          const l2 = luminance(bg);
-          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-        }
+      const generalContrast = await auditTargets([
+        { label: 'Preferences H1', selector: '[data-testid="preferences-view"] h1', minRatio: 3.0 },
+        { label: 'Preferences subtitle', selector: '[data-testid="preferences-view"] .pane-sub', minRatio: 4.5 },
+        { label: 'Row description', selector: '[data-testid="preferences-view"] .pref-row-desc', minRatio: 4.5 },
+        { label: 'Row title', selector: '[data-testid="preferences-view"] .pref-row-title', minRatio: 4.5 },
+        { label: 'Theme option label', selector: '[data-testid="pref-theme-paper"] .seg-label', minRatio: 4.5 },
+      ]);
 
-        const targets: Array<{ label: string; selector: string; minRatio: number }> = [
-          { label: 'Preferences H1', selector: '[data-testid="preferences-view"] h1', minRatio: 3.0 },
-          { label: 'Preferences subtitle', selector: '[data-testid="preferences-view"] .head-sub', minRatio: 4.5 },
-          { label: 'Card description', selector: '[data-testid="preferences-view"] .pref-desc', minRatio: 4.5 },
-          { label: 'Card title', selector: '[data-testid="preferences-view"] .pref-card-title', minRatio: 4.5 },
-          { label: 'Export JSON primary CTA', selector: '[data-testid="pref-export-json"]', minRatio: 4.5 },
-          { label: 'Export MD secondary CTA', selector: '[data-testid="pref-export-md"]', minRatio: 4.5 },
-          { label: 'Theme option label', selector: '[data-testid="pref-theme-paper"] .seg-label', minRatio: 4.5 },
-        ];
+      await page.getByTestId('pref-cat-data').click();
+      await expect(page.getByTestId('pref-panel-data')).toBeVisible();
+      await assertZeroOverflowAndNoDialogs(page);
 
-        return targets.map((t) => {
-          const el = document.querySelector<HTMLElement>(t.selector);
-          if (!el) return { ...t, found: false, ratio: 0 };
-          const bg = effectiveBg(el);
-          const fgRgba = parseRgba(getComputedStyle(el).color);
-          const fg = composite(fgRgba, bg);
-          return { ...t, found: true, ratio: Number(ratio(fg, bg).toFixed(2)) };
-        });
-      });
+      const dataContrast = await auditTargets([
+        { label: 'Export JSON primary CTA', selector: '[data-testid="pref-export-json"]', minRatio: 4.5 },
+        { label: 'Export MD secondary CTA', selector: '[data-testid="pref-export-md"]', minRatio: 4.5 },
+      ]);
+
+      const contrastReport = [...generalContrast, ...dataContrast];
 
       for (const entry of contrastReport) {
         expect(entry.found, `Missing contrast target ${entry.label}`).toBe(true);

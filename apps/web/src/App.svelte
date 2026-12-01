@@ -45,6 +45,7 @@
     PreferencesView,
     triggerFileDownload,
     validateBackupJson,
+    type PreferenceCategory,
   } from './features/preferences';
   import { AreaView, ProjectView } from './features/projects';
   import {
@@ -242,6 +243,7 @@
   let tagManagerOpen = $state(false);
   let shortcutsHubOpen = $state(false);
   let preferencesOpen = $state(false);
+  let preferencesInitialCategory = $state<PreferenceCategory>('general');
   let fetchedCalendarEvents = $state<CalendarEvent[]>([]);
   let calendarRefreshTick = $state(0);
   const effectiveCalendarEvents = $derived<readonly CalendarEvent[]>(
@@ -812,7 +814,6 @@
     !inviteToken &&
       !tagManagerOpen &&
       !shortcutsHubOpen &&
-      !preferencesOpen &&
       !activeRouteReadOnly &&
       viewRouter.current.kind !== 'logbook' &&
       viewRouter.current.kind !== 'trash',
@@ -3079,15 +3080,21 @@
     shortcutsHubOpen = true;
   }
 
-  function openPreferencesView(): void {
+  function openPreferencesView(category: PreferenceCategory = 'general'): void {
     cancelEditingTask();
+    quickFindOpen = false;
     tagManagerOpen = false;
     shortcutsHubOpen = false;
     optionsOpen = false;
     nestedThemeOpen = false;
     drawerOpen = false;
     mobileShell.closeDrawer();
+    preferencesInitialCategory = category;
     preferencesOpen = true;
+  }
+
+  function closePreferencesView(): void {
+    preferencesOpen = false;
   }
 
   async function handleEmergencyBackupExport(): Promise<void> {
@@ -3227,7 +3234,7 @@
       return;
     }
     if (authStore.isAuthenticated) {
-      openPreferencesView();
+      openPreferencesView('account');
       return;
     }
     openAuthFromEntry('signin');
@@ -3628,7 +3635,8 @@
   onMount(() => {
     const desktopRuntime = isDesktopRuntime();
     const keyboard = createKeyboardRouter(createDesktopKeyAdapter({ isDesktop: desktopRuntime }));
-    const noOverlayOpen = (): boolean => !quickFindOpen && getSurfaceStackSize() === 0;
+    const noOverlayOpen = (): boolean =>
+      !quickFindOpen && !preferencesOpen && getSurfaceStackSize() === 0;
 
     keyboard.register({
       id: 'toggle-focus',
@@ -3709,13 +3717,12 @@
       when: () =>
         !quickFindOpen &&
         !editingTaskId &&
+        !preferencesOpen &&
         getSurfaceStackSize() === 0 &&
-        (selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen || preferencesOpen),
+        (selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen),
       handler: () => {
         if (selectionStore.hasSelection) {
           selectionStore.clear();
-        } else if (preferencesOpen) {
-          preferencesOpen = false;
         } else if (shortcutsHubOpen) {
           shortcutsHubOpen = false;
         } else if (tagManagerOpen) {
@@ -4555,7 +4562,7 @@
           message={pwaStore.quotaMessage}
           exportBusy={quotaExportBusy}
           onExportBackup={handleEmergencyBackupExport}
-          onOpenPreferences={openPreferencesView}
+          onOpenPreferences={() => openPreferencesView('data')}
           onDismiss={() => pwaStore.dismissQuotaWarning()}
         />
 
@@ -4570,82 +4577,80 @@
         {/if}
 
         {#if viewport.isMobile}
-          {#if !preferencesOpen}
-            {@const mobileProjId = activeMobileProject?.id ?? null}
-            <MobileCompactHeader
-              bind:headerEl={mobileHeaderEl}
-              title={activeTitle}
-              icon={activeIcon}
-              progressRatio={mobileHeaderStats.ratio}
-              completedCount={mobileHeaderStats.completed}
-              totalCount={mobileHeaderStats.total}
-              project={activeMobileProject}
-              projectReadOnly={activeRouteReadOnly}
-              projectEditingNotice={mobileProjId
-                ? syncRuntime.presence.formatEditingNotice('project', mobileProjId, presenceUserId)
-                : null}
-              onProjectBeginEditing={(id, field) =>
-                syncRuntime.presence.beginEditing('project', id, field)}
-              onProjectEndEditing={(id) => syncRuntime.presence.endEditing('project', id)}
-              draftScope={activeUserId || 'local'}
-              tags={mobileTagItems}
-              tagsOpen={mobileShell.tagsStripOpen}
-              activeTag={mobileShell.activeTag}
-              {calendarVisible}
-              onOpenSchedule={(anchor) => toggleSchedule(anchor)}
-              onSelectTag={(tag) => {
-                cancelEditingTask();
-                mobileShell.selectTag(tag);
-              }}
-              onProjectNotesChange={(notes, projectId, originScope) =>
-                handleProjectNotesChange(notes, projectId, originScope)}
-              onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
-            />
+          {@const mobileProjId = activeMobileProject?.id ?? null}
+          <MobileCompactHeader
+            bind:headerEl={mobileHeaderEl}
+            title={activeTitle}
+            icon={activeIcon}
+            progressRatio={mobileHeaderStats.ratio}
+            completedCount={mobileHeaderStats.completed}
+            totalCount={mobileHeaderStats.total}
+            project={activeMobileProject}
+            projectReadOnly={activeRouteReadOnly}
+            projectEditingNotice={mobileProjId
+              ? syncRuntime.presence.formatEditingNotice('project', mobileProjId, presenceUserId)
+              : null}
+            onProjectBeginEditing={(id, field) =>
+              syncRuntime.presence.beginEditing('project', id, field)}
+            onProjectEndEditing={(id) => syncRuntime.presence.endEditing('project', id)}
+            draftScope={activeUserId || 'local'}
+            tags={mobileTagItems}
+            tagsOpen={mobileShell.tagsStripOpen}
+            activeTag={mobileShell.activeTag}
+            {calendarVisible}
+            onOpenSchedule={(anchor) => toggleSchedule(anchor)}
+            onSelectTag={(tag) => {
+              cancelEditingTask();
+              mobileShell.selectTag(tag);
+            }}
+            onProjectNotesChange={(notes, projectId, originScope) =>
+              handleProjectNotesChange(notes, projectId, originScope)}
+            onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
+          />
 
-            {#if !inviteToken && activeRoute.kind === 'project' && projectById[activeRoute.id]}
-              {@const mProj = projectById[activeRoute.id]!}
-              {@const mProjShared = sharingStore.isShared('project', mProj.id, mProj.area_id)}
-              {@const mProjCount = sharingStore.getMemberCount('project', mProj.id, mProj.area_id)}
-              <div class="mob-share-row">
-                <button
-                  type="button"
-                  class="mob-share-btn"
-                  class:is-shared={mProjShared}
-                  data-testid="project-share-btn"
-                  aria-label={mProjShared ? `Share project (${mProjCount} members)` : 'Share project'}
-                  onclick={(e) => openShareForProject(mProj, e.currentTarget)}
-                >
-                  <Icon name="share" size={14} />
-                  <span>Share</span>
-                  {#if mProjShared && mProjCount > 0}
-                    <span class="mob-share-count" data-testid="share-member-count">{mProjCount}</span>
-                  {/if}
-                </button>
-              </div>
-            {:else if !inviteToken && activeRoute.kind === 'area' && areaById[activeRoute.id]}
-              {@const mArea = areaById[activeRoute.id]!}
-              {@const mAreaShared = sharingStore.isShared('area', mArea.id)}
-              {@const mAreaCount = sharingStore.getMemberCount('area', mArea.id)}
-              <div class="mob-share-row">
-                <button
-                  type="button"
-                  class="mob-share-btn"
-                  class:is-shared={mAreaShared}
-                  data-testid="area-share-btn"
-                  aria-label={mAreaShared ? `Share area (${mAreaCount} members)` : 'Share area'}
-                  onclick={(e) => openShareForArea(mArea, e.currentTarget)}
-                >
-                  <Icon name="share" size={14} />
-                  <span>Share</span>
-                  {#if mAreaShared && mAreaCount > 0}
-                    <span class="mob-share-count" data-testid="share-member-count">{mAreaCount}</span>
-                  {/if}
-                </button>
-              </div>
-            {/if}
+          {#if !inviteToken && activeRoute.kind === 'project' && projectById[activeRoute.id]}
+            {@const mProj = projectById[activeRoute.id]!}
+            {@const mProjShared = sharingStore.isShared('project', mProj.id, mProj.area_id)}
+            {@const mProjCount = sharingStore.getMemberCount('project', mProj.id, mProj.area_id)}
+            <div class="mob-share-row">
+              <button
+                type="button"
+                class="mob-share-btn"
+                class:is-shared={mProjShared}
+                data-testid="project-share-btn"
+                aria-label={mProjShared ? `Share project (${mProjCount} members)` : 'Share project'}
+                onclick={(e) => openShareForProject(mProj, e.currentTarget)}
+              >
+                <Icon name="share" size={14} />
+                <span>Share</span>
+                {#if mProjShared && mProjCount > 0}
+                  <span class="mob-share-count" data-testid="share-member-count">{mProjCount}</span>
+                {/if}
+              </button>
+            </div>
+          {:else if !inviteToken && activeRoute.kind === 'area' && areaById[activeRoute.id]}
+            {@const mArea = areaById[activeRoute.id]!}
+            {@const mAreaShared = sharingStore.isShared('area', mArea.id)}
+            {@const mAreaCount = sharingStore.getMemberCount('area', mArea.id)}
+            <div class="mob-share-row">
+              <button
+                type="button"
+                class="mob-share-btn"
+                class:is-shared={mAreaShared}
+                data-testid="area-share-btn"
+                aria-label={mAreaShared ? `Share area (${mAreaCount} members)` : 'Share area'}
+                onclick={(e) => openShareForArea(mArea, e.currentTarget)}
+              >
+                <Icon name="share" size={14} />
+                <span>Share</span>
+                {#if mAreaShared && mAreaCount > 0}
+                  <span class="mob-share-count" data-testid="share-member-count">{mAreaCount}</span>
+                {/if}
+              </button>
+            </div>
           {/if}
 
-          {#if mobileShell.viewOptions.selectMode && !preferencesOpen}
+          {#if mobileShell.viewOptions.selectMode}
             <MobileSelectBanner
               selectedCount={mobileSelectedIds.length}
               onDone={exitMobileSelectMode}
@@ -4653,7 +4658,7 @@
             />
           {/if}
 
-          {#if activeRoute.kind === 'upcoming' && !preferencesOpen}
+          {#if activeRoute.kind === 'upcoming'}
             <MobileUpcomingStrip
               {todayIso}
               tasks={viewTasks}
@@ -4715,26 +4720,6 @@
             token={inviteToken}
             onAccepted={handleInviteAccepted}
             onDismiss={dismissInviteView}
-          />
-        {:else if preferencesOpen}
-          <PreferencesView
-            backLabel={`Back to ${activeTitle}`}
-            {engineClient}
-            {todayIso}
-            {logMode}
-            taskCount={allTasks.filter((t) => !t.trashed_at).length}
-            projectCount={allProjects.filter((p) => !p.trashed_at).length}
-            areaCount={allAreas.length}
-            tagCount={allTags.length}
-            isOffline={pwaStore.isOffline}
-            offlineReady={pwaStore.offlineReady}
-            updateAvailable={pwaStore.updateAvailable}
-            onBack={() => (preferencesOpen = false)}
-            onChangeLogMode={(next) => setLogMode(next)}
-            onImported={refreshSnapshot}
-            onApplyUpdate={() => pwaStore.applyUpdate()}
-            onOpenAuth={(tab) => authStore.openAuthSheet(tab)}
-            onWipeLocalCache={handleWipeLocalCache}
           />
         {:else if shortcutsHubOpen}
           <ShortcutsHub
@@ -5426,6 +5411,31 @@
       shareSheetOpen = false;
       selectBuiltIn('today');
     }}
+  />
+{/if}
+
+{#if preferencesOpen}
+  <PreferencesView
+    presentation="modal"
+    initialCategory={preferencesInitialCategory}
+    backLabel={`Back to ${activeTitle}`}
+    {engineClient}
+    {todayIso}
+    {logMode}
+    taskCount={allTasks.filter((t) => !t.trashed_at).length}
+    projectCount={allProjects.filter((p) => !p.trashed_at).length}
+    areaCount={allAreas.length}
+    tagCount={allTags.length}
+    isOffline={pwaStore.isOffline}
+    offlineReady={pwaStore.offlineReady}
+    updateAvailable={pwaStore.updateAvailable}
+    onBack={closePreferencesView}
+    onClose={closePreferencesView}
+    onChangeLogMode={(next) => setLogMode(next)}
+    onImported={refreshSnapshot}
+    onApplyUpdate={() => pwaStore.applyUpdate()}
+    onOpenAuth={(tab) => authStore.openAuthSheet(tab)}
+    onWipeLocalCache={handleWipeLocalCache}
   />
 {/if}
 
