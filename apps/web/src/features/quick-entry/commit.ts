@@ -3,6 +3,7 @@ import type {
   ProcessingState,
   TaskParent,
 } from '../../lib/engine/client';
+import { sanitizeSingleLineTitle } from './context';
 import { sanitizeSourceUrl } from './dateUtils';
 import { finalizeCaptureTokens } from './parser';
 import type {
@@ -126,7 +127,7 @@ export async function commitSingleDraft(
   draft: QuickEntryDraft,
   ctx: CommitContext,
 ): Promise<CommitTaskResult | null> {
-  const rawTitle = draft.title.trim();
+  const rawTitle = sanitizeSingleLineTitle(draft.title).trim();
   if (!rawTitle) return null;
 
   const finalized = finalizeCaptureTokens(rawTitle, ctx.todayIso, ctx.projects, ctx.areas);

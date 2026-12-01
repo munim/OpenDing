@@ -39,7 +39,7 @@
     if (!open || !hostEl) return;
 
     // Preserve mobile-shell E2E selector contract while rendering the full QuickEntry mobile sheet
-    const titleInput = hostEl.querySelector<HTMLInputElement>('.qe-title');
+    const titleInput = hostEl.querySelector<HTMLTextAreaElement | HTMLInputElement>('.qe-title');
     if (titleInput) {
       titleInput.setAttribute('data-testid', 'mob-quick-entry-input');
     }
@@ -141,6 +141,15 @@
     border-radius: 22px 22px 0 0;
     max-width: 100%;
     width: 100%;
+  }
+
+  .mob-qe-host :global(.qe-card.qe-mode-sheet .qe-title) {
+    font-size: 17px;
+    line-height: 1.4;
+  }
+
+  .mob-qe-host :global(.qe-card.qe-mode-sheet .qe-foot) {
+    border-radius: 0;
   }
 
   .mob-qe-host :global(.qe-sheet-handle) {

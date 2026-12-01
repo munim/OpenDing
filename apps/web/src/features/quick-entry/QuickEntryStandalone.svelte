@@ -59,7 +59,7 @@
   let totalCommitted = $state(0);
   let dismissedCount = $state(0);
   let pickerOpen = $state(false);
-  let lastMeasuredWidth = 540;
+  let lastMeasuredWidth = 560;
   let lastMeasuredContentHeight = 0;
   let hudWrapEl = $state<HTMLDivElement | null>(null);
 
@@ -313,14 +313,14 @@
 
   .qe-standalone-hud-wrap {
     width: 100%;
-    max-width: 548px;
+    max-width: 560px;
     background: transparent;
   }
 
   .qe-standalone-loading,
   .qe-standalone-status {
     padding: 16px 20px;
-    border-radius: 15px;
+    border-radius: 16px;
     background: var(--card);
     border: 1px solid var(--popover-border);
     color: var(--muted);

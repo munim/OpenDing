@@ -1,9 +1,17 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import type { EngineClient, ViewSnapshot } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
   import { getSurfaceStackSize } from '../../lib/ui/surfaceStack';
   import { commitPasteBurstLines, commitSingleDraft, generateUuid } from './commit';
+  import {
+    cloneQuickEntryDest,
+    cloneQuickEntryWhen,
+    resolveInitialContextDest,
+    resolveInitialContextTags,
+    resolveInitialContextWhen,
+    sanitizeSingleLineTitle,
+  } from './context';
   import {
     formatEffortMinutes,
     formatHumanDate,
@@ -66,8 +74,10 @@
     prevEffortMinutes: number | null;
   }
 
+  const TITLE_MAX_HEIGHT = 180;
+
   function resolveInitialTitle(): string {
-    return initialContext?.title ?? '';
+    return sanitizeSingleLineTitle(initialContext?.title ?? '');
   }
 
   function resolveInitialNotes(): string {
@@ -75,7 +85,15 @@
   }
 
   function resolveInitialDest(): QuickEntryDefaultDest {
-    return initialContext?.defaultDest ?? 'inbox';
+    return resolveInitialContextDest(initialContext);
+  }
+
+  function resolveInitialWhen(): QuickEntryWhen | null {
+    return resolveInitialContextWhen(initialContext, todayIso);
+  }
+
+  function resolveInitialTags(): string[] {
+    return resolveInitialContextTags(initialContext, initialKnownTags);
   }
 
   function resolveInitialUrl(): string | null {
@@ -84,15 +102,33 @@
     return checked.ok ? checked.url : null;
   }
 
+  function computeInitialContextKey(): string {
+    return JSON.stringify({
+      title: initialContext?.title ?? null,
+      notes: initialContext?.notes ?? null,
+      sourceUrl: initialContext?.sourceUrl ?? null,
+      defaultDest: initialContext?.defaultDest ?? null,
+      projectId: initialContext?.projectId ?? null,
+      headingId: initialContext?.headingId ?? null,
+      areaId: initialContext?.areaId ?? null,
+      when: initialContext?.when ?? null,
+      inToday: initialContext?.inToday ?? null,
+      evening: initialContext?.evening ?? null,
+      tagIds: initialContext?.tagIds ?? null,
+      tags: initialContext?.tags ?? null,
+    });
+  }
+
   let title = $state(resolveInitialTitle());
   let notes = $state(resolveInitialNotes());
   let dest = $state<QuickEntryDefaultDest>(resolveInitialDest());
-  let when = $state<QuickEntryWhen | null>(null);
+  let when = $state<QuickEntryWhen | null>(resolveInitialWhen());
   let deadline = $state<string | null>(null);
-  let selectedTags = $state<string[]>([]);
+  let selectedTags = $state<string[]>(resolveInitialTags());
   let effortMinutes = $state<number | null>(null);
   let sourceUrl = $state<string | null>(resolveInitialUrl());
   let checklist = $state<QuickEntryChecklistStep[]>([]);
+  let lastAppliedContextKey = computeInitialContextKey();
 
   let sessionCapturedCount = $state(0);
   let burstLines = $state<string[]>([]);
@@ -105,13 +141,41 @@
   let activePickerAnchor = $state<HTMLElement | null>(null);
   let justClosedPicker = false;
 
-  let titleInputEl = $state<HTMLInputElement | null>(null);
+  let titleInputEl = $state<HTMLTextAreaElement | null>(null);
   let notesTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let checklistContainerEl = $state<HTMLDivElement | null>(null);
   let cardEl = $state<HTMLDivElement | null>(null);
 
   $effect(() => {
     onPickerOpenChange?.(openPicker !== null);
+  });
+
+  $effect(() => {
+    const nextContextKey = computeInitialContextKey();
+    if (nextContextKey === lastAppliedContextKey) return;
+    lastAppliedContextKey = nextContextKey;
+
+    untrack(() => {
+      title = resolveInitialTitle();
+      notes = resolveInitialNotes();
+      dest = resolveInitialDest();
+      when = resolveInitialWhen();
+      deadline = null;
+      selectedTags = resolveInitialTags();
+      effortMinutes = null;
+      sourceUrl = resolveInitialUrl();
+      checklist = [];
+      burstLines = [];
+      lastAbsorbUndo = null;
+      commitError = null;
+      openPicker = null;
+      activePickerAnchor = null;
+
+      void tick().then(() => {
+        autoGrowTitle();
+        autoGrowNotes();
+      });
+    });
   });
 
   const pickerForceMode = $derived<'auto' | 'popover' | 'sheet'>(
@@ -189,6 +253,25 @@
 
   const hasTitle = $derived(title.trim().length > 0);
 
+  function autoGrowTitle(): void {
+    if (!titleInputEl) return;
+    titleInputEl.style.height = 'auto';
+    if (!titleInputEl.value) {
+      titleInputEl.style.height = '';
+      titleInputEl.style.overflowY = 'hidden';
+      return;
+    }
+    const scrollHeight = titleInputEl.scrollHeight;
+    if (scrollHeight > 0) {
+      const nextHeight = Math.min(TITLE_MAX_HEIGHT, scrollHeight);
+      titleInputEl.style.height = `${nextHeight}px`;
+      titleInputEl.style.overflowY = scrollHeight > TITLE_MAX_HEIGHT ? 'auto' : 'hidden';
+    } else {
+      titleInputEl.style.height = '';
+      titleInputEl.style.overflowY = 'hidden';
+    }
+  }
+
   function autoGrowNotes(): void {
     if (!notesTextareaEl) return;
     notesTextareaEl.style.height = 'auto';
@@ -198,7 +281,32 @@
 
   onMount(() => {
     titleInputEl?.focus();
+    autoGrowTitle();
     autoGrowNotes();
+
+    let rafId: number | null = null;
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        autoGrowTitle();
+      });
+    }
+
+    let titleResizeObserver: ResizeObserver | null = null;
+    if (titleInputEl && typeof ResizeObserver !== 'undefined') {
+      titleResizeObserver = new ResizeObserver(() => {
+        autoGrowTitle();
+      });
+      titleResizeObserver.observe(titleInputEl);
+    }
+
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      titleResizeObserver?.disconnect();
+      titleResizeObserver = null;
+    };
   });
 
   function focusTitle(): void {
@@ -206,18 +314,11 @@
   }
 
   function cloneDest(d: QuickEntryDefaultDest): QuickEntryDefaultDest {
-    if (d === 'inbox') return 'inbox';
-    if ('areaId' in d) return { areaId: d.areaId };
-    return d.headingId ? { projectId: d.projectId, headingId: d.headingId } : { projectId: d.projectId };
+    return cloneQuickEntryDest(d);
   }
 
   function cloneWhen(w: QuickEntryWhen | null): QuickEntryWhen | null {
-    if (!w) return null;
-    return {
-      planning:
-        typeof w.planning === 'object' ? { scheduled: w.planning.scheduled } : w.planning,
-      evening_intent: w.evening_intent,
-    };
+    return cloneQuickEntryWhen(w);
   }
 
   function togglePicker(kind: QuickEntryPickerKind, anchor: HTMLElement): void {
@@ -263,11 +364,22 @@
   }
 
   function onTitleInput(event: Event): void {
-    const inputEl = event.currentTarget as HTMLInputElement;
-    const raw = inputEl.value;
+    const inputEl = event.currentTarget as HTMLTextAreaElement;
+    const rawInput = inputEl.value;
+    const hadNewlines = /[\r\n]/.test(rawInput);
+    const raw = hadNewlines ? sanitizeSingleLineTitle(rawInput) : rawInput;
     const prevSelStart = inputEl.selectionStart;
     const prevSelEnd = inputEl.selectionEnd;
     commitError = null;
+
+    if (hadNewlines) {
+      inputEl.value = raw;
+      if (prevSelStart !== null && prevSelEnd !== null) {
+        const clampedStart = Math.min(raw.length, prevSelStart);
+        const clampedEnd = Math.min(raw.length, prevSelEnd);
+        inputEl.setSelectionRange(clampedStart, clampedEnd);
+      }
+    }
 
     const absorbed = absorbCaptureTokens(raw, todayIso, projectMatchRefs, areaMatchRefs);
 
@@ -331,6 +443,7 @@
         );
         inputEl.setSelectionRange(nextStart, nextEnd);
       }
+      autoGrowTitle();
       return;
     }
 
@@ -338,11 +451,13 @@
       lastAbsorbUndo = null;
     }
     title = raw;
+    autoGrowTitle();
   }
 
   function onTitleKeydown(event: KeyboardEvent): void {
+    const inputEl = event.currentTarget as HTMLTextAreaElement;
+
     if (event.key === 'Backspace' && lastAbsorbUndo) {
-      const inputEl = event.currentTarget as HTMLInputElement;
       const selStart = inputEl.selectionStart ?? title.length;
       const selEnd = inputEl.selectionEnd ?? title.length;
       const collapsedAtEnd = selStart === selEnd && selEnd === title.length;
@@ -359,6 +474,7 @@
         effortMinutes = undo.prevEffortMinutes;
         title = undo.restoredTitle;
         inputEl.value = undo.restoredTitle;
+        autoGrowTitle();
         return;
       }
     }
@@ -370,14 +486,32 @@
       !event.metaKey &&
       !event.ctrlKey
     ) {
-      event.preventDefault();
-      notesTextareaEl?.focus();
-      return;
+      const selStart = inputEl.selectionStart ?? title.length;
+      const selEnd = inputEl.selectionEnd ?? title.length;
+      const isAtEnd = selStart === selEnd && selEnd === title.length;
+      const isSingleLine = !inputEl.scrollHeight || inputEl.scrollHeight <= 36;
+      if (isAtEnd || isSingleLine) {
+        event.preventDefault();
+        notesTextareaEl?.focus();
+        return;
+      }
     }
 
-    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+    if (event.key === 'Enter') {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
       event.preventDefault();
-      void handleCommit(false);
+      if (event.metaKey || event.ctrlKey) {
+        return;
+      }
+      if (event.shiftKey && !event.altKey) {
+        notesTextareaEl?.focus();
+        return;
+      }
+      if (!event.shiftKey && !event.altKey && openPicker === null) {
+        void handleCommit(false);
+      }
     }
   }
 
@@ -400,13 +534,33 @@
   function onTitlePaste(event: ClipboardEvent): void {
     const pastedText = event.clipboardData?.getData('text/plain') ?? '';
     if (!pastedText) return;
+    const inputEl = event.currentTarget as HTMLTextAreaElement;
     const parsedLines = splitPasteLines(pastedText);
+
     if (parsedLines.length >= 2) {
       event.preventDefault();
       burstLines = parsedLines;
       title = parsedLines[0];
+      inputEl.value = parsedLines[0];
+      autoGrowTitle();
       lastAbsorbUndo = null;
       commitError = null;
+      return;
+    }
+
+    if (/[\r\n]/.test(pastedText)) {
+      event.preventDefault();
+      const selStart = inputEl.selectionStart ?? title.length;
+      const selEnd = inputEl.selectionEnd ?? title.length;
+      const normalized = sanitizeSingleLineTitle(pastedText);
+      const nextRaw = `${title.slice(0, selStart)}${normalized}${title.slice(selEnd)}`;
+      const nextCaret = selStart + normalized.length;
+      title = nextRaw;
+      inputEl.value = nextRaw;
+      inputEl.setSelectionRange(nextCaret, nextCaret);
+      lastAbsorbUndo = null;
+      commitError = null;
+      autoGrowTitle();
     }
   }
 
@@ -494,9 +648,9 @@
     title = '';
     notes = '';
     dest = resolveInitialDest();
-    when = null;
+    when = resolveInitialWhen();
     deadline = null;
-    selectedTags = [];
+    selectedTags = resolveInitialContextTags(initialContext, allKnownTags);
     effortMinutes = null;
     sourceUrl = null;
     checklist = [];
@@ -506,7 +660,13 @@
     openPicker = null;
     activePickerAnchor = null;
 
+    if (titleInputEl) {
+      titleInputEl.value = '';
+      autoGrowTitle();
+    }
+
     void tick().then(() => {
+      autoGrowTitle();
       autoGrowNotes();
       titleInputEl?.focus();
     });
@@ -596,6 +756,7 @@
     checklist = [...checklist, ...newSteps];
     burstLines = [];
     await tick();
+    autoGrowTitle();
     titleInputEl?.focus();
   }
 
@@ -620,6 +781,7 @@
   }
 
   function onCardKeydown(event: KeyboardEvent): void {
+    if (event.isComposing || event.keyCode === 229) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
 
@@ -754,10 +916,10 @@
       <div class="qe-canvas">
         <div class="qe-row-top">
           <span class="qe-chk-ring" aria-hidden="true"></span>
-          <input
+          <textarea
             bind:this={titleInputEl}
             value={title}
-            type="text"
+            rows="1"
             class="qe-title"
             data-testid="qe-title"
             placeholder="New To-Do"
@@ -765,7 +927,7 @@
             oninput={onTitleInput}
             onkeydown={onTitleKeydown}
             onpaste={onTitlePaste}
-          />
+          ></textarea>
         </div>
 
         <textarea
@@ -817,7 +979,8 @@
         {#if burstLines.length >= 2}
           <div class="qe-burst-bar" data-testid="qe-burst-bar" role="region" aria-label="Pasted items">
             <span class="qe-burst-label" data-testid="qe-burst-label">
-              ✦ Pasted {burstLines.length} items
+              <Icon name="layers" size={12} />
+              <span>Pasted {burstLines.length} items</span>
             </span>
             <div class="qe-burst-acts">
               <button
@@ -862,6 +1025,7 @@
           <button
             type="button"
             class="qe-pill-btn qe-dest-quiet"
+            class:has-dest={dest !== 'inbox'}
             class:is-open={openPicker === 'dest'}
             data-testid="qe-dest-pill"
             title="Move to list (⇧⌘M)"
@@ -877,6 +1041,7 @@
             type="button"
             class="qe-pill-btn"
             class:filled={when !== null}
+            class:evening={Boolean(when?.evening_intent)}
             class:is-open={openPicker === 'when'}
             data-testid="qe-when-pill"
             title="Schedule When (⌘S · ⌘T Today · ⌘E Evening)"
@@ -1063,7 +1228,9 @@
         </div>
 
         <div class="qe-foot-acts">
-          <span class="qe-kbd-hint">⌘S when · ⇧⌘M list · ⌘↵ next · ↵ save</span>
+          <span class="qe-kbd-hint">
+            <kbd>⌘S</kbd> when · <kbd>⇧⌘M</kbd> list · <kbd>⌘↵</kbd> next · <kbd>↵</kbd> save
+          </span>
 
           {#if sessionCapturedCount > 0}
             <span class="qe-session-chip" data-testid="qe-session-chip" role="status" aria-live="polite">
@@ -1191,16 +1358,48 @@
 {/if}
 
 <style>
+  @keyframes qe-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes qe-card-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes qe-sheet-in {
+    from {
+      transform: translateY(16px);
+      opacity: 0.94;
+    }
+    to {
+      transform: translateY(0);
+      opacity: 1;
+    }
+  }
+
   .qe-backdrop {
     position: fixed;
     inset: 0;
     z-index: 40;
     display: grid;
     place-items: center;
-    padding: 20px;
+    padding: 20px 16px 10vh;
     background: var(--scrim);
-    backdrop-filter: blur(3px);
-    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    animation: qe-fade-in 120ms ease-out;
   }
 
   .qe-sheet-backdrop {
@@ -1211,28 +1410,29 @@
     align-items: flex-end;
     justify-content: center;
     background: var(--scrim);
-    backdrop-filter: blur(3px);
-    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    animation: qe-fade-in 140ms ease-out;
   }
 
   .qe-card {
-    width: min(548px, calc(100vw - 24px));
+    width: min(560px, calc(100vw - 32px));
     background: var(--card);
     color: var(--ink);
     border: 1px solid var(--popover-border);
-    border-radius: 15px;
-    box-shadow:
-      0 26px 64px -14px rgba(15, 23, 42, 0.28),
-      0 2px 10px rgba(15, 23, 42, 0.07);
+    border-radius: 16px;
+    box-shadow: var(--popover-shadow);
     overflow: visible;
     outline: none;
+    animation: qe-card-in 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .qe-card.qe-mode-standalone {
     width: 100%;
-    box-shadow:
-      0 6px 18px -4px rgba(0, 0, 0, 0.36),
-      0 1px 3px rgba(0, 0, 0, 0.22);
+    max-width: 560px;
+    border-radius: 16px;
+    box-shadow: var(--card-shadow);
+    animation: none;
   }
 
   .qe-card.qe-mode-sheet {
@@ -1243,6 +1443,7 @@
     border-right: 0;
     border-bottom: 0;
     padding-bottom: env(safe-area-inset-bottom, 0px);
+    animation: qe-sheet-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
   .qe-sheet-handle {
@@ -1264,15 +1465,15 @@
   }
 
   .qe-canvas {
-    padding: 18px 20px 12px;
+    padding: 20px 20px 14px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 6px;
   }
 
   .qe-row-top {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 11px;
   }
 
@@ -1280,24 +1481,44 @@
     width: 17px;
     height: 17px;
     border-radius: 5px;
-    border: 1.6px solid var(--muted-faint);
+    border: 1.6px solid var(--check);
     flex: none;
-    margin-top: 1px;
-    opacity: 0.78;
+    margin-top: 5px;
+    opacity: 0.88;
+    transition:
+      border-color 140ms ease,
+      opacity 140ms ease;
+  }
+
+  .qe-row-top:focus-within .qe-chk-ring {
+    border-color: var(--accent);
+    opacity: 1;
   }
 
   .qe-title {
+    display: block;
     flex: 1;
     min-width: 0;
+    width: 100%;
+    font-family: inherit;
     font-size: 16.5px;
     font-weight: 600;
-    letter-spacing: -0.01em;
+    line-height: 1.42;
+    letter-spacing: -0.012em;
     border: 0;
     outline: none;
     background: transparent;
     color: var(--ink);
     padding: 2px 0;
     margin: 0;
+    resize: none;
+    overflow-x: hidden;
+    overflow-y: hidden;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-height: 27px;
+    max-height: 180px;
   }
 
   .qe-title:focus-visible {
@@ -1310,13 +1531,14 @@
   }
 
   .qe-notes {
-    margin: 2px 0 4px 28px;
+    margin: 0 0 2px 28px;
     width: calc(100% - 28px);
     padding: 2px 0;
     min-height: 28px;
     border: 0;
     outline: none;
     background: transparent;
+    font-family: inherit;
     font-size: 14px;
     line-height: 1.5;
     color: var(--ink-soft);
@@ -1333,23 +1555,23 @@
   }
 
   .qe-cl-list {
-    margin: 2px 0 6px 28px;
+    margin: 2px 0 4px 28px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
   }
 
   .qe-cl-row {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
   }
 
   .qe-cl-dot {
     width: 12px;
     height: 12px;
     border-radius: 50%;
-    border: 1.4px solid var(--muted-faint);
+    border: 1.4px solid var(--check);
     flex: none;
   }
 
@@ -1359,7 +1581,8 @@
     border: 0;
     outline: none;
     background: transparent;
-    font-size: 13px;
+    font-family: inherit;
+    font-size: 13.5px;
     color: var(--ink);
     padding: 2px 0;
     margin: 0;
@@ -1373,20 +1596,29 @@
     font-size: 13px;
     line-height: 1;
     color: var(--muted-faint);
-    padding: 2px 5px;
+    padding: 2px 6px;
     border-radius: 5px;
+    transition:
+      color 120ms ease,
+      background-color 120ms ease;
   }
 
   .qe-cl-rm:hover {
     color: var(--danger);
+    background: var(--danger-soft);
+  }
+
+  .qe-cl-rm:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
   }
 
   .qe-burst-bar {
     margin: 4px 0 2px 28px;
-    padding: 6px 10px;
-    border-radius: 9px;
+    padding: 7px 10px;
+    border-radius: 10px;
     background: var(--accent-soft);
-    border: 1px solid var(--line);
+    border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1397,6 +1629,9 @@
   }
 
   .qe-burst-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     font-weight: 560;
     white-space: nowrap;
   }
@@ -1408,8 +1643,8 @@
   }
 
   .qe-burst-primary {
-    padding: 3px 9px;
-    border-radius: 6px;
+    padding: 4px 10px;
+    border-radius: 7px;
     font-size: 11.5px;
     font-weight: 620;
     background: var(--accent);
@@ -1418,8 +1653,8 @@
   }
 
   .qe-burst-secondary {
-    padding: 3px 9px;
-    border-radius: 6px;
+    padding: 4px 10px;
+    border-radius: 7px;
     font-size: 11.5px;
     font-weight: 560;
     background: var(--card);
@@ -1429,10 +1664,16 @@
   }
 
   .qe-burst-dismiss {
-    padding: 2px 5px;
+    padding: 2px 6px;
     font-size: 13px;
     color: var(--muted);
     line-height: 1;
+    border-radius: 5px;
+  }
+
+  .qe-burst-dismiss:hover {
+    color: var(--ink);
+    background: var(--row-hover);
   }
 
   .qe-error {
@@ -1443,13 +1684,18 @@
   }
 
   .qe-foot {
-    padding: 10px 18px 12px;
-    border-top: 1px solid var(--line-soft);
-    background: transparent;
+    padding: 11px 18px 13px;
+    border-top: 1px solid var(--line);
+    background: color-mix(in srgb, var(--rail) 46%, var(--card));
+    border-radius: 0 0 15px 15px;
     display: flex;
     flex-direction: column;
     gap: 10px;
     position: relative;
+  }
+
+  .qe-card.qe-mode-sheet .qe-foot {
+    border-radius: 0;
   }
 
   .qe-pill-bar {
@@ -1468,49 +1714,84 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 27px;
+    height: 28px;
     padding: 0 10px;
     border-radius: 999px;
     font-size: 12px;
     font-weight: 540;
     color: var(--muted);
-    background: var(--line-soft);
-    border: 1px solid transparent;
+    background: var(--card);
+    border: 1px solid var(--line);
     white-space: nowrap;
+    transition:
+      border-color 120ms ease,
+      color 120ms ease,
+      background-color 120ms ease;
   }
 
   .qe-pill-btn:hover {
     border-color: var(--card-border);
     color: var(--ink);
+    background: var(--line-soft);
+  }
+
+  .qe-pill-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
   }
 
   .qe-pill-btn.qe-dest-quiet {
-    background: var(--line-soft);
+    background: var(--card);
     color: var(--ink-soft);
     font-weight: 540;
   }
 
+  .qe-pill-btn.qe-dest-quiet.has-dest {
+    background: var(--line-soft);
+    border-color: var(--card-border);
+    color: var(--ink);
+    font-weight: 560;
+  }
+
   .qe-pill-btn.filled {
     background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
     color: var(--accent);
     font-weight: 580;
   }
 
+  .qe-pill-btn.filled:hover {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+    color: var(--accent);
+  }
+
+  .qe-pill-btn.filled.evening {
+    background: var(--twilight-glow);
+    border-color: var(--twilight-border);
+    color: var(--moon);
+  }
+
   .qe-pill-btn.is-open {
-    border-color: var(--card-border);
+    border-color: var(--focus);
   }
 
   .whisper-token {
     display: inline-flex;
     align-items: center;
-    height: 26px;
+    height: 28px;
     border-radius: 999px;
-    background: var(--line-soft);
+    background: var(--card);
     border: 1px solid var(--line);
     color: var(--ink-soft);
     font-size: 11.5px;
     font-weight: 540;
     overflow: hidden;
+    transition: border-color 120ms ease;
+  }
+
+  .whisper-token:hover {
+    border-color: var(--card-border);
   }
 
   .whisper-main {
@@ -1518,7 +1799,7 @@
     align-items: center;
     gap: 4px;
     height: 100%;
-    padding: 0 4px 0 8px;
+    padding: 0 4px 0 9px;
     border-radius: 0;
     color: inherit;
     font-size: inherit;
@@ -1529,6 +1810,12 @@
   .whisper-main:hover {
     background: transparent;
     color: var(--ink);
+  }
+
+  .whisper-main:focus-visible,
+  .whisper-x:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
 
   .whisper-hash {
@@ -1544,6 +1831,7 @@
     font-size: 12px;
     line-height: 1;
     color: var(--muted-faint);
+    transition: color 120ms ease;
   }
 
   .whisper-x:hover {
@@ -1552,16 +1840,20 @@
   }
 
   .ghost-meta-btn {
-    width: 27px;
-    height: 27px;
+    width: 28px;
+    height: 28px;
     padding: 0;
     display: inline-grid;
     place-items: center;
-    border-radius: 7px;
+    border-radius: 8px;
     color: var(--muted);
     background: transparent;
     border: 1px solid transparent;
     flex: none;
+    transition:
+      color 120ms ease,
+      background-color 120ms ease,
+      border-color 120ms ease;
   }
 
   .ghost-meta-btn:hover {
@@ -1569,9 +1861,15 @@
     background: var(--row-hover);
   }
 
+  .ghost-meta-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+
   .ghost-meta-btn.is-open {
     color: var(--accent);
     background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 24%, transparent);
   }
 
   .qe-foot-acts {
@@ -1583,11 +1881,26 @@
   }
 
   .qe-kbd-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: 11px;
     color: var(--muted-faint);
     margin-right: auto;
     letter-spacing: 0.01em;
     white-space: nowrap;
+  }
+
+  .qe-kbd-hint kbd {
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 560;
+    color: var(--muted);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0 4px;
+    line-height: 1.5;
   }
 
   .qe-session-chip {
@@ -1598,33 +1911,51 @@
     border-radius: 999px;
     font-size: 11px;
     font-weight: 620;
-    background: rgba(16, 185, 129, 0.14);
+    background: var(--mint-soft);
     color: var(--mint);
     white-space: nowrap;
   }
 
   .qe-next-btn {
-    height: 30px;
-    padding: 0 11px;
+    height: 31px;
+    padding: 0 12px;
     border-radius: 8px;
     font-size: 12px;
     font-weight: 560;
     color: var(--ink-soft);
-    background: var(--line-soft);
-    border: 1px solid var(--line);
+    background: var(--card);
+    border: 1px solid var(--card-border);
     white-space: nowrap;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition:
+      border-color 120ms ease,
+      color 120ms ease,
+      background-color 120ms ease,
+      opacity 120ms ease;
   }
 
   .qe-next-btn:hover:not(:disabled) {
-    border-color: var(--card-border);
+    border-color: var(--muted-faint);
     color: var(--ink);
+    background: var(--line-soft);
+  }
+
+  .qe-next-btn:focus-visible,
+  .qe-save-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  .qe-next-btn:disabled,
+  .qe-save-btn:disabled {
+    opacity: 0.46;
+    cursor: not-allowed;
   }
 
   .qe-save-btn {
-    height: 30px;
+    height: 31px;
     padding: 0 16px;
     border-radius: 8px;
     font-size: 12.5px;
@@ -1632,14 +1963,26 @@
     background: var(--accent);
     color: #ffffff;
     white-space: nowrap;
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.14);
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition:
+      background-color 120ms ease,
+      opacity 120ms ease;
   }
 
   .qe-save-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--accent) 88%, #000000);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .qe-backdrop,
+    .qe-sheet-backdrop,
+    .qe-card,
+    .qe-card.qe-mode-sheet {
+      animation: none;
+    }
   }
 
   @media (max-width: 780px) {
