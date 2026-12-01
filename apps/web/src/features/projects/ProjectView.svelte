@@ -11,6 +11,7 @@
   import type {
     Area,
     EngineClient,
+    OrderContext,
     OrderEntry,
     PlanningBucket,
     Project,
@@ -26,9 +27,22 @@
     type ChecklistItemEntity,
   } from '../checklists';
   import {
+    buildOrderMapForContext,
+    computeHeadingDropEdge,
+    computeItemReorderPositions,
+    finishHeadingDrag,
+    hasHeadingDragPayload,
+    isHeadingDragActive,
+    isHeadingDragBlockedTarget,
     isTaskDragActive,
+    onHeadingDragCleanup,
     onTaskDragCleanup,
     onTaskDragStateChange,
+    orderContextKey,
+    parseTransferHeadingDrag,
+    prepareHeadingDragTransfer,
+    sortHeadingsByOrderContext,
+    type DropEdge,
   } from '../dnd';
   import { MarkdownNotes } from '../notes';
   import { EditingPresenceBanner } from '../presence';
@@ -57,6 +71,7 @@
     dispatchCreateHeading,
     dispatchDuplicateProject,
     dispatchRenameHeading,
+    dispatchReorderHeadings,
     dispatchSetItemTags,
     dispatchTrashProject,
     dispatchUpdateProject,
@@ -221,8 +236,29 @@
 
   // Local fallback overrides for standalone unit tests without engineClient
   let localHeadings = $state<HeadingEntity[] | null>(null);
+  let localOrderEntries = $state<OrderEntry[] | null>(null);
   let localProjectOverride = $state<Project | null>(null);
   let localCompletedTaskIds = $state<Set<string>>(new Set());
+
+  // Heading drag-and-drop state (strictly isolated from task drag state)
+  let draggedHeadingId = $state<string | null>(null);
+  let headingDropTargetId = $state<string | null>(null);
+  let headingDropEdge = $state<DropEdge | null>(null);
+  let headingDragOriginBlocked = false;
+
+  function clearHeadingDragVisuals(): void {
+    draggedHeadingId = null;
+    headingDropTargetId = null;
+    headingDropEdge = null;
+  }
+
+  function handleHeadingPointerDownCapture(event: PointerEvent | MouseEvent): void {
+    headingDragOriginBlocked = isHeadingDragBlockedTarget(event.target);
+  }
+
+  function clearHeadingPointerOriginGuard(): void {
+    headingDragOriginBlocked = false;
+  }
 
   $effect(() => {
     const nextId = project?.id ?? null;
@@ -291,8 +327,10 @@
       renameHeadingBaseline = '';
       confirmCompleteOpen = false;
       localHeadings = null;
+      localOrderEntries = null;
       localProjectOverride = null;
       localCompletedTaskIds = new Set();
+      clearHeadingDragVisuals();
 
       titleBaseline = incomingTitle;
       titleDraft = incomingTitle;
@@ -326,6 +364,10 @@
       renamingHeadingId = null;
       renameHeadingDraft = '';
       renameHeadingBaseline = '';
+      clearHeadingDragVisuals();
+      if (isHeadingDragActive()) {
+        finishHeadingDrag();
+      }
       titleDraft = incomingTitle;
       titleBaseline = incomingTitle;
       notesDraft = incomingNotes;
@@ -359,6 +401,11 @@
     localHeadings = null;
   });
 
+  $effect(() => {
+    void orderEntries;
+    localOrderEntries = null;
+  });
+
   const activeProject = $derived(localProjectOverride ?? project);
   const planByTask = $derived(buildPlanMap(plans, userId));
   const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
@@ -385,10 +432,15 @@
       .filter((t): t is TagEntity => t !== undefined),
   );
 
+  const effectiveOrderEntries = $derived(localOrderEntries ?? orderEntries);
+
   const projectHeadings = $derived.by(() => {
     if (!activeProject) return [];
     const source = localHeadings ?? headings;
-    return source.filter((h) => h.project_id === activeProject.id && h.archived_at === null);
+    const active = source.filter(
+      (h) => h.project_id === activeProject.id && h.archived_at === null,
+    );
+    return sortHeadingsByOrderContext(active, effectiveOrderEntries, activeProject.id);
   });
 
   const projectAllNonLogged = $derived.by(() => {
@@ -875,6 +927,21 @@
     const unregisterDragCleanup = onTaskDragCleanup(() => {
       taskDragActive = false;
     });
+    const unregisterHeadingDragCleanup = onHeadingDragCleanup(() => {
+      clearHeadingDragVisuals();
+    });
+    const onWindowHeadingDragEnd = (): void => {
+      headingDragOriginBlocked = false;
+      if (isHeadingDragActive() || draggedHeadingId !== null || headingDropTargetId !== null) {
+        finishHeadingDrag();
+        clearHeadingDragVisuals();
+      }
+    };
+    window.addEventListener('dragend', onWindowHeadingDragEnd);
+    window.addEventListener('drop', onWindowHeadingDragEnd);
+    window.addEventListener('pointerup', clearHeadingPointerOriginGuard);
+    window.addEventListener('mouseup', clearHeadingPointerOriginGuard);
+    window.addEventListener('pointercancel', clearHeadingPointerOriginGuard);
     let bodyClassObserver: MutationObserver | null = null;
     if (
       typeof MutationObserver !== 'undefined' &&
@@ -917,8 +984,19 @@
     return () => {
       unregisterDragState();
       unregisterDragCleanup();
+      unregisterHeadingDragCleanup();
       bodyClassObserver?.disconnect();
       taskDragActive = false;
+      headingDragOriginBlocked = false;
+      clearHeadingDragVisuals();
+      if (isHeadingDragActive()) {
+        finishHeadingDrag();
+      }
+      window.removeEventListener('dragend', onWindowHeadingDragEnd);
+      window.removeEventListener('drop', onWindowHeadingDragEnd);
+      window.removeEventListener('pointerup', clearHeadingPointerOriginGuard);
+      window.removeEventListener('mouseup', clearHeadingPointerOriginGuard);
+      window.removeEventListener('pointercancel', clearHeadingPointerOriginGuard);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onPageShow);
@@ -1127,6 +1205,152 @@
     } catch (err) {
       toast.show(`Archive heading failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+
+  function handleHeadingDragStart(heading: HeadingEntity, event: DragEvent): void {
+    if (isReadOnly || !activeProject || renamingHeadingId === heading.id) {
+      headingDragOriginBlocked = false;
+      event.preventDefault();
+      return;
+    }
+    if (headingDragOriginBlocked || isHeadingDragBlockedTarget(event.target)) {
+      headingDragOriginBlocked = false;
+      event.preventDefault();
+      return;
+    }
+    headingDragOriginBlocked = false;
+    event.stopPropagation();
+    prepareHeadingDragTransfer(heading.id, activeProject.id, event);
+    draggedHeadingId = heading.id;
+    headingDropTargetId = null;
+    headingDropEdge = null;
+    if (typeof document !== 'undefined') {
+      document.body.classList.add('is-dragging-heading');
+    }
+  }
+
+  function handleHeadingDragOver(targetHeading: HeadingEntity, event: DragEvent): void {
+    if (isReadOnly || !activeProject) return;
+    if (!hasHeadingDragPayload(event.dataTransfer)) return;
+    const drag = parseTransferHeadingDrag(event.dataTransfer);
+    if (!drag || drag.projectId !== activeProject.id) return;
+    if (drag.headingId === targetHeading.id) {
+      if (headingDropTargetId === targetHeading.id) {
+        headingDropTargetId = null;
+        headingDropEdge = null;
+      }
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'move';
+    }
+    const targetEl = event.currentTarget as HTMLElement | null;
+    const edge = targetEl ? computeHeadingDropEdge(event.clientY, targetEl) : 'below';
+    headingDropTargetId = targetHeading.id;
+    headingDropEdge = edge;
+  }
+
+  function handleHeadingDragLeave(targetHeading: HeadingEntity, event: DragEvent): void {
+    if (headingDropTargetId !== targetHeading.id) return;
+    const currentTarget = event.currentTarget as HTMLElement | null;
+    const related = event.relatedTarget as Node | null;
+    if (currentTarget && related && currentTarget.contains(related)) {
+      return;
+    }
+    headingDropTargetId = null;
+    headingDropEdge = null;
+  }
+
+  async function handleHeadingDrop(targetHeading: HeadingEntity, event: DragEvent): Promise<void> {
+    if (isReadOnly || !activeProject) {
+      clearHeadingDragVisuals();
+      return;
+    }
+    if (!hasHeadingDragPayload(event.dataTransfer)) {
+      return;
+    }
+    const drag = parseTransferHeadingDrag(event.dataTransfer);
+    const targetEl = event.currentTarget as HTMLElement | null;
+    const edge =
+      headingDropTargetId === targetHeading.id && headingDropEdge
+        ? headingDropEdge
+        : targetEl
+          ? computeHeadingDropEdge(event.clientY, targetEl)
+          : 'below';
+
+    event.preventDefault();
+    event.stopPropagation();
+    finishHeadingDrag();
+    clearHeadingDragVisuals();
+
+    if (!drag || drag.projectId !== activeProject.id || drag.headingId === targetHeading.id) {
+      return;
+    }
+
+    const orderedHeadingIds = projectHeadings.map((h) => h.id);
+    const context: OrderContext = { project: activeProject.id };
+    const existingPositions = buildOrderMapForContext(effectiveOrderEntries, context);
+    const updates = computeItemReorderPositions({
+      orderedIds: orderedHeadingIds,
+      draggedIds: [drag.headingId],
+      targetItemId: targetHeading.id,
+      edge,
+      existingPositions,
+    });
+    if (updates.length === 0) return;
+
+    const targetCtxKey = orderContextKey(context);
+    const updatedIds = new Set(updates.map((u) => u.itemId));
+    const now = Date.now();
+    const nextEntries: OrderEntry[] = [
+      ...effectiveOrderEntries.filter(
+        (entry) =>
+          !(orderContextKey(entry.context) === targetCtxKey && updatedIds.has(entry.item_id)),
+      ),
+      ...updates.map((u) => ({
+        context,
+        item_id: u.itemId,
+        position: u.position,
+        updated_at: now,
+      })),
+    ];
+
+    const afterIds = sortHeadingsByOrderContext(
+      projectHeadings,
+      nextEntries,
+      activeProject.id,
+    ).map((h) => h.id);
+    if (
+      afterIds.length === orderedHeadingIds.length &&
+      afterIds.every((id, idx) => id === orderedHeadingIds[idx])
+    ) {
+      return;
+    }
+
+    try {
+      const dispatched = await dispatchReorderHeadings(engineClient, {
+        projectId: activeProject.id,
+        updates,
+      });
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        localOrderEntries = nextEntries;
+      }
+    } catch (err) {
+      toast.show(
+        `Reorder heading failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  function handleHeadingDragEnd(): void {
+    headingDragOriginBlocked = false;
+    finishHeadingDrag();
+    clearHeadingDragVisuals();
   }
 
   async function handleDuplicateProject(): Promise<void> {
@@ -1613,13 +1837,54 @@
 
   {#each projectHeadings as heading (heading.id)}
     {@const hTasks = projectActiveNow.filter((t) => getTaskHeadingId(t) === heading.id)}
+    {@const headingCanDrag = !isReadOnly && renamingHeadingId !== heading.id}
     <div
       class="proj-heading-group"
+      class:heading-dragging={draggedHeadingId === heading.id}
+      class:heading-drop-above={headingDropTargetId === heading.id && headingDropEdge === 'above'}
+      class:heading-drop-below={headingDropTargetId === heading.id && headingDropEdge === 'below'}
+      role="region"
+      aria-label={heading.title}
       data-heading-id={heading.id}
       data-heading-readonly={isReadOnly ? '' : undefined}
+      data-heading-drop-edge={headingDropTargetId === heading.id
+        ? (headingDropEdge ?? undefined)
+        : undefined}
       data-testid={`project-heading-section-${heading.id}`}
+      ondragenter={(e) => handleHeadingDragOver(heading, e)}
+      ondragover={(e) => handleHeadingDragOver(heading, e)}
+      ondragleave={(e) => handleHeadingDragLeave(heading, e)}
+      ondrop={(e) => void handleHeadingDrop(heading, e)}
     >
-      <div class="sec-head proj-sec-head">
+      <div
+        class="sec-head proj-sec-head"
+        class:heading-draggable={headingCanDrag}
+        role="group"
+        aria-label={`Heading: ${heading.title}`}
+        draggable={headingCanDrag}
+        data-testid={`project-heading-header-${heading.id}`}
+        onpointerdowncapture={handleHeadingPointerDownCapture}
+        onmousedowncapture={handleHeadingPointerDownCapture}
+        ondragstart={(e) => handleHeadingDragStart(heading, e)}
+        ondragend={handleHeadingDragEnd}
+      >
+        {#if headingCanDrag}
+          <span
+            class="heading-drag-grip"
+            data-testid={`heading-drag-grip-${heading.id}`}
+            aria-hidden="true"
+            title="Drag to reorder heading"
+          >
+            <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true">
+              <circle cx="2.5" cy="2.5" r="1.15" />
+              <circle cx="7.5" cy="2.5" r="1.15" />
+              <circle cx="2.5" cy="7" r="1.15" />
+              <circle cx="7.5" cy="7" r="1.15" />
+              <circle cx="2.5" cy="11.5" r="1.15" />
+              <circle cx="7.5" cy="11.5" r="1.15" />
+            </svg>
+          </span>
+        {/if}
         {#if renamingHeadingId === heading.id}
           <form
             class="rename-heading-form"
@@ -2282,6 +2547,35 @@
     padding: 4px 8px;
   }
 
+  .proj-heading-group {
+    position: relative;
+    border-radius: 6px;
+  }
+
+  .proj-heading-group.heading-dragging {
+    opacity: 0.45;
+  }
+
+  .proj-heading-group.heading-drop-above::before,
+  .proj-heading-group.heading-drop-below::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    border-radius: 999px;
+    background: var(--accent);
+    pointer-events: none;
+  }
+
+  .proj-heading-group.heading-drop-above::before {
+    top: -4px;
+  }
+
+  .proj-heading-group.heading-drop-below::after {
+    bottom: -4px;
+  }
+
   .sec-head {
     margin: 20px 0 8px;
     padding-bottom: 6px;
@@ -2290,6 +2584,45 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+
+  .proj-sec-head {
+    position: relative;
+  }
+
+  .proj-sec-head.heading-draggable {
+    cursor: grab;
+  }
+
+  .proj-sec-head.heading-draggable:active {
+    cursor: grabbing;
+  }
+
+  .heading-drag-grip {
+    position: absolute;
+    left: -15px;
+    top: 50%;
+    transform: translateY(-60%);
+    width: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted-faint);
+    opacity: 0;
+    cursor: grab;
+    user-select: none;
+    transition: opacity 0.12s ease;
+  }
+
+  .proj-sec-head:hover .heading-drag-grip,
+  .proj-sec-head:focus-within .heading-drag-grip {
+    opacity: 0.72;
+  }
+
+  @media (max-width: 780px) {
+    .heading-drag-grip {
+      display: none;
+    }
   }
 
   .project-heading {

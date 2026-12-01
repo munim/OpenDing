@@ -204,6 +204,7 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
   await expect(daytimeRows.nth(2)).toHaveAttribute('data-selected', 'true');
 
   // Toggle middle task off -> 2 selected
+  const middleTitle = (await daytimeRows.nth(1).locator('.spine-title').innerText()).trim();
   await daytimeRows.nth(1).click({ modifiers: [modKey] });
   await expect(page.getByTestId('selection-count')).toContainText('2 selected');
   await expect(daytimeRows.nth(1)).toHaveAttribute('data-selected', 'false');
@@ -215,7 +216,7 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
 
   // Only the unselected middle task remains in Today
   await expect(daytimeRows).toHaveCount(1);
-  await expect(daytimeRows.first()).toContainText('Second daytime task');
+  await expect(daytimeRows.first()).toContainText(middleTitle);
 
   // Single-step ⌘Z Undo restores BOTH scheduled tasks back into Today in one press
   await expect(page.getByTestId('dock-undo')).not.toBeDisabled();
@@ -436,6 +437,202 @@ test('desktop project heading DnD: empty heading Drop here, zero layout shift, h
   await expect(headingSection).toContainText('First heading task');
   await expect(headingSection).toContainText('Second heading task');
   await expect(unheadedList).toHaveCount(0);
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test('desktop project heading reorder DnD: moves heading with grouped tasks, preserves task order, isolates from task Drop here, and persists across reload', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Desktop 1360x880 check only');
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+  // 1. Create project
+  await page.getByTestId('new-list-trigger').click();
+  await page.getByTestId('rc-name').fill('Heading Reorder Project');
+  await page.getByTestId('rc-save').click();
+  await expect(page.getByTestId('special-view-project')).toContainText('Heading Reorder Project');
+
+  // 2. Create 3 headings: Discovery, Build, Launch (Launch remains empty to verify no "Drop here" on heading drag)
+  for (const title of ['Discovery', 'Build', 'Launch']) {
+    await page.getByTestId('proj-add-heading-inline').click();
+    await expect(page.getByTestId('inline-heading-form')).toBeVisible();
+    await page.getByTestId('inline-heading-input').fill(title);
+    await page.getByTestId('inline-heading-submit').click();
+  }
+
+  const headingSections = page.locator('[data-testid^="project-heading-section-"]');
+  await expect(headingSections).toHaveCount(3);
+
+  const getHeadingTitles = async (): Promise<string[]> =>
+    headingSections.locator('.heading-title-btn').evaluateAll((els) =>
+      els.map((el) => (el.textContent ?? '').trim()),
+    );
+
+  expect(await getHeadingTitles()).toEqual(['Discovery', 'Build', 'Launch']);
+
+  // 3. Add 2 tasks to Discovery and 2 tasks to Build (preserve relative order inside each)
+  for (const title of ['Disc Task 1', 'Disc Task 2', 'Build Task 1', 'Build Task 2']) {
+    await page.getByTestId('quick-capture-input').fill(title);
+    await page.getByTestId('quick-capture-submit').click();
+    await expect(page.getByTestId('project-unheaded-list')).toContainText(title);
+  }
+
+  const discoverySection = headingSections.filter({ hasText: 'Discovery' });
+  const buildSection = headingSections.filter({ hasText: 'Build' });
+  const launchSection = headingSections.filter({ hasText: 'Launch' });
+  const unheadedList = page.getByTestId('project-unheaded-list');
+
+  // Assign Disc Task 1 into empty Discovery dropzone, then Disc Task 2 below Disc Task 1
+  await unheadedList
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Disc Task 1' })
+    .dragTo(discoverySection.locator('[data-heading-dropzone]'));
+  await expect(discoverySection.getByTestId('engine-task-row')).toHaveCount(1);
+
+  const discRow1 = discoverySection
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Disc Task 1' });
+  const discRow1Box = (await discRow1.boundingBox())!;
+  await unheadedList
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Disc Task 2' })
+    .dragTo(discRow1, {
+      targetPosition: { x: discRow1Box.width / 2, y: discRow1Box.height - 4 },
+    });
+  await expect(discoverySection.getByTestId('engine-task-row')).toHaveCount(2);
+
+  // Assign Build Task 1 into empty Build dropzone, then Build Task 2 below Build Task 1
+  await unheadedList
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Build Task 1' })
+    .dragTo(buildSection.locator('[data-heading-dropzone]'));
+  await expect(buildSection.getByTestId('engine-task-row')).toHaveCount(1);
+
+  const buildRow1 = buildSection
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Build Task 1' });
+  const buildRow1Box = (await buildRow1.boundingBox())!;
+  await unheadedList
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Build Task 2' })
+    .dragTo(buildRow1, {
+      targetPosition: { x: buildRow1Box.width / 2, y: buildRow1Box.height - 4 },
+    });
+  await expect(buildSection.getByTestId('engine-task-row')).toHaveCount(2);
+
+  const getTasksInSection = async (section: ReturnType<typeof page.locator>): Promise<string[]> =>
+    section
+      .getByTestId('engine-task-row')
+      .locator('.spine-title')
+      .evaluateAll((els) => els.map((el) => (el.textContent ?? '').trim()));
+
+  const discOrderBefore = await getTasksInSection(discoverySection);
+  const buildOrderBefore = await getTasksInSection(buildSection);
+  expect(discOrderBefore).toEqual(['Disc Task 1', 'Disc Task 2']);
+  expect(buildOrderBefore).toEqual(['Build Task 1', 'Build Task 2']);
+
+  // 4. Dragging from .archive-heading-btn must NOT initiate heading drag or reorder headings
+  const discoveryHeader = discoverySection.locator('.proj-sec-head');
+  const buildHeader = buildSection.locator('.proj-sec-head');
+  const launchDropzone = launchSection.locator('[data-heading-dropzone]');
+  const discoveryArchiveBtn = discoverySection.locator('.archive-heading-btn');
+
+  await discoveryHeader.hover();
+  const archiveBtnBox = (await discoveryArchiveBtn.boundingBox())!;
+  const buildHeadBox = (await buildHeader.boundingBox())!;
+
+  await page.mouse.move(
+    archiveBtnBox.x + archiveBtnBox.width / 2,
+    archiveBtnBox.y + archiveBtnBox.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    buildHeadBox.x + buildHeadBox.width / 2,
+    buildHeadBox.y + buildHeadBox.height - 4,
+    { steps: 10 },
+  );
+  await expect(page.locator('body')).not.toHaveClass(/is-dragging-heading/);
+  await expect(buildSection).not.toHaveClass(/heading-drop-(above|below)/);
+  await page.mouse.up();
+  expect(await getHeadingTitles()).toEqual(['Discovery', 'Build', 'Launch']);
+
+  // 5. Drag Discovery heading header over Build heading header (lower half -> insert below Build)
+  const discHeadBox = (await discoveryHeader.boundingBox())!;
+
+  await page.mouse.move(
+    discHeadBox.x + discHeadBox.width / 2,
+    discHeadBox.y + discHeadBox.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    buildHeadBox.x + buildHeadBox.width / 2,
+    buildHeadBox.y + buildHeadBox.height - 4,
+    { steps: 10 },
+  );
+
+  // Heading drag must show drop-below indicator on Build and NEVER activate task "Drop here" on Launch
+  await expect(page.locator('body')).toHaveClass(/is-dragging-heading/);
+  await expect(page.locator('body')).not.toHaveClass(/is-dragging-task/);
+  await expect(buildSection).toHaveClass(/heading-drop-below/);
+  await expect(launchDropzone).toHaveText('No active tasks under this heading.');
+  await expect(launchDropzone).not.toHaveClass(/heading-drop-ready/);
+
+  await page.mouse.up();
+
+  // 5. Verify headings reordered to [Build, Discovery, Launch] and cleanup completed
+  await expect(page.locator('body')).not.toHaveClass(/is-dragging-heading/);
+  await expect(buildSection).not.toHaveClass(/heading-drop-below/);
+  await expect.poll(getHeadingTitles).toEqual(['Build', 'Discovery', 'Launch']);
+
+  // Verify grouped tasks stayed with their heading in original relative order
+  expect(await getTasksInSection(headingSections.filter({ hasText: 'Build' }))).toEqual(
+    buildOrderBefore,
+  );
+  expect(await getTasksInSection(headingSections.filter({ hasText: 'Discovery' }))).toEqual(
+    discOrderBefore,
+  );
+
+  // 6. Reload page and verify heading order + grouped task order persist
+  await page.reload();
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+  // Navigate back to project if reload landed on default view
+  if (!(await page.getByTestId('special-view-project').isVisible().catch(() => false))) {
+    await page.getByRole('button', { name: /Heading Reorder Project/ }).click();
+  }
+  await expect(page.getByTestId('special-view-project')).toContainText('Heading Reorder Project');
+  await expect(headingSections).toHaveCount(3);
+  await expect.poll(getHeadingTitles).toEqual(['Build', 'Discovery', 'Launch']);
+  expect(await getTasksInSection(headingSections.filter({ hasText: 'Build' }))).toEqual(
+    buildOrderBefore,
+  );
+  expect(await getTasksInSection(headingSections.filter({ hasText: 'Discovery' }))).toEqual(
+    discOrderBefore,
+  );
+
+  // 7. Clicking the heading title to rename still works cleanly alongside draggable header
+  const launchTitleBtn = headingSections
+    .filter({ hasText: 'Launch' })
+    .locator('.heading-title-btn');
+  await launchTitleBtn.click();
+  const launchRenameInput = page.locator('.rename-heading-input');
+  await expect(launchRenameInput).toBeVisible();
+  await launchRenameInput.fill('Launch Ready');
+  await launchRenameInput.press('Enter');
+  await expect.poll(getHeadingTitles).toEqual(['Build', 'Discovery', 'Launch Ready']);
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
