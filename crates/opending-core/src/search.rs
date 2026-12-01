@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{AreaId, ChecklistItemId, HeadingId, ProjectId, TagId, TaskId};
-use crate::query::visibility::CompiledTagFilter;
+use crate::query::visibility::{
+    CompiledTagFilter, build_archived_heading_set, is_in_archived_heading_from_set,
+};
 use crate::reducer::WorkspaceState;
 use crate::wire::SearchMode;
 
@@ -481,21 +483,26 @@ pub fn search(state: &WorkspaceState, query: &SearchQuery) -> SearchResults {
             }
         }
         if matches!(query.tab, CommandPaletteTab::All | CommandPaletteTab::Todos) {
+            let archived_headings = build_archived_heading_set(state);
             for task in state.tasks.values() {
-                if task.is_trashed() || (task.is_logged() && !include_logbook) {
+                let is_logged = task.is_logged();
+                if task.is_trashed()
+                    || (is_logged && !include_logbook)
+                    || (!is_logged && is_in_archived_heading_from_set(task, &archived_headings))
+                {
                     continue;
                 }
                 if tag_filter.matches_task(state, task) {
                     hits.push(SearchHit {
                         kind: SearchHitKind::Task { task_id: task.id },
                         title: task.title.clone(),
-                        score: if task.is_logged() { 300 } else { 500 },
-                        match_source: if task.is_logged() {
+                        score: if is_logged { 300 } else { 500 },
+                        match_source: if is_logged {
                             MatchSource::Logbook
                         } else {
                             MatchSource::Title
                         },
-                        is_logged: task.is_logged(),
+                        is_logged,
                         snippet: None,
                     });
                 }
@@ -674,6 +681,7 @@ pub fn search(state: &WorkspaceState, query: &SearchQuery) -> SearchResults {
 
     // 7. Tasks (active titles in Stage 1; + notes, checklist items, and Logbook in Stage 2)
     if include_todos {
+        let archived_headings = build_archived_heading_set(state);
         // In Stage 2, scan checklist items in a single O(C) pass and index best match per task.
         let mut checklist_matches: HashMap<TaskId, (u32, ChecklistItemId, String)> = HashMap::new();
         if is_deep && !state.checklist_items.is_empty() {
@@ -695,7 +703,9 @@ pub fn search(state: &WorkspaceState, query: &SearchQuery) -> SearchResults {
                 continue;
             }
             let is_logged = task.is_logged();
-            if is_logged && !include_logbook {
+            if (is_logged && !include_logbook)
+                || (!is_logged && is_in_archived_heading_from_set(task, &archived_headings))
+            {
                 continue;
             }
             if !tag_filter.is_empty() && !tag_filter.matches_task(state, task) {
@@ -1790,5 +1800,196 @@ mod tests {
         assert!(deep_logged_proj.hits[0].is_logged);
         assert_eq!(deep_logged_proj.hits[0].match_source, MatchSource::Logbook);
         assert!(deep_logged_proj.matched_task_ids().is_empty());
+    }
+
+    #[test]
+    fn archived_heading_tasks_excluded_from_search_and_restored_on_unarchive() {
+        let (mut state, _, project_id, _, _, tag_id) = sample_state();
+        let user = UserId::new();
+        let archived_heading_id = HeadingId::new();
+        state.headings.insert(
+            archived_heading_id,
+            Heading {
+                id: archived_heading_id,
+                project_id,
+                title: "ArchivedPhaseHeading".to_string(),
+                archived_at: Some(ts(200)),
+                created_at: ts(100),
+                updated_at: ts(200),
+            },
+        );
+
+        let hidden_task_id = TaskId::new();
+        state.tasks.insert(
+            hidden_task_id,
+            Task {
+                id: hidden_task_id,
+                title: "TuckedArchivedTask".to_string(),
+                notes: "secret-archived-note-needle".to_string(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(archived_heading_id),
+                }),
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                lifecycle: LifecycleState::Open,
+                logged_at: None,
+                trashed_at: None,
+                completed_by: None,
+                repeat_occurrence: None,
+                tag_ids: vec![tag_id],
+                created_by: user,
+                updated_by: user,
+                created_at: ts(150),
+                updated_at: ts(150),
+            },
+        );
+
+        let checklist_id = ChecklistItemId::new();
+        state.checklist_items.insert(
+            checklist_id,
+            crate::model::ChecklistItem {
+                id: checklist_id,
+                task_id: hidden_task_id,
+                text: "tucked-checklist-needle".to_string(),
+                completed: false,
+                created_at: ts(151),
+                updated_at: ts(151),
+            },
+        );
+
+        // A logged task whose heading was later archived remains searchable in Logbook (Stage 2).
+        let logged_in_archived_id = TaskId::new();
+        state.tasks.insert(
+            logged_in_archived_id,
+            Task {
+                id: logged_in_archived_id,
+                title: "LoggedArchivedHeadingTask".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(archived_heading_id),
+                }),
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                lifecycle: LifecycleState::Completed { at: ts(160) },
+                logged_at: Some(ts(161)),
+                trashed_at: None,
+                completed_by: Some(user),
+                repeat_occurrence: None,
+                tag_ids: vec![tag_id],
+                created_by: user,
+                updated_by: user,
+                created_at: ts(140),
+                updated_at: ts(161),
+            },
+        );
+
+        // Excluded from Stage 1 QuickFind, Stage 2 DeepSearch (title, notes, checklist), and tag-filter-only search.
+        assert!(
+            quick_find(&state, "TuckedArchivedTask", CommandPaletteTab::All)
+                .hits
+                .is_empty()
+        );
+        assert!(
+            continue_search(&state, "TuckedArchivedTask", CommandPaletteTab::All)
+                .hits
+                .is_empty()
+        );
+        assert!(
+            continue_search(
+                &state,
+                "secret-archived-note-needle",
+                CommandPaletteTab::Todos
+            )
+            .hits
+            .is_empty()
+        );
+        assert!(
+            continue_search(&state, "tucked-checklist-needle", CommandPaletteTab::Todos)
+                .hits
+                .is_empty()
+        );
+
+        let tag_quick = search(
+            &state,
+            &SearchQuery::quick_find("", CommandPaletteTab::Todos).with_tags(vec![tag_id]),
+        );
+        assert!(!tag_quick.matched_task_ids().contains(&hidden_task_id));
+        assert!(
+            !tag_quick
+                .matched_task_ids()
+                .contains(&logged_in_archived_id)
+        );
+
+        let tag_deep = search(
+            &state,
+            &SearchQuery::continue_search("", CommandPaletteTab::Todos).with_tags(vec![tag_id]),
+        );
+        assert!(!tag_deep.matched_task_ids().contains(&hidden_task_id));
+        assert!(tag_deep.matched_task_ids().contains(&logged_in_archived_id));
+
+        // Logged task in archived heading excluded from Stage 1, found in Stage 2 Logbook.
+        assert!(
+            quick_find(
+                &state,
+                "LoggedArchivedHeadingTask",
+                CommandPaletteTab::Todos
+            )
+            .hits
+            .is_empty()
+        );
+        let deep_logged = continue_search(
+            &state,
+            "LoggedArchivedHeadingTask",
+            CommandPaletteTab::Todos,
+        );
+        assert_eq!(deep_logged.matched_task_ids(), vec![logged_in_archived_id]);
+        assert_eq!(deep_logged.hits[0].match_source, MatchSource::Logbook);
+
+        // UnarchiveHeading restores the task across QuickFind, DeepSearch, and tag-filter-only search.
+        crate::reducer::apply_action(
+            &mut state,
+            crate::action::DomainAction::UnarchiveHeading {
+                heading_id: archived_heading_id,
+            },
+            crate::action::ActionMetadata {
+                op_id: crate::model::OpId::new(),
+                actor_id: crate::model::ActorId::from_uuid(user.as_uuid()),
+                actor_type: crate::model::ActorType::Human,
+                timestamp_ms: ts(300),
+            },
+        )
+        .expect("unarchive heading");
+
+        assert_eq!(
+            quick_find(&state, "TuckedArchivedTask", CommandPaletteTab::Todos).matched_task_ids(),
+            vec![hidden_task_id]
+        );
+        assert_eq!(
+            continue_search(
+                &state,
+                "secret-archived-note-needle",
+                CommandPaletteTab::Todos
+            )
+            .matched_task_ids(),
+            vec![hidden_task_id]
+        );
+        assert_eq!(
+            continue_search(&state, "tucked-checklist-needle", CommandPaletteTab::Todos)
+                .matched_task_ids(),
+            vec![hidden_task_id]
+        );
+        let tag_quick_after = search(
+            &state,
+            &SearchQuery::quick_find("", CommandPaletteTab::Todos).with_tags(vec![tag_id]),
+        );
+        assert!(tag_quick_after.matched_task_ids().contains(&hidden_task_id));
     }
 }

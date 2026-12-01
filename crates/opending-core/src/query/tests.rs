@@ -1038,6 +1038,31 @@ fn archived_heading_contains_all_tasks_hides_across_views_and_unarchive_restores
     );
     t_arch_inbox.created_at = ts(14);
 
+    let mut t_arch_trashed = make_task(
+        user,
+        "Archived Trashed task",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: Some(archived_hid),
+        }),
+    );
+    t_arch_trashed.trashed_at = Some(ts(400));
+    t_arch_trashed.created_at = ts(15);
+
+    let mut t_arch_logged = make_task(
+        user,
+        "Archived Logged task",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: Some(archived_hid),
+        }),
+    );
+    t_arch_logged.lifecycle = LifecycleState::Completed { at: ts(410) };
+    t_arch_logged.logged_at = Some(ts(420));
+    t_arch_logged.created_at = ts(16);
+
     let id_unheaded = t_unheaded.id;
     let id_active_headed = t_active_headed.id;
     let id_area_direct = t_area_direct.id;
@@ -1046,6 +1071,8 @@ fn archived_heading_contains_all_tasks_hides_across_views_and_unarchive_restores
     let id_arch_someday = t_arch_someday.id;
     let id_arch_completed = t_arch_completed.id;
     let id_arch_inbox = t_arch_inbox.id;
+    let id_arch_trashed = t_arch_trashed.id;
+    let id_arch_logged = t_arch_logged.id;
 
     for t in [
         t_unheaded,
@@ -1056,6 +1083,8 @@ fn archived_heading_contains_all_tasks_hides_across_views_and_unarchive_restores
         t_arch_someday,
         t_arch_completed,
         t_arch_inbox,
+        t_arch_trashed,
+        t_arch_logged,
     ] {
         state.tasks.insert(t.id, t);
     }
@@ -1233,6 +1262,36 @@ fn archived_heading_contains_all_tasks_hides_across_views_and_unarchive_restores
     assert_eq!(summary.upcoming_count, 0);
     assert_eq!(summary.someday_task_count, 0);
     assert_eq!(summary.anytime_count, 3);
+
+    // Trashed and logged tasks under an archived heading stay excluded from `archived_headings`
+    // and remain visible in Trash and Logbook respectively.
+    let ViewResult::Trash(trash_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Trash), today)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        trash_view
+            .tasks
+            .iter()
+            .map(|t| t.task_id)
+            .collect::<Vec<_>>(),
+        vec![id_arch_trashed]
+    );
+
+    let ViewResult::Logbook(logbook_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Logbook), today)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        logbook_view
+            .tasks
+            .iter()
+            .map(|t| t.task_id)
+            .collect::<Vec<_>>(),
+        vec![id_arch_logged]
+    );
 
     // 3. Unarchiving restores the heading and all its tasks across ProjectView and smart views.
     state.headings.get_mut(&archived_hid).unwrap().archived_at = None;

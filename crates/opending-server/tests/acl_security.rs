@@ -2,9 +2,9 @@ mod common;
 
 use common::{TestServer, WS_TIMEOUT, make_op, make_op_with_type};
 use opending_core::{
-    ActorType, AreaId, CalendarDate, ChecklistItemId, DomainAction, FieldPatch, OrderContext,
-    OrderKey, PlanningBucket, ProcessingState, ProjectId, PurgeTarget, ShareRole, TaskId,
-    TaskParent, Timestamp,
+    ActorType, AreaId, CalendarDate, ChecklistItemId, DomainAction, FieldPatch, HeadingId,
+    OrderContext, OrderKey, PlanningBucket, ProcessingState, ProjectId, PurgeTarget, ShareRole,
+    TaskId, TaskParent, Timestamp,
 };
 use opending_server::realtime::LiveDeltaEvent;
 use opending_server::sharing::{CreateInviteInput, ResourceType};
@@ -22,6 +22,7 @@ async fn viewer_blocked_from_shared_mutations_but_allowed_personal_today_plan() 
     let ts = 1_750_100_000_000_i64;
 
     let project_id = ProjectId::new();
+    let heading_id = HeadingId::new();
     let task_id = TaskId::new();
     let checklist_id = ChecklistItemId::new();
 
@@ -48,6 +49,22 @@ async fn viewer_blocked_from_shared_mutations_but_allowed_personal_today_plan() 
                     alice.id,
                     ts + 1,
                     2,
+                    DomainAction::CreateHeading {
+                        heading_id,
+                        project_id,
+                        title: "Archived Section".to_string(),
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 2,
+                    3,
+                    DomainAction::ArchiveHeading { heading_id },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 3,
+                    4,
                     DomainAction::CreateTask {
                         task_id,
                         title: "Read-only shared task".to_string(),
@@ -66,8 +83,8 @@ async fn viewer_blocked_from_shared_mutations_but_allowed_personal_today_plan() 
                 ),
                 make_op(
                     alice.id,
-                    ts + 2,
-                    3,
+                    ts + 4,
+                    5,
                     DomainAction::UpsertChecklistItem {
                         item_id: checklist_id,
                         task_id,
@@ -172,11 +189,17 @@ async fn viewer_blocked_from_shared_mutations_but_allowed_personal_today_plan() 
                 tag_ids: vec![],
             },
         ),
+        make_op(
+            viewer.id,
+            ts + 17,
+            8,
+            DomainAction::UnarchiveHeading { heading_id },
+        ),
     ];
 
     let resp = server.push(&viewer.pat, "viewer-dev", hostile_ops).await;
     assert!(resp.accepted_op_ids.is_empty());
-    assert_eq!(resp.rejected.len(), 7);
+    assert_eq!(resp.rejected.len(), 8);
     assert!(resp.rejected.iter().all(|r| r.code == "permission_denied"));
 
     // Viewer cannot invite or manage shares.
@@ -243,6 +266,13 @@ async fn viewer_blocked_from_shared_mutations_but_allowed_personal_today_plan() 
     assert_eq!(task.title, "Read-only shared task");
     assert_eq!(task.notes, "Original notes");
     assert!(task.trashed_at.is_none());
+    let heading = alice_snap
+        .entities
+        .headings
+        .iter()
+        .find(|h| h.id == heading_id)
+        .unwrap();
+    assert!(heading.archived_at.is_some());
 }
 
 #[tokio::test]
