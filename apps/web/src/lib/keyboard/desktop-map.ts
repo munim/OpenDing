@@ -101,6 +101,14 @@ export const WEB_SHORTCUT_MAP: ShortcutMapDefinition = {
   mode: 'web',
   label: 'Web Browser-Safe',
   bindings: [
+    // Creation
+    {
+      id: 'quick-entry',
+      group: 'creation',
+      keys: ['Ctrl+Space'],
+      description: 'Open Quick Entry',
+    },
+
     // Navigation & Search
     {
       id: 'quick-find',
@@ -217,6 +225,12 @@ export const DESKTOP_SHORTCUT_MAP: ShortcutMapDefinition = {
   label: 'Desktop Native',
   bindings: [
     // Creation
+    {
+      id: 'quick-entry',
+      group: 'creation',
+      keys: ['Ctrl+Space'],
+      description: 'Open Quick Entry',
+    },
     {
       id: 'new-task',
       group: 'creation',

@@ -2,7 +2,7 @@
   import { onMount, tick, untrack } from 'svelte';
   import type { EngineClient, ViewSnapshot } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
-  import { getSurfaceStackSize } from '../../lib/ui/surfaceStack';
+  import { getSurfaceStackSize, registerSurfaceLayer } from '../../lib/ui/surfaceStack';
   import { commitPasteBurstLines, commitSingleDraft, generateUuid } from './commit';
   import {
     cloneQuickEntryDest,
@@ -146,8 +146,47 @@
   let checklistContainerEl = $state<HTMLDivElement | null>(null);
   let cardEl = $state<HTMLDivElement | null>(null);
 
+  const initialPreviouslyFocused =
+    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  let modalLayerDepth = $state<number | null>(null);
+  const modalZIndex = $derived(modalLayerDepth === null ? 40 : 44 + modalLayerDepth * 2);
+
   $effect(() => {
     onPickerOpenChange?.(openPicker !== null);
+  });
+
+  $effect(() => {
+    if (mode !== 'modal' || typeof window === 'undefined') return;
+
+    const registration = registerSurfaceLayer({
+      id: Symbol('QuickEntryModal'),
+      close: () => {
+        if (justClosedPicker || openPicker !== null) return;
+        onClose();
+      },
+      onEscape: () => {
+        if (openPicker !== null) return;
+        onClose();
+      },
+      containsTarget: (target) =>
+        target instanceof Node && cardEl !== null && cardEl.contains(target),
+      containsAnchor: () => false,
+    });
+    modalLayerDepth = registration.getDepth();
+
+    return () => {
+      registration.unregister();
+      modalLayerDepth = null;
+      if (
+        initialPreviouslyFocused &&
+        typeof document !== 'undefined' &&
+        document.contains(initialPreviouslyFocused)
+      ) {
+        initialPreviouslyFocused.focus();
+      }
+    };
   });
 
   $effect(() => {
@@ -870,13 +909,15 @@
     if (event.key !== 'Escape') return;
     if (event.defaultPrevented) return;
     // FloatingSurface registers on surfaceStack and handles Escape in capture phase.
-    // Only dismiss Quick Entry when no sub-picker surface is open.
-    if (openPicker !== null || getSurfaceStackSize() > 0) return;
+    // Only dismiss Quick Entry when no sub-picker surface is open above it.
+    const maxAllowedStackSize = modalLayerDepth === null ? 0 : modalLayerDepth + 1;
+    if (openPicker !== null || getSurfaceStackSize() > maxAllowedStackSize) return;
     event.preventDefault();
     onClose();
   }
 
   function onBackdropPointerdown(event: PointerEvent): void {
+    if (modalLayerDepth !== null) return;
     if (justClosedPicker) return;
     if (event.target === event.currentTarget && openPicker === null) {
       onClose();
@@ -1338,6 +1379,7 @@
 {#if mode === 'modal'}
   <div
     class="qe-backdrop"
+    style:z-index={modalZIndex}
     data-testid="qe-backdrop"
     role="presentation"
     onpointerdown={onBackdropPointerdown}
@@ -1650,6 +1692,11 @@
     background: var(--accent);
     color: #ffffff;
     white-space: nowrap;
+  }
+
+  .qe-burst-primary:hover:not(:disabled) {
+    background: var(--accent);
+    filter: brightness(0.94);
   }
 
   .qe-burst-secondary {
@@ -1973,7 +2020,13 @@
   }
 
   .qe-save-btn:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--accent) 88%, #000000);
+    background: var(--accent);
+    filter: brightness(0.94);
+  }
+
+  :global([data-theme='graphite']) .qe-save-btn,
+  :global([data-theme='graphite']) .qe-burst-primary {
+    color: #0b1220;
   }
 
   @media (prefers-reduced-motion: reduce) {

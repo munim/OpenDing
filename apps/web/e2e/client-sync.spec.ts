@@ -474,8 +474,16 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
 
     // 1. Live <500ms WS propagation from Context A -> Context B
     const liveTaskTitle = 'Live WS Sync Task Alpha';
-    const captureInputA = pageA.getByTestId('quick-capture-input');
-    await captureInputA.fill(liveTaskTitle);
+    let submitBtnA = pageA.getByTestId('quick-capture-submit');
+    if (isMobile) {
+      const captureInputA = pageA.getByTestId('quick-capture-input');
+      await captureInputA.fill(liveTaskTitle);
+    } else {
+      await pageA.getByTestId('quick-entry-trigger').click();
+      await expect(pageA.getByTestId('qe-card')).toBeVisible();
+      await pageA.getByTestId('qe-title').fill(liveTaskTitle);
+      submitBtnA = pageA.getByTestId('qe-save');
+    }
 
     const taskOnA = pageA.getByTestId('inbox-task-list').getByText(liveTaskTitle, { exact: true });
     const taskOnB = pageB.getByTestId('inbox-task-list').getByText(liveTaskTitle, { exact: true });
@@ -483,7 +491,7 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
     // Record the exact timestamp when the click lands on Context A's submit button so
     // Playwright's pre-click actionability checks under parallel worker load aren't billed
     // to WebSocket propagation latency, and watch Context B via browser-side waitFor.
-    await pageA.getByTestId('quick-capture-submit').evaluate((btn) => {
+    await submitBtnA.evaluate((btn) => {
       btn.addEventListener(
         'click',
         () => {
@@ -498,7 +506,7 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
       .waitFor({ state: 'visible', timeout: 2_000 })
       .then(() => Date.now());
 
-    await pageA.getByTestId('quick-capture-submit').click();
+    await submitBtnA.click();
 
     // Context A commits locally immediately; Context B receives live WS OpsAvailable within <500ms
     const [, receivedAt, startedAt] = await Promise.all([
@@ -540,8 +548,16 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
     await contextA.setOffline(true);
 
     const offlineTaskTitle = 'Captured Offline In Tunnel';
-    await captureInputA.fill(offlineTaskTitle);
-    await pageA.getByTestId('quick-capture-submit').click();
+    if (isMobile) {
+      await pageA.getByTestId('quick-capture-input').fill(offlineTaskTitle);
+      await pageA.getByTestId('quick-capture-submit').click();
+    } else {
+      await pageA.getByTestId('quick-entry-trigger').click();
+      await expect(pageA.getByTestId('qe-card')).toBeVisible();
+      await pageA.getByTestId('qe-title').fill(offlineTaskTitle);
+      await pageA.getByTestId('qe-save').click();
+      await expect(pageA.getByTestId('qe-card')).toBeHidden();
+    }
 
     // Context A renders immediately locally while offline
     await expect(

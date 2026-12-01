@@ -365,12 +365,24 @@ test.describe('Live multi-user sync E2E against real opending-server', () => {
 
       await Promise.all([waitForSynced(alicePage, isPhone), waitForSynced(bobPage, isPhone)]);
 
+      const captureInProject = async (targetPage: typeof alicePage, title: string): Promise<void> => {
+        if (isPhone) {
+          await targetPage.getByTestId('quick-capture-input').fill(title);
+          await targetPage.getByTestId('quick-capture-submit').click();
+        } else {
+          await targetPage.getByTestId('quick-entry-trigger').click();
+          await expect(targetPage.getByTestId('qe-card')).toBeVisible();
+          await targetPage.getByTestId('qe-title').fill(title);
+          await targetPage.getByTestId('qe-save').click();
+          await expect(targetPage.getByTestId('qe-card')).toBeHidden();
+        }
+      };
+
       // 2. Alice creates a shared Project + initial task, then generates an Editor invite link.
       const projectName = `Live Roadmap ${runSuffix}`;
       await createProject(alicePage, isPhone, projectName);
 
-      await alicePage.getByTestId('quick-capture-input').fill('Shared launch checklist');
-      await alicePage.getByTestId('quick-capture-submit').click();
+      await captureInProject(alicePage, 'Shared launch checklist');
       await expect(
         alicePage.getByTestId('engine-task-row').filter({ hasText: 'Shared launch checklist' }),
       ).toBeVisible();
@@ -405,22 +417,19 @@ test.describe('Live multi-user sync E2E against real opending-server', () => {
       await waitForSynced(bobPage, isPhone);
 
       // 4. Live WebSocket propagation: Alice -> Bob and Bob -> Alice with ZERO manual reload!
-      await alicePage.getByTestId('quick-capture-input').fill('Alice live WS task');
-      await alicePage.getByTestId('quick-capture-submit').click();
+      await captureInProject(alicePage, 'Alice live WS task');
       await expect(
         bobPage.getByTestId('engine-task-row').filter({ hasText: 'Alice live WS task' }),
       ).toBeVisible({ timeout: 10_000 });
 
-      await bobPage.getByTestId('quick-capture-input').fill('Bob live WS task');
-      await bobPage.getByTestId('quick-capture-submit').click();
+      await captureInProject(bobPage, 'Bob live WS task');
       await expect(
         alicePage.getByTestId('engine-task-row').filter({ hasText: 'Bob live WS task' }),
       ).toBeVisible({ timeout: 10_000 });
 
       // 5. Offline toggle on Bob: Bob captures offline, reconnects, and Alice receives it live!
       await bobContext.setOffline(true);
-      await bobPage.getByTestId('quick-capture-input').fill('Bob offline queued task');
-      await bobPage.getByTestId('quick-capture-submit').click();
+      await captureInProject(bobPage, 'Bob offline queued task');
       await expect(
         bobPage.getByTestId('engine-task-row').filter({ hasText: 'Bob offline queued task' }),
       ).toBeVisible();
@@ -456,8 +465,7 @@ test.describe('Live multi-user sync E2E against real opending-server', () => {
       await waitForSynced(alicePage, isPhone);
 
       // Push a shared barrier task so we deterministically know Alice's Today op already reached server + Bob.
-      await alicePage.getByTestId('quick-capture-input').fill('Overlay sync barrier');
-      await alicePage.getByTestId('quick-capture-submit').click();
+      await captureInProject(alicePage, 'Overlay sync barrier');
       await expect(
         bobPage.getByTestId('engine-task-row').filter({ hasText: 'Overlay sync barrier' }),
       ).toBeVisible({ timeout: 10_000 });

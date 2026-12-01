@@ -212,8 +212,16 @@ test.describe('Milestone 1 Exit Gate', () => {
       await navigateBuiltIn(page, isPhone, 'inbox');
       await expect(page.getByTestId('inbox-view')).toBeVisible();
 
-      await page.getByTestId('quick-capture-input').fill('Offline resilient task');
-      await page.getByTestId('quick-capture-submit').click();
+      if (isPhone) {
+        await page.getByTestId('quick-capture-input').fill('Offline resilient task');
+        await page.getByTestId('quick-capture-submit').click();
+      } else {
+        await page.getByTestId('quick-entry-trigger').click();
+        await expect(page.getByTestId('qe-card')).toBeVisible();
+        await page.getByTestId('qe-title').fill('Offline resilient task');
+        await page.getByTestId('qe-save').click();
+        await expect(page.getByTestId('qe-card')).toBeHidden();
+      }
       await expect(page.getByTestId('inbox-view')).toContainText('Offline resilient task');
 
       // Reload a second time STILL offline to prove IndexedDB + SW durability
@@ -289,8 +297,16 @@ test.describe('Milestone 1 Exit Gate', () => {
     await expect(page.getByTestId('inbox-view')).toContainText('Burst beta');
 
     // Capture a task for checklists + markdown notes + full lifecycle
-    await page.getByTestId('quick-capture-input').fill('Verify export pipeline');
-    await page.getByTestId('quick-capture-submit').click();
+    if (isPhone) {
+      await page.getByTestId('quick-capture-input').fill('Verify export pipeline');
+      await page.getByTestId('quick-capture-submit').click();
+    } else {
+      await page.getByTestId('quick-entry-trigger').click();
+      await expect(page.getByTestId('qe-card')).toBeVisible();
+      await page.getByTestId('qe-title').fill('Verify export pipeline');
+      await page.getByTestId('qe-save').click();
+      await expect(page.getByTestId('qe-card')).toBeHidden();
+    }
     await expect(page.getByTestId('inbox-view')).toContainText('Verify export pipeline');
 
     // Expand task to add Markdown notes & checklist item

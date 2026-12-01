@@ -597,8 +597,16 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
   await createProject(page, isPhone, 'Shared Roadmap');
   await expect(page.getByTestId('share-member-count')).toHaveCount(0);
 
-  await page.getByTestId('quick-capture-input').fill('Draft launch spec');
-  await page.getByTestId('quick-capture-submit').click();
+  if (isPhone) {
+    await page.getByTestId('quick-capture-input').fill('Draft launch spec');
+    await page.getByTestId('quick-capture-submit').click();
+  } else {
+    await page.getByTestId('quick-entry-trigger').click();
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await page.getByTestId('qe-title').fill('Draft launch spec');
+    await page.getByTestId('qe-save').click();
+    await expect(page.getByTestId('qe-card')).toBeHidden();
+  }
   const taskRow = page.getByTestId('engine-task-row').filter({ hasText: 'Draft launch spec' });
   await expect(taskRow).toBeVisible();
 

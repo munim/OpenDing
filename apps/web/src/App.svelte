@@ -34,11 +34,13 @@
     type MobileViewId,
     type SmartListId,
   } from './features/mobile-shell';
-  import type {
-    QuickEntryDefaultDest,
-    QuickEntryHeadingOption,
-    QuickEntryInitialContext,
-    QuickEntryTagOption,
+  import {
+    buildQuickEntryContextForRoute,
+    QuickEntry,
+    type QuickEntryDefaultDest,
+    type QuickEntryHeadingOption,
+    type QuickEntryInitialContext,
+    type QuickEntryTagOption,
   } from './features/quick-entry';
   import { MarkdownNotes } from './features/notes';
   import {
@@ -240,6 +242,8 @@
   let quickFindInitialQuery = $state('');
 
   let quickFindOpen = $state(false);
+  let quickEntryOpen = $state(false);
+  let quickEntryContextOverride = $state<QuickEntryInitialContext | null>(null);
   let optionsOpen = $state(false);
   let nestedThemeOpen = $state(false);
   let scheduleOpen = $state(false);
@@ -272,7 +276,6 @@
   let nestedThemeAnchor = $state<HTMLElement | null>(null);
   let scheduleAnchor = $state<HTMLElement | null>(null);
   let tagsAnchor = $state<HTMLElement | null>(null);
-  let captureInputEl = $state<HTMLInputElement | null>(null);
   let scrollZoneEl = $state<HTMLDivElement | null>(null);
   let workspaceSheetEl = $state<HTMLDivElement | null>(null);
   let mobileHeaderEl = $state<HTMLElement | null>(null);
@@ -407,6 +410,7 @@
       !authStore.authSheetOpen &&
       !inviteToken &&
       !preferencesOpen &&
+      !quickEntryOpen &&
       !shortcutsHubOpen &&
       !tagManagerOpen &&
       allTasks.length === 0 &&
@@ -719,14 +723,14 @@
   );
 
   const quickEntryInitialContext = $derived.by<QuickEntryInitialContext>(() => {
-    const r = activeRoute;
-    const defaultDest: QuickEntryDefaultDest =
-      r.kind === 'project'
-        ? { projectId: r.id }
-        : r.kind === 'area'
-          ? { areaId: r.id }
-          : 'inbox';
-    return { defaultDest };
+    if (quickEntryContextOverride) {
+      return quickEntryContextOverride;
+    }
+    const route = activeRouteReadOnly ? ({ kind: 'inbox' } as const) : activeRoute;
+    return buildQuickEntryContextForRoute(route, {
+      todayIso,
+      knownTags: quickEntryTags,
+    });
   });
 
   const mobileSearchCommands = $derived<MobileSearchCommand[]>([
@@ -1266,6 +1270,8 @@
     tagManagerOpen = false;
     shortcutsHubOpen = false;
     preferencesOpen = false;
+    quickEntryOpen = false;
+    quickEntryContextOverride = null;
     mobileSwipeWhenTaskId = null;
     mobileFocusedTaskId = null;
     cancelEditingTask();
@@ -1349,6 +1355,8 @@
   }): Promise<void> {
     dismissInviteView();
     preferencesOpen = false;
+    quickEntryOpen = false;
+    quickEntryContextOverride = null;
     shortcutsHubOpen = false;
     tagManagerOpen = false;
     if (syncRuntime.remoteConfigured) {
@@ -1410,16 +1418,28 @@
     | { kind: 'project'; projectId: string; headingId: string | null }
     | { kind: 'area'; areaId: string };
 
-  async function focusQuickCapture(): Promise<void> {
+  function openQuickEntryModal(contextOverride: QuickEntryInitialContext | null = null): void {
+    cancelEditingTask();
+    quickFindOpen = false;
+    optionsOpen = false;
+    nestedThemeOpen = false;
+    scheduleOpen = false;
+    tagsSurfaceOpen = false;
+    quickEntryContextOverride = contextOverride;
     if (viewport.isMobile) {
       mobileShell.quickEntryOpen = true;
       return;
     }
-    if (!showQuickCapture) {
-      viewRouter.navigate('inbox');
-      await tick();
-    }
-    captureInputEl?.focus();
+    quickEntryOpen = true;
+  }
+
+  function closeQuickEntryModal(): void {
+    quickEntryOpen = false;
+    quickEntryContextOverride = null;
+  }
+
+  async function focusQuickCapture(): Promise<void> {
+    openQuickEntryModal(null);
   }
 
   async function openNewInlineTask(): Promise<void> {
@@ -1583,13 +1603,7 @@
     event.preventDefault();
     const raw = captureTitle.trim();
     if (!raw || !engineClient || !engineReady || captureBusy) return;
-    const draft = pendingDeepLinkDraft;
-    pendingDeepLinkDraft = null;
     captureTitle = '';
-    if (draft) {
-      await createTaskFromDeepLink({ ...draft, title: raw });
-      return;
-    }
     await submitQuickEntry(raw);
   }
 
@@ -3322,11 +3336,15 @@
       quickFindOpen = false;
       return;
     }
+    quickEntryOpen = false;
+    quickEntryContextOverride = null;
     quickFindInitialQuery = '';
     quickFindOpen = true;
   }
 
   function openQuickFindWithSeed(seed: string): void {
+    quickEntryOpen = false;
+    quickEntryContextOverride = null;
     quickFindInitialQuery = seed;
     quickFindOpen = true;
   }
@@ -3353,6 +3371,8 @@
     cancelEditingTask();
     shortcutsHubOpen = false;
     preferencesOpen = false;
+    quickEntryOpen = false;
+    quickEntryContextOverride = null;
     drawerOpen = false;
     tagManagerOpen = true;
   }
@@ -3361,6 +3381,8 @@
     cancelEditingTask();
     tagManagerOpen = false;
     preferencesOpen = false;
+    quickEntryOpen = false;
+    quickEntryContextOverride = null;
     drawerOpen = false;
     mobileShell.closeDrawer();
     shortcutsHubOpen = true;
@@ -3369,6 +3391,8 @@
   function openPreferencesView(category: PreferenceCategory = 'general'): void {
     cancelEditingTask();
     quickFindOpen = false;
+    quickEntryOpen = false;
+    quickEntryContextOverride = null;
     tagManagerOpen = false;
     shortcutsHubOpen = false;
     optionsOpen = false;
@@ -3641,7 +3665,6 @@
         query: string;
       };
 
-  let pendingDeepLinkDraft = $state<DeepLinkAddEventPayload | null>(null);
   const queuedDeepLinksBeforeReady: DeepLinkEventPayload[] = [];
 
   function resolveDeepLinkParent(listName?: string): TaskParent | null {
@@ -3855,27 +3878,24 @@
       if (payload.requires_confirmation === false) {
         await createTaskFromDeepLink(payload);
       } else {
-        pendingDeepLinkDraft = payload;
-        const whenLower = payload.when?.trim().toLowerCase() ?? '';
-        if (whenLower === 'today') {
-          capturePreset = 'today';
-        } else if (whenLower === 'evening' || whenLower === 'this evening' || whenLower === 'tonight') {
-          capturePreset = 'evening';
-        } else if (whenLower === 'someday') {
-          capturePreset = 'someday';
-        } else {
-          capturePreset = 'inbox';
-        }
         const listParent = resolveDeepLinkParent(payload.list);
+        let defaultDest: QuickEntryDefaultDest = 'inbox';
         if (listParent && 'project' in listParent) {
-          navigateTo({ kind: 'project', id: listParent.project.project_id });
-          await tick();
+          defaultDest = { projectId: listParent.project.project_id };
         } else if (listParent && 'area' in listParent) {
-          navigateTo({ kind: 'area', id: listParent.area });
-          await tick();
+          defaultDest = { areaId: listParent.area };
         }
-        captureTitle = title;
-        await focusQuickCapture();
+        const whenRaw = payload.when?.trim();
+        const whenValue =
+          whenRaw && whenRaw.toLowerCase() === 'tonight' ? 'evening' : (whenRaw || undefined);
+        openQuickEntryModal({
+          title,
+          notes: payload.notes,
+          sourceUrl: payload.source_url,
+          defaultDest,
+          when: whenValue,
+          tags: payload.tags ? [...payload.tags] : undefined,
+        });
       }
     }
   }
@@ -3922,7 +3942,14 @@
     const desktopRuntime = isDesktopRuntime();
     const keyboard = createKeyboardRouter(createDesktopKeyAdapter({ isDesktop: desktopRuntime }));
     const noOverlayOpen = (): boolean =>
-      !quickFindOpen && !preferencesOpen && getSurfaceStackSize() === 0;
+      !quickFindOpen && !preferencesOpen && !quickEntryOpen && getSurfaceStackSize() === 0;
+
+    keyboard.register({
+      id: 'quick-entry',
+      keys: 'Ctrl+Space',
+      when: () => !viewport.isMobile && noOverlayOpen(),
+      handler: () => void focusQuickCapture(),
+    });
 
     keyboard.register({
       id: 'toggle-focus',
@@ -3988,6 +4015,7 @@
         !tagManagerOpen &&
         !shortcutsHubOpen &&
         !preferencesOpen &&
+        !quickEntryOpen &&
         getSurfaceStackSize() === 0,
       handler: () => {
         const visible = getVisibleTaskIds();
@@ -4004,6 +4032,7 @@
         !quickFindOpen &&
         !editingTaskId &&
         !preferencesOpen &&
+        !quickEntryOpen &&
         getSurfaceStackSize() === 0 &&
         (inlineCreateOpen || selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen),
       handler: () => {
@@ -4039,6 +4068,8 @@
             tagManagerOpen = false;
             shortcutsHubOpen = false;
             preferencesOpen = false;
+            quickEntryOpen = false;
+            quickEntryContextOverride = null;
             viewRouter.openTag(cleanTagName(matched.name));
           }
         },
@@ -4366,6 +4397,7 @@
             tagManagerOpen ||
             shortcutsHubOpen ||
             preferencesOpen ||
+            quickEntryOpen ||
             getSurfaceStackSize() > 0,
         })
       ) {
@@ -4818,7 +4850,7 @@
           type="button"
           class="focus-pill"
           data-testid="quick-entry-trigger"
-          title="Quick Entry"
+          title="Quick Entry (⌃Space)"
           onclick={focusQuickCapture}
         >
           <Icon name="bolt" size={16} />
@@ -4957,50 +4989,6 @@
               userId={activeUserId || undefined}
             />
           {/if}
-        {:else if showQuickCapture}
-          <form
-            class="quick-capture"
-            onsubmit={handleQuickCapture}
-            aria-label="Quick capture"
-          >
-            <input
-              bind:this={captureInputEl}
-              type="text"
-              class="quick-capture-input"
-              data-testid="quick-capture-input"
-              placeholder={capturePlaceholder}
-              bind:value={captureTitle}
-              disabled={!engineReady || captureBusy}
-              aria-label="New task title"
-            />
-            <button
-              type="button"
-              class="meta-pill capture-when-pill"
-              class:active={capturePreset !== 'inbox'}
-              data-testid="schedule-popover-trigger"
-              onclick={(event) => toggleSchedule(event.currentTarget)}
-            >
-              <Icon name="calendar" size={14} />
-              <span>
-                {capturePreset === 'inbox'
-                  ? 'When'
-                  : capturePreset === 'today'
-                    ? 'Today'
-                    : capturePreset === 'evening'
-                      ? 'Evening'
-                      : 'Someday'}
-              </span>
-            </button>
-            <button
-              type="submit"
-              class="meta-pill quick-capture-submit"
-              data-testid="quick-capture-submit"
-              disabled={!engineReady || captureBusy || !captureTitle.trim()}
-            >
-              <Icon name="plus" size={14} />
-              <span>Add</span>
-            </button>
-          </form>
         {/if}
 
         {#if inviteToken}
@@ -5292,7 +5280,6 @@
             aria-label="Quick capture"
           >
             <input
-              bind:this={captureInputEl}
               type="text"
               class="quick-capture-input"
               data-testid="quick-capture-input"
@@ -5547,7 +5534,10 @@
     headings={quickEntryHeadings}
     tags={quickEntryTags}
     initialContext={quickEntryInitialContext}
-    onClose={() => (mobileShell.quickEntryOpen = false)}
+    onClose={() => {
+      mobileShell.quickEntryOpen = false;
+      quickEntryContextOverride = null;
+    }}
     onCommitted={(count) => {
       void refreshSnapshot();
       toast.show(count === 1 ? 'Captured to-do' : `Captured ${count} to-dos`);
@@ -5740,6 +5730,23 @@
   />
 {/if}
 
+{#if !viewport.isMobile && quickEntryOpen && engineClient}
+  <QuickEntry
+    mode="modal"
+    engine={engineClient}
+    snapshot={quickEntrySnapshot}
+    {todayIso}
+    headings={quickEntryHeadings}
+    tags={quickEntryTags}
+    initialContext={quickEntryInitialContext}
+    onClose={closeQuickEntryModal}
+    onCommitted={(count) => {
+      void refreshSnapshot();
+      toast.show(count === 1 ? 'Captured to-do' : `Captured ${count} to-dos`);
+    }}
+  />
+{/if}
+
 {#if preferencesOpen}
   <PreferencesView
     presentation="modal"
@@ -5868,7 +5875,6 @@
     color: var(--muted-faint);
   }
 
-  .capture-when-pill,
   .quick-capture-submit {
     flex: 0 0 auto;
     white-space: nowrap;

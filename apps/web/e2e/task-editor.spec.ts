@@ -1,4 +1,13 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+
+async function captureTodayViaQuickEntry(page: Page, rawInput: string): Promise<void> {
+  await page.getByTestId('quick-entry-trigger').click();
+  await expect(page.getByTestId('qe-card')).toBeVisible();
+  await expect(page.getByTestId('qe-when-pill')).toContainText('Today');
+  await page.getByTestId('qe-title').fill(rawInput);
+  await page.getByTestId('qe-save').click();
+  await expect(page.getByTestId('qe-card')).toBeHidden();
+}
 
 test('desktop spine alignment, 27px pill row, non-stretching floating pickers, auto-save, and TagManagerView', async ({
   page,
@@ -27,16 +36,9 @@ test('desktop spine alignment, 27px pill row, non-stretching floating pickers, a
   await page.getByTestId('nav-today').click();
   await expect(page.getByTestId('today-view')).toBeVisible();
 
-  // Set capture preset to Today
-  await page.getByTestId('schedule-popover-trigger').click();
-  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
-  await page.getByTestId('quick-capture-input').fill('Alpha spine task !2026-12-10 ~25m');
-  await page.getByTestId('quick-capture-submit').click();
-
-  await page.getByTestId('schedule-popover-trigger').click();
-  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
-  await page.getByTestId('quick-capture-input').fill('Beta spine task !2026-12-12');
-  await page.getByTestId('quick-capture-submit').click();
+  // Capture two Today tasks with deadlines via floating Quick Entry modal
+  await captureTodayViaQuickEntry(page, 'Alpha spine task !2026-12-10 ~25m');
+  await captureTodayViaQuickEntry(page, 'Beta spine task !2026-12-12');
 
   const rows = page.getByTestId('today-flat-list').getByTestId('engine-task-row');
   await expect(rows).toHaveCount(2);
@@ -168,10 +170,7 @@ test('layered outside-click dismisses open floating picker without closing TaskE
   await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
 
   await page.getByTestId('nav-today').click();
-  await page.getByTestId('schedule-popover-trigger').click();
-  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
-  await page.getByTestId('quick-capture-input').fill('Layered dismiss task !2026-12-10');
-  await page.getByTestId('quick-capture-submit').click();
+  await captureTodayViaQuickEntry(page, 'Layered dismiss task !2026-12-10');
 
   const row = page.getByTestId('today-flat-list').getByTestId('engine-task-row').first();
   await row.dblclick();
@@ -216,15 +215,8 @@ test('multi-tag URL absorption, When/Deadline independence, all floating pickers
   await page.getByTestId('nav-today').click();
   await expect(page.getByTestId('today-view')).toBeVisible();
 
-  await page.getByTestId('schedule-popover-trigger').click();
-  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
-  await page.getByTestId('quick-capture-input').fill('Task A !2026-12-10');
-  await page.getByTestId('quick-capture-submit').click();
-
-  await page.getByTestId('schedule-popover-trigger').click();
-  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
-  await page.getByTestId('quick-capture-input').fill('Task B !2026-12-12');
-  await page.getByTestId('quick-capture-submit').click();
+  await captureTodayViaQuickEntry(page, 'Task A !2026-12-10');
+  await captureTodayViaQuickEntry(page, 'Task B !2026-12-12');
 
   const rows = page.getByTestId('today-flat-list').getByTestId('engine-task-row');
   await expect(rows).toHaveCount(2);
@@ -383,15 +375,8 @@ test('carried-over age pill, distinct red past-deadline badge, and completion cl
   await page.getByTestId('nav-today').click();
   await expect(page.getByTestId('today-view')).toBeVisible();
 
-  await page.getByTestId('schedule-popover-trigger').click();
-  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
-  await page.getByTestId('quick-capture-input').fill('Carry over yesterday task');
-  await page.getByTestId('quick-capture-submit').click();
-
-  await page.getByTestId('schedule-popover-trigger').click();
-  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
-  await page.getByTestId('quick-capture-input').fill('Carry over missed deadline task');
-  await page.getByTestId('quick-capture-submit').click();
+  await captureTodayViaQuickEntry(page, 'Carry over yesterday task');
+  await captureTodayViaQuickEntry(page, 'Carry over missed deadline task');
 
   const todayRows = page.getByTestId('today-flat-list').getByTestId('engine-task-row');
   await expect(todayRows).toHaveCount(2);
