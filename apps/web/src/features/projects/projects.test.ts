@@ -1441,6 +1441,189 @@ describe('ProjectView (v57)', () => {
     expect(undoStack.peek()).toBe(newerEntry);
     toast.dismiss();
   });
+
+  it('supports consecutive Enter inline creation at project root and per-heading, retains focus, exits on Escape/empty, and blocks heading drag from + button', async () => {
+    const project = makeProject({ id: 'p-inline', title: 'Inline Launch' });
+    const headings: HeadingEntity[] = [
+      { id: 'h-design', project_id: 'p-inline', title: 'Design', archived_at: null },
+    ];
+    const { client, dispatched } = makeMockEngine();
+    const onMutated = vi.fn();
+
+    render(ProjectView, {
+      props: {
+        project,
+        tasks: [],
+        plans: [],
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings,
+        todayIso: TODAY,
+        userId: 'u1',
+        engineClient: client,
+        onMutated,
+      },
+    });
+
+    // 1. Project-level unheaded consecutive Enter creation via engineClient fallback
+    await fireEvent.click(screen.getByTestId('project-inline-create-btn'));
+    const rootInput = screen.getByTestId('project-inline-composer-input') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(rootInput));
+
+    await fireEvent.input(rootInput, { target: { value: 'Root task 1' } });
+    await fireEvent.keyDown(rootInput, { key: 'Enter' });
+    await waitFor(() => expect(dispatched).toHaveLength(1));
+    expect(dispatched[0]).toMatchObject({
+      type: 'create_task',
+      title: 'Root task 1',
+      processing: 'processed',
+      parent: { project: { project_id: 'p-inline', heading_id: null } },
+    });
+    await tick();
+    expect(rootInput.value).toBe('');
+    expect(document.activeElement).toBe(rootInput);
+
+    await fireEvent.input(rootInput, { target: { value: 'Root task 2' } });
+    await fireEvent.keyDown(rootInput, { key: 'Enter' });
+    await waitFor(() => expect(dispatched).toHaveLength(2));
+    expect(dispatched[1]).toMatchObject({
+      type: 'create_task',
+      title: 'Root task 2',
+      processing: 'processed',
+      parent: { project: { project_id: 'p-inline', heading_id: null } },
+    });
+    await tick();
+    expect(document.activeElement).toBe(rootInput);
+
+    // Empty Enter exits project-level composer cleanly
+    await fireEvent.keyDown(rootInput, { key: 'Enter' });
+    expect(screen.queryByTestId('project-inline-composer')).not.toBeInTheDocument();
+
+    // 2. Per-heading + button must never start a heading reorder drag
+    const headingHeader = screen.getByTestId('project-heading-header-h-design');
+    const headingAddBtn = screen.getByTestId('heading-add-task-h-design');
+    const dt = {
+      effectAllowed: 'none',
+      setData: vi.fn(),
+      getData: vi.fn(() => ''),
+      types: [] as string[],
+    };
+
+    await fireEvent.pointerDown(headingAddBtn);
+    const blockedByPointer = new Event('dragstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(blockedByPointer, 'dataTransfer', { value: dt });
+    headingHeader.dispatchEvent(blockedByPointer);
+    expect(blockedByPointer.defaultPrevented).toBe(true);
+    expect(dt.setData).not.toHaveBeenCalled();
+
+    await fireEvent.mouseDown(headingAddBtn);
+    const blockedByMouse = new Event('dragstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(blockedByMouse, 'dataTransfer', { value: dt });
+    headingHeader.dispatchEvent(blockedByMouse);
+    expect(blockedByMouse.defaultPrevented).toBe(true);
+    expect(dt.setData).not.toHaveBeenCalled();
+
+    // 3. Per-heading consecutive Enter inline creation -> focus retention -> Escape dismissal
+    await fireEvent.click(headingAddBtn);
+    const headingInput = screen.getByTestId(
+      'heading-inline-composer-h-design-input',
+    ) as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(headingInput));
+
+    await fireEvent.input(headingInput, { target: { value: 'Heading step A' } });
+    await fireEvent.keyDown(headingInput, { key: 'Enter' });
+    await waitFor(() => expect(dispatched).toHaveLength(3));
+    expect(dispatched[2]).toMatchObject({
+      type: 'create_task',
+      title: 'Heading step A',
+      processing: 'processed',
+      parent: { project: { project_id: 'p-inline', heading_id: 'h-design' } },
+    });
+    await tick();
+    expect(headingInput.value).toBe('');
+    expect(document.activeElement).toBe(headingInput);
+
+    await fireEvent.input(headingInput, { target: { value: 'Heading step B' } });
+    await fireEvent.keyDown(headingInput, { key: 'Enter' });
+    await waitFor(() => expect(dispatched).toHaveLength(4));
+    expect(dispatched[3]).toMatchObject({
+      type: 'create_task',
+      title: 'Heading step B',
+      processing: 'processed',
+      parent: { project: { project_id: 'p-inline', heading_id: 'h-design' } },
+    });
+    await tick();
+    expect(document.activeElement).toBe(headingInput);
+
+    await fireEvent.keyDown(headingInput, { key: 'Escape' });
+    expect(screen.queryByTestId('heading-inline-composer-h-design')).not.toBeInTheDocument();
+    expect(onMutated).toHaveBeenCalledTimes(4);
+  });
+
+  it('forwards onCreateInlineTask with headingId and hides inline creation controls in Viewer read-only mode', async () => {
+    const project = makeProject({ id: 'p-cb', title: 'Shared Spec' });
+    const headings: HeadingEntity[] = [
+      { id: 'h-sec', project_id: 'p-cb', title: 'Security', archived_at: null },
+    ];
+    const onCreateInlineTask = vi.fn(async () => true);
+    const onCloseInlineCreate = vi.fn();
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        project,
+        tasks: [],
+        plans: [],
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings,
+        todayIso: TODAY,
+        userId: 'u1',
+        inlineCreateOpen: true,
+        onCreateInlineTask,
+        onCloseInlineCreate,
+      },
+    });
+
+    const rootInput = screen.getByTestId('project-inline-composer-input') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(rootInput));
+    await fireEvent.input(rootInput, { target: { value: 'Root via callback' } });
+    await fireEvent.keyDown(rootInput, { key: 'Enter' });
+    await waitFor(() => expect(onCreateInlineTask).toHaveBeenCalledWith('Root via callback', null));
+
+    // Clicking heading + closes controlled root composer and opens heading composer
+    await fireEvent.click(screen.getByTestId('heading-add-task-h-sec'));
+    expect(onCloseInlineCreate).toHaveBeenCalledTimes(1);
+    const headingInput = screen.getByTestId(
+      'heading-inline-composer-h-sec-input',
+    ) as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(headingInput));
+    await fireEvent.input(headingInput, { target: { value: 'Audit ACL' } });
+    await fireEvent.keyDown(headingInput, { key: 'Enter' });
+    await waitFor(() => expect(onCreateInlineTask).toHaveBeenCalledWith('Audit ACL', 'h-sec'));
+
+    // Switching to Viewer read-only hides all inline creation triggers and composers
+    await rerender({
+      project,
+      tasks: [],
+      plans: [],
+      projects: [project],
+      areas: [],
+      tags: [],
+      headings,
+      todayIso: TODAY,
+      userId: 'u1',
+      shareRole: 'viewer',
+      inlineCreateOpen: true,
+      onCreateInlineTask,
+      onCloseInlineCreate,
+    });
+    expect(screen.queryByTestId('project-inline-create-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('project-inline-composer')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('heading-add-task-h-sec')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('heading-inline-composer-h-sec')).not.toBeInTheDocument();
+  });
 });
 
 describe('AreaView', () => {
