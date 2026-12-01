@@ -8,6 +8,7 @@ import type {
 } from '../../../lib/engine/client';
 import { viewport } from '../../../lib/ui/viewport.svelte';
 import QuickEntry from '../QuickEntry.svelte';
+import { buildQuickEntryContextForRoute, sanitizeSingleLineTitle } from '../context';
 
 const TODAY = '2026-11-27'; // Friday
 const USER_ID = '01936c8a-0000-7000-8000-000000001001';
@@ -623,5 +624,308 @@ describe('QuickEntry v38/v58 component', () => {
     expect(screen.getByTestId('qe-save')).toBeDisabled();
     expect(screen.getByTestId('qe-save-next')).toBeDisabled();
     expect(screen.getByTestId('qe-burst-create')).not.toBeDisabled();
+  });
+
+  it('renders wrapping auto-growing title textarea and resets height on clear and Save & Next', async () => {
+    const { engine, dispatched } = createMockEngine();
+    const onClose = vi.fn();
+
+    render(QuickEntry, {
+      props: {
+        mode: 'modal',
+        engine,
+        snapshot: createMockSnapshot(),
+        todayIso: TODAY,
+        onClose,
+      },
+    });
+
+    const titleEl = screen.getByTestId('qe-title') as HTMLTextAreaElement;
+    expect(titleEl.tagName).toBe('TEXTAREA');
+    expect(titleEl.rows).toBe(1);
+    expect(titleEl.classList.contains('qe-title')).toBe(true);
+
+    // Simulate multi-line wrapped scrollHeight growth
+    let mockScrollHeight = 76;
+    Object.defineProperty(titleEl, 'scrollHeight', {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+
+    const longTitle =
+      'Review and finalize the cross-platform synchronization architecture document with security review notes';
+    await fireEvent.input(titleEl, { target: { value: longTitle } });
+    expect(titleEl.style.height).toBe('76px');
+    expect(titleEl.style.overflowY).toBe('hidden');
+
+    // Clamp to max height (180px) with vertical overflow when very tall
+    mockScrollHeight = 260;
+    await fireEvent.input(titleEl, { target: { value: `${longTitle} ${longTitle}` } });
+    expect(titleEl.style.height).toBe('180px');
+    expect(titleEl.style.overflowY).toBe('auto');
+
+    // Cmd+Enter (+ Next) saves and cleanly resets textarea height back to 1 row
+    await fireEvent.keyDown(screen.getByTestId('qe-card'), {
+      key: 'Enter',
+      metaKey: true,
+    });
+
+    await waitFor(() => {
+      expect(dispatched.some((a) => a.type === 'create_task')).toBe(true);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(titleEl.value).toBe('');
+    expect(titleEl.style.height).toBe('');
+    expect(titleEl.style.overflowY).toBe('hidden');
+  });
+
+  it('saves on Enter without inserting newline, respects IME isComposing, and moves to notes on Shift+Enter', async () => {
+    const { engine, dispatched } = createMockEngine();
+    const onClose = vi.fn();
+
+    render(QuickEntry, {
+      props: {
+        mode: 'modal',
+        engine,
+        snapshot: createMockSnapshot(),
+        todayIso: TODAY,
+        onClose,
+      },
+    });
+
+    const titleEl = screen.getByTestId('qe-title') as HTMLTextAreaElement;
+    const notesEl = screen.getByTestId('qe-notes') as HTMLTextAreaElement;
+    await fireEvent.input(titleEl, { target: { value: '日本語タスク' } });
+
+    // IME composition Enter must NOT submit or close
+    await fireEvent.keyDown(titleEl, { key: 'Enter', isComposing: true });
+    expect(dispatched).toHaveLength(0);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Shift+Enter prevents newline and focuses notes without submitting
+    const shiftEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    titleEl.dispatchEvent(shiftEnter);
+    expect(shiftEnter.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(notesEl);
+    expect(dispatched).toHaveLength(0);
+
+    // Plain Enter prevents default newline, submits, and closes
+    titleEl.focus();
+    const plainEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    titleEl.dispatchEvent(plainEnter);
+    expect(plainEnter.defaultPrevented).toBe(true);
+
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+    const created = dispatched.find((a) => a.type === 'create_task');
+    expect(created).toMatchObject({
+      type: 'create_task',
+      title: '日本語タスク',
+    });
+  });
+
+  it('normalizes pasted and direct multi-line title newlines into single spaces without breaking submission', async () => {
+    const { engine, dispatched } = createMockEngine();
+    const onClose = vi.fn();
+
+    render(QuickEntry, {
+      props: {
+        mode: 'modal',
+        engine,
+        snapshot: createMockSnapshot(),
+        todayIso: TODAY,
+        onClose,
+      },
+    });
+
+    const titleEl = screen.getByTestId('qe-title') as HTMLTextAreaElement;
+
+    // Single-line paste with surrounding newlines strips newlines cleanly
+    await fireEvent(titleEl, makePasteEvent('\n  Ship release notes  \n\n'));
+    expect(titleEl.value).toBe('Ship release notes');
+    expect(screen.queryByTestId('qe-burst-bar')).not.toBeInTheDocument();
+
+    // Direct multi-line input normalizes newlines into single spaces
+    await fireEvent.input(titleEl, {
+      target: { value: 'Draft Q4 roadmap\nwith platform team\r\nfor review' },
+    });
+    expect(titleEl.value).toBe('Draft Q4 roadmap with platform team for review');
+
+    await fireEvent.keyDown(titleEl, { key: 'Enter' });
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+    const created = dispatched.find((a) => a.type === 'create_task');
+    expect(created).toMatchObject({
+      type: 'create_task',
+      title: 'Draft Q4 roadmap with platform team for review',
+    });
+  });
+
+  it('pre-populates destination, schedule, and tags from initialContext and preserves them on + Next', async () => {
+    const { engine, dispatched } = createMockEngine();
+
+    const { rerender } = render(QuickEntry, {
+      props: {
+        mode: 'modal',
+        engine,
+        snapshot: createMockSnapshot(),
+        todayIso: TODAY,
+        headings: [{ id: HEADING_Q4_ID, project_id: PROJ_CORE_ID, title: 'Q4 Polish' }],
+        tags: [{ id: TAG_FOCUS_ID, name: 'focus' }],
+        initialContext: {
+          projectId: PROJ_CORE_ID,
+          headingId: HEADING_Q4_ID,
+          when: 'evening',
+          tagIds: [TAG_FOCUS_ID],
+        },
+        onClose: vi.fn(),
+      },
+    });
+
+    expect(screen.getByTestId('qe-dest-pill')).toHaveTextContent('OpenDing Core › Q4 Polish');
+    expect(screen.getByTestId('qe-when-pill')).toHaveTextContent('This Evening');
+    expect(screen.getByTestId('qe-when-pill')).toHaveClass('filled');
+    expect(screen.getByTestId('qe-when-pill')).toHaveClass('evening');
+    expect(screen.getByTestId('qe-tok-tag-focus')).toHaveTextContent('#focus');
+
+    // Submit with + Next (Ctrl+Enter) and verify context defaults persist for next task
+    const titleEl = screen.getByTestId('qe-title') as HTMLTextAreaElement;
+    await fireEvent.input(titleEl, { target: { value: 'First contextual task' } });
+    await fireEvent.keyDown(screen.getByTestId('qe-card'), { key: 'Enter', ctrlKey: true });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('qe-session-chip')).toHaveTextContent('✓ 1 captured');
+    });
+
+    expect(titleEl.value).toBe('');
+    expect(screen.getByTestId('qe-dest-pill')).toHaveTextContent('OpenDing Core › Q4 Polish');
+    expect(screen.getByTestId('qe-when-pill')).toHaveTextContent('This Evening');
+    expect(screen.getByTestId('qe-tok-tag-focus')).toHaveTextContent('#focus');
+
+    const firstCreate = dispatched.find((a) => a.type === 'create_task');
+    expect(firstCreate).toMatchObject({
+      type: 'create_task',
+      title: 'First contextual task',
+      parent: { project: { project_id: PROJ_CORE_ID, heading_id: HEADING_Q4_ID } },
+      tag_ids: [TAG_FOCUS_ID],
+      processing: 'processed',
+    });
+    const firstPlan = dispatched.find((a) => a.type === 'assign_personal_plan');
+    expect(firstPlan).toMatchObject({
+      type: 'assign_personal_plan',
+      planning: { scheduled: TODAY },
+      evening_intent: true,
+    });
+
+    // Updating initialContext reactively re-initializes draft cleanly
+    await rerender({
+      mode: 'modal',
+      engine,
+      snapshot: createMockSnapshot(),
+      todayIso: TODAY,
+      headings: [{ id: HEADING_Q4_ID, project_id: PROJ_CORE_ID, title: 'Q4 Polish' }],
+      tags: [{ id: TAG_FOCUS_ID, name: 'focus' }],
+      initialContext: {
+        areaId: AREA_WORK_ID,
+        when: 'someday',
+      },
+      onClose: vi.fn(),
+    });
+
+    expect(screen.getByTestId('qe-dest-pill')).toHaveTextContent('Work');
+    expect(screen.getByTestId('qe-when-pill')).toHaveTextContent('Someday');
+    expect(screen.queryByTestId('qe-tok-tag-focus')).not.toBeInTheDocument();
+  });
+});
+
+describe('buildQuickEntryContextForRoute & sanitizeSingleLineTitle', () => {
+  it('maps active routes to context-aware destination, schedule, and tags', () => {
+    expect(buildQuickEntryContextForRoute({ kind: 'inbox' })).toEqual({ defaultDest: 'inbox' });
+
+    expect(buildQuickEntryContextForRoute({ kind: 'today' })).toMatchObject({
+      defaultDest: 'inbox',
+      when: 'today',
+      inToday: true,
+    });
+
+    expect(buildQuickEntryContextForRoute({ kind: 'today' }, { evening: true })).toMatchObject({
+      defaultDest: 'inbox',
+      when: 'evening',
+      inToday: true,
+      evening: true,
+    });
+
+    expect(buildQuickEntryContextForRoute({ kind: 'tomorrow' }, { todayIso: TODAY })).toEqual({
+      defaultDest: 'inbox',
+      when: '2026-11-28',
+    });
+
+    expect(
+      buildQuickEntryContextForRoute({ kind: 'upcoming' }, { scheduledDate: '2026-12-05' }),
+    ).toEqual({
+      defaultDest: 'inbox',
+      when: '2026-12-05',
+    });
+
+    expect(buildQuickEntryContextForRoute({ kind: 'anytime' })).toEqual({
+      defaultDest: 'inbox',
+      when: 'anytime',
+    });
+
+    expect(buildQuickEntryContextForRoute({ kind: 'someday' })).toEqual({
+      defaultDest: 'inbox',
+      when: 'someday',
+    });
+
+    expect(
+      buildQuickEntryContextForRoute(
+        { kind: 'project', id: PROJ_CORE_ID },
+        { headingId: HEADING_Q4_ID },
+      ),
+    ).toEqual({
+      defaultDest: { projectId: PROJ_CORE_ID, headingId: HEADING_Q4_ID },
+      projectId: PROJ_CORE_ID,
+      headingId: HEADING_Q4_ID,
+    });
+
+    expect(buildQuickEntryContextForRoute({ kind: 'area', id: AREA_WORK_ID })).toEqual({
+      defaultDest: { areaId: AREA_WORK_ID },
+      areaId: AREA_WORK_ID,
+    });
+
+    expect(
+      buildQuickEntryContextForRoute(
+        { kind: 'global-tag', tag: 'Focus' },
+        { knownTags: [{ id: TAG_FOCUS_ID, name: 'focus' }] },
+      ),
+    ).toEqual({
+      defaultDest: 'inbox',
+      tagIds: [TAG_FOCUS_ID],
+      tags: ['focus'],
+    });
+
+    expect(buildQuickEntryContextForRoute({ kind: 'logbook' })).toEqual({ defaultDest: 'inbox' });
+    expect(buildQuickEntryContextForRoute({ kind: 'trash' })).toEqual({ defaultDest: 'inbox' });
+  });
+
+  it('normalizes CR/LF line breaks into single spaces cleanly', () => {
+    expect(sanitizeSingleLineTitle('Single line')).toBe('Single line');
+    expect(sanitizeSingleLineTitle('Line one\nLine two\r\nLine three')).toBe(
+      'Line one Line two Line three',
+    );
+    expect(sanitizeSingleLineTitle('\n  Trimmed outer breaks  \n\n')).toBe(
+      'Trimmed outer breaks',
+    );
   });
 });

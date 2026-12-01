@@ -7,11 +7,52 @@ export type QuickEntryDefaultDest =
   | { projectId: string; headingId?: string }
   | { areaId: string };
 
+export type QuickEntryWhenPreset =
+  | 'today'
+  | 'evening'
+  | 'anytime'
+  | 'someday'
+  | 'tomorrow'
+  | (string & {});
+
 export interface QuickEntryInitialContext {
   title?: string;
   notes?: string;
   sourceUrl?: string;
   defaultDest?: QuickEntryDefaultDest;
+  projectId?: string;
+  headingId?: string;
+  areaId?: string;
+  when?: QuickEntryWhen | QuickEntryWhenPreset | null;
+  inToday?: boolean;
+  evening?: boolean;
+  tagIds?: string[];
+  tags?: string[];
+}
+
+export type QuickEntryRouteLike =
+  | { kind: 'inbox' }
+  | { kind: 'today' }
+  | { kind: 'upcoming' }
+  | { kind: 'anytime' }
+  | { kind: 'someday' }
+  | { kind: 'logbook' }
+  | { kind: 'trash' }
+  | { kind: 'area'; id: string }
+  | { kind: 'project'; id: string; headingId?: string }
+  | { kind: 'tomorrow' }
+  | { kind: 'deadlines' }
+  | { kind: 'repeating' }
+  | { kind: 'all-projects' }
+  | { kind: 'logged-projects' }
+  | { kind: 'global-tag'; tag: string };
+
+export interface QuickEntryRouteContextOptions {
+  todayIso?: string;
+  headingId?: string;
+  evening?: boolean;
+  scheduledDate?: string;
+  knownTags?: QuickEntryTagOption[];
 }
 
 export interface QuickEntryHeadingOption {
