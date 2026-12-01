@@ -299,6 +299,12 @@ for (const themeId of THEMES) {
     await expect(page.getByTestId('qe-dest-pill')).toContainText('Inbox');
     await expect(page.getByTestId('qe-when-pill')).toContainText('When');
     await expect(page.getByTestId('qe-when-pill')).not.toHaveClass(/\bfilled\b/);
+    // Modal-mode Escape hierarchy: 1st Escape closes When picker (modal stays open), 2nd Escape closes modal
+    await page.getByTestId('qe-when-pill').click();
+    await expect(page.getByTestId('qe-pop-when')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('qe-pop-when')).toBeHidden();
+    await expect(card).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(card).toBeHidden();
     await expect(page.getByTestId('inbox-view')).toBeVisible();

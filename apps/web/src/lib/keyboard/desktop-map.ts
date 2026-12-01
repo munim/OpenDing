@@ -654,7 +654,7 @@ export function buildShortcutHubGroups(
   const groupOrder: readonly ShortcutGroupId[] =
     map.mode === 'desktop'
       ? ['creation', 'schedule', 'lifecycle', 'navigation', 'selection', 'workspace']
-      : ['navigation', 'schedule', 'lifecycle', 'selection', 'workspace'];
+      : ['creation', 'navigation', 'schedule', 'lifecycle', 'selection', 'workspace'];
 
   const groups: ShortcutHubGroup[] = [];
 

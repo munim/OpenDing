@@ -184,7 +184,10 @@
         typeof document !== 'undefined' &&
         document.contains(initialPreviouslyFocused)
       ) {
-        initialPreviouslyFocused.focus();
+        const active = document.activeElement;
+        if (active === null || active === document.body || cardEl?.contains(active)) {
+          initialPreviouslyFocused.focus();
+        }
       }
     };
   });

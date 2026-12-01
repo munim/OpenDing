@@ -703,18 +703,32 @@
       : viewTasks.filter((task) => !isTaskInArchivedHeading(task, archivedHeadingIds)),
   );
 
+  const quickEntryWritableProjects = $derived(
+    allProjects.filter(
+      (p) => !isTargetContainerReadOnly({ project: { project_id: p.id, heading_id: null } }),
+    ),
+  );
+
+  const quickEntryWritableProjectIds = $derived(
+    new Set(quickEntryWritableProjects.map((p) => p.id)),
+  );
+
+  const quickEntryWritableAreas = $derived(
+    allAreas.filter((a) => !isTargetContainerReadOnly({ area: a.id })),
+  );
+
   const quickEntrySnapshot = $derived<ViewSnapshot>({
     view: 'all',
     tasks: allTasks,
     user_task_plans: allPlans,
-    projects: allProjects,
-    areas: allAreas,
+    projects: quickEntryWritableProjects,
+    areas: quickEntryWritableAreas,
     counts: engineCounts,
   });
 
   const quickEntryHeadings = $derived<QuickEntryHeadingOption[]>(
     allHeadings
-      .filter((h) => h.archived_at === null)
+      .filter((h) => h.archived_at === null && quickEntryWritableProjectIds.has(h.project_id))
       .map((h) => ({ id: h.id, project_id: h.project_id, title: h.title })),
   );
 
@@ -3880,10 +3894,12 @@
       } else {
         const listParent = resolveDeepLinkParent(payload.list);
         let defaultDest: QuickEntryDefaultDest = 'inbox';
-        if (listParent && 'project' in listParent) {
-          defaultDest = { projectId: listParent.project.project_id };
-        } else if (listParent && 'area' in listParent) {
-          defaultDest = { areaId: listParent.area };
+        if (listParent && !isTargetContainerReadOnly(listParent)) {
+          if ('project' in listParent) {
+            defaultDest = { projectId: listParent.project.project_id };
+          } else if ('area' in listParent) {
+            defaultDest = { areaId: listParent.area };
+          }
         }
         const whenRaw = payload.when?.trim();
         const whenValue =
@@ -3975,7 +3991,7 @@
     keyboard.register({
       id: 'open-schedule',
       keys: 's',
-      when: noOverlayOpen,
+      when: () => viewport.isMobile && noOverlayOpen(),
       handler: () => toggleSchedule(),
     });
 

@@ -4,6 +4,7 @@ import ShortcutsHub from '../../features/command-palette/ShortcutsHub.svelte';
 import {
   DESKTOP_SHORTCUT_MAP,
   WEB_SHORTCUT_MAP,
+  buildShortcutHubGroups,
   canTriggerNewBelowSelection,
   canonicalizeCombo,
   createDesktopKeyAdapter,
@@ -165,6 +166,26 @@ describe('keyboard/desktop-map', () => {
     expect(formatShortcutForDisplay(['Mod+f', 'Mod+p'], true)).toBe('⌘F / ⌘P');
   });
 
+  it('includes creation group with quick-entry (Ctrl+Space) in buildShortcutHubGroups for Web', () => {
+    const winGroups = buildShortcutHubGroups(false, false);
+    const winCreation = winGroups.find((g) => g.id === 'creation');
+    expect(winCreation).toBeDefined();
+    expect(winCreation?.items).toContainEqual({
+      id: 'quick-entry',
+      keys: 'Ctrl+Space',
+      description: 'Open Quick Entry',
+    });
+
+    const macGroups = buildShortcutHubGroups(false, true);
+    const macCreation = macGroups.find((g) => g.id === 'creation');
+    expect(macCreation).toBeDefined();
+    expect(macCreation?.items).toContainEqual({
+      id: 'quick-entry',
+      keys: '⌃Space',
+      description: 'Open Quick Entry',
+    });
+  });
+
   it('renders ShortcutsHub dynamically for Web vs Desktop runtimes', () => {
     const onBack = vi.fn();
 
@@ -174,6 +195,8 @@ describe('keyboard/desktop-map', () => {
     });
     expect(screen.getByTestId('shortcuts-hub')).toHaveAttribute('data-shortcut-mode', 'web');
     expect(screen.getByTestId('shortcuts-mode-badge')).toHaveTextContent('Web Browser-Safe');
+    expect(screen.getByText('Open Quick Entry')).toBeInTheDocument();
+    expect(screen.getByText('⌃Space')).toBeInTheDocument();
     expect(screen.getByText('⌘K / /')).toBeInTheDocument();
     expect(screen.getByText('1 – 6')).toBeInTheDocument();
     expect(screen.queryByText('New task')).not.toBeInTheDocument();

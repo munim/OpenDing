@@ -701,6 +701,22 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
   await expect(page.getByTestId('quick-capture-input')).toHaveCount(0);
   await expectZeroOverflow(page);
 
+  // Viewer opening Quick Entry from read-only Shared Roadmap defaults to Inbox and hides Shared Roadmap from destinations
+  if (isPhone) {
+    await page.getByTestId('mtab-add').click();
+  } else {
+    await page.getByTestId('quick-entry-trigger').click();
+  }
+  await expect(page.getByTestId('qe-card')).toBeVisible();
+  await expect(page.getByTestId('qe-dest-pill')).toContainText('Inbox');
+  await page.getByTestId('qe-dest-pill').click();
+  await expect(page.getByTestId('qe-pop-dest')).toBeVisible();
+  await expect(page.getByTestId('qe-pop-dest')).not.toContainText('Shared Roadmap');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('qe-pop-dest')).toBeHidden();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('qe-card')).toBeHidden();
+
   const bobTaskRow = page.getByTestId('engine-task-row').filter({ hasText: 'Draft launch spec' });
   if (isPhone) {
     await bobTaskRow.click();
