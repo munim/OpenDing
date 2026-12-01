@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import type { EngineClient, ViewSnapshot } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
   import { getSurfaceStackSize } from '../../lib/ui/surfaceStack';
@@ -104,12 +104,18 @@
 
   function computeInitialContextKey(): string {
     return JSON.stringify({
-      title: resolveInitialTitle(),
-      notes: resolveInitialNotes(),
-      sourceUrl: resolveInitialUrl(),
-      dest: resolveInitialDest(),
-      when: resolveInitialWhen(),
-      tags: resolveInitialTags(),
+      title: initialContext?.title ?? null,
+      notes: initialContext?.notes ?? null,
+      sourceUrl: initialContext?.sourceUrl ?? null,
+      defaultDest: initialContext?.defaultDest ?? null,
+      projectId: initialContext?.projectId ?? null,
+      headingId: initialContext?.headingId ?? null,
+      areaId: initialContext?.areaId ?? null,
+      when: initialContext?.when ?? null,
+      inToday: initialContext?.inToday ?? null,
+      evening: initialContext?.evening ?? null,
+      tagIds: initialContext?.tagIds ?? null,
+      tags: initialContext?.tags ?? null,
     });
   }
 
@@ -149,24 +155,26 @@
     if (nextContextKey === lastAppliedContextKey) return;
     lastAppliedContextKey = nextContextKey;
 
-    title = resolveInitialTitle();
-    notes = resolveInitialNotes();
-    dest = resolveInitialDest();
-    when = resolveInitialWhen();
-    deadline = null;
-    selectedTags = resolveInitialTags();
-    effortMinutes = null;
-    sourceUrl = resolveInitialUrl();
-    checklist = [];
-    burstLines = [];
-    lastAbsorbUndo = null;
-    commitError = null;
-    openPicker = null;
-    activePickerAnchor = null;
+    untrack(() => {
+      title = resolveInitialTitle();
+      notes = resolveInitialNotes();
+      dest = resolveInitialDest();
+      when = resolveInitialWhen();
+      deadline = null;
+      selectedTags = resolveInitialTags();
+      effortMinutes = null;
+      sourceUrl = resolveInitialUrl();
+      checklist = [];
+      burstLines = [];
+      lastAbsorbUndo = null;
+      commitError = null;
+      openPicker = null;
+      activePickerAnchor = null;
 
-    void tick().then(() => {
-      autoGrowTitle();
-      autoGrowNotes();
+      void tick().then(() => {
+        autoGrowTitle();
+        autoGrowNotes();
+      });
     });
   });
 
@@ -493,19 +501,16 @@
       if (event.isComposing || event.keyCode === 229) {
         return;
       }
+      event.preventDefault();
       if (event.metaKey || event.ctrlKey) {
         return;
       }
       if (event.shiftKey && !event.altKey) {
-        event.preventDefault();
         notesTextareaEl?.focus();
         return;
       }
-      if (!event.shiftKey && !event.altKey) {
-        event.preventDefault();
-        if (openPicker === null) {
-          void handleCommit(false);
-        }
+      if (!event.shiftKey && !event.altKey && openPicker === null) {
+        void handleCommit(false);
       }
     }
   }
@@ -1756,7 +1761,7 @@
   }
 
   .qe-pill-btn.filled:hover {
-    background: color-mix(in srgb, var(--accent-soft) 135%, transparent);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
     border-color: color-mix(in srgb, var(--accent) 42%, transparent);
     color: var(--accent);
   }

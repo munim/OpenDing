@@ -847,6 +847,91 @@ describe('QuickEntry v38/v58 component', () => {
     expect(screen.getByTestId('qe-when-pill')).toHaveTextContent('Someday');
     expect(screen.queryByTestId('qe-tok-tag-focus')).not.toBeInTheDocument();
   });
+
+  it('preserves user draft when tags or todayIso update and prevents newline on Alt+Enter / Cmd+Shift+Enter', async () => {
+    const { engine, dispatched } = createMockEngine();
+    const onClose = vi.fn();
+    const initialContext = {
+      when: 'today' as const,
+      tagIds: [TAG_FOCUS_ID],
+    };
+
+    const { rerender } = render(QuickEntry, {
+      props: {
+        mode: 'modal',
+        engine,
+        snapshot: createMockSnapshot(),
+        todayIso: TODAY,
+        tags: [{ id: TAG_FOCUS_ID, name: 'focus' }],
+        initialContext,
+        onClose,
+      },
+    });
+
+    const titleEl = screen.getByTestId('qe-title') as HTMLTextAreaElement;
+    const notesEl = screen.getByTestId('qe-notes') as HTMLTextAreaElement;
+    await fireEvent.input(titleEl, { target: { value: 'Keep my draft title' } });
+    await fireEvent.input(notesEl, { target: { value: 'Keep my draft notes' } });
+
+    // Background tags refresh (even renaming the referenced tag) must NOT wipe the draft
+    await rerender({
+      mode: 'modal',
+      engine,
+      snapshot: createMockSnapshot(),
+      todayIso: TODAY,
+      tags: [
+        { id: TAG_FOCUS_ID, name: 'focus-updated' },
+        { id: '01936c8a-0000-7000-8000-000000005002', name: 'extra' },
+      ],
+      initialContext,
+      onClose,
+    });
+
+    expect(titleEl.value).toBe('Keep my draft title');
+    expect(notesEl.value).toBe('Keep my draft notes');
+
+    // Midnight todayIso rollover while initialContext specifies 'today' must NOT wipe the draft
+    await rerender({
+      mode: 'modal',
+      engine,
+      snapshot: createMockSnapshot(),
+      todayIso: '2026-11-28',
+      tags: [
+        { id: TAG_FOCUS_ID, name: 'focus-updated' },
+        { id: '01936c8a-0000-7000-8000-000000005002', name: 'extra' },
+      ],
+      initialContext,
+      onClose,
+    });
+
+    expect(titleEl.value).toBe('Keep my draft title');
+    expect(notesEl.value).toBe('Keep my draft notes');
+
+    // Alt+Enter prevents newline insertion without committing
+    const altEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    titleEl.dispatchEvent(altEnter);
+    expect(altEnter.defaultPrevented).toBe(true);
+    expect(dispatched).toHaveLength(0);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Cmd+Shift+Enter prevents newline insertion without committing
+    const cmdShiftEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      metaKey: true,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    titleEl.dispatchEvent(cmdShiftEnter);
+    expect(cmdShiftEnter.defaultPrevented).toBe(true);
+    expect(dispatched).toHaveLength(0);
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });
 
 describe('buildQuickEntryContextForRoute & sanitizeSingleLineTitle', () => {
