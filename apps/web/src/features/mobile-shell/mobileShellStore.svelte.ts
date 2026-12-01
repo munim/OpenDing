@@ -1,5 +1,27 @@
 import type { MobileViewOptionsState } from './types';
 
+export const LOG_MODE_STORAGE_KEY = 'opending-log-mode';
+
+export function readStoredLogMode(): MobileViewOptionsState['logMode'] {
+  if (typeof window === 'undefined') return 'immediate';
+  try {
+    const saved = window.localStorage.getItem(LOG_MODE_STORAGE_KEY);
+    if (saved === 'manual' || saved === 'immediate') return saved;
+  } catch {
+    // Ignore restricted storage
+  }
+  return 'immediate';
+}
+
+function writeStoredLogMode(mode: MobileViewOptionsState['logMode']): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOG_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore restricted storage
+  }
+}
+
 export class MobileShellStore {
   drawerOpen = $state(false);
   tagsStripOpen = $state(false);
@@ -12,7 +34,7 @@ export class MobileShellStore {
   collapsedAreas = $state<Record<string, boolean>>({});
   viewOptions = $state<MobileViewOptionsState>({
     groupByProject: false,
-    logMode: 'manual',
+    logMode: readStoredLogMode(),
     selectMode: false,
     calendarVisible: true,
   });
@@ -63,8 +85,14 @@ export class MobileShellStore {
     this.viewOptions.groupByProject = !this.viewOptions.groupByProject;
   }
 
+  setLogMode(mode: MobileViewOptionsState['logMode']): void {
+    this.viewOptions.logMode = mode;
+    writeStoredLogMode(mode);
+  }
+
   toggleLogMode(): void {
-    this.viewOptions.logMode = this.viewOptions.logMode === 'manual' ? 'immediate' : 'manual';
+    const next = this.viewOptions.logMode === 'manual' ? 'immediate' : 'manual';
+    this.setLogMode(next);
   }
 
   toggleSelectMode(): void {
@@ -87,7 +115,7 @@ export class MobileShellStore {
     this.collapsedAreas = {};
     this.viewOptions = {
       groupByProject: false,
-      logMode: 'manual',
+      logMode: readStoredLogMode(),
       selectMode: false,
       calendarVisible: true,
     };

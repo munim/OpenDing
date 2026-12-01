@@ -219,6 +219,91 @@ describe('batchOps single-step Undo semantics', () => {
       { type: 'restore_task', task_id: 't1' },
     ]);
   });
+
+  it('batch-completes with immediate log_completed by default (only newly completed targets) and atomically reopens on Undo', async () => {
+    const { client, dispatched } = createMockClient();
+    const undoStack = new TaskUndoStack();
+    const mixedTasks = [
+      makeTask('t1', 'Open One'),
+      makeTask('t2', 'Open Two'),
+      makeTask('t3', 'Already Completed Unlogged', {
+        lifecycle: { status: 'completed', at: 100 },
+        logged_at: null,
+      }),
+    ];
+    const ctx = { client, undoStack, tasks: mixedTasks, planByTask, userId: 'u1' };
+
+    // Default logMode is 'immediate': completes t1 & t2, logs ONLY [t1, t2] (never unrelated t3)
+    const res = await executeBatchComplete(ctx, ['t1', 't2', 't3']);
+    expect(res.completed).toBe(true);
+    expect(res.affectedCount).toBe(2);
+    expect(dispatched).toEqual([
+      { type: 'complete_task', task_id: 't1', completed_by: 'u1' },
+      { type: 'complete_task', task_id: 't2', completed_by: 'u1' },
+      { type: 'log_completed', task_ids: ['t1', 't2'], project_ids: [] },
+    ]);
+
+    // Single Undo entry reopens (and clears logged_at on) both newly completed tasks
+    const beforeUndo = dispatched.length;
+    await undoStack.undo(client);
+    expect(undoStack.canUndo).toBe(false);
+    expect(dispatched.slice(beforeUndo)).toEqual([
+      { type: 'reopen_task', task_id: 't2' },
+      { type: 'reopen_task', task_id: 't1' },
+    ]);
+  });
+
+  it('respects explicit manual logMode and restores logged state accurately when undoing batch reopen', async () => {
+    const { client, dispatched } = createMockClient();
+    const undoStack = new TaskUndoStack();
+    const ctx = { client, undoStack, tasks, planByTask, userId: 'u1', logMode: 'manual' as const };
+
+    // Manual logMode from ctx skips log_completed
+    await executeBatchComplete(ctx, ['t1', 't2']);
+    expect(dispatched).toEqual([
+      { type: 'complete_task', task_id: 't1', completed_by: 'u1' },
+      { type: 'complete_task', task_id: 't2', completed_by: 'u1' },
+    ]);
+
+    // Explicit logMode argument overrides ctx.logMode
+    dispatched.length = 0;
+    await executeBatchComplete(ctx, ['t1'], 'immediate');
+    expect(dispatched).toEqual([
+      { type: 'complete_task', task_id: 't1', completed_by: 'u1' },
+      { type: 'log_completed', task_ids: ['t1'], project_ids: [] },
+    ]);
+
+    // Batch reopening already-completed tasks: Undo re-completes all and re-logs ONLY previously logged tasks
+    dispatched.length = 0;
+    undoStack.clear();
+    const completedTasks = [
+      makeTask('c1', 'Logged Done', {
+        lifecycle: { status: 'completed', at: 100 },
+        logged_at: 200,
+      }),
+      makeTask('c2', 'Manual Done', {
+        lifecycle: { status: 'completed', at: 100 },
+        logged_at: null,
+      }),
+    ];
+    const reopenRes = await executeBatchComplete(
+      { client, undoStack, tasks: completedTasks, planByTask, userId: 'u1' },
+      ['c1', 'c2'],
+    );
+    expect(reopenRes.completed).toBe(false);
+    expect(dispatched).toEqual([
+      { type: 'reopen_task', task_id: 'c1' },
+      { type: 'reopen_task', task_id: 'c2' },
+    ]);
+
+    const beforeUndo = dispatched.length;
+    await undoStack.undo(client);
+    expect(dispatched.slice(beforeUndo)).toEqual([
+      { type: 'complete_task', task_id: 'c2', completed_by: 'u1' },
+      { type: 'complete_task', task_id: 'c1', completed_by: 'u1' },
+      { type: 'log_completed', task_ids: ['c1'], project_ids: [] },
+    ]);
+  });
 });
 
 describe('BatchDock component', () => {

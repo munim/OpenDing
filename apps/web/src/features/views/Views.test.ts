@@ -191,6 +191,13 @@ describe('TodayView & ThisEveningSection', () => {
     expect(screen.getByTestId('today-status-strip')).toHaveTextContent('1/4 done');
     expect(screen.getByTestId('today-status-strip')).toHaveTextContent('3 left');
     expect(screen.getByTestId('today-status-strip')).toHaveTextContent('~1h 30m planned');
+    expect(screen.getByTestId('today-log-mode-toggle')).toHaveTextContent('Log: Immediate');
+
+    // Toggle log mode to manual and back
+    await fireEvent.click(screen.getByTestId('today-log-mode-toggle'));
+    expect(screen.getByTestId('today-log-mode-toggle')).toHaveTextContent('Log: Manual');
+    await fireEvent.click(screen.getByTestId('today-log-mode-toggle'));
+    expect(screen.getByTestId('today-log-mode-toggle')).toHaveTextContent('Log: Immediate');
 
     // Manual-logging sweep bar
     expect(screen.getByTestId('manual-log-sweep-bar')).toBeInTheDocument();
