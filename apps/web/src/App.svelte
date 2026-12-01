@@ -77,9 +77,11 @@
     type ReminderEntity,
     type RepeatCadencePreset,
     type RepeatModeOption,
+    type UndoEntry,
   } from './features/task-editor';
   import {
     AnytimeView,
+    buildArchivedHeadingIdSet,
     buildPlanMap,
     computeProjectProgress,
     extractHeadings,
@@ -88,6 +90,7 @@
     getTaskProjectId,
     InboxView,
     isTaskClosed,
+    isTaskInArchivedHeading,
     isTaskInToday,
     isTaskOverdue,
     LogbookView,
@@ -522,10 +525,21 @@
     });
   });
 
+  const archivedHeadingIds = $derived(buildArchivedHeadingIdSet(allHeadings));
+
+  const activeAllTasks = $derived(
+    archivedHeadingIds.size === 0
+      ? allTasks
+      : allTasks.filter((task) => !isTaskInArchivedHeading(task, archivedHeadingIds)),
+  );
+
   const overdueTodayCount = $derived(
     allTasks.filter((task) => {
       const plan = planByTask.get(task.id);
-      return isTaskInToday(task, plan, todayIso) && isTaskOverdue(task, plan, todayIso);
+      return (
+        isTaskInToday(task, plan, todayIso, archivedHeadingIds) &&
+        isTaskOverdue(task, plan, todayIso)
+      );
     }).length,
   );
 
@@ -590,7 +604,7 @@
     allProjects
       .filter((project) => !project.trashed_at)
       .map((project) => {
-        const openCount = allTasks.filter(
+        const openCount = activeAllTasks.filter(
           (t) =>
             !t.trashed_at &&
             !t.logged_at &&
@@ -609,7 +623,7 @@
         return {
           id: project.id,
           name: project.title,
-          progress: computeProjectProgress(project.id, allTasks).ratio,
+          progress: computeProjectProgress(project.id, allTasks, archivedHeadingIds).ratio,
           areaId: project.area_id,
           when,
           deadline: project.deadline,
@@ -640,7 +654,7 @@
       const projectMap = buildOrderMapForContext(allOrderEntries, { project: route.id });
       const headingMaps: Record<string, Map<string, string>> = {};
       for (const h of allHeadings) {
-        if (h.project_id === route.id && h.archived_at === null) {
+        if (h.project_id === route.id) {
           headingMaps[h.id] = buildOrderMapForContext(allOrderEntries, { heading: h.id });
         }
       }
@@ -675,6 +689,12 @@
     return orderedTasks.filter((task) => task.tag_ids.includes(tagId));
   });
 
+  const activeViewTasks = $derived(
+    archivedHeadingIds.size === 0
+      ? viewTasks
+      : viewTasks.filter((task) => !isTaskInArchivedHeading(task, archivedHeadingIds)),
+  );
+
   const quickEntrySnapshot = $derived<ViewSnapshot>({
     view: 'all',
     tasks: allTasks,
@@ -685,7 +705,9 @@
   });
 
   const quickEntryHeadings = $derived<QuickEntryHeadingOption[]>(
-    allHeadings.map((h) => ({ id: h.id, project_id: h.project_id, title: h.title })),
+    allHeadings
+      .filter((h) => h.archived_at === null)
+      .map((h) => ({ id: h.id, project_id: h.project_id, title: h.title })),
   );
 
   const quickEntryTags = $derived<QuickEntryTagOption[]>(
@@ -791,8 +813,8 @@
   );
 
   const mobileHeaderStats = $derived.by(() => {
-    const todayTasks = viewTasks.filter((task) =>
-      isTaskInToday(task, planByTask.get(task.id), todayIso),
+    const todayTasks = activeViewTasks.filter((task) =>
+      isTaskInToday(task, planByTask.get(task.id), todayIso, archivedHeadingIds),
     );
     const done = todayTasks.filter((t) => t.lifecycle.status === 'completed').length;
     const total = todayTasks.length;
@@ -1226,7 +1248,9 @@
       engineClient.exportJson(),
     ]);
     const full = JSON.parse(exportedJson) as Snapshot;
-    allTasks = full.tasks;
+    allTasks = [...full.tasks].sort(
+      (a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
     allPlans = full.user_task_plans;
     allProjects = full.projects;
     allAreas = full.areas;
@@ -1835,6 +1859,11 @@
   async function dispatchAction(action: ExtendedDomainAction): Promise<void> {
     if (!engineClient || !engineReady) return;
     await engineClient.dispatch(action as DomainAction);
+  }
+
+  function handlePushUndo(entry: UndoEntry): void {
+    undoStack.push(entry);
+    bumpUndo();
   }
 
   async function handleUndo(): Promise<void> {
@@ -4455,7 +4484,7 @@
       {overdueTodayCount}
       areas={allAreas}
       projects={allProjects}
-      tasks={allTasks}
+      tasks={activeAllTasks}
       sharedKeys={sharedResourceKeys}
       onNavigate={navigateTo}
       onOpenQuickFind={toggleQuickFind}
@@ -4741,7 +4770,7 @@
           />
         {:else if activeRoute.kind === 'inbox'}
           <InboxView
-            tasks={viewTasks}
+            tasks={activeViewTasks}
             plans={allPlans}
             projects={allProjects}
             areas={allAreas}
@@ -4759,7 +4788,7 @@
           />
         {:else if activeRoute.kind === 'today'}
           <TodayView
-            tasks={viewTasks}
+            tasks={activeViewTasks}
             plans={allPlans}
             projects={allProjects}
             areas={allAreas}
@@ -4785,7 +4814,7 @@
           />
         {:else if activeRoute.kind === 'upcoming'}
           <UpcomingView
-            tasks={viewTasks}
+            tasks={activeViewTasks}
             plans={allPlans}
             projects={allProjects}
             areas={allAreas}
@@ -4805,7 +4834,7 @@
           />
         {:else if activeRoute.kind === 'anytime'}
           <AnytimeView
-            tasks={viewTasks}
+            tasks={activeViewTasks}
             plans={allPlans}
             projects={allProjects}
             areas={allAreas}
@@ -4820,7 +4849,7 @@
           />
         {:else if activeRoute.kind === 'someday'}
           <SomedayView
-            tasks={viewTasks}
+            tasks={activeViewTasks}
             plans={allPlans}
             projects={allProjects}
             areas={allAreas}
@@ -4885,6 +4914,8 @@
             onEndEditing={(id) => syncRuntime.presence.endEditing('project', id)}
             {engineClient}
             onMutated={refreshSnapshot}
+            onPushUndo={handlePushUndo}
+            onUndo={handleUndo}
             {canEditProject}
             onSaveProjectTitle={handleSaveProjectTitle}
             onSaveProjectNotes={handleSaveProjectNotes}
@@ -4911,7 +4942,7 @@
           {@const activeAreaObj = areaById[activeRoute.id]}
           <AreaView
             area={activeAreaObj}
-            tasks={viewTasks}
+            tasks={activeViewTasks}
             plans={allPlans}
             projects={allProjects}
             areas={allAreas}

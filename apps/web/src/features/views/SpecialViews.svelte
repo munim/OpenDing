@@ -4,6 +4,7 @@
   import Icon from '../../lib/icons/Icon.svelte';
   import ProgressPie from '../../lib/ui/ProgressPie.svelte';
   import {
+    buildArchivedHeadingIdSet,
     buildPlanMap,
     computeProjectProgress,
     formatCadenceLabel,
@@ -16,6 +17,7 @@
     isProjectActive,
     isProjectLogged,
     isProjectSomeday,
+    isTaskInArchivedHeading,
     isTaskInToday,
     isTaskOpen,
     isTaskOverdue,
@@ -87,9 +89,12 @@
   const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
   const areaById = $derived(new Map(areas.map((a) => [a.id, a])));
   const tagById = $derived(new Map(tags.map((t) => [t.id, t])));
+  const archivedHeadingIds = $derived(buildArchivedHeadingIdSet(headings));
 
   const tomorrowIso = $derived(offsetIsoDate(todayIso, 1));
-  const openTasks = $derived(tasks.filter(isTaskOpen));
+  const openTasks = $derived(
+    tasks.filter((t) => isTaskOpen(t) && !isTaskInArchivedHeading(t, archivedHeadingIds)),
+  );
 
   const tomorrowTasks = $derived(
     openTasks.filter((t) => getTaskScheduledDate(planByTask.get(t.id)) === tomorrowIso),
@@ -150,7 +155,11 @@
   const projectAllOpen = $derived(
     route.kind === 'project'
       ? tasks.filter(
-          (t) => !t.trashed_at && !t.logged_at && getTaskProjectId(t) === route.id,
+          (t) =>
+            !t.trashed_at &&
+            !t.logged_at &&
+            getTaskProjectId(t) === route.id &&
+            !isTaskInArchivedHeading(t, archivedHeadingIds),
         )
       : [],
   );
@@ -174,7 +183,7 @@
   );
   const projectProgress = $derived(
     route.kind === 'project'
-      ? computeProjectProgress(route.id, tasks)
+      ? computeProjectProgress(route.id, tasks, archivedHeadingIds)
       : { completed: 0, open: 0, total: 0, ratio: 0 },
   );
 
@@ -193,7 +202,7 @@
       tags: taskTags,
       isEvening: false,
       isOverdue: isTaskOverdue(task, plan, todayIso),
-      isToday: isTaskInToday(task, plan, todayIso),
+      isToday: isTaskInToday(task, plan, todayIso, archivedHeadingIds),
       todayIso,
       showProjectBadge: opts.showProjectBadge ?? true,
       showStartPrefix: opts.showStartPrefix ?? false,
@@ -326,7 +335,7 @@
     {:else}
       <div class="project-grid" data-testid="all-projects-grid">
         {#each openProjects as project (project.id)}
-          {@const prog = computeProjectProgress(project.id, tasks)}
+          {@const prog = computeProjectProgress(project.id, tasks, archivedHeadingIds)}
           <button
             type="button"
             class="project-card"
@@ -363,7 +372,7 @@
     {:else}
       <div class="project-grid" data-testid="logged-projects-grid">
         {#each loggedProjects as project (project.id)}
-          {@const prog = computeProjectProgress(project.id, tasks)}
+          {@const prog = computeProjectProgress(project.id, tasks, archivedHeadingIds)}
           <button
             type="button"
             class="project-card"
@@ -427,7 +436,7 @@
     {#if areaActiveProjects.length > 0}
       <div class="project-grid" data-testid="area-projects-grid">
         {#each areaActiveProjects as project (project.id)}
-          {@const prog = computeProjectProgress(project.id, tasks)}
+          {@const prog = computeProjectProgress(project.id, tasks, archivedHeadingIds)}
           <button
             type="button"
             class="project-card"
@@ -469,7 +478,7 @@
       </div>
       <div class="project-grid">
         {#each areaSomedayProjects as project (project.id)}
-          {@const prog = computeProjectProgress(project.id, tasks)}
+          {@const prog = computeProjectProgress(project.id, tasks, archivedHeadingIds)}
           <button
             type="button"
             class="project-card"

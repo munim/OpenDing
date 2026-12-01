@@ -318,6 +318,25 @@ export function getTaskHeadingId(task: Task): string | null {
   return null;
 }
 
+export function buildArchivedHeadingIdSet(headings: readonly HeadingEntity[]): Set<string> {
+  const ids = new Set<string>();
+  for (const heading of headings) {
+    if (heading.archived_at !== null) {
+      ids.add(heading.id);
+    }
+  }
+  return ids;
+}
+
+export function isTaskInArchivedHeading(
+  task: Task,
+  archivedHeadingIds?: ReadonlySet<string>,
+): boolean {
+  if (!archivedHeadingIds || archivedHeadingIds.size === 0) return false;
+  const headingId = getTaskHeadingId(task);
+  return headingId !== null && archivedHeadingIds.has(headingId);
+}
+
 export function getTaskAreaId(task: Task): string | null {
   if (task.parent && 'area' in task.parent) {
     return task.parent.area;
@@ -345,7 +364,8 @@ export function isTaskUnloggedClosed(task: Task): boolean {
   return !task.trashed_at && !task.logged_at && task.lifecycle.status !== 'open';
 }
 
-export function isTaskInInbox(task: Task): boolean {
+export function isTaskInInbox(task: Task, archivedHeadingIds?: ReadonlySet<string>): boolean {
+  if (isTaskInArchivedHeading(task, archivedHeadingIds)) return false;
   return !task.trashed_at && !task.logged_at && task.processing === 'inbox';
 }
 
@@ -353,8 +373,11 @@ export function isTaskInToday(
   task: Task,
   plan: UserTaskPlan | undefined,
   todayIso: string,
+  archivedHeadingIds?: ReadonlySet<string>,
 ): boolean {
-  if (task.trashed_at || task.logged_at) return false;
+  if (task.trashed_at || task.logged_at || isTaskInArchivedHeading(task, archivedHeadingIds)) {
+    return false;
+  }
   const scheduled = getTaskScheduledDate(plan);
   return scheduled !== null && scheduled <= todayIso;
 }
@@ -454,22 +477,32 @@ export function isTaskEvening(
   task: Task,
   plan: UserTaskPlan | undefined,
   todayIso: string,
+  archivedHeadingIds?: ReadonlySet<string>,
 ): boolean {
-  return isTaskInToday(task, plan, todayIso) && Boolean(plan?.evening_intent);
+  return isTaskInToday(task, plan, todayIso, archivedHeadingIds) && Boolean(plan?.evening_intent);
 }
 
 export function isTaskInUpcoming(
   task: Task,
   plan: UserTaskPlan | undefined,
   todayIso: string,
+  archivedHeadingIds?: ReadonlySet<string>,
 ): boolean {
-  if (task.trashed_at || task.logged_at) return false;
+  if (task.trashed_at || task.logged_at || isTaskInArchivedHeading(task, archivedHeadingIds)) {
+    return false;
+  }
   const scheduled = getTaskScheduledDate(plan);
   return scheduled !== null && scheduled > todayIso;
 }
 
-export function isTaskInSomeday(task: Task, plan: UserTaskPlan | undefined): boolean {
-  if (task.trashed_at || task.logged_at) return false;
+export function isTaskInSomeday(
+  task: Task,
+  plan: UserTaskPlan | undefined,
+  archivedHeadingIds?: ReadonlySet<string>,
+): boolean {
+  if (task.trashed_at || task.logged_at || isTaskInArchivedHeading(task, archivedHeadingIds)) {
+    return false;
+  }
   return plan?.planning === 'someday';
 }
 
@@ -477,8 +510,14 @@ export function isTaskInAnytime(
   task: Task,
   plan: UserTaskPlan | undefined,
   todayIso: string,
+  archivedHeadingIds?: ReadonlySet<string>,
 ): boolean {
-  if (task.trashed_at || task.logged_at || task.processing !== 'processed') {
+  if (
+    task.trashed_at ||
+    task.logged_at ||
+    task.processing !== 'processed' ||
+    isTaskInArchivedHeading(task, archivedHeadingIds)
+  ) {
     return false;
   }
   if (!plan || plan.planning === 'active') return true;
@@ -511,12 +550,14 @@ export function isProjectLogged(project: Project): boolean {
 export function computeProjectProgress(
   projectId: string,
   tasks: readonly Task[],
+  archivedHeadingIds?: ReadonlySet<string>,
 ): { completed: number; open: number; total: number; ratio: number } {
   let completed = 0;
   let open = 0;
   for (const task of tasks) {
     if (task.trashed_at) continue;
     if (getTaskProjectId(task) !== projectId) continue;
+    if (isTaskInArchivedHeading(task, archivedHeadingIds)) continue;
     if (task.lifecycle.status === 'completed') {
       completed += 1;
     } else if (task.lifecycle.status === 'open') {
@@ -718,12 +759,14 @@ export function groupTasksByHierarchy(
   areas: readonly Area[],
   projects: readonly Project[],
   allTasksForProgress: readonly Task[] = tasks,
+  archivedHeadingIds?: ReadonlySet<string>,
 ): { loose: Task[]; groups: GroupedTaskSection[] } {
   const loose: Task[] = [];
   const byProject = new Map<string, Task[]>();
   const byArea = new Map<string, Task[]>();
 
   for (const task of tasks) {
+    if (isTaskInArchivedHeading(task, archivedHeadingIds)) continue;
     const projectId = getTaskProjectId(task);
     if (projectId) {
       const bucket = byProject.get(projectId) ?? [];
@@ -754,7 +797,7 @@ export function groupTasksByHierarchy(
       kind: 'project',
       id: project.id,
       title: project.title,
-      progress: computeProjectProgress(project.id, allTasksForProgress).ratio,
+      progress: computeProjectProgress(project.id, allTasksForProgress, archivedHeadingIds).ratio,
       tasks: pTasks,
     });
   }
@@ -780,7 +823,7 @@ export function groupTasksByHierarchy(
         id: project.id,
         title: project.title,
         areaName: area.name,
-        progress: computeProjectProgress(project.id, allTasksForProgress).ratio,
+        progress: computeProjectProgress(project.id, allTasksForProgress, archivedHeadingIds).ratio,
         tasks: pTasks,
       });
     }
@@ -795,7 +838,7 @@ export function groupTasksByHierarchy(
       kind: 'project',
       id: project.id,
       title: project.title,
-      progress: computeProjectProgress(project.id, allTasksForProgress).ratio,
+      progress: computeProjectProgress(project.id, allTasksForProgress, archivedHeadingIds).ratio,
       tasks: pTasks,
     });
   }

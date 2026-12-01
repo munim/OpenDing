@@ -42,11 +42,14 @@
     parseTransferHeadingDrag,
     prepareHeadingDragTransfer,
     sortHeadingsByOrderContext,
+    sortTasksByOrderContext,
     type DropEdge,
   } from '../dnd';
   import { MarkdownNotes } from '../notes';
   import { EditingPresenceBanner } from '../presence';
+  import type { UndoEntry } from '../task-editor/undo';
   import {
+    buildArchivedHeadingIdSet,
     buildPlanMap,
     formatEffort,
     formatShortDate,
@@ -55,6 +58,7 @@
     getTaskHeadingId,
     getTaskProjectId,
     getTaskScheduledDate,
+    isTaskInArchivedHeading,
     isTaskInToday,
     isTaskOpen,
     isTaskOverdue,
@@ -74,6 +78,7 @@
     dispatchReorderHeadings,
     dispatchSetItemTags,
     dispatchTrashProject,
+    dispatchUnarchiveHeading,
     dispatchUpdateProject,
     formatProjectPlanLabel,
     generateUuid,
@@ -117,6 +122,8 @@
     editingNotice?: string | null;
     onBeginEditing?: (projectId: string, field?: string) => void;
     onEndEditing?: (projectId: string) => void;
+    onPushUndo?: (entry: UndoEntry) => void;
+    onUndo?: () => void | Promise<void>;
     taskRow?: Snippet<[TaskRowContext]>;
   }
 
@@ -150,6 +157,8 @@
     editingNotice = null,
     onBeginEditing,
     onEndEditing,
+    onPushUndo,
+    onUndo,
     taskRow,
   }: Props = $props();
 
@@ -232,6 +241,7 @@
 
   let showLater = $state(false);
   let showLogged = $state(false);
+  let showArchivedHeadings = $state(false);
   let confirmCompleteOpen = $state(false);
 
   // Local fallback overrides for standalone unit tests without engineClient
@@ -325,6 +335,7 @@
       renamingHeadingId = null;
       renameHeadingDraft = '';
       renameHeadingBaseline = '';
+      showArchivedHeadings = false;
       confirmCompleteOpen = false;
       localHeadings = null;
       localOrderEntries = null;
@@ -434,18 +445,60 @@
 
   const effectiveOrderEntries = $derived(localOrderEntries ?? orderEntries);
 
+  const effectiveHeadings = $derived(localHeadings ?? headings);
+
   const projectHeadings = $derived.by(() => {
     if (!activeProject) return [];
-    const source = localHeadings ?? headings;
-    const active = source.filter(
+    const active = effectiveHeadings.filter(
       (h) => h.project_id === activeProject.id && h.archived_at === null,
     );
     return sortHeadingsByOrderContext(active, effectiveOrderEntries, activeProject.id);
   });
 
+  const archivedHeadings = $derived.by(() => {
+    if (!activeProject) return [];
+    const archived = effectiveHeadings.filter(
+      (h) => h.project_id === activeProject.id && h.archived_at !== null,
+    );
+    return sortHeadingsByOrderContext(archived, effectiveOrderEntries, activeProject.id);
+  });
+
+  const archivedHeadingIds = $derived(buildArchivedHeadingIdSet(archivedHeadings));
+
+  const archivedHeadingTasksById = $derived.by(() => {
+    const grouped: Record<string, Task[]> = {};
+    if (!activeProject || archivedHeadings.length === 0) return grouped;
+    for (const heading of archivedHeadings) {
+      grouped[heading.id] = [];
+    }
+    for (const task of effectiveTasks) {
+      if (task.trashed_at || task.logged_at) continue;
+      if (getTaskProjectId(task) !== activeProject.id) continue;
+      const hid = getTaskHeadingId(task);
+      if (hid && Object.prototype.hasOwnProperty.call(grouped, hid)) {
+        grouped[hid]!.push(task);
+      }
+    }
+    for (const heading of archivedHeadings) {
+      const bucket = grouped[heading.id]!;
+      if (bucket.length > 1) {
+        grouped[heading.id] = sortTasksByOrderContext(bucket, effectiveOrderEntries, {
+          heading: heading.id,
+        });
+      }
+    }
+    return grouped;
+  });
+
+  const activeProjectTasks = $derived(
+    archivedHeadingIds.size === 0
+      ? effectiveTasks
+      : effectiveTasks.filter((t) => !isTaskInArchivedHeading(t, archivedHeadingIds)),
+  );
+
   const projectAllNonLogged = $derived.by(() => {
     if (!activeProject) return [];
-    return effectiveTasks.filter(
+    return activeProjectTasks.filter(
       (t) => !t.trashed_at && !t.logged_at && getTaskProjectId(t) === activeProject.id,
     );
   });
@@ -474,19 +527,20 @@
     projectActiveNow.filter((t) => {
       const hid = getTaskHeadingId(t);
       if (!hid) return true;
+      if (archivedHeadingIds.has(hid)) return false;
       return !projectHeadings.some((h) => h.id === hid);
     }),
   );
 
   const health = $derived(
     activeProject
-      ? computeProjectHealth(activeProject.id, effectiveTasks)
+      ? computeProjectHealth(activeProject.id, activeProjectTasks)
       : { completed: 0, open: 0, total: 0, ratio: 0, percent: 0, nextTaskTitle: null, effortMinutes: 0 },
   );
 
   const openChildTasks = $derived(
     activeProject
-      ? effectiveTasks.filter((t) => isTaskOpen(t) && getTaskProjectId(t) === activeProject.id)
+      ? activeProjectTasks.filter((t) => isTaskOpen(t) && getTaskProjectId(t) === activeProject.id)
       : [],
   );
 
@@ -602,7 +656,7 @@
       tags: taskTags,
       isEvening: false,
       isOverdue: isTaskOverdue(task, plan, todayIso),
-      isToday: isTaskInToday(task, plan, todayIso),
+      isToday: isTaskInToday(task, plan, todayIso, archivedHeadingIds),
       todayIso,
       showProjectBadge: false,
       showStartPrefix: opts.showStartPrefix ?? false,
@@ -1189,8 +1243,14 @@
     }
   }
 
-  async function handleArchiveHeading(heading: HeadingEntity): Promise<void> {
+  async function handleArchiveHeading(
+    heading: HeadingEntity,
+    opts?: { fromUndo?: boolean },
+  ): Promise<void> {
     if (isReadOnly) return;
+    if (renamingHeadingId === heading.id) {
+      renamingHeadingId = null;
+    }
     try {
       const dispatched = await dispatchArchiveHeading(engineClient, heading.id);
       if (dispatched) {
@@ -1201,9 +1261,76 @@
           h.id === heading.id ? { ...h, archived_at: Date.now() } : h,
         );
       }
-      toast.show(`Archived heading "${heading.title}"`);
+      if (!opts?.fromUndo) {
+        onPushUndo?.({
+          label: `archive heading "${heading.title}"`,
+          inverseActions: [
+            {
+              type: 'unarchive_heading',
+              heading_id: heading.id,
+            },
+          ],
+        });
+        toast.show(`Archived heading "${heading.title}"`, {
+          duration: 5000,
+          action: {
+            label: 'Undo',
+            onClick: () => {
+              if (onUndo) {
+                void onUndo();
+              } else {
+                void handleUnarchiveHeading(heading, { fromUndo: true });
+              }
+            },
+          },
+        });
+      }
     } catch (err) {
       toast.show(`Archive heading failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleUnarchiveHeading(
+    heading: HeadingEntity,
+    opts?: { fromUndo?: boolean },
+  ): Promise<void> {
+    if (isReadOnly) return;
+    try {
+      const dispatched = await dispatchUnarchiveHeading(engineClient, heading.id);
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        const base = localHeadings ?? [...headings];
+        localHeadings = base.map((h) =>
+          h.id === heading.id ? { ...h, archived_at: null } : h,
+        );
+      }
+      if (!opts?.fromUndo) {
+        onPushUndo?.({
+          label: `unarchive heading "${heading.title}"`,
+          inverseActions: [
+            {
+              type: 'archive_heading',
+              heading_id: heading.id,
+            },
+          ],
+        });
+        toast.show(`Unarchived heading "${heading.title}"`, {
+          duration: 5000,
+          action: {
+            label: 'Undo',
+            onClick: () => {
+              if (onUndo) {
+                void onUndo();
+              } else {
+                void handleArchiveHeading(heading, { fromUndo: true });
+              }
+            },
+          },
+        });
+      }
+    } catch (err) {
+      toast.show(`Unarchive heading failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -2042,6 +2169,137 @@
       {/if}
     </div>
   {/if}
+
+  {#if archivedHeadings.length > 0}
+    <div class="disclosure-wrap archived-headings-wrap" data-testid="project-archived-headings-section">
+      <button
+        type="button"
+        class="disclosure-btn archived-disclosure-btn"
+        data-testid="toggle-archived-headings"
+        aria-expanded={showArchivedHeadings}
+        onclick={() => (showArchivedHeadings = !showArchivedHeadings)}
+      >
+        <svg
+          class="archived-chevron"
+          class:is-open={showArchivedHeadings}
+          width="12"
+          height="12"
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m4.5 2.5 3.5 3.5-3.5 3.5" />
+        </svg>
+        <Icon name="archive-box" size={14} />
+        <span>Archived headings ({archivedHeadings.length})</span>
+      </button>
+
+      {#if showArchivedHeadings}
+        <div class="archived-headings-list" data-testid="project-archived-headings-list">
+          {#each archivedHeadings as heading (heading.id)}
+            {@const hTasks = archivedHeadingTasksById[heading.id] ?? []}
+            <div
+              class="archived-heading-card"
+              role="region"
+              aria-label={`Archived heading: ${heading.title}`}
+              data-archived-heading-id={heading.id}
+              data-testid={`archived-heading-section-${heading.id}`}
+            >
+              <div class="archived-heading-head">
+                <div class="archived-heading-meta">
+                  <span class="archived-heading-ico" aria-hidden="true">
+                    <Icon name="archive-box" size={14} />
+                  </span>
+                  <h3
+                    class="archived-heading-title"
+                    data-testid={`archived-heading-title-${heading.id}`}
+                  >
+                    {heading.title}
+                  </h3>
+                  <span
+                    class="archived-heading-count"
+                    data-testid={`archived-heading-count-${heading.id}`}
+                  >
+                    {hTasks.length} {hTasks.length === 1 ? 'task' : 'tasks'}
+                  </span>
+                </div>
+
+                {#if !isReadOnly}
+                  <button
+                    type="button"
+                    class="unarchive-heading-btn"
+                    data-unarchive-heading={heading.id}
+                    data-testid={`unarchive-heading-${heading.id}`}
+                    onclick={() => void handleUnarchiveHeading(heading)}
+                  >
+                    <Icon name="undo" size={13} />
+                    <span>Unarchive</span>
+                  </button>
+                {/if}
+              </div>
+
+              {#if hTasks.length === 0}
+                <p
+                  class="archived-empty-hint"
+                  data-testid={`archived-heading-tasks-${heading.id}`}
+                >
+                  No tasks under this archived heading.
+                </p>
+              {:else}
+                <ul
+                  class="archived-task-list"
+                  data-testid={`archived-heading-tasks-${heading.id}`}
+                >
+                  {#each hTasks as task (task.id)}
+                    {@const status = task.lifecycle.status}
+                    <li
+                      class="archived-task-row"
+                      class:is-closed={status !== 'open'}
+                      data-testid={`archived-heading-task-${task.id}`}
+                      data-task-status={status}
+                    >
+                      <span
+                        class="archived-task-status"
+                        class:is-completed={status === 'completed'}
+                        class:is-canceled={status === 'canceled'}
+                        aria-hidden="true"
+                      >
+                        {#if status === 'completed'}
+                          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="8" cy="8" r="6" />
+                            <path d="m5.4 8.2 1.8 1.8 3.4-3.6" />
+                          </svg>
+                        {:else if status === 'canceled'}
+                          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="8" cy="8" r="6" />
+                            <path d="m5.8 5.8 4.4 4.4M10.2 5.8l-4.4 4.4" />
+                          </svg>
+                        {:else}
+                          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                            <circle cx="8" cy="8" r="6" />
+                          </svg>
+                        {/if}
+                      </span>
+                      <span class="archived-task-title">{task.title}</span>
+                      {#if status === 'completed'}
+                        <span class="archived-task-badge">Completed</span>
+                      {:else if status === 'canceled'}
+                        <span class="archived-task-badge">Canceled</span>
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
 </section>
 
 <!-- Plan / When FloatingSurface -->
@@ -2697,6 +2955,166 @@
 
   .disclosure-btn:hover {
     color: var(--ink);
+  }
+
+  button.archived-disclosure-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  button.archived-disclosure-btn:hover:not(:disabled) {
+    color: var(--ink);
+    background: var(--row-hover);
+  }
+
+  .archived-chevron {
+    flex: none;
+    transition: transform 0.14s ease;
+  }
+
+  .archived-chevron.is-open {
+    transform: rotate(90deg);
+  }
+
+  .archived-headings-list {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .archived-heading-card {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--rail);
+    padding: 10px 12px;
+  }
+
+  .archived-heading-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .archived-heading-meta {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .archived-heading-ico {
+    display: inline-flex;
+    align-items: center;
+    color: var(--muted);
+    flex: none;
+  }
+
+  .archived-heading-title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink-soft);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .archived-heading-count {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--muted);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 1px 7px;
+    flex: none;
+  }
+
+  button.unarchive-heading-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 560;
+    color: var(--ink-soft);
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 7px;
+    padding: 3px 9px;
+    flex: none;
+  }
+
+  button.unarchive-heading-btn:hover:not(:disabled) {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: var(--select-border);
+  }
+
+  .archived-task-list {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .archived-task-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+
+  .archived-task-row.is-closed .archived-task-title {
+    text-decoration: line-through;
+    color: var(--muted-faint);
+  }
+
+  .archived-task-status {
+    display: inline-flex;
+    align-items: center;
+    color: var(--check);
+    flex: none;
+  }
+
+  .archived-task-status.is-completed {
+    color: var(--mint);
+  }
+
+  .archived-task-status.is-canceled {
+    color: var(--muted-faint);
+  }
+
+  .archived-task-title {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .archived-task-badge {
+    font-size: 11px;
+    color: var(--muted-faint);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0 6px;
+    flex: none;
+  }
+
+  .archived-empty-hint {
+    margin: 8px 0 2px;
+    font-size: 12.5px;
+    color: var(--muted-faint);
   }
 
   .quiet-hint {

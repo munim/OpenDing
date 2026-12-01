@@ -303,4 +303,138 @@ for (const themeId of THEMES) {
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  test(`archived project headings contain tasks, disclose under Archived headings (N), restore via Undo toast, Cmd/Ctrl+Z, and Unarchive in ${themeId}`, async ({
+    page,
+  }, testInfo) => {
+    test.skip(testInfo.project.name !== 'desktop', 'Desktop 1360x880 check only');
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await page.addInitScript((t: string) => {
+      window.localStorage.setItem('opending-theme', t);
+    }, themeId);
+
+    await page.goto('/');
+    await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+    // 1. Create project, heading, unheaded task, and two open tasks under that heading
+    await page.getByTestId('new-list-trigger').click();
+    await page.getByTestId('rc-name').fill('Heading Archive Lab');
+    await page.getByTestId('rc-save').click();
+    await expect(page.getByTestId('special-view-project')).toContainText('Heading Archive Lab');
+    const projectId = await page.getByTestId('special-view-project').getAttribute('data-project-id');
+    expect(projectId).toBeTruthy();
+
+    await page.getByTestId('quick-capture-input').fill('Stay unheaded task');
+    await page.getByTestId('quick-capture-submit').click();
+    await page.getByTestId('quick-capture-input').fill('Archive candidate alpha');
+    await page.getByTestId('quick-capture-submit').click();
+    await page.getByTestId('quick-capture-input').fill('Archive candidate beta');
+    await page.getByTestId('quick-capture-submit').click();
+    await expect(page.getByTestId('project-unheaded-list')).toContainText('Archive candidate beta');
+
+    await page.getByTestId('proj-add-heading-inline').click();
+    await page.getByTestId('inline-heading-input').fill('Phase 1');
+    await page.getByTestId('inline-heading-submit').click();
+
+    const headingSection = page.locator('[data-testid^="project-heading-section-"]').first();
+    const headingId = await headingSection.getAttribute('data-heading-id');
+    expect(headingId).toBeTruthy();
+
+    // Move two tasks into Phase 1 heading via heading dropzone & heading row
+    await page
+      .getByTestId('project-unheaded-list')
+      .getByTestId('engine-task-row')
+      .filter({ hasText: 'Archive candidate alpha' })
+      .dragTo(headingSection.locator('[data-heading-dropzone]'));
+    await expect(headingSection).toContainText('Archive candidate alpha');
+
+    await page
+      .getByTestId('project-unheaded-list')
+      .getByTestId('engine-task-row')
+      .filter({ hasText: 'Archive candidate beta' })
+      .dragTo(
+        headingSection
+          .getByTestId('engine-task-row')
+          .filter({ hasText: 'Archive candidate alpha' }),
+      );
+    await expect(headingSection.getByTestId('engine-task-row')).toHaveCount(2);
+    await expect(page.getByTestId('project-unheaded-list').getByTestId('engine-task-row')).toHaveCount(1);
+
+    // 2. Archive Phase 1 -> heading + both tasks hidden from active/unheaded lists, Undo toast appears, disclosure appears
+    await page.getByTestId(`archive-heading-${headingId}`).click();
+    await expect(page.locator('[data-testid^="project-heading-section-"]')).toHaveCount(0);
+    await expect(page.getByTestId('project-unheaded-list')).toContainText('Stay unheaded task');
+    await expect(page.getByTestId('project-unheaded-list')).not.toContainText('Archive candidate alpha');
+    await expect(page.getByTestId('project-unheaded-list')).not.toContainText('Archive candidate beta');
+    await expect(page.getByTestId('project-unheaded-list').getByTestId('engine-task-row')).toHaveCount(1);
+
+    const toastUndoBtn = page.getByTestId('toast').getByRole('button', { name: 'Undo' });
+    await expect(page.getByTestId('toast')).toContainText('Archived heading "Phase 1"');
+    await expect(toastUndoBtn).toBeVisible();
+
+    const archivedToggle = page.getByTestId('toggle-archived-headings');
+    await expect(archivedToggle).toBeVisible();
+    await expect(archivedToggle).toContainText('Archived headings (1)');
+    await expect(page.getByTestId('project-archived-headings-list')).toHaveCount(0);
+
+    // 3. Click Undo in toast -> atomically restores heading AND both tasks
+    await toastUndoBtn.click();
+    await expect(page.getByTestId(`project-heading-section-${headingId}`)).toBeVisible();
+    await expect(page.getByTestId(`project-heading-section-${headingId}`)).toContainText('Archive candidate alpha');
+    await expect(page.getByTestId(`project-heading-section-${headingId}`)).toContainText('Archive candidate beta');
+    await expect(page.getByTestId('project-archived-headings-section')).toHaveCount(0);
+
+    // 4. Archive again, inspect expanded Archived headings (1), then Undo via Cmd/Ctrl+Z
+    await page.getByTestId(`archive-heading-${headingId}`).click();
+    await expect(page.locator('[data-testid^="project-heading-section-"]')).toHaveCount(0);
+    await page.getByTestId('toggle-archived-headings').click();
+    await expect(page.getByTestId(`archived-heading-title-${headingId}`)).toHaveText('Phase 1');
+    await expect(page.getByTestId(`archived-heading-count-${headingId}`)).toHaveText('2 tasks');
+    await expect(page.getByTestId(`archived-heading-tasks-${headingId}`)).toContainText('Archive candidate alpha');
+    await expect(page.getByTestId(`archived-heading-tasks-${headingId}`)).toContainText('Archive candidate beta');
+
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(page.getByTestId(`project-heading-section-${headingId}`)).toBeVisible();
+    await expect(page.getByTestId(`project-heading-section-${headingId}`)).toContainText('Archive candidate alpha');
+    await expect(page.getByTestId(`project-heading-section-${headingId}`)).toContainText('Archive candidate beta');
+    await expect(page.getByTestId('project-archived-headings-section')).toHaveCount(0);
+
+    // 5. Archive a third time, verify cross-view hiding in Anytime, then restore via explicit Unarchive button
+    await page.getByTestId(`archive-heading-${headingId}`).click();
+    await expect(page.locator('[data-testid^="project-heading-section-"]')).toHaveCount(0);
+
+    await page.getByTestId('nav-anytime').click();
+    await expect(page.getByTestId('anytime-view')).toContainText('Stay unheaded task');
+    await expect(page.getByTestId('anytime-view')).not.toContainText('Archive candidate alpha');
+    await expect(page.getByTestId('anytime-view')).not.toContainText('Archive candidate beta');
+
+    await page.getByTestId(`nav-project-${projectId}`).click();
+    await expect(page.getByTestId('toggle-archived-headings')).toContainText('Archived headings (1)');
+    await page.getByTestId('toggle-archived-headings').click();
+    await page.getByTestId(`unarchive-heading-${headingId}`).click();
+
+    await expect(page.getByTestId(`project-heading-section-${headingId}`)).toBeVisible();
+    await expect(page.getByTestId(`project-heading-section-${headingId}`)).toContainText('Archive candidate alpha');
+    await expect(page.getByTestId(`project-heading-section-${headingId}`)).toContainText('Archive candidate beta');
+    await expect(page.getByTestId('project-archived-headings-section')).toHaveCount(0);
+
+    const layoutMetrics = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+      dialogCount: document.querySelectorAll('dialog').length,
+    }));
+    expect(layoutMetrics.scrollWidth).toBeLessThanOrEqual(layoutMetrics.innerWidth);
+    expect(layoutMetrics.dialogCount).toBe(0);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 }

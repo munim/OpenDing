@@ -1,7 +1,8 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../lib/drafts';
+import { toast } from '../../lib/ui/toastStore.svelte';
 import type {
   Area,
   DomainAction,
@@ -1113,6 +1114,194 @@ describe('ProjectView (v57)', () => {
     h1Header.dispatchEvent(makeDragEvent('dragend'));
     await tick();
     expect(document.body).not.toHaveClass('is-dragging-heading');
+  });
+
+  it('contains open, completed, canceled, and someday tasks inside Archived headings (N), excludes them from unheaded/later/effort, registers atomic undo, and hides Unarchive for viewers', async () => {
+    const project = makeProject({ id: 'p-arch', title: 'Archive Containment' });
+    const initialHeadings: HeadingEntity[] = [
+      { id: 'h-keep', project_id: 'p-arch', title: 'Active Phase', archived_at: null, created_at: 100 },
+      { id: 'h-old', project_id: 'p-arch', title: 'Legacy Phase', archived_at: null, created_at: 200 },
+    ];
+    const tasks: Task[] = [
+      makeTask({
+        id: 't-unheaded',
+        title: 'Unheaded open',
+        effort_minutes: 15,
+        parent: { project: { project_id: 'p-arch', heading_id: null } },
+      }),
+      makeTask({
+        id: 't-keep',
+        title: 'Active heading open',
+        effort_minutes: 20,
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-keep' } },
+      }),
+      makeTask({
+        id: 't-arch-open',
+        title: 'Legacy open task',
+        effort_minutes: 45,
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-old' } },
+      }),
+      makeTask({
+        id: 't-arch-done',
+        title: 'Legacy completed task',
+        lifecycle: { status: 'completed', at: 500 },
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-old' } },
+      }),
+      makeTask({
+        id: 't-arch-canceled',
+        title: 'Legacy canceled task',
+        lifecycle: { status: 'canceled', at: 600 },
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-old' } },
+      }),
+      makeTask({
+        id: 't-arch-later',
+        title: 'Legacy someday task',
+        effort_minutes: 30,
+        parent: { project: { project_id: 'p-arch', heading_id: 'h-old' } },
+      }),
+    ];
+    const plans: UserTaskPlan[] = [
+      {
+        user_id: 'u1',
+        task_id: 't-arch-later',
+        planning: 'someday',
+        evening_intent: false,
+        today_order: null,
+        updated_at: 1,
+      },
+    ];
+
+    const { client, dispatched } = makeMockEngine();
+    const pushedUndo: Array<{ label: string; inverseActions: unknown[] }> = [];
+    const onUndo = vi.fn();
+    const onMutated = vi.fn();
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        project,
+        tasks,
+        plans,
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings: initialHeadings,
+        todayIso: TODAY,
+        userId: 'u1',
+        engineClient: client,
+        onMutated,
+        onPushUndo: (entry) => pushedUndo.push(entry),
+        onUndo,
+      },
+    });
+
+    // Before archive: effort includes legacy open + legacy someday (15 + 20 + 45 + 30 = 1h 50m)
+    expect(screen.getByTestId('proj-effort-sum')).toHaveTextContent('1h 50m');
+    expect(screen.queryByTestId('project-archived-headings-section')).not.toBeInTheDocument();
+
+    // Archive h-old -> dispatches archive_heading and registers single atomic undo entry
+    await fireEvent.click(screen.getByTestId('archive-heading-h-old'));
+    await waitFor(() =>
+      expect(dispatched).toContainEqual({
+        type: 'archive_heading',
+        heading_id: 'h-old',
+      }),
+    );
+    expect(pushedUndo).toEqual([
+      {
+        label: 'archive heading "Legacy Phase"',
+        inverseActions: [{ type: 'unarchive_heading', heading_id: 'h-old' }],
+      },
+    ]);
+    expect(toast.current?.text).toBe('Archived heading "Legacy Phase"');
+    expect(toast.current?.action?.label).toBe('Undo');
+    toast.current?.action?.onClick();
+    expect(onUndo).toHaveBeenCalledTimes(1);
+    toast.dismiss();
+
+    // Simulate snapshot update with h-old archived
+    const archivedHeadingsState: HeadingEntity[] = [
+      initialHeadings[0]!,
+      { ...initialHeadings[1]!, archived_at: 999 },
+    ];
+    await rerender({
+      project,
+      tasks,
+      plans,
+      projects: [project],
+      areas: [],
+      tags: [],
+      headings: archivedHeadingsState,
+      todayIso: TODAY,
+      userId: 'u1',
+      engineClient: client,
+      onMutated,
+      onPushUndo: (entry) => pushedUndo.push(entry),
+      onUndo,
+    });
+
+    // Active heading stays; archived heading disappears; NO archived tasks spill into unheaded or Later
+    expect(screen.getByTestId('project-heading-section-h-keep')).toBeInTheDocument();
+    expect(screen.queryByTestId('project-heading-section-h-old')).not.toBeInTheDocument();
+    const unheadedList = screen.getByTestId('project-unheaded-list');
+    expect(unheadedList).toHaveTextContent('Unheaded open');
+    expect(unheadedList).not.toHaveTextContent('Legacy open task');
+    expect(unheadedList).not.toHaveTextContent('Legacy completed task');
+    expect(unheadedList).not.toHaveTextContent('Legacy canceled task');
+    expect(unheadedList).not.toHaveTextContent('Legacy someday task');
+    expect(screen.queryByTestId('project-later-section')).not.toBeInTheDocument();
+
+    // Effort sum excludes archived-heading tasks (15 + 20 = 35m)
+    expect(screen.getByTestId('proj-effort-sum')).toHaveTextContent('35m');
+
+    // Collapsible "Archived headings (1)" section is collapsed by default
+    const toggleBtn = screen.getByTestId('toggle-archived-headings');
+    expect(toggleBtn).toHaveTextContent('Archived headings (1)');
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('project-archived-headings-list')).not.toBeInTheDocument();
+
+    // Expand -> renders archived heading, task count, all 4 contained tasks, and Unarchive button
+    await fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('archived-heading-title-h-old')).toHaveTextContent('Legacy Phase');
+    expect(screen.getByTestId('archived-heading-count-h-old')).toHaveTextContent('4 tasks');
+    expect(screen.getByTestId('archived-heading-task-t-arch-open')).toHaveTextContent('Legacy open task');
+    expect(screen.getByTestId('archived-heading-task-t-arch-done')).toHaveTextContent('Legacy completed task');
+    expect(screen.getByTestId('archived-heading-task-t-arch-canceled')).toHaveTextContent('Legacy canceled task');
+    expect(screen.getByTestId('archived-heading-task-t-arch-later')).toHaveTextContent('Legacy someday task');
+
+    // Click Unarchive -> dispatches unarchive_heading and pushes inverse archive_heading undo
+    dispatched.length = 0;
+    pushedUndo.length = 0;
+    await fireEvent.click(screen.getByTestId('unarchive-heading-h-old'));
+    await waitFor(() =>
+      expect(dispatched).toContainEqual({
+        type: 'unarchive_heading',
+        heading_id: 'h-old',
+      }),
+    );
+    expect(pushedUndo).toEqual([
+      {
+        label: 'unarchive heading "Legacy Phase"',
+        inverseActions: [{ type: 'archive_heading', heading_id: 'h-old' }],
+      },
+    ]);
+
+    // Viewer role hides Unarchive button while still allowing inspection of archived headings
+    await rerender({
+      project,
+      tasks,
+      plans,
+      projects: [project],
+      areas: [],
+      tags: [],
+      headings: archivedHeadingsState,
+      todayIso: TODAY,
+      userId: 'u1',
+      engineClient: client,
+      shareRole: 'viewer',
+    });
+    expect(screen.getByTestId('archived-heading-section-h-old')).toBeInTheDocument();
+    expect(screen.queryByTestId('unarchive-heading-h-old')).not.toBeInTheDocument();
   });
 });
 
