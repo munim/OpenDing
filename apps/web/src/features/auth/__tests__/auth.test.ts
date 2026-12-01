@@ -688,6 +688,84 @@ describe('AuthStore m51 UX enhancements', () => {
       });
     }
   });
+
+  it('recovers from auth-expired via both password login() and loginPasskey()', async () => {
+    const user = makeUser({ passkey_count: 1 });
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/login')) {
+        return jsonResponse({ user, expires_at_ms: Date.now() + 3_600_000 });
+      }
+      if (url.endsWith('/api/v1/auth/passkeys/login/start')) {
+        return jsonResponse({
+          challenge_id: 'chg-recover',
+          challenge: 'AQIDBA',
+          rp_id: 'sync.example.com',
+          allow_credentials: [],
+        });
+      }
+      if (url.endsWith('/api/v1/auth/passkeys/login/finish')) {
+        return jsonResponse({ user, expires_at_ms: Date.now() + 3_600_000 });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const prevCreds = navigator.credentials;
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: {
+        get: vi.fn().mockResolvedValue({
+          id: 'cred-recover',
+          rawId: new Uint8Array([1, 2, 3, 4]).buffer,
+          response: {
+            clientDataJSON: enc.encode('{"type":"webauthn.get"}').buffer,
+            authenticatorData: new Uint8Array([5, 6]).buffer,
+            signature: new Uint8Array([7, 8]).buffer,
+          },
+        }),
+      },
+    });
+
+    try {
+      const store = new AuthStore(fetchMock as typeof fetch);
+      store.setServerUrl('https://sync.example.com');
+      store.markSessionExpired('Session expired');
+      expect(store.mode).toBe('auth-expired');
+      expect(store.isAuthExpired).toBe(true);
+
+      store.openAuthSheet('signin');
+      expect(store.authSheetOpen).toBe(true);
+      expect(store.authSheetReason).toBe('auth-expired');
+
+      // Recover via password login
+      const outcome = await store.login({ email: 'alice@example.com', password: 'secret' });
+      expect(outcome.status).toBe('authenticated');
+      expect(store.mode).toBe('authenticated');
+      expect(store.isAuthExpired).toBe(false);
+      expect(store.authSheetOpen).toBe(false);
+      expect(store.authSheetReason).toBe('default');
+      expect(window.localStorage.getItem('opending-auth-mode')).toBe('authenticated');
+
+      // Expire again and recover via Passkey login
+      store.markSessionExpired('Token expired');
+      store.openAuthSheet('signin');
+      expect(store.authSheetReason).toBe('auth-expired');
+
+      const recovered = await store.loginPasskey();
+      expect(recovered.id).toBe(user.id);
+      expect(store.mode).toBe('authenticated');
+      expect(store.isAuthExpired).toBe(false);
+      expect(store.authSheetOpen).toBe(false);
+      expect(store.authSheetReason).toBe('default');
+      expect(window.localStorage.getItem('opending-auth-mode')).toBe('authenticated');
+    } finally {
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: prevCreds,
+      });
+    }
+  });
 });
 
 describe('AuthScreen m51 smart URL, passkey, visibility toggle & expired banner', () => {
@@ -837,6 +915,65 @@ describe('AuthScreen m51 smart URL, passkey, visibility toggle & expired banner'
         configurable: true,
         value: prevCreds,
       });
+    }
+  });
+
+  it('recovers from discoverProviders failure via Retry button to Connected state', async () => {
+    let attempts = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/auth/providers')) {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new TypeError('Failed to fetch');
+        }
+        return jsonResponse(makeProviders({ signup_policy: 'open' }));
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const store = new AuthStore(fetchMock as typeof fetch);
+    store.setServerUrl('https://flaky.example.com');
+
+    render(AuthScreen, { props: { store } });
+
+    expect(await screen.findByTestId('auth-server-unreachable')).toHaveTextContent(
+      'Failed to fetch',
+    );
+    const retryBtn = screen.getByTestId('auth-retry-server');
+    expect(retryBtn).toBeInTheDocument();
+
+    await fireEvent.click(retryBtn);
+
+    expect(await screen.findByTestId('auth-server-status')).toHaveTextContent('Connected');
+    expect(screen.queryByTestId('auth-server-unreachable')).not.toBeInTheDocument();
+    expect(attempts).toBe(2);
+  });
+
+  it('expands Server URL input immediately on Desktop tauri://localhost when no URL is remembered', async () => {
+    const originalLocationDesc = Object.getOwnPropertyDescriptor(window, 'location');
+    const fetchMock = vi.fn(async () => jsonResponse(makeProviders()));
+
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { origin: 'tauri://localhost', href: 'tauri://localhost/' },
+    });
+
+    try {
+      window.localStorage.clear();
+      const store = new AuthStore(fetchMock as typeof fetch);
+      expect(store.hasAutoDetectedServerUrl).toBe(false);
+      expect(store.hasRememberedServerUrl).toBe(false);
+      expect(store.hasKnownServerUrl).toBe(false);
+
+      render(AuthScreen, { props: { store } });
+
+      expect(screen.getByTestId('auth-server-url')).toBeInTheDocument();
+      expect(screen.queryByTestId('auth-server-compact')).not.toBeInTheDocument();
+    } finally {
+      if (originalLocationDesc) {
+        Object.defineProperty(window, 'location', originalLocationDesc);
+      }
     }
   });
 });
