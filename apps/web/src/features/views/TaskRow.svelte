@@ -53,9 +53,7 @@
   const isRowOverdue = $derived(
     overdueState ? overdueState.isOverdue : isOpenTask && context.isOverdue,
   );
-  const isDeadlineOverdue = $derived(
-    overdueState ? overdueState.isDeadlineOverdue : isOpenTask && context.isOverdue,
-  );
+  const isDeadlineOverdue = $derived(overdueState?.isDeadlineOverdue ?? false);
   const stopDate = $derived.by(() => {
     if (task.lifecycle.status === 'completed' || task.lifecycle.status === 'canceled') {
       return formatTimestampDate(task.lifecycle.at);

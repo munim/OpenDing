@@ -738,13 +738,25 @@
     background: var(--row-hover);
   }
 
-  .mob-task-item.is-overdue .mob-row-surface {
-    background: color-mix(in srgb, var(--danger-soft) 36%, var(--paper));
+  .mob-task-item.is-overdue:not(.selected):not(.focused) .mob-row-surface {
+    background: color-mix(in srgb, var(--danger) 5%, var(--paper));
     box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 46%, transparent);
   }
 
-  .mob-task-item.is-overdue .mob-row-surface:active {
-    background: color-mix(in srgb, var(--danger-soft) 52%, var(--paper));
+  .mob-task-item.is-overdue:not(.selected):not(.focused) .mob-row-surface:active {
+    background: color-mix(in srgb, var(--danger) 8%, var(--paper));
+  }
+
+  :global([data-theme='graphite'])
+    .mob-task-item.is-overdue:not(.selected):not(.focused)
+    .mob-row-surface {
+    background: color-mix(in srgb, var(--danger) 7%, var(--paper));
+  }
+
+  :global([data-theme='graphite'])
+    .mob-task-item.is-overdue:not(.selected):not(.focused)
+    .mob-row-surface:active {
+    background: color-mix(in srgb, var(--danger) 10%, var(--paper));
   }
 
   .mob-task-item.selected .mob-row-surface,

@@ -796,7 +796,7 @@
     box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 46%, transparent);
   }
 
-  .te-row-item.is-overdue:hover > .te-spine-row {
+  .te-row-item.is-overdue:not(.selected):hover > .te-spine-row {
     background: color-mix(in srgb, var(--danger-soft) 52%, var(--row-hover));
   }
 

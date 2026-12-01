@@ -743,6 +743,86 @@ describe('ProjectView (v57)', () => {
     expect(ended).toEqual(['p-rename-pres']);
     clearFieldDraft(makeDraftKey('project', 'p-rename-pres', 'title'));
   });
+
+  it('passes todayIso into task rows so carried-over tasks show age pills without marking future deadlines overdue', () => {
+    const project = makeProject({ id: 'p-overdue', title: 'Overdue Checks' });
+    const tasks: Task[] = [
+      makeTask({
+        id: 't-carried-only',
+        title: 'Yesterday carryover',
+        parent: { project: { project_id: 'p-overdue', heading_id: null } },
+      }),
+      makeTask({
+        id: 't-carried-future-dl',
+        title: 'Carryover with future deadline',
+        deadline: '2026-12-05',
+        parent: { project: { project_id: 'p-overdue', heading_id: null } },
+      }),
+      makeTask({
+        id: 't-past-dl',
+        title: 'Past deadline only',
+        deadline: '2026-11-25',
+        parent: { project: { project_id: 'p-overdue', heading_id: null } },
+      }),
+      makeTask({
+        id: 't-ontime',
+        title: 'Scheduled today future deadline',
+        deadline: '2026-12-05',
+        parent: { project: { project_id: 'p-overdue', heading_id: null } },
+      }),
+    ];
+    const plans: UserTaskPlan[] = [
+      makePlan('t-carried-only', { scheduled: '2026-11-26' }),
+      makePlan('t-carried-future-dl', { scheduled: '2026-11-24' }),
+      makePlan('t-past-dl', { scheduled: TODAY }),
+      makePlan('t-ontime', { scheduled: TODAY }),
+    ];
+
+    const { container } = render(ProjectView, {
+      props: {
+        project,
+        tasks,
+        plans,
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings: [],
+        checklistItems: [],
+        orderEntries: [],
+        todayIso: TODAY,
+        userId: 'u1',
+      },
+    });
+
+    const carriedRow = container.querySelector('[data-task-id="t-carried-only"]')!;
+    expect(carriedRow).toHaveAttribute('data-overdue', 'true');
+    expect(carriedRow).toHaveAttribute('data-carried-over', 'true');
+    expect(screen.getByTestId('views-row-overdue-age-t-carried-only')).toHaveTextContent(
+      'Yesterday',
+    );
+
+    const carriedFutureDlRow = container.querySelector('[data-task-id="t-carried-future-dl"]')!;
+    expect(carriedFutureDlRow).toHaveAttribute('data-overdue', 'true');
+    expect(carriedFutureDlRow).toHaveAttribute('data-carried-over', 'true');
+    expect(screen.getByTestId('views-row-overdue-age-t-carried-future-dl')).toHaveTextContent(
+      '3d overdue',
+    );
+    expect(screen.getByTestId('views-row-deadline-t-carried-future-dl')).not.toHaveClass(
+      'overdue-meta',
+    );
+
+    const pastDlRow = container.querySelector('[data-task-id="t-past-dl"]')!;
+    expect(pastDlRow).toHaveAttribute('data-overdue', 'true');
+    expect(pastDlRow).not.toHaveAttribute('data-carried-over');
+    expect(screen.queryByTestId('views-row-overdue-age-t-past-dl')).not.toBeInTheDocument();
+    expect(screen.getByTestId('views-row-deadline-t-past-dl')).toHaveClass('overdue-meta');
+
+    const ontimeRow = container.querySelector('[data-task-id="t-ontime"]')!;
+    expect(ontimeRow).not.toHaveAttribute('data-overdue');
+    expect(ontimeRow).not.toHaveAttribute('data-carried-over');
+    expect(screen.queryByTestId('views-row-overdue-age-t-ontime')).not.toBeInTheDocument();
+    expect(screen.getByTestId('views-row-deadline-t-ontime')).not.toHaveClass('overdue-meta');
+  });
 });
 
 describe('AreaView', () => {
