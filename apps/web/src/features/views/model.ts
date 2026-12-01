@@ -22,6 +22,7 @@ export interface HeadingEntity {
   project_id: string;
   title: string;
   archived_at: number | null;
+  created_at?: number;
 }
 
 export interface RepeatTemplateEntity {
@@ -559,6 +560,7 @@ export function extractHeadings(raw: ReadonlyArray<Record<string, unknown>>): He
         project_id: item.project_id,
         title: item.title,
         archived_at: typeof item.archived_at === 'number' ? item.archived_at : null,
+        ...(typeof item.created_at === 'number' ? { created_at: item.created_at } : {}),
       });
     }
   }

@@ -11,13 +11,22 @@ import TodayView from '../../views/TodayView.svelte';
 import UpcomingView from '../../views/UpcomingView.svelte';
 import {
   clearActiveDragIds,
+  clearActiveHeadingDrag,
   desktopDnd,
   DND_MIME_TYPE,
+  finishHeadingDrag,
   finishTaskDrag,
   getActiveDragIds,
+  getActiveHeadingDrag,
+  hasHeadingDragPayload,
   hasTaskDragPayload,
+  HEADING_DND_MIME_TYPE,
   isDragBlockedTarget,
+  isHeadingDragActive,
+  isHeadingDragBlockedTarget,
+  isTaskDragActive,
   parseTransferTaskIds,
+  prepareHeadingDragTransfer,
   prepareTaskDragTransfer,
   setActiveDragIds,
 } from '../index';
@@ -26,6 +35,8 @@ afterEach(() => {
   cleanup();
   finishTaskDrag();
   clearActiveDragIds();
+  finishHeadingDrag();
+  clearActiveHeadingDrag();
 });
 
 function makeTask(overrides: Partial<Task> & { id: string; title: string }): Task {
@@ -857,5 +868,65 @@ describe('Web DnD consumer targets (Sidebar, Today/Evening, ImportWizard)', () =
       action.destroy();
       container.remove();
     }
+  });
+
+  it('isolates heading drag transfers from Sidebar targets, gates archive/input controls, and cleans up on finishHeadingDrag', () => {
+    const onDropTask = vi.fn();
+    render(Sidebar, {
+      props: {
+        activeRoute: { kind: 'inbox' },
+        counts: { inbox: 1, today: 0, upcoming: 0, anytime: 0, someday: 0, logbook: 0, trash: 0 },
+        areas: [],
+        projects: [],
+        tasks: [],
+        onNavigate: vi.fn(),
+        onOpenQuickFind: vi.fn(),
+        onCreateProject: vi.fn(),
+        onCreateArea: vi.fn(),
+        onToggleTheme: vi.fn(),
+        onOpenManageTags: vi.fn(),
+        onOpenShortcuts: vi.fn(),
+        onOpenPreferences: vi.fn(),
+        onDropTask,
+      },
+    });
+
+    const { dt } = makeMockDataTransfer();
+    const startEv = new Event('dragstart', { bubbles: true, cancelable: true }) as DragEvent;
+    Object.defineProperty(startEv, 'dataTransfer', { value: dt });
+    prepareHeadingDragTransfer('h-1', 'p-1', startEv);
+    document.body.classList.add('is-dragging-heading');
+
+    expect(isHeadingDragActive()).toBe(true);
+    expect(isTaskDragActive()).toBe(false);
+    expect(getActiveHeadingDrag()).toEqual({ headingId: 'h-1', projectId: 'p-1' });
+    expect(hasHeadingDragPayload(dt)).toBe(true);
+    expect(hasTaskDragPayload(dt)).toBe(false);
+    expect(dt.types).toContain(HEADING_DND_MIME_TYPE);
+
+    const todayBtn = screen.getByTestId('nav-today');
+    const overEv = dispatchDrag(todayBtn, 'dragover', dt);
+    expect(overEv.defaultPrevented).toBe(false);
+    expect(todayBtn.classList.contains('drop-target-active')).toBe(false);
+    dispatchDrag(todayBtn, 'drop', dt);
+    expect(onDropTask).not.toHaveBeenCalled();
+
+    // Controls inside .proj-sec-head: archive button and rename input are blocked; grip & title allow drag
+    const head = document.createElement('div');
+    head.innerHTML = `
+      <span class="heading-drag-grip"></span>
+      <h2 class="project-heading"><button type="button" class="heading-title-btn">Design</button></h2>
+      <input class="rename-heading-input" />
+      <button type="button" class="archive-heading-btn">Archive heading</button>
+    `;
+    expect(isHeadingDragBlockedTarget(head.querySelector('.heading-drag-grip'))).toBe(false);
+    expect(isHeadingDragBlockedTarget(head.querySelector('.heading-title-btn'))).toBe(false);
+    expect(isHeadingDragBlockedTarget(head.querySelector('.rename-heading-input'))).toBe(true);
+    expect(isHeadingDragBlockedTarget(head.querySelector('.archive-heading-btn'))).toBe(true);
+
+    finishHeadingDrag();
+    expect(isHeadingDragActive()).toBe(false);
+    expect(getActiveHeadingDrag()).toBeNull();
+    expect(document.body.classList.contains('is-dragging-heading')).toBe(false);
   });
 });

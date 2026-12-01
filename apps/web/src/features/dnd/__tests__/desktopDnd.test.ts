@@ -8,21 +8,32 @@ import projectViewSource from '../../projects/ProjectView.svelte?raw';
 import Sidebar from '../../sidebar/Sidebar.svelte';
 import {
   clearActiveDragIds,
+  clearActiveHeadingDrag,
   computeDropEdge,
+  computeItemReorderInversePositions,
+  computeItemReorderPositions,
   computeReorderInversePositions,
   computeReorderPositions,
   desktopDnd,
   DND_MIME_TYPE,
+  finishHeadingDrag,
   finishTaskDrag,
   generateKeyBetween,
   generateNKeysBetween,
+  hasHeadingDragPayload,
+  hasTaskDragPayload,
+  HEADING_DND_MIME_TYPE,
+  isTaskDragActive,
   isValidOrderKey,
+  parseTransferHeadingDrag,
   parseTransferTaskIds,
+  prepareHeadingDragTransfer,
   prepareTaskDragTransfer,
   resolveDragTaskIds,
   resolveHeadingDropTarget,
   resolveOrderContextForRoute,
   setActiveDragIds,
+  sortHeadingsByOrderContext,
   sortTasksByOrderContext,
 } from '../index';
 
@@ -30,6 +41,8 @@ afterEach(() => {
   cleanup();
   finishTaskDrag();
   clearActiveDragIds();
+  finishHeadingDrag();
+  clearActiveHeadingDrag();
 });
 
 function makeTask(id: string, title: string): Task {
@@ -694,5 +707,143 @@ describe('desktopDnd helpers & DOM action', () => {
 
     action.destroy();
     container.remove();
+  });
+
+  it('sorts headings in OrderContext::Project parity with opending-core and computes generic item reorder keys', () => {
+    const headings = [
+      { id: 'h-c', project_id: 'p1', title: 'Third', archived_at: null, created_at: 300 },
+      { id: 'h-b', project_id: 'p1', title: 'Second', archived_at: null, created_at: 200 },
+      { id: 'h-a', project_id: 'p1', title: 'First', archived_at: null, created_at: 200 },
+    ];
+
+    // Unpositioned headings fall back to created_at ascending, then id ascending
+    expect(sortHeadingsByOrderContext(headings, [], 'p1').map((h) => h.id)).toEqual([
+      'h-a',
+      'h-b',
+      'h-c',
+    ]);
+
+    // Explicit OrderContext::Project entries take precedence over unpositioned headings (and ignore other projects)
+    const entries: OrderEntry[] = [
+      { context: { project: 'p1' }, item_id: 'h-c', position: 'V', updated_at: 1 },
+      { context: { project: 'other' }, item_id: 'h-b', position: '0', updated_at: 1 },
+    ];
+    expect(sortHeadingsByOrderContext(headings, entries, 'p1').map((h) => h.id)).toEqual([
+      'h-c',
+      'h-a',
+      'h-b',
+    ]);
+
+    // computeItemReorderPositions moves h-a after h-b with fractional keys and supports inverse restoration
+    const orderedIds = ['h-a', 'h-b', 'h-c'];
+    const updates = computeItemReorderPositions({
+      orderedIds,
+      draggedIds: ['h-a'],
+      targetItemId: 'h-b',
+      edge: 'below',
+      existingPositions: new Map(),
+    });
+    expect(updates.length).toBeGreaterThanOrEqual(3);
+    const applied: OrderEntry[] = updates.map((u) => ({
+      context: { project: 'p1' },
+      item_id: u.itemId,
+      position: u.position,
+      updated_at: 2,
+    }));
+    expect(sortHeadingsByOrderContext(headings, applied, 'p1').map((h) => h.id)).toEqual([
+      'h-b',
+      'h-a',
+      'h-c',
+    ]);
+
+    const inverse = computeItemReorderInversePositions({ orderedIds, updates });
+    const restored: OrderEntry[] = inverse.map((inv) => ({
+      context: { project: 'p1' },
+      item_id: inv.itemId,
+      position: inv.position,
+      updated_at: 3,
+    }));
+    expect(sortHeadingsByOrderContext(headings, restored, 'p1').map((h) => h.id)).toEqual([
+      'h-a',
+      'h-b',
+      'h-c',
+    ]);
+  });
+
+  it('keeps heading drag payload strictly isolated from task drag and desktopDnd row/dropzone handlers', () => {
+    const container = document.createElement('div');
+    container.innerHTML = `
+      <ul class="spine-list">
+        <li data-testid="engine-task-row" data-task-id="t1" draggable="true">Task 1</li>
+      </ul>
+      <div class="proj-heading-group" data-heading-id="h2">
+        <div class="sec-head proj-sec-head"><h2 class="project-heading">Launch</h2></div>
+        <p class="quiet-hint" data-heading-dropzone>No active tasks under this heading.</p>
+      </div>
+    `;
+    document.body.appendChild(container);
+    const row = container.querySelector<HTMLElement>('[data-task-id="t1"]')!;
+    const dropzone = container.querySelector<HTMLElement>('[data-heading-dropzone]')!;
+    const onReorderRow = vi.fn();
+    const onDropHeading = vi.fn();
+    const action = desktopDnd(container, {
+      getSelectedIds: () => ['t1'],
+      onReorderRow,
+      onDropHeading,
+    });
+
+    try {
+      const store: Record<string, string> = {};
+      const types: string[] = [];
+      const headingDt = {
+        get types() {
+          return types;
+        },
+        setData: (type: string, val: string) => {
+          store[type] = val;
+          if (!types.includes(type)) types.push(type);
+        },
+        getData: (type: string) => store[type] ?? '',
+        effectAllowed: 'move',
+        dropEffect: 'none',
+      } as unknown as DataTransfer;
+
+      const startEv = new Event('dragstart', { bubbles: true, cancelable: true }) as DragEvent;
+      Object.defineProperty(startEv, 'dataTransfer', { value: headingDt });
+      prepareHeadingDragTransfer('h1', 'p1', startEv);
+
+      expect(store[HEADING_DND_MIME_TYPE]).toBe(JSON.stringify({ headingId: 'h1', projectId: 'p1' }));
+      expect(store[DND_MIME_TYPE]).toBeUndefined();
+      expect(store['text/plain']).toBeUndefined();
+      expect(hasHeadingDragPayload(headingDt)).toBe(true);
+      expect(hasTaskDragPayload(headingDt)).toBe(false);
+      expect(parseTransferTaskIds(headingDt)).toEqual([]);
+      expect(parseTransferHeadingDrag(headingDt)).toEqual({ headingId: 'h1', projectId: 'p1' });
+      expect(isTaskDragActive()).toBe(false);
+
+      // desktopDnd must ignore heading drags over task rows and empty heading dropzones
+      const overRow = new MouseEvent('dragover', { bubbles: true, cancelable: true, clientY: 10 });
+      Object.defineProperty(overRow, 'dataTransfer', { value: headingDt });
+      row.dispatchEvent(overRow);
+      expect(overRow.defaultPrevented).toBe(false);
+      expect(row.classList.contains('drop-above')).toBe(false);
+      expect(row.classList.contains('drop-below')).toBe(false);
+
+      const overZone = new MouseEvent('dragover', { bubbles: true, cancelable: true });
+      Object.defineProperty(overZone, 'dataTransfer', { value: headingDt });
+      dropzone.dispatchEvent(overZone);
+      expect(overZone.defaultPrevented).toBe(false);
+      expect(dropzone.classList.contains('drop-target-active')).toBe(false);
+
+      const dropZone = new MouseEvent('drop', { bubbles: true, cancelable: true });
+      Object.defineProperty(dropZone, 'dataTransfer', { value: headingDt });
+      dropzone.dispatchEvent(dropZone);
+      expect(onReorderRow).not.toHaveBeenCalled();
+      expect(onDropHeading).not.toHaveBeenCalled();
+    } finally {
+      finishHeadingDrag();
+      action.destroy();
+      container.remove();
+    }
   });
 });

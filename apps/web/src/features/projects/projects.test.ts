@@ -1,10 +1,12 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../lib/drafts';
 import type {
   Area,
   DomainAction,
   EngineClient,
+  OrderEntry,
   Project,
   Task,
   UserTaskPlan,
@@ -822,6 +824,212 @@ describe('ProjectView (v57)', () => {
     expect(ontimeRow).not.toHaveAttribute('data-carried-over');
     expect(screen.queryByTestId('views-row-overdue-age-t-ontime')).not.toBeInTheDocument();
     expect(screen.getByTestId('views-row-deadline-t-ontime')).not.toHaveClass('overdue-meta');
+  });
+
+  it('sorts headings by OrderContext::Project, reorders headings via drag-and-drop without triggering task Drop here, preserves grouped task order, and enforces read-only gating', async () => {
+    const project = makeProject({ id: 'p-hdnd', title: 'Heading Order Project' });
+    const headings: HeadingEntity[] = [
+      { id: 'h-3', project_id: 'p-hdnd', title: 'Launch', archived_at: null, created_at: 300 },
+      { id: 'h-1', project_id: 'p-hdnd', title: 'Discovery', archived_at: null, created_at: 100 },
+      { id: 'h-2', project_id: 'p-hdnd', title: 'Build', archived_at: null, created_at: 200 },
+    ];
+    const tasks: Task[] = [
+      makeTask({
+        id: 't-d1',
+        title: 'Discovery Task 1',
+        parent: { project: { project_id: 'p-hdnd', heading_id: 'h-1' } },
+      }),
+      makeTask({
+        id: 't-d2',
+        title: 'Discovery Task 2',
+        parent: { project: { project_id: 'p-hdnd', heading_id: 'h-1' } },
+      }),
+      makeTask({
+        id: 't-b1',
+        title: 'Build Task 1',
+        parent: { project: { project_id: 'p-hdnd', heading_id: 'h-2' } },
+      }),
+      makeTask({
+        id: 't-b2',
+        title: 'Build Task 2',
+        parent: { project: { project_id: 'p-hdnd', heading_id: 'h-2' } },
+      }),
+    ];
+
+    const initialOrderEntries: OrderEntry[] = [
+      { context: { project: 'p-hdnd' }, item_id: 'h-2', position: 'M', updated_at: 1 },
+      { context: { project: 'p-hdnd' }, item_id: 'h-1', position: 'V', updated_at: 1 },
+    ];
+
+    const { client, dispatched } = makeMockEngine();
+    const onMutated = vi.fn();
+
+    const { container, rerender } = render(ProjectView, {
+      props: {
+        project,
+        tasks,
+        plans: [],
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings,
+        orderEntries: initialOrderEntries,
+        todayIso: '2026-11-29',
+        engineClient: client,
+        onMutated,
+      },
+    });
+
+    const getRenderedHeadingIds = () =>
+      Array.from(container.querySelectorAll<HTMLElement>('.proj-heading-group')).map(
+        (el) => el.dataset.headingId,
+      );
+
+    // 1. Manual OrderContext::Project order parity: h-2 ('M') < h-1 ('V') < unpositioned h-3
+    expect(getRenderedHeadingIds()).toEqual(['h-2', 'h-1', 'h-3']);
+
+    const h2Header = screen.getByTestId('project-heading-header-h-2');
+    const h1Group = screen.getByTestId('project-heading-section-h-1');
+    const h1Header = screen.getByTestId('project-heading-header-h-1');
+    const emptyDropzone = screen
+      .getByTestId('project-heading-section-h-3')
+      .querySelector('[data-heading-dropzone]')!;
+
+    expect(h2Header).toHaveAttribute('draggable', 'true');
+    expect(screen.getByTestId('heading-drag-grip-h-2')).toBeInTheDocument();
+
+    h1Header.getBoundingClientRect = () =>
+      ({
+        top: 200,
+        bottom: 232,
+        height: 32,
+        left: 0,
+        right: 400,
+        width: 400,
+        x: 0,
+        y: 200,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const store: Record<string, string> = {};
+    const types: string[] = [];
+    const dt = {
+      get types() {
+        return types;
+      },
+      setData: (type: string, val: string) => {
+        store[type] = val;
+        if (!types.includes(type)) types.push(type);
+      },
+      getData: (type: string) => store[type] ?? '',
+      effectAllowed: 'move',
+      dropEffect: 'none',
+    };
+
+    const fireHeadingDrag = (type: string, el: Element, clientY = 224) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientY });
+      Object.defineProperty(ev, 'dataTransfer', { value: dt });
+      el.dispatchEvent(ev);
+      return ev;
+    };
+
+    // 2. Dragging h-2 over lower half of h-1 shows .heading-drop-below and NEVER triggers "Drop here"
+    fireHeadingDrag('dragstart', h2Header, 110);
+    await tick();
+    expect(document.body).toHaveClass('is-dragging-heading');
+    expect(document.body).not.toHaveClass('is-dragging-task');
+    expect(emptyDropzone).toHaveTextContent('No active tasks under this heading.');
+    expect(emptyDropzone).not.toHaveClass('heading-drop-ready');
+
+    const overEv = fireHeadingDrag('dragover', h1Group, 224);
+    await tick();
+    expect(overEv.defaultPrevented).toBe(true);
+    expect(h1Group).toHaveClass('heading-drop-below');
+    expect(h1Group).toHaveAttribute('data-heading-drop-edge', 'below');
+
+    // 3. Dropping dispatches reorder_item in OrderContext::Project and cleans up indicators
+    const dropEv = fireHeadingDrag('drop', h1Group, 224);
+    await vi.waitFor(() => {
+      expect(onMutated).toHaveBeenCalledTimes(1);
+    });
+    expect(dropEv.defaultPrevented).toBe(true);
+    expect(h1Group).not.toHaveClass('heading-drop-below');
+    expect(h1Group).not.toHaveAttribute('data-heading-drop-edge');
+    expect(document.body).not.toHaveClass('is-dragging-heading');
+
+    const reorderActions = dispatched.filter(
+      (a): a is Extract<DomainAction, { type: 'reorder_item' }> => a.type === 'reorder_item',
+    );
+    expect(reorderActions.length).toBeGreaterThanOrEqual(1);
+    for (const action of reorderActions) {
+      expect(action.context).toEqual({ project: 'p-hdnd' });
+    }
+    expect(reorderActions.some((a) => a.item_id === 'h-2')).toBe(true);
+
+    // Apply dispatched order entries and verify updated heading order + preserved grouped tasks
+    const updatedOrderMap = new Map(initialOrderEntries.map((e) => [e.item_id, e]));
+    for (const action of reorderActions) {
+      updatedOrderMap.set(action.item_id, {
+        context: action.context,
+        item_id: action.item_id,
+        position: action.position,
+        updated_at: 2,
+      });
+    }
+    await rerender({
+      project,
+      tasks,
+      plans: [],
+      projects: [project],
+      areas: [],
+      tags: [],
+      headings,
+      orderEntries: Array.from(updatedOrderMap.values()),
+      todayIso: '2026-11-29',
+      engineClient: client,
+      onMutated,
+    });
+    expect(getRenderedHeadingIds()).toEqual(['h-1', 'h-2', 'h-3']);
+
+    // Grouped tasks stay inside their original headings in original relative order
+    const h1TaskTitles = Array.from(
+      screen.getByTestId('project-heading-section-h-1').querySelectorAll('[data-task-id]'),
+    ).map((el) => el.getAttribute('data-task-id'));
+    const h2TaskTitles = Array.from(
+      screen.getByTestId('project-heading-section-h-2').querySelectorAll('[data-task-id]'),
+    ).map((el) => el.getAttribute('data-task-id'));
+    expect(h1TaskTitles).toEqual(['t-d1', 't-d2']);
+    expect(h2TaskTitles).toEqual(['t-b1', 't-b2']);
+
+    // 4. Read-only (Viewer) disables draggable, hides grip, and ignores dragstart/dragover/drop
+    dispatched.length = 0;
+    await rerender({
+      project,
+      tasks,
+      plans: [],
+      projects: [project],
+      areas: [],
+      tags: [],
+      headings,
+      orderEntries: Array.from(updatedOrderMap.values()),
+      todayIso: '2026-11-29',
+      engineClient: client,
+      onMutated,
+      shareRole: 'viewer',
+    });
+    const viewerHeader = screen.getByTestId('project-heading-header-h-1');
+    const viewerTargetGroup = screen.getByTestId('project-heading-section-h-2');
+    expect(viewerHeader).toHaveAttribute('draggable', 'false');
+    expect(screen.queryByTestId('heading-drag-grip-h-1')).not.toBeInTheDocument();
+
+    const viewerStart = fireHeadingDrag('dragstart', viewerHeader, 110);
+    expect(viewerStart.defaultPrevented).toBe(true);
+    const viewerOver = fireHeadingDrag('dragover', viewerTargetGroup, 224);
+    expect(viewerOver.defaultPrevented).toBe(false);
+    expect(viewerTargetGroup).not.toHaveClass('heading-drop-below');
+    fireHeadingDrag('drop', viewerTargetGroup, 224);
+    await tick();
+    expect(dispatched).toHaveLength(0);
   });
 });
 

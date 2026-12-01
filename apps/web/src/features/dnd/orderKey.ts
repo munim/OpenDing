@@ -132,6 +132,42 @@ export function buildOrderMapForContext(
 }
 
 /**
+ * Sorts items deterministically by their `OrderKey` in `context`.
+ * Items with explicit positions come before unpositioned items (matching `opending-core`),
+ * and ties or unpositioned items use `fallbackCompare` (defaulting to relative input order).
+ */
+export function sortItemsByOrderContext<T extends { id: string }>(
+  items: readonly T[],
+  entries: readonly OrderEntry[],
+  context: OrderContext | null,
+  fallbackCompare?: (a: T, b: T, indexA: number, indexB: number) => number,
+): T[] {
+  const orderMap =
+    context && entries.length > 0 ? buildOrderMapForContext(entries, context) : null;
+  if ((!orderMap || orderMap.size === 0) && !fallbackCompare) {
+    return [...items];
+  }
+
+  return items
+    .map((item, index) => ({ item, index, pos: orderMap?.get(item.id) ?? null }))
+    .sort((a, b) => {
+      if (a.pos !== null && b.pos !== null) {
+        if (a.pos < b.pos) return -1;
+        if (a.pos > b.pos) return 1;
+        return fallbackCompare
+          ? fallbackCompare(a.item, b.item, a.index, b.index)
+          : a.index - b.index;
+      }
+      if (a.pos !== null) return -1;
+      if (b.pos !== null) return 1;
+      return fallbackCompare
+        ? fallbackCompare(a.item, b.item, a.index, b.index)
+        : a.index - b.index;
+    })
+    .map((entry) => entry.item);
+}
+
+/**
  * Sorts tasks deterministically by their `OrderKey` in `context`.
  * Tasks with explicit positions come before unpositioned tasks (matching `opending-core`),
  * and ties preserve their relative input order.
@@ -141,23 +177,39 @@ export function sortTasksByOrderContext(
   entries: readonly OrderEntry[],
   context: OrderContext | null,
 ): Task[] {
-  if (!context || entries.length === 0) return [...tasks];
-  const orderMap = buildOrderMapForContext(entries, context);
-  if (orderMap.size === 0) return [...tasks];
+  return sortItemsByOrderContext(tasks, entries, context);
+}
 
-  return tasks
-    .map((task, index) => ({ task, index, pos: orderMap.get(task.id) ?? null }))
-    .sort((a, b) => {
-      if (a.pos !== null && b.pos !== null) {
-        if (a.pos < b.pos) return -1;
-        if (a.pos > b.pos) return 1;
-        return a.index - b.index;
+/**
+ * Sorts project headings matching `opending-core`'s `build_project` comparator:
+ * explicit `OrderContext::Project(projectId)` `OrderKey` ascending (positioned before
+ * unpositioned), falling back to `created_at` ascending then `id` ascending (or input
+ * order when `created_at` is absent on fixture headings).
+ */
+export function sortHeadingsByOrderContext<T extends { id: string; created_at?: number }>(
+  headings: readonly T[],
+  entries: readonly OrderEntry[],
+  projectId: string,
+): T[] {
+  return sortItemsByOrderContext(
+    headings,
+    entries,
+    { project: projectId },
+    (a, b, indexA, indexB) => {
+      if (typeof a.created_at === 'number' && typeof b.created_at === 'number') {
+        if (a.created_at !== b.created_at) return a.created_at - b.created_at;
+        if (a.id < b.id) return -1;
+        if (a.id > b.id) return 1;
       }
-      if (a.pos !== null) return -1;
-      if (b.pos !== null) return 1;
-      return a.index - b.index;
-    })
-    .map((entry) => entry.task);
+      return indexA - indexB;
+    },
+  );
+}
+
+export interface ItemReorderComputation {
+  itemId: string;
+  position: string;
+  previousPosition: string | null;
 }
 
 export interface ReorderComputation {
@@ -168,33 +220,33 @@ export interface ReorderComputation {
 
 /**
  * Computes fractional `OrderKey` positions for inserting `draggedIds` immediately
- * before (`edge === 'above'`) or after (`edge === 'below'`) `targetTaskId` inside
+ * before (`edge === 'above'`) or after (`edge === 'below'`) `targetItemId` inside
  * `orderedIds` using `existingPositions`.
  *
  * Automatically assigns baseline keys to neighboring unpositioned items when needed
  * so every emitted `reorder_item` strictly establishes the requested visual order.
  */
-export function computeReorderPositions(params: {
+export function computeItemReorderPositions(params: {
   orderedIds: readonly string[];
   draggedIds: readonly string[];
-  targetTaskId: string;
+  targetItemId: string;
   edge: 'above' | 'below';
   existingPositions: ReadonlyMap<string, string>;
-}): ReorderComputation[] {
-  const { orderedIds, draggedIds, targetTaskId, edge, existingPositions } = params;
+}): ItemReorderComputation[] {
+  const { orderedIds, draggedIds, targetItemId, edge, existingPositions } = params;
   const draggedSet = new Set(draggedIds);
   const orderedDragged = orderedIds.filter((id) => draggedSet.has(id));
   const movingIds =
     orderedDragged.length > 0
       ? orderedDragged
-      : draggedIds.filter((id) => id !== targetTaskId);
+      : draggedIds.filter((id) => id !== targetItemId);
 
-  if (movingIds.length === 0 || draggedSet.has(targetTaskId)) {
+  if (movingIds.length === 0 || draggedSet.has(targetItemId)) {
     return [];
   }
 
   const remaining = orderedIds.filter((id) => !draggedSet.has(id));
-  const targetIdx = remaining.indexOf(targetTaskId);
+  const targetIdx = remaining.indexOf(targetItemId);
   if (targetIdx === -1) return [];
 
   const insertIdx = edge === 'above' ? targetIdx : targetIdx + 1;
@@ -214,7 +266,7 @@ export function computeReorderPositions(params: {
     lastSeen = pos;
   }
 
-  const updates: ReorderComputation[] = [];
+  const updates: ItemReorderComputation[] = [];
   if (needsRebaseline && remaining.length > 0) {
     const baseline = generateNKeysBetween(null, null, remaining.length);
     for (let i = 0; i < remaining.length; i += 1) {
@@ -224,7 +276,7 @@ export function computeReorderPositions(params: {
       const prevPos = existingPositions.get(id) ?? null;
       if (prevPos !== pos) {
         updates.push({
-          taskId: id,
+          itemId: id,
           position: pos,
           previousPosition: prevPos,
         });
@@ -241,13 +293,41 @@ export function computeReorderPositions(params: {
   for (let i = 0; i < movingIds.length; i += 1) {
     const id = movingIds[i]!;
     updates.push({
-      taskId: id,
+      itemId: id,
       position: newKeys[i]!,
       previousPosition: existingPositions.get(id) ?? null,
     });
   }
 
   return updates;
+}
+
+/**
+ * Task-typed alias around `computeItemReorderPositions`.
+ */
+export function computeReorderPositions(params: {
+  orderedIds: readonly string[];
+  draggedIds: readonly string[];
+  targetTaskId: string;
+  edge: 'above' | 'below';
+  existingPositions: ReadonlyMap<string, string>;
+}): ReorderComputation[] {
+  return computeItemReorderPositions({
+    orderedIds: params.orderedIds,
+    draggedIds: params.draggedIds,
+    targetItemId: params.targetTaskId,
+    edge: params.edge,
+    existingPositions: params.existingPositions,
+  }).map((u) => ({
+    taskId: u.itemId,
+    position: u.position,
+    previousPosition: u.previousPosition,
+  }));
+}
+
+export interface ItemReorderInversePosition {
+  itemId: string;
+  position: string;
 }
 
 export interface ReorderInversePosition {
@@ -262,17 +342,17 @@ export interface ReorderInversePosition {
  * (`previousPosition === null`), synthesizes strictly ascending baseline keys across
  * `orderedIds` so single-step Undo cleanly restores the original visual order.
  */
-export function computeReorderInversePositions(params: {
+export function computeItemReorderInversePositions(params: {
   orderedIds: readonly string[];
-  updates: readonly ReorderComputation[];
-}): ReorderInversePosition[] {
+  updates: readonly ItemReorderComputation[];
+}): ItemReorderInversePosition[] {
   const { orderedIds, updates } = params;
   if (updates.length === 0) return [];
 
   const allHadPrevious = updates.every((u) => u.previousPosition !== null);
   if (allHadPrevious) {
     return updates.map((u) => ({
-      taskId: u.taskId,
+      itemId: u.itemId,
       position: u.previousPosition!,
     }));
   }
@@ -286,16 +366,33 @@ export function computeReorderInversePositions(params: {
     }
   }
   for (const upd of updates) {
-    if (!seen.has(upd.taskId)) {
-      seen.add(upd.taskId);
-      preOrder.push(upd.taskId);
+    if (!seen.has(upd.itemId)) {
+      seen.add(upd.itemId);
+      preOrder.push(upd.itemId);
     }
   }
 
   const baselineKeys = generateNKeysBetween(null, null, preOrder.length);
-  return preOrder.map((taskId, idx) => ({
-    taskId,
+  return preOrder.map((itemId, idx) => ({
+    itemId,
     position: baselineKeys[idx]!,
+  }));
+}
+
+export function computeReorderInversePositions(params: {
+  orderedIds: readonly string[];
+  updates: readonly ReorderComputation[];
+}): ReorderInversePosition[] {
+  return computeItemReorderInversePositions({
+    orderedIds: params.orderedIds,
+    updates: params.updates.map((u) => ({
+      itemId: u.taskId,
+      position: u.position,
+      previousPosition: u.previousPosition,
+    })),
+  }).map((inv) => ({
+    taskId: inv.itemId,
+    position: inv.position,
   }));
 }
 

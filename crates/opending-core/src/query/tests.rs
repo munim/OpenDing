@@ -2355,3 +2355,114 @@ fn qa_edge_cases_multi_user_isolation_pre_rollover_evening_and_utc_offset() {
     assert!(utc_plus_2.all_task_ids().contains(&early_id));
     assert!(utc_plus_2.all_task_ids().contains(&late_prev_id));
 }
+
+#[test]
+fn project_headings_follow_manual_order_context_and_preserve_grouped_tasks() {
+    use crate::action::DomainAction;
+    use crate::model::{ActorId, ActorType, OpId};
+
+    let user = UserId::new();
+    let today = date(2026, 11, 27);
+    let mut state = WorkspaceState::new();
+    let project = make_project(user, "Heading Order", None, PlanningBucket::Active);
+    let project_id = project.id;
+    state.projects.insert(project_id, project);
+
+    let h1 = HeadingId::new();
+    let h2 = HeadingId::new();
+    let h3 = HeadingId::new();
+    for (hid, title, created_ms) in [
+        (h1, "Discovery", 100),
+        (h2, "Build", 200),
+        (h3, "Launch", 300),
+    ] {
+        state.headings.insert(
+            hid,
+            Heading {
+                id: hid,
+                project_id,
+                title: title.into(),
+                archived_at: None,
+                created_at: ts(created_ms),
+                updated_at: ts(created_ms),
+            },
+        );
+    }
+
+    let t1 = make_task(
+        user,
+        "H1 First",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id,
+            heading_id: Some(h1),
+        }),
+    );
+    let t2 = make_task(
+        user,
+        "H1 Second",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id,
+            heading_id: Some(h1),
+        }),
+    );
+    let (t1_id, t2_id) = (t1.id, t2.id);
+    state.tasks.insert(t1_id, t1);
+    state.tasks.insert(t2_id, t2);
+    state.order_entries.insert(
+        (OrderContext::Heading(h1), t1_id.as_uuid()),
+        OrderEntry {
+            context: OrderContext::Heading(h1),
+            item_id: t1_id.as_uuid(),
+            position: OrderKey::new("A").unwrap(),
+            updated_at: ts(10),
+        },
+    );
+    state.order_entries.insert(
+        (OrderContext::Heading(h1), t2_id.as_uuid()),
+        OrderEntry {
+            context: OrderContext::Heading(h1),
+            item_id: t2_id.as_uuid(),
+            position: OrderKey::new("B").unwrap(),
+            updated_at: ts(10),
+        },
+    );
+
+    // Apply ReorderItem on OrderContext::Project(project_id) to place h2 before h1 (leaving h3 unpositioned last).
+    let ctx = ActionContext {
+        today: Some(today),
+        ..ActionContext::default()
+    };
+    for (idx, (hid, key)) in [(h2, "G"), (h1, "V")].into_iter().enumerate() {
+        apply_action_with_context(
+            &mut state,
+            DomainAction::ReorderItem {
+                context: OrderContext::Project(project_id),
+                item_id: hid.as_uuid(),
+                position: OrderKey::new(key).unwrap(),
+            },
+            ActionMetadata {
+                op_id: OpId::new(),
+                actor_id: ActorId::from_uuid(user.as_uuid()),
+                actor_type: ActorType::Human,
+                timestamp_ms: ts(500 + idx as i64),
+            },
+            ctx,
+        )
+        .expect("reorder heading");
+    }
+
+    let ViewResult::Project(proj) = evaluate_view(
+        &state,
+        user,
+        ViewQuery::new(ViewKind::Project { project_id }),
+        today,
+    ) else {
+        unreachable!()
+    };
+    let heading_ids: Vec<HeadingId> = proj.headings.iter().map(|h| h.heading_id).collect();
+    assert_eq!(heading_ids, vec![h2, h1, h3]);
+    let h1_task_ids: Vec<TaskId> = proj.headings[1].tasks.iter().map(|t| t.task_id).collect();
+    assert_eq!(h1_task_ids, vec![t1_id, t2_id]);
+}

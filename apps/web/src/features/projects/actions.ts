@@ -1,11 +1,13 @@
 import type {
   EngineClient,
   FieldPatch,
+  OrderContext,
   PlanningBucket,
   Project,
   Snapshot,
   Task,
 } from '../../lib/engine/client';
+import type { ItemReorderComputation } from '../dnd/orderKey';
 import {
   computeProjectProgress,
   formatShortDate,
@@ -132,6 +134,26 @@ export async function dispatchUnarchiveHeading(
     type: 'unarchive_heading',
     heading_id: headingId,
   });
+}
+
+export async function dispatchReorderHeadings(
+  engineClient: EngineClient | null | undefined,
+  params: {
+    projectId: string;
+    updates: readonly ItemReorderComputation[];
+  },
+): Promise<boolean> {
+  if (!engineClient || params.updates.length === 0) return false;
+  const context: OrderContext = { project: params.projectId };
+  for (const upd of params.updates) {
+    await engineClient.dispatch({
+      type: 'reorder_item',
+      context,
+      item_id: upd.itemId,
+      position: upd.position,
+    });
+  }
+  return true;
 }
 
 export async function dispatchUpdateProject(

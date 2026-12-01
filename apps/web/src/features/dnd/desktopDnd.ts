@@ -3,9 +3,28 @@ import type { HeadingEntity } from '../views/model';
 import type { AppRoute } from '../views/router.svelte';
 
 export const DND_MIME_TYPE = 'text/opending-task-id';
+export const HEADING_DND_MIME_TYPE = 'application/x-opending-heading';
 
 const HEADING_DROP_TARGET_SELECTOR = '[data-heading-dropzone]';
 const HEADING_HEADER_SELECTOR = '.sec-head, .proj-sec-head';
+
+/**
+ * Interactive controls inside `.proj-sec-head` that must not initiate a heading
+ * reorder drag (while `.proj-sec-head`, `.heading-drag-grip`, and `.heading-title-btn`
+ * remain draggable).
+ */
+export const HEADING_DRAG_BLOCKED_SELECTOR = [
+  'input',
+  'textarea',
+  'select',
+  'option',
+  'form',
+  '.archive-heading-btn',
+  '.rename-save-btn',
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+  '[data-no-drag="true"]',
+].join(', ');
 
 /**
  * Interactive descendants inside a draggable task row that must never initiate
@@ -57,8 +76,27 @@ export function isDragBlockedTarget(target: EventTarget | null): boolean {
   return Boolean(el.closest(DRAG_BLOCKED_SELECTOR));
 }
 
+export function isHeadingDragBlockedTarget(target: EventTarget | null): boolean {
+  const el = toElement(target);
+  if (!el) return false;
+  return Boolean(el.closest(HEADING_DRAG_BLOCKED_SELECTOR));
+}
+
 export type DropEdge = 'above' | 'below';
 export type TodayDropZone = 'daytime' | 'evening' | null;
+
+export interface ActiveHeadingDrag {
+  headingId: string;
+  projectId: string;
+}
+
+export interface HeadingReorderPayload {
+  projectId: string;
+  draggedHeadingId: string;
+  targetHeadingId: string;
+  edge: DropEdge;
+  orderedHeadingIds: string[];
+}
 
 export interface RowReorderPayload {
   draggedIds: string[];
@@ -183,6 +221,78 @@ export function finishTaskDrag(): void {
   }
 }
 
+let activeHeadingDrag: ActiveHeadingDrag | null = null;
+const headingDragCleanupListeners = new Set<() => void>();
+const headingDragStateListeners = new Set<(drag: ActiveHeadingDrag | null) => void>();
+
+function notifyHeadingDragState(drag: ActiveHeadingDrag | null): void {
+  const snapshot = drag ? { ...drag } : null;
+  for (const listener of headingDragStateListeners) {
+    listener(snapshot);
+  }
+}
+
+export function isHeadingDragActive(): boolean {
+  if (activeHeadingDrag !== null) return true;
+  if (typeof document !== 'undefined') {
+    return document.body.classList.contains('is-dragging-heading');
+  }
+  return false;
+}
+
+export function getActiveHeadingDrag(): ActiveHeadingDrag | null {
+  return activeHeadingDrag ? { ...activeHeadingDrag } : null;
+}
+
+export function setActiveHeadingDrag(drag: ActiveHeadingDrag | null): void {
+  activeHeadingDrag = drag ? { ...drag } : null;
+  notifyHeadingDragState(activeHeadingDrag);
+}
+
+export function clearActiveHeadingDrag(): void {
+  activeHeadingDrag = null;
+  notifyHeadingDragState(null);
+}
+
+export function onHeadingDragStateChange(
+  listener: (drag: ActiveHeadingDrag | null) => void,
+): () => void {
+  headingDragStateListeners.add(listener);
+  return () => {
+    headingDragStateListeners.delete(listener);
+  };
+}
+
+export function onHeadingDragCleanup(listener: () => void): () => void {
+  headingDragCleanupListeners.add(listener);
+  return () => {
+    headingDragCleanupListeners.delete(listener);
+  };
+}
+
+/**
+ * Clears active heading drag state, body dragging class, and any heading drop
+ * indicators. Strictly isolated from task drag state (`is-dragging-task`).
+ */
+export function finishHeadingDrag(): void {
+  activeHeadingDrag = null;
+  if (typeof document !== 'undefined') {
+    document.body.classList.remove('is-dragging-heading');
+    document
+      .querySelectorAll<HTMLElement>(
+        '.proj-heading-group.heading-dragging, .proj-heading-group.heading-drop-above, .proj-heading-group.heading-drop-below',
+      )
+      .forEach((el) => {
+        el.classList.remove('heading-dragging', 'heading-drop-above', 'heading-drop-below');
+        delete el.dataset.headingDropEdge;
+      });
+  }
+  notifyHeadingDragState(null);
+  for (const listener of headingDragCleanupListeners) {
+    listener();
+  }
+}
+
 function isExplicitFileTransfer(
   dataTransfer:
     | Partial<Pick<DataTransfer, 'types' | 'files' | 'items'>>
@@ -202,6 +312,72 @@ function isExplicitFileTransfer(
   return false;
 }
 
+export function hasHeadingDragPayload(
+  dataTransfer:
+    | (Pick<DataTransfer, 'types' | 'getData'> &
+        Partial<Pick<DataTransfer, 'files' | 'items'>>)
+    | null
+    | undefined,
+): boolean {
+  if (isExplicitFileTransfer(dataTransfer)) return false;
+  if (activeHeadingDrag !== null) return true;
+  if (!dataTransfer) return false;
+  const types = dataTransfer.types;
+  if (types && types.length > 0) {
+    return Array.from(types).includes(HEADING_DND_MIME_TYPE);
+  }
+  if (typeof dataTransfer.getData === 'function') {
+    return Boolean(dataTransfer.getData(HEADING_DND_MIME_TYPE));
+  }
+  return false;
+}
+
+export function prepareHeadingDragTransfer(
+  headingId: string,
+  projectId: string,
+  event: DragEvent,
+): ActiveHeadingDrag {
+  // Ensure task drag state is strictly cleared so heading drag never activates task drop prompts.
+  if (activeDragIds.length > 0) {
+    clearActiveDragIds();
+  }
+  const drag: ActiveHeadingDrag = { headingId, projectId };
+  setActiveHeadingDrag(drag);
+  event.dataTransfer?.setData(HEADING_DND_MIME_TYPE, JSON.stringify(drag));
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move';
+  }
+  return drag;
+}
+
+export function parseTransferHeadingDrag(
+  dataTransfer:
+    | (Pick<DataTransfer, 'getData' | 'types'> &
+        Partial<Pick<DataTransfer, 'files' | 'items'>>)
+    | null
+    | undefined,
+  fallback: ActiveHeadingDrag | null = activeHeadingDrag,
+): ActiveHeadingDrag | null {
+  if (isExplicitFileTransfer(dataTransfer)) return null;
+  const raw = dataTransfer?.getData?.(HEADING_DND_MIME_TYPE) || '';
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<ActiveHeadingDrag>;
+      if (
+        typeof parsed.headingId === 'string' &&
+        parsed.headingId &&
+        typeof parsed.projectId === 'string' &&
+        parsed.projectId
+      ) {
+        return { headingId: parsed.headingId, projectId: parsed.projectId };
+      }
+    } catch {
+      // Ignore malformed payloads and fall back to active in-memory drag state.
+    }
+  }
+  return fallback ? { ...fallback } : null;
+}
+
 export function hasTaskDragPayload(
   dataTransfer:
     | (Pick<DataTransfer, 'types' | 'getData'> &
@@ -210,6 +386,7 @@ export function hasTaskDragPayload(
     | undefined,
 ): boolean {
   if (isExplicitFileTransfer(dataTransfer)) return false;
+  if (hasHeadingDragPayload(dataTransfer)) return false;
   if (activeDragIds.length > 0) return true;
   if (!dataTransfer) return false;
   const types = dataTransfer.types;
@@ -248,6 +425,7 @@ export function parseTransferTaskIds(
   fallbackIds: readonly string[] = activeDragIds,
 ): string[] {
   if (isExplicitFileTransfer(dataTransfer)) return [];
+  if (hasHeadingDragPayload(dataTransfer)) return [];
   const customRaw = dataTransfer?.getData?.(DND_MIME_TYPE) || '';
   const hasCustomType = Boolean(
     dataTransfer?.types && Array.from(dataTransfer.types).includes(DND_MIME_TYPE),
@@ -274,6 +452,18 @@ export function computeDropEdge(
 ): DropEdge {
   const midpoint = rect.top + rect.height / 2;
   return clientY < midpoint ? 'above' : 'below';
+}
+
+export function computeHeadingDropEdge(
+  clientY: number,
+  groupEl: Element,
+): DropEdge {
+  const headEl = groupEl.querySelector<HTMLElement>('.proj-sec-head');
+  const headRect = headEl?.getBoundingClientRect();
+  if (headRect && headRect.height > 0) {
+    return computeDropEdge(clientY, headRect);
+  }
+  return computeDropEdge(clientY, groupEl.getBoundingClientRect());
 }
 
 export function resolveOrderContextForRoute(
@@ -310,6 +500,9 @@ export function prepareTaskDragTransfer(
   selectedIds: readonly string[],
   event: DragEvent,
 ): string[] {
+  if (activeHeadingDrag !== null) {
+    clearActiveHeadingDrag();
+  }
   const ids = resolveDragTaskIds(taskId, selectedIds);
   setActiveDragIds(ids);
   const serialized = ids.join(',');
@@ -545,11 +738,17 @@ export function desktopDnd(
   function handleDragEnd(): void {
     dragOriginBlocked = false;
     finishTaskDrag();
+    if (isHeadingDragActive()) {
+      finishHeadingDrag();
+    }
   }
 
   function handleWindowDrop(): void {
     dragOriginBlocked = false;
     finishTaskDrag();
+    if (isHeadingDragActive()) {
+      finishHeadingDrag();
+    }
   }
 
   const unregisterCleanup = onTaskDragCleanup(clearDraggingVisuals);
@@ -579,6 +778,9 @@ export function desktopDnd(
     destroy() {
       unregisterCleanup();
       finishTaskDrag();
+      if (isHeadingDragActive()) {
+        finishHeadingDrag();
+      }
       clearDraggingVisuals();
       node.removeEventListener('pointerdown', handlePointerDownCapture, { capture: true });
       node.removeEventListener('mousedown', handlePointerDownCapture, { capture: true });
