@@ -2734,7 +2734,8 @@ fn action_target_ids(action: &DomainAction) -> Vec<String> {
         }
         DomainAction::CreateHeading { heading_id, .. }
         | DomainAction::RenameHeading { heading_id, .. }
-        | DomainAction::ArchiveHeading { heading_id } => vec![heading_id.to_string()],
+        | DomainAction::ArchiveHeading { heading_id }
+        | DomainAction::UnarchiveHeading { heading_id } => vec![heading_id.to_string()],
         DomainAction::UpsertChecklistItem { item_id, .. }
         | DomainAction::ToggleChecklistItem { item_id, .. }
         | DomainAction::DeleteChecklistItem { item_id } => vec![item_id.to_string()],

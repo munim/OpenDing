@@ -1633,7 +1633,8 @@ impl SyncService {
             }
 
             DomainAction::RenameHeading { heading_id, .. }
-            | DomainAction::ArchiveHeading { heading_id } => {
+            | DomainAction::ArchiveHeading { heading_id }
+            | DomainAction::UnarchiveHeading { heading_id } => {
                 if self.repo.get_heading(*heading_id).await?.is_some()
                     && !self
                         .acl
@@ -2240,7 +2241,8 @@ impl SyncService {
                     .await?;
             }
             DomainAction::RenameHeading { heading_id, .. }
-            | DomainAction::ArchiveHeading { heading_id } => {
+            | DomainAction::ArchiveHeading { heading_id }
+            | DomainAction::UnarchiveHeading { heading_id } => {
                 clock_targets.insert((EntityKind::Heading, heading_id.as_uuid()));
                 if let Some(heading) = self.repo.get_heading(*heading_id).await? {
                     let pid = heading.project_id;
@@ -3020,7 +3022,8 @@ impl SyncService {
                 })
             }
             DomainAction::RenameHeading { heading_id, .. }
-            | DomainAction::ArchiveHeading { heading_id } => {
+            | DomainAction::ArchiveHeading { heading_id }
+            | DomainAction::UnarchiveHeading { heading_id } => {
                 let pid = after.headings.get(heading_id).map(|h| h.project_id);
                 let (scope_key, fanout) = match pid {
                     Some(p) => {

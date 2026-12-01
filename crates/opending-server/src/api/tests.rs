@@ -500,6 +500,21 @@ async fn full_crud_across_tasks_projects_areas_headings_tags_and_soft_trash() {
     let archived_heading = h.repo.get_heading(heading.id).await.unwrap().unwrap();
     assert!(archived_heading.archived_at.is_some());
 
+    // Unarchive heading via PATCH {"archived_at": null}
+    let (status, _, bytes) = h
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/headings/{}", heading.id),
+            Some(&pat),
+            Some(json!({ "archived_at": null })),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let unarchived_heading: Heading = json_body(&bytes);
+    assert!(unarchived_heading.archived_at.is_none());
+
     // Delete project (soft-trash), delete area, delete tag
     let (status, _, _) = h
         .send(
@@ -1571,6 +1586,88 @@ async fn openapi_json_matches_contracts_yaml_and_docs_toggle_works() {
     assert!(api_docs_enabled_from_lookup(|_| Some("true".into())));
     assert!(!api_docs_enabled_from_lookup(|_| Some("false".into())));
     assert!(!api_docs_enabled_from_lookup(|_| Some("0".into())));
+}
+
+#[tokio::test]
+async fn patch_heading_archives_preserves_and_unarchives() {
+    let h = TestHarness::new().await;
+    let uid = h.create_user("heading-patcher").await;
+    let (_, pat) = h.create_pat(uid, "rw", &["read", "write_tasks"]).await;
+
+    let (status, _, bytes) = h
+        .send(
+            Method::POST,
+            "/api/v1/projects",
+            Some(&pat),
+            Some(json!({ "title": "Heading Patch Project" })),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let project: Project = json_body(&bytes);
+
+    let (status, _, bytes) = h
+        .send(
+            Method::POST,
+            "/api/v1/headings",
+            Some(&pat),
+            Some(json!({ "project_id": project.id, "title": "Phase 1" })),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let heading: Heading = json_body(&bytes);
+    assert!(heading.archived_at.is_none());
+
+    // Archive via PATCH {"archived_at": <int>}
+    let (status, _, bytes) = h
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/headings/{}", heading.id),
+            Some(&pat),
+            Some(json!({ "archived_at": 1_750_000_000_000_i64 })),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let archived: Heading = json_body(&bytes);
+    assert!(archived.archived_at.is_some());
+
+    // Omitting `archived_at` preserves archived state while renaming.
+    let (status, _, bytes) = h
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/headings/{}", heading.id),
+            Some(&pat),
+            Some(json!({ "title": "Phase 1 Archived" })),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let renamed: Heading = json_body(&bytes);
+    assert_eq!(renamed.title, "Phase 1 Archived");
+    assert!(renamed.archived_at.is_some());
+
+    // Unarchive via PATCH {"archived_at": null}
+    let (status, _, bytes) = h
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/headings/{}", heading.id),
+            Some(&pat),
+            Some(json!({ "archived_at": null })),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let unarchived: Heading = json_body(&bytes);
+    assert!(unarchived.archived_at.is_none());
+    let persisted = h.repo.get_heading(heading.id).await.unwrap().unwrap();
+    assert!(persisted.archived_at.is_none());
 }
 
 fn parse_openapi_yaml_inventory(

@@ -1212,6 +1212,20 @@ mod tests {
             .unwrap();
         assert_eq!(archived.entity_deltas.upserted_entities[0].kind, "heading");
         assert!(engine.snapshot().headings[0].archived_at.is_some());
+
+        let unarchived = engine
+            .apply_action(
+                DomainAction::UnarchiveHeading { heading_id },
+                meta(6000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            unarchived.entity_deltas.upserted_entities[0].kind,
+            "heading"
+        );
+        assert!(engine.snapshot().headings[0].archived_at.is_none());
     }
 
     #[test]

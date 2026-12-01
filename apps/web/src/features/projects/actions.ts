@@ -45,6 +45,10 @@ export type ExtendedProjectAction =
   | {
       type: 'archive_heading';
       heading_id: string;
+    }
+  | {
+      type: 'unarchive_heading';
+      heading_id: string;
     };
 
 export function generateUuid(): string {
@@ -116,6 +120,16 @@ export async function dispatchArchiveHeading(
 ): Promise<boolean> {
   return dispatchHeadingAction(engineClient, {
     type: 'archive_heading',
+    heading_id: headingId,
+  });
+}
+
+export async function dispatchUnarchiveHeading(
+  engineClient: EngineClient | null | undefined,
+  headingId: string,
+): Promise<boolean> {
+  return dispatchHeadingAction(engineClient, {
+    type: 'unarchive_heading',
     heading_id: headingId,
   });
 }

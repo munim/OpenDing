@@ -287,12 +287,12 @@ export function buildMergeEnvelopesFromSnapshot(
         actor_id: actorId,
         actor_type: actorType,
         timestamp_ms: createdAt,
-        action: asAction({
+        action: {
           type: 'create_heading',
           heading_id: rawHeading.id,
           project_id: rawHeading.project_id,
           title: rawHeading.title,
-        }),
+        },
       });
       if (typeof rawHeading.archived_at === 'number') {
         ops.push({
@@ -300,10 +300,10 @@ export function buildMergeEnvelopesFromSnapshot(
           actor_id: actorId,
           actor_type: actorType,
           timestamp_ms: rawHeading.archived_at || nextTs(),
-          action: asAction({
+          action: {
             type: 'archive_heading',
             heading_id: rawHeading.id,
-          }),
+          },
         });
       }
     }

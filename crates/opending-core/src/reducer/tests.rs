@@ -1107,6 +1107,46 @@ fn heading_move_moves_child_tasks_and_archive_works() {
         state.headings[&hid].archived_at,
         Some(Timestamp::from_millis(300))
     );
+
+    // Unarchive heading clears archived_at and supports undo/replay.
+    let before_unarchive = state.clone();
+    let unarchive_eff = apply_action(
+        &mut state,
+        DomainAction::UnarchiveHeading { heading_id: hid },
+        meta(user, 310),
+    )
+    .unwrap();
+    assert_eq!(state.headings[&hid].archived_at, None);
+    assert_eq!(state.headings[&hid].updated_at, Timestamp::from_millis(310));
+    assert_undo_and_replay(&before_unarchive, &state, &unarchive_eff);
+
+    // Unarchive on already-unarchived heading is idempotent.
+    apply_action(
+        &mut state,
+        DomainAction::UnarchiveHeading { heading_id: hid },
+        meta(user, 320),
+    )
+    .unwrap();
+    assert_eq!(state.headings[&hid].archived_at, None);
+    assert_eq!(state.headings[&hid].updated_at, Timestamp::from_millis(320));
+
+    // Unarchive on missing heading returns NotFound.
+    let missing_hid = HeadingId::new();
+    let err = apply_action(
+        &mut state,
+        DomainAction::UnarchiveHeading {
+            heading_id: missing_hid,
+        },
+        meta(user, 330),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        DomainError::NotFound {
+            entity: "heading",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -2518,7 +2558,7 @@ fn heading_move_cleanup_checklist_guards_today_clear_and_misc_undo_roundtrips() 
     );
     assert_undo_and_replay(&before_move, &state, &move_eff);
 
-    // ArchiveHeading undo/replay.
+    // ArchiveHeading & UnarchiveHeading undo/replay.
     let before_archive = state.clone();
     let archive_eff = apply_action(
         &mut state,
@@ -2527,6 +2567,16 @@ fn heading_move_cleanup_checklist_guards_today_clear_and_misc_undo_roundtrips() 
     )
     .unwrap();
     assert_undo_and_replay(&before_archive, &state, &archive_eff);
+
+    let before_unarchive = state.clone();
+    let unarchive_eff = apply_action(
+        &mut state,
+        DomainAction::UnarchiveHeading { heading_id: h1 },
+        meta(user, 165),
+    )
+    .unwrap();
+    assert_eq!(state.headings[&h1].archived_at, None);
+    assert_undo_and_replay(&before_unarchive, &state, &unarchive_eff);
 
     // Clearing today_order removes PersonalToday OrderEntry without touching Heading(h1) order.
     apply_action(

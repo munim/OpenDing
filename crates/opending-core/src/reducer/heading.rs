@@ -102,6 +102,29 @@ pub(crate) fn reduce_archive_heading(
     Ok(())
 }
 
+pub(crate) fn reduce_unarchive_heading(
+    state: &mut WorkspaceState,
+    patch: &mut PatchBuilder,
+    meta: ActionMetadata,
+    heading_id: HeadingId,
+) -> Result<(), DomainError> {
+    let mut heading =
+        state
+            .headings
+            .get(&heading_id)
+            .cloned()
+            .ok_or_else(|| DomainError::NotFound {
+                entity: "heading",
+                id: heading_id.to_string(),
+            })?;
+    if heading.archived_at.is_some() {
+        heading.archived_at = None;
+    }
+    heading.updated_at = meta.timestamp_ms;
+    patch.upsert_heading(state, heading);
+    Ok(())
+}
+
 /// Moves a [`Heading`] from its current project to `target_project_id`, updating every
 /// child task's parent `project_id` to `target_project_id` while keeping its `heading_id`
 /// and heading-scoped manual ordering intact.

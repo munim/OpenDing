@@ -518,9 +518,9 @@ pub struct HeadingPatchRequest {
     /// Updated heading title.
     #[serde(default)]
     pub title: Option<String>,
-    /// When set to a non-null timestamp, archives the heading.
-    #[serde(default)]
-    pub archived_at: Option<i64>,
+    /// When set to a non-null timestamp, archives the heading; when `null`, unarchives it.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub archived_at: Option<Option<i64>>,
 }
 
 /// Request payload for `POST /api/v1/tags`.
@@ -1818,8 +1818,10 @@ async fn patch_heading_handler(
     if let Some(title) = req.title {
         actions.push(DomainAction::RenameHeading { heading_id, title });
     }
-    if req.archived_at.is_some() {
-        actions.push(DomainAction::ArchiveHeading { heading_id });
+    match req.archived_at {
+        Some(Some(_)) => actions.push(DomainAction::ArchiveHeading { heading_id }),
+        Some(None) => actions.push(DomainAction::UnarchiveHeading { heading_id }),
+        None => {}
     }
 
     if !actions.is_empty() {

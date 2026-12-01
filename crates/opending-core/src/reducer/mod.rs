@@ -927,6 +927,9 @@ pub fn apply_action_with_context(
         DomainAction::ArchiveHeading { heading_id } => {
             heading::reduce_archive_heading(state, patch, meta, heading_id)
         }
+        DomainAction::UnarchiveHeading { heading_id } => {
+            heading::reduce_unarchive_heading(state, patch, meta, heading_id)
+        }
         DomainAction::UpsertChecklistItem {
             item_id,
             task_id,

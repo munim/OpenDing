@@ -84,7 +84,7 @@ pub struct ActorCapabilities {
     pub allow_permanent_purge: bool,
 }
 
-/// Exhaustive set of 35 domain mutations supported by `opending-core`.
+/// Exhaustive set of 36 domain mutations supported by `opending-core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainAction {
@@ -302,6 +302,12 @@ pub enum DomainAction {
 
     /// Archive a Heading within its Project.
     ArchiveHeading {
+        /// Target heading identifier.
+        heading_id: HeadingId,
+    },
+
+    /// Restore an archived Heading within its Project.
+    UnarchiveHeading {
         /// Target heading identifier.
         heading_id: HeadingId,
     },
@@ -630,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn all_35_domain_action_variants_serde_roundtrip() {
+    fn all_36_domain_action_variants_serde_roundtrip() {
         let task_id = TaskId::new();
         let project_id = ProjectId::new();
         let area_id = AreaId::new();
@@ -747,6 +753,7 @@ mod tests {
                 title: "M0 Foundation".to_string(),
             },
             DomainAction::ArchiveHeading { heading_id },
+            DomainAction::UnarchiveHeading { heading_id },
             DomainAction::UpsertChecklistItem {
                 item_id: checklist_id,
                 task_id,
@@ -817,7 +824,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(actions.len(), 35);
+        assert_eq!(actions.len(), 36);
 
         let mut seen_tags = std::collections::HashSet::new();
         for action in actions {
@@ -839,7 +846,7 @@ mod tests {
             let decoded: OpLogEntry = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, entry);
         }
-        assert_eq!(seen_tags.len(), 35);
+        assert_eq!(seen_tags.len(), 36);
 
         // Also cover Monthly and Yearly cadence variants roundtrip.
         let yearly = RepeatCadence::Yearly {

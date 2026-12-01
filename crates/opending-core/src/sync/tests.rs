@@ -2862,6 +2862,191 @@ fn qa_rbac_sub_entity_upsert_cannot_cross_overwrite_shared_task_items() {
 }
 
 #[test]
+fn heading_archive_and_unarchive_lww_convergence_and_permissions() {
+    let owner = ActorId::from_uuid(Uuid::from_u128(9971));
+    let editor = ActorId::from_uuid(Uuid::from_u128(9972));
+    let viewer = ActorId::from_uuid(Uuid::from_u128(9973));
+    let owner_uid = UserId::from_uuid(owner.as_uuid());
+    let editor_uid = UserId::from_uuid(editor.as_uuid());
+    let viewer_uid = UserId::from_uuid(viewer.as_uuid());
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(9974));
+    let heading_id = HeadingId::from_uuid(Uuid::from_u128(9975));
+    let ctx = SyncApplyContext::default();
+
+    let mut base = SyncState::new();
+    let setup = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9980)),
+            owner,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateProject {
+                project_id,
+                title: "Shared Roadmap".to_string(),
+                notes: String::new(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(9981)),
+            owner,
+            ActorType::Human,
+            1_100,
+            2,
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                title: "Phase 1".to_string(),
+            },
+        ),
+    ];
+    let res = apply_remote_ops(&mut base, &setup, ctx);
+    assert!(res.iter().all(|r| r.status == PushOpStatus::Applied));
+
+    // Grant owner + editor + viewer roles on the shared project.
+    base.workspace.share_grants.insert(
+        (ShareScope::Project(project_id), owner_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: owner_uid,
+            role: ShareRole::Owner,
+            granted_by: owner_uid,
+            created_at: Timestamp::from_millis(1_150),
+            updated_at: Timestamp::from_millis(1_150),
+        },
+    );
+    base.workspace.share_grants.insert(
+        (ShareScope::Project(project_id), editor_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: editor_uid,
+            role: ShareRole::Editor,
+            granted_by: owner_uid,
+            created_at: Timestamp::from_millis(1_150),
+            updated_at: Timestamp::from_millis(1_150),
+        },
+    );
+    base.workspace.share_grants.insert(
+        (ShareScope::Project(project_id), viewer_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: viewer_uid,
+            role: ShareRole::Viewer,
+            granted_by: owner_uid,
+            created_at: Timestamp::from_millis(1_150),
+            updated_at: Timestamp::from_millis(1_150),
+        },
+    );
+
+    let archive_t2000 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9984)),
+        owner,
+        ActorType::Human,
+        2_000,
+        3,
+        DomainAction::ArchiveHeading { heading_id },
+    );
+    let rename_t2500 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9985)),
+        editor,
+        ActorType::Human,
+        2_500,
+        1,
+        DomainAction::RenameHeading {
+            heading_id,
+            title: "Phase 1 (Reopened)".to_string(),
+        },
+    );
+    let unarchive_t3000 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9986)),
+        editor,
+        ActorType::Human,
+        3_000,
+        2,
+        DomainAction::UnarchiveHeading { heading_id },
+    );
+
+    // 1. Forward vs out-of-order replay: newer UnarchiveHeading beats older ArchiveHeading
+    //    and preserves concurrent RenameHeading on independent Title field.
+    let mut fwd = base.clone();
+    let rf = apply_remote_ops(
+        &mut fwd,
+        &[
+            archive_t2000.clone(),
+            rename_t2500.clone(),
+            unarchive_t3000.clone(),
+        ],
+        ctx,
+    );
+    assert!(rf.iter().all(|r| r.status == PushOpStatus::Applied));
+
+    let mut rev = base.clone();
+    let rr = apply_remote_ops(
+        &mut rev,
+        &[
+            unarchive_t3000.clone(),
+            archive_t2000.clone(),
+            rename_t2500.clone(),
+        ],
+        ctx,
+    );
+    assert!(rr.iter().all(|r| r.status == PushOpStatus::Applied));
+
+    assert_eq!(fwd.workspace.headings[&heading_id].archived_at, None);
+    assert_eq!(
+        fwd.workspace.headings[&heading_id].title,
+        "Phase 1 (Reopened)"
+    );
+    assert_eq!(fwd.workspace, rev.workspace);
+
+    // 2. Newer ArchiveHeading(t=4000) beats older UnarchiveHeading(t=3000) in any order.
+    let rearchive_t4000 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9987)),
+        owner,
+        ActorType::Human,
+        4_000,
+        4,
+        DomainAction::ArchiveHeading { heading_id },
+    );
+    let mut s_a = base.clone();
+    let ra = apply_remote_ops(
+        &mut s_a,
+        &[unarchive_t3000.clone(), rearchive_t4000.clone()],
+        ctx,
+    );
+    assert!(ra.iter().all(|r| r.status == PushOpStatus::Applied));
+    let mut s_b = base.clone();
+    let rb = apply_remote_ops(&mut s_b, &[rearchive_t4000, unarchive_t3000], ctx);
+    assert!(rb.iter().all(|r| r.status == PushOpStatus::Applied));
+    assert_eq!(
+        s_a.workspace.headings[&heading_id].archived_at,
+        Some(Timestamp::from_millis(4_000))
+    );
+    assert_eq!(s_a.workspace, s_b.workspace);
+
+    // 3. Viewer cannot unarchive a shared heading.
+    let viewer_unarchive = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(9988)),
+        viewer,
+        ActorType::Human,
+        5_000,
+        1,
+        DomainAction::UnarchiveHeading { heading_id },
+    );
+    let viewer_res = apply_remote_op(&mut s_a, &viewer_unarchive, ctx);
+    assert_eq!(viewer_res.status, PushOpStatus::Rejected);
+    assert_eq!(viewer_res.error.unwrap().code, "permission_denied");
+    assert_eq!(
+        s_a.workspace.headings[&heading_id].archived_at,
+        Some(Timestamp::from_millis(4_000))
+    );
+}
+
+#[test]
 fn qa_concurrent_upsert_repeat_template_converges_created_by() {
     let actor_a = ActorId::from_uuid(Uuid::from_u128(9951));
     let actor_b = ActorId::from_uuid(Uuid::from_u128(9952));
