@@ -268,6 +268,15 @@
     const onWindowKeydown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
+        if (
+          searchInputEl &&
+          typeof document !== 'undefined' &&
+          document.activeElement === searchInputEl &&
+          searchQuery.trim().length > 0
+        ) {
+          searchQuery = '';
+          return;
+        }
         handleClose();
       }
     };
@@ -641,7 +650,7 @@
     </div>
   {:else if sectionId === 'push'}
     <div class="pref-group embedded-section">
-      <PushNotificationsSettings />
+      <PushNotificationsSettings store={authStore} />
     </div>
   {:else if sectionId === 'calendar'}
     <div class="pref-group">
@@ -894,7 +903,7 @@
       {:else if activeCategory === 'notifications'}
         <div class="section-stack" data-testid="pref-panel-notifications">
           <div class="pref-group embedded-section">
-            <PushNotificationsSettings />
+            <PushNotificationsSettings store={authStore} />
           </div>
         </div>
       {:else if activeCategory === 'integrations'}

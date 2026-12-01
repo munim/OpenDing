@@ -763,6 +763,68 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
       expect(onClose).toHaveBeenCalledTimes(3);
     });
 
+    it('clears active search on first Escape when search input is focused and closes modal on second Escape', async () => {
+      const onClose = vi.fn();
+
+      render(PreferencesView, {
+        props: {
+          engineClient: null,
+          logMode: 'manual',
+          taskCount: 0,
+          projectCount: 0,
+          areaCount: 0,
+          tagCount: 0,
+          onBack: vi.fn(),
+          onClose,
+          onChangeLogMode: vi.fn(),
+          onImported: vi.fn(),
+          presentation: 'modal',
+        },
+      });
+
+      const searchInput = screen.getByTestId('preferences-search') as HTMLInputElement;
+      searchInput.focus();
+      await fireEvent.input(searchInput, { target: { value: 'webhook' } });
+      expect(screen.getByTestId('pref-search-group-integrations')).toBeTruthy();
+
+      // First Escape clears search without closing modal
+      await fireEvent.keyDown(searchInput, { key: 'Escape' });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(searchInput.value).toBe('');
+      expect(screen.queryByTestId('preferences-search-results')).toBeNull();
+      expect(screen.getByTestId('pref-panel-general')).toBeTruthy();
+
+      // Second Escape closes modal
+      await fireEvent.keyDown(searchInput, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('jumps to the selected category and clears search when clicking Open <Category>', async () => {
+      render(PreferencesView, {
+        props: {
+          engineClient: null,
+          logMode: 'manual',
+          taskCount: 0,
+          projectCount: 0,
+          areaCount: 0,
+          tagCount: 0,
+          onBack: vi.fn(),
+          onChangeLogMode: vi.fn(),
+          onImported: vi.fn(),
+        },
+      });
+
+      const searchInput = screen.getByTestId('preferences-search') as HTMLInputElement;
+      await fireEvent.input(searchInput, { target: { value: 'webhook' } });
+      expect(screen.getByTestId('pref-search-group-integrations')).toBeTruthy();
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Open Integrations' }));
+      expect(searchInput.value).toBe('');
+      expect(screen.queryByTestId('preferences-search-results')).toBeNull();
+      expect(screen.getByTestId('pref-panel-integrations')).toBeTruthy();
+      expect(screen.getByTestId('pref-cat-integrations')).toHaveAttribute('aria-selected', 'true');
+    });
+
     it('renders mobile full-screen sheet navigation with a single close button at <= 780px', () => {
       viewport.setForTest(390);
       const onClose = vi.fn();
