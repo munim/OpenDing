@@ -204,6 +204,7 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
   await expect(daytimeRows.nth(2)).toHaveAttribute('data-selected', 'true');
 
   // Toggle middle task off -> 2 selected
+  const middleTitle = (await daytimeRows.nth(1).locator('.spine-title').innerText()).trim();
   await daytimeRows.nth(1).click({ modifiers: [modKey] });
   await expect(page.getByTestId('selection-count')).toContainText('2 selected');
   await expect(daytimeRows.nth(1)).toHaveAttribute('data-selected', 'false');
@@ -215,7 +216,7 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
 
   // Only the unselected middle task remains in Today
   await expect(daytimeRows).toHaveCount(1);
-  await expect(daytimeRows.first()).toContainText('Second daytime task');
+  await expect(daytimeRows.first()).toContainText(middleTitle);
 
   // Single-step ⌘Z Undo restores BOTH scheduled tasks back into Today in one press
   await expect(page.getByTestId('dock-undo')).not.toBeDisabled();
@@ -543,13 +544,33 @@ test('desktop project heading reorder DnD: moves heading with grouped tasks, pre
   expect(discOrderBefore).toEqual(['Disc Task 1', 'Disc Task 2']);
   expect(buildOrderBefore).toEqual(['Build Task 1', 'Build Task 2']);
 
-  // 4. Drag Discovery heading header over Build heading header (lower half -> insert below Build)
+  // 4. Dragging from .archive-heading-btn must NOT initiate heading drag or reorder headings
   const discoveryHeader = discoverySection.locator('.proj-sec-head');
   const buildHeader = buildSection.locator('.proj-sec-head');
   const launchDropzone = launchSection.locator('[data-heading-dropzone]');
+  const discoveryArchiveBtn = discoverySection.locator('.archive-heading-btn');
 
-  const discHeadBox = (await discoveryHeader.boundingBox())!;
+  await discoveryHeader.hover();
+  const archiveBtnBox = (await discoveryArchiveBtn.boundingBox())!;
   const buildHeadBox = (await buildHeader.boundingBox())!;
+
+  await page.mouse.move(
+    archiveBtnBox.x + archiveBtnBox.width / 2,
+    archiveBtnBox.y + archiveBtnBox.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    buildHeadBox.x + buildHeadBox.width / 2,
+    buildHeadBox.y + buildHeadBox.height - 4,
+    { steps: 10 },
+  );
+  await expect(page.locator('body')).not.toHaveClass(/is-dragging-heading/);
+  await expect(buildSection).not.toHaveClass(/heading-drop-(above|below)/);
+  await page.mouse.up();
+  expect(await getHeadingTitles()).toEqual(['Discovery', 'Build', 'Launch']);
+
+  // 5. Drag Discovery heading header over Build heading header (lower half -> insert below Build)
+  const discHeadBox = (await discoveryHeader.boundingBox())!;
 
   await page.mouse.move(
     discHeadBox.x + discHeadBox.width / 2,
@@ -601,6 +622,17 @@ test('desktop project heading reorder DnD: moves heading with grouped tasks, pre
   expect(await getTasksInSection(headingSections.filter({ hasText: 'Discovery' }))).toEqual(
     discOrderBefore,
   );
+
+  // 7. Clicking the heading title to rename still works cleanly alongside draggable header
+  const launchTitleBtn = headingSections
+    .filter({ hasText: 'Launch' })
+    .locator('.heading-title-btn');
+  await launchTitleBtn.click();
+  const launchRenameInput = page.locator('.rename-heading-input');
+  await expect(launchRenameInput).toBeVisible();
+  await launchRenameInput.fill('Launch Ready');
+  await launchRenameInput.press('Enter');
+  await expect.poll(getHeadingTitles).toEqual(['Build', 'Discovery', 'Launch Ready']);
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);

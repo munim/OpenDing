@@ -244,11 +244,20 @@
   let draggedHeadingId = $state<string | null>(null);
   let headingDropTargetId = $state<string | null>(null);
   let headingDropEdge = $state<DropEdge | null>(null);
+  let headingDragOriginBlocked = false;
 
   function clearHeadingDragVisuals(): void {
     draggedHeadingId = null;
     headingDropTargetId = null;
     headingDropEdge = null;
+  }
+
+  function handleHeadingPointerDownCapture(event: PointerEvent | MouseEvent): void {
+    headingDragOriginBlocked = isHeadingDragBlockedTarget(event.target);
+  }
+
+  function clearHeadingPointerOriginGuard(): void {
+    headingDragOriginBlocked = false;
   }
 
   $effect(() => {
@@ -922,6 +931,7 @@
       clearHeadingDragVisuals();
     });
     const onWindowHeadingDragEnd = (): void => {
+      headingDragOriginBlocked = false;
       if (isHeadingDragActive() || draggedHeadingId !== null || headingDropTargetId !== null) {
         finishHeadingDrag();
         clearHeadingDragVisuals();
@@ -929,6 +939,9 @@
     };
     window.addEventListener('dragend', onWindowHeadingDragEnd);
     window.addEventListener('drop', onWindowHeadingDragEnd);
+    window.addEventListener('pointerup', clearHeadingPointerOriginGuard);
+    window.addEventListener('mouseup', clearHeadingPointerOriginGuard);
+    window.addEventListener('pointercancel', clearHeadingPointerOriginGuard);
     let bodyClassObserver: MutationObserver | null = null;
     if (
       typeof MutationObserver !== 'undefined' &&
@@ -974,12 +987,16 @@
       unregisterHeadingDragCleanup();
       bodyClassObserver?.disconnect();
       taskDragActive = false;
+      headingDragOriginBlocked = false;
       clearHeadingDragVisuals();
       if (isHeadingDragActive()) {
         finishHeadingDrag();
       }
       window.removeEventListener('dragend', onWindowHeadingDragEnd);
       window.removeEventListener('drop', onWindowHeadingDragEnd);
+      window.removeEventListener('pointerup', clearHeadingPointerOriginGuard);
+      window.removeEventListener('mouseup', clearHeadingPointerOriginGuard);
+      window.removeEventListener('pointercancel', clearHeadingPointerOriginGuard);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onPageShow);
@@ -1192,13 +1209,16 @@
 
   function handleHeadingDragStart(heading: HeadingEntity, event: DragEvent): void {
     if (isReadOnly || !activeProject || renamingHeadingId === heading.id) {
+      headingDragOriginBlocked = false;
       event.preventDefault();
       return;
     }
-    if (isHeadingDragBlockedTarget(event.target)) {
+    if (headingDragOriginBlocked || isHeadingDragBlockedTarget(event.target)) {
+      headingDragOriginBlocked = false;
       event.preventDefault();
       return;
     }
+    headingDragOriginBlocked = false;
     event.stopPropagation();
     prepareHeadingDragTransfer(heading.id, activeProject.id, event);
     draggedHeadingId = heading.id;
@@ -1328,6 +1348,7 @@
   }
 
   function handleHeadingDragEnd(): void {
+    headingDragOriginBlocked = false;
     finishHeadingDrag();
     clearHeadingDragVisuals();
   }
@@ -1842,6 +1863,8 @@
         aria-label={`Heading: ${heading.title}`}
         draggable={headingCanDrag}
         data-testid={`project-heading-header-${heading.id}`}
+        onpointerdowncapture={handleHeadingPointerDownCapture}
+        onmousedowncapture={handleHeadingPointerDownCapture}
         ondragstart={(e) => handleHeadingDragStart(heading, e)}
         ondragend={handleHeadingDragEnd}
       >

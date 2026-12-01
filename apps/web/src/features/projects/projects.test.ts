@@ -1031,6 +1031,89 @@ describe('ProjectView (v57)', () => {
     await tick();
     expect(dispatched).toHaveLength(0);
   });
+
+  it('blocks heading dragstart on .proj-sec-head when pointerdown or mousedown originated on .archive-heading-btn', async () => {
+    const project = makeProject({ id: 'p-hdnd-guard', title: 'Guard Project' });
+    const headings: HeadingEntity[] = [
+      { id: 'h-1', project_id: 'p-hdnd-guard', title: 'Discovery', archived_at: null, created_at: 100 },
+      { id: 'h-2', project_id: 'p-hdnd-guard', title: 'Build', archived_at: null, created_at: 200 },
+    ];
+    const { client, dispatched } = makeMockEngine();
+
+    render(ProjectView, {
+      props: {
+        project,
+        tasks: [],
+        plans: [],
+        projects: [project],
+        areas: [],
+        tags: [],
+        headings,
+        orderEntries: [],
+        todayIso: TODAY,
+        engineClient: client,
+      },
+    });
+
+    const h1Header = screen.getByTestId('project-heading-header-h-1');
+    const h1ArchiveBtn = screen.getByTestId('archive-heading-h-1');
+    const h1Grip = screen.getByTestId('heading-drag-grip-h-1');
+
+    const makeDragEvent = (type: string) => {
+      const store: Record<string, string> = {};
+      const types: string[] = [];
+      const dt = {
+        get types() {
+          return types;
+        },
+        setData: (t: string, val: string) => {
+          store[t] = val;
+          if (!types.includes(t)) types.push(t);
+        },
+        getData: (t: string) => store[t] ?? '',
+        effectAllowed: 'move',
+        dropEffect: 'none',
+      };
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'dataTransfer', { value: dt });
+      return ev;
+    };
+
+    // Real browsers fire dragstart with event.target === .proj-sec-head (draggable ancestor)
+    // even when pointerdown originated on .archive-heading-btn.
+    h1ArchiveBtn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    const blockedAfterPointerDown = makeDragEvent('dragstart');
+    h1Header.dispatchEvent(blockedAfterPointerDown);
+    await tick();
+
+    expect(blockedAfterPointerDown.defaultPrevented).toBe(true);
+    expect(document.body).not.toHaveClass('is-dragging-heading');
+    expect(dispatched).toHaveLength(0);
+
+    // mousedown on .archive-heading-btn also blocks subsequent dragstart on .proj-sec-head
+    h1ArchiveBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    const blockedAfterMouseDown = makeDragEvent('dragstart');
+    h1Header.dispatchEvent(blockedAfterMouseDown);
+    await tick();
+
+    expect(blockedAfterMouseDown.defaultPrevented).toBe(true);
+    expect(document.body).not.toHaveClass('is-dragging-heading');
+
+    // Pointer release clears guard; subsequent drag from grip/header succeeds cleanly
+    h1ArchiveBtn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    h1Grip.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    const allowedDrag = makeDragEvent('dragstart');
+    h1Header.dispatchEvent(allowedDrag);
+    await tick();
+
+    expect(allowedDrag.defaultPrevented).toBe(false);
+    expect(document.body).toHaveClass('is-dragging-heading');
+
+    h1Header.dispatchEvent(makeDragEvent('dragend'));
+    await tick();
+    expect(document.body).not.toHaveClass('is-dragging-heading');
+  });
 });
 
 describe('AreaView', () => {
