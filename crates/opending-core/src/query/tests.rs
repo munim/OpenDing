@@ -870,6 +870,438 @@ fn area_project_headings_later_progress_and_someday_sidebar_hiding() {
 }
 
 #[test]
+fn archived_heading_contains_all_tasks_hides_across_views_and_unarchive_restores() {
+    let user = UserId::new();
+    let today = date(2026, 11, 27);
+    let tomorrow = date(2026, 11, 28);
+    let today_noon_ms = today.days_since(date(1970, 1, 1)) * 86_400_000 + 43_200_000;
+    let mut state = WorkspaceState::new();
+
+    let area_id = AreaId::new();
+    state.areas.insert(
+        area_id,
+        Area {
+            id: area_id,
+            name: "Product".to_string(),
+            tag_ids: vec![],
+            created_by: user,
+            updated_by: user,
+            created_at: ts(1),
+            updated_at: ts(1),
+        },
+    );
+
+    let pid = ProjectId::new();
+    state.projects.insert(
+        pid,
+        Project {
+            id: pid,
+            title: "Launch".to_string(),
+            notes: String::new(),
+            area_id: Some(area_id),
+            planning: PlanningBucket::Active,
+            deadline: None,
+            evening_intent: false,
+            lifecycle: LifecycleState::Open,
+            logged_at: None,
+            trashed_at: None,
+            tag_ids: vec![],
+            created_by: user,
+            updated_by: user,
+            created_at: ts(2),
+            updated_at: ts(2),
+        },
+    );
+
+    let tag_id = TagId::new();
+    state.tags.insert(
+        tag_id,
+        Tag {
+            id: tag_id,
+            name: "Urgent".to_string(),
+            parent_id: None,
+            shortcut_slot: None,
+            created_at: ts(1),
+            updated_at: ts(1),
+        },
+    );
+
+    let active_hid = HeadingId::new();
+    let archived_hid = HeadingId::new();
+    state.headings.insert(
+        active_hid,
+        Heading {
+            id: active_hid,
+            project_id: pid,
+            title: "Active Phase".to_string(),
+            archived_at: None,
+            created_at: ts(3),
+            updated_at: ts(3),
+        },
+    );
+    state.headings.insert(
+        archived_hid,
+        Heading {
+            id: archived_hid,
+            project_id: pid,
+            title: "Old Phase".to_string(),
+            archived_at: Some(ts(500)),
+            created_at: ts(4),
+            updated_at: ts(500),
+        },
+    );
+
+    let t_unheaded = make_task(
+        user,
+        "Unheaded task",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: None,
+        }),
+    );
+    let t_active_headed = make_task(
+        user,
+        "Active headed task",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: Some(active_hid),
+        }),
+    );
+    let t_area_direct = make_task(
+        user,
+        "Area direct task",
+        ProcessingState::Processed,
+        Some(TaskParent::Area(area_id)),
+    );
+
+    // Tasks under the archived heading covering Today, Anytime, Upcoming, Someday, Inbox, Completed, Deadline, and Tag.
+    let mut t_arch_today = make_task(
+        user,
+        "Archived Today task",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: Some(archived_hid),
+        }),
+    );
+    t_arch_today.effort_minutes = Some(30);
+    t_arch_today.tag_ids = vec![tag_id];
+    t_arch_today.created_at = ts(10);
+
+    let mut t_arch_upcoming = make_task(
+        user,
+        "Archived Upcoming task",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: Some(archived_hid),
+        }),
+    );
+    t_arch_upcoming.deadline = Some(tomorrow);
+    t_arch_upcoming.created_at = ts(11);
+
+    let mut t_arch_someday = make_task(
+        user,
+        "Archived Someday task",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: Some(archived_hid),
+        }),
+    );
+    t_arch_someday.created_at = ts(12);
+
+    let mut t_arch_completed = make_task(
+        user,
+        "Archived Completed task",
+        ProcessingState::Processed,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: Some(archived_hid),
+        }),
+    );
+    t_arch_completed.lifecycle = LifecycleState::Completed {
+        at: ts(today_noon_ms),
+    };
+    t_arch_completed.created_at = ts(13);
+
+    let mut t_arch_inbox = make_task(
+        user,
+        "Archived Inbox task",
+        ProcessingState::Inbox,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: Some(archived_hid),
+        }),
+    );
+    t_arch_inbox.created_at = ts(14);
+
+    let id_unheaded = t_unheaded.id;
+    let id_active_headed = t_active_headed.id;
+    let id_area_direct = t_area_direct.id;
+    let id_arch_today = t_arch_today.id;
+    let id_arch_upcoming = t_arch_upcoming.id;
+    let id_arch_someday = t_arch_someday.id;
+    let id_arch_completed = t_arch_completed.id;
+    let id_arch_inbox = t_arch_inbox.id;
+
+    for t in [
+        t_unheaded,
+        t_active_headed,
+        t_area_direct,
+        t_arch_today,
+        t_arch_upcoming,
+        t_arch_someday,
+        t_arch_completed,
+        t_arch_inbox,
+    ] {
+        state.tasks.insert(t.id, t);
+    }
+
+    state.user_task_plans.insert(
+        (user, id_arch_today),
+        make_plan(user, id_arch_today, PlanningBucket::Scheduled(today), false),
+    );
+    state.user_task_plans.insert(
+        (user, id_arch_upcoming),
+        make_plan(
+            user,
+            id_arch_upcoming,
+            PlanningBucket::Scheduled(tomorrow),
+            false,
+        ),
+    );
+    state.user_task_plans.insert(
+        (user, id_arch_someday),
+        make_plan(user, id_arch_someday, PlanningBucket::Someday, false),
+    );
+
+    // 1. ProjectView keeps ALL archived-heading tasks tucked inside `archived_headings`, never spilling.
+    let ViewResult::Project(proj) = evaluate_view(
+        &state,
+        user,
+        ViewQuery::new(ViewKind::Project { project_id: pid }),
+        today,
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(
+        proj.unheaded_tasks
+            .iter()
+            .map(|t| t.task_id)
+            .collect::<Vec<_>>(),
+        vec![id_unheaded]
+    );
+    assert_eq!(proj.headings.len(), 1);
+    assert_eq!(proj.headings[0].heading_id, active_hid);
+    assert_eq!(
+        proj.headings[0]
+            .tasks
+            .iter()
+            .map(|t| t.task_id)
+            .collect::<Vec<_>>(),
+        vec![id_active_headed]
+    );
+    assert!(proj.later_tasks.is_empty());
+    assert_eq!(proj.archived_headings.len(), 1);
+    assert_eq!(proj.archived_headings[0].heading_id, archived_hid);
+    assert_eq!(proj.archived_headings[0].archived_at, ts(500));
+    assert_eq!(
+        proj.archived_headings[0]
+            .tasks
+            .iter()
+            .map(|t| t.task_id)
+            .collect::<Vec<_>>(),
+        vec![
+            id_arch_today,
+            id_arch_upcoming,
+            id_arch_someday,
+            id_arch_completed,
+            id_arch_inbox
+        ]
+    );
+    assert!(
+        proj.archived_headings[0]
+            .tasks
+            .iter()
+            .all(|t| !t.is_in_today)
+    );
+
+    // 2. All active cross-project views exclude tasks under the archived heading.
+    let ViewResult::Today(today_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Today), today)
+    else {
+        unreachable!()
+    };
+    assert!(today_view.all_task_ids().is_empty());
+    assert_eq!(today_view.total_effort_minutes, 0);
+
+    let ViewResult::Inbox(inbox_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Inbox), today)
+    else {
+        unreachable!()
+    };
+    assert!(inbox_view.task_ids().is_empty());
+
+    let ViewResult::Anytime(anytime_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Anytime), today)
+    else {
+        unreachable!()
+    };
+    let anytime_ids = anytime_view.all_task_ids();
+    assert!(anytime_ids.contains(&id_unheaded));
+    assert!(anytime_ids.contains(&id_active_headed));
+    assert!(anytime_ids.contains(&id_area_direct));
+    for hidden in [
+        id_arch_today,
+        id_arch_upcoming,
+        id_arch_someday,
+        id_arch_completed,
+        id_arch_inbox,
+    ] {
+        assert!(!anytime_ids.contains(&hidden));
+    }
+
+    let ViewResult::Upcoming(upcoming_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Upcoming), today)
+    else {
+        unreachable!()
+    };
+    assert!(upcoming_view.scheduled_task_ids().is_empty());
+    assert!(
+        upcoming_view
+            .days
+            .iter()
+            .all(|d| d.deadline_callouts.is_empty())
+    );
+
+    let ViewResult::Someday(someday_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Someday), today)
+    else {
+        unreachable!()
+    };
+    assert!(someday_view.task_ids().is_empty());
+
+    let ViewResult::Area(area_view) = evaluate_view(
+        &state,
+        user,
+        ViewQuery::new(ViewKind::Area { area_id }),
+        today,
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(
+        area_view
+            .tasks
+            .iter()
+            .map(|t| t.task_id)
+            .collect::<Vec<_>>(),
+        vec![id_area_direct]
+    );
+    assert!(area_view.later_tasks.is_empty());
+
+    let ViewResult::Tomorrow(tomorrow_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Tomorrow), today)
+    else {
+        unreachable!()
+    };
+    assert!(tomorrow_view.tasks.is_empty());
+    assert!(tomorrow_view.deadline_callouts.is_empty());
+
+    let ViewResult::Deadlines(deadlines_view) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Deadlines), today)
+    else {
+        unreachable!()
+    };
+    assert!(deadlines_view.tasks.is_empty());
+
+    let ViewResult::GlobalTag(tag_view) = evaluate_view(
+        &state,
+        user,
+        ViewQuery::new(ViewKind::GlobalTag { tag_id }),
+        today,
+    ) else {
+        unreachable!()
+    };
+    assert!(tag_view.tasks.is_empty());
+
+    let summary = inspect_workspace(&state, user, today, 0);
+    assert_eq!(summary.inbox_count, 0);
+    assert_eq!(summary.today_count, 0);
+    assert_eq!(summary.upcoming_count, 0);
+    assert_eq!(summary.someday_task_count, 0);
+    assert_eq!(summary.anytime_count, 3);
+
+    // 3. Unarchiving restores the heading and all its tasks across ProjectView and smart views.
+    state.headings.get_mut(&archived_hid).unwrap().archived_at = None;
+
+    let ViewResult::Project(proj_restored) = evaluate_view(
+        &state,
+        user,
+        ViewQuery::new(ViewKind::Project { project_id: pid }),
+        today,
+    ) else {
+        unreachable!()
+    };
+    assert!(proj_restored.archived_headings.is_empty());
+    assert_eq!(proj_restored.headings.len(), 2);
+    let restored_sec = proj_restored
+        .headings
+        .iter()
+        .find(|h| h.heading_id == archived_hid)
+        .unwrap();
+    assert_eq!(
+        restored_sec
+            .tasks
+            .iter()
+            .map(|t| t.task_id)
+            .collect::<Vec<_>>(),
+        vec![id_arch_today, id_arch_completed, id_arch_inbox]
+    );
+    let later_ids: Vec<_> = proj_restored
+        .later_tasks
+        .iter()
+        .map(|t| t.task_id)
+        .collect();
+    assert_eq!(later_ids, vec![id_arch_upcoming, id_arch_someday]);
+
+    let ViewResult::Today(today_restored) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Today), today)
+    else {
+        unreachable!()
+    };
+    assert!(today_restored.all_task_ids().contains(&id_arch_today));
+    assert!(today_restored.all_task_ids().contains(&id_arch_completed));
+    assert_eq!(today_restored.total_effort_minutes, 30);
+
+    let ViewResult::Upcoming(upcoming_restored) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Upcoming), today)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        upcoming_restored.scheduled_task_ids(),
+        vec![id_arch_upcoming]
+    );
+
+    let ViewResult::Someday(someday_restored) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Someday), today)
+    else {
+        unreachable!()
+    };
+    assert_eq!(someday_restored.task_ids(), vec![id_arch_someday]);
+
+    let ViewResult::Inbox(inbox_restored) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Inbox), today)
+    else {
+        unreachable!()
+    };
+    assert_eq!(inbox_restored.task_ids(), vec![id_arch_inbox]);
+}
+
+#[test]
 fn logbook_filters_trash_and_special_views() {
     let user = UserId::new();
     let today = date(2026, 11, 27);

@@ -86,6 +86,7 @@
             "create_heading",
             "rename_heading",
             "archive_heading",
+            "unarchive_heading",
             "upsert_checklist_item",
             "toggle_checklist_item",
             "delete_checklist_item",
@@ -103,7 +104,7 @@
           "description": "Internally-tagged snake_case discriminator matching opending_core::DomainAction."
         }
       },
-      "description": "One of the 35 strongly typed OpenDing DomainAction commands."
+      "description": "One of the 36 strongly typed OpenDing DomainAction commands."
     },
     "OpEnvelope": {
       "type": "object",

@@ -4,6 +4,7 @@ export { default as ProjectHealthCard } from './ProjectHealthCard.svelte';
 export {
   computeProjectHealth,
   dispatchArchiveHeading,
+  dispatchUnarchiveHeading,
   dispatchCompleteProject,
   dispatchCreateHeading,
   dispatchDuplicateProject,

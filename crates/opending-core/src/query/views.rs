@@ -8,16 +8,17 @@ use uuid::Uuid;
 
 use crate::calendar::{CalendarDate, Weekday};
 use crate::model::{
-    AreaId, HeadingId, LifecycleState, OrderContext, OrderKey, PlanningBucket, ProcessingState,
-    Project, ProjectId, RepeatTargetKind, RepeatTemplateId, TagId, Task, TaskId, TaskParent,
-    UserId, UserTaskPlan,
+    AreaId, Heading, HeadingId, LifecycleState, OrderContext, OrderKey, PlanningBucket,
+    ProcessingState, Project, ProjectId, RepeatTargetKind, RepeatTemplateId, TagId, Task, TaskId,
+    TaskParent, Timestamp, UserId, UserTaskPlan,
 };
 use crate::query::visibility::{
-    CompiledTagFilter, advance_plan_cursor, build_project_active_map, compute_overdue_info,
-    date_warning_for_task, effective_planning, is_evening_eligible, is_parent_project_active,
-    is_project_active, is_visible_in_anytime_with_parent_active, is_visible_in_inbox,
-    is_visible_in_someday, is_visible_in_today_with_parent_active,
-    upcoming_deadline_callout_date_with_parent_active, upcoming_scheduled_date, user_plans_iter,
+    CompiledTagFilter, advance_plan_cursor, build_archived_heading_set, build_project_active_map,
+    compute_overdue_info, date_warning_for_task, effective_planning, is_evening_eligible,
+    is_in_archived_heading_from_set, is_parent_project_active, is_project_active,
+    is_visible_in_anytime_with_parent_active, is_visible_in_inbox, is_visible_in_someday,
+    is_visible_in_today_with_parent_active, upcoming_deadline_callout_date_with_parent_active,
+    upcoming_scheduled_date, user_plans_iter,
 };
 use crate::reducer::WorkspaceState;
 use crate::repeat::{RepeatForecast, forecast_upcoming};
@@ -416,6 +417,19 @@ pub struct HeadingSection {
     pub tasks: Vec<TaskViewItem>,
 }
 
+/// Archived section heading inside a [`ProjectView`], preserving all its tucked tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedHeadingSection {
+    /// Heading identifier.
+    pub heading_id: HeadingId,
+    /// Section title.
+    pub title: String,
+    /// Archive timestamp (UTC epoch ms).
+    pub archived_at: Timestamp,
+    /// Non-trashed, non-logged tasks tucked inside this archived heading.
+    pub tasks: Vec<TaskViewItem>,
+}
+
 /// Summary row for a [`crate::model::RepeatTemplate`] in [`RepeatingView`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepeatTemplateSummary {
@@ -616,6 +630,9 @@ pub struct ProjectView {
     pub unheaded_tasks: Vec<TaskViewItem>,
     /// Non-archived headings with their active tasks.
     pub headings: Vec<HeadingSection>,
+    /// Archived headings with their tucked tasks.
+    #[serde(default)]
+    pub archived_headings: Vec<ArchivedHeadingSection>,
     /// Collapsible "Later" / inactive tasks (Someday/future tasks, or all deferred children of a Someday/future project).
     pub later_tasks: Vec<TaskViewItem>,
     /// Completion progress pie-chart statistics.
@@ -759,6 +776,7 @@ pub fn inspect_workspace(
 ) -> WorkspaceSummary {
     let mut summary = WorkspaceSummary::default();
     let project_active = build_project_active_map(state, local_today);
+    let archived_headings = build_archived_heading_set(state);
 
     for project in state.projects.values() {
         if project.trashed_at.is_some()
@@ -783,6 +801,9 @@ pub fn inspect_workspace(
         }
         if task.is_logged() {
             summary.logbook_task_count += 1;
+            continue;
+        }
+        if is_in_archived_heading_from_set(task, &archived_headings) {
             continue;
         }
 
@@ -1040,6 +1061,7 @@ fn build_inbox(
     tag_filter: &CompiledTagFilter,
     local_today: CalendarDate,
 ) -> InboxView {
+    let archived_headings = build_archived_heading_set(state);
     let checklists = build_checklist_counts(state);
     let order_map = context_order_map(state, OrderContext::Inbox);
     let mut plan_iter = user_plans_iter(state, user_id).peekable();
@@ -1047,6 +1069,9 @@ fn build_inbox(
 
     for (&task_id, task) in &state.tasks {
         let plan = advance_plan_cursor(&mut plan_iter, task_id);
+        if is_in_archived_heading_from_set(task, &archived_headings) {
+            continue;
+        }
         if !is_visible_in_inbox(task, plan) {
             continue;
         }
@@ -1098,6 +1123,7 @@ fn build_today(
     local_today: CalendarDate,
 ) -> TodayView {
     let project_active = build_project_active_map(state, local_today);
+    let archived_headings = build_archived_heading_set(state);
     let checklists = build_checklist_counts(state);
     let order_map = context_order_map(state, OrderContext::PersonalToday(user_id));
     let mut plan_iter = user_plans_iter(state, user_id).peekable();
@@ -1110,6 +1136,9 @@ fn build_today(
 
     for (&task_id, task) in &state.tasks {
         let plan = advance_plan_cursor(&mut plan_iter, task_id);
+        if is_in_archived_heading_from_set(task, &archived_headings) {
+            continue;
+        }
         let parent_active = parent_active_from_map(task, &project_active);
         if !is_visible_in_today_with_parent_active(
             task,
@@ -1184,6 +1213,7 @@ fn build_upcoming(
     local_today: CalendarDate,
 ) -> UpcomingView {
     let project_active = build_project_active_map(state, local_today);
+    let archived_headings = build_archived_heading_set(state);
     let progress_map = build_project_progress_map(state);
     let checklists = build_checklist_counts(state);
 
@@ -1222,7 +1252,11 @@ fn build_upcoming(
 
     for (&task_id, task) in &state.tasks {
         let plan = advance_plan_cursor(&mut plan_iter, task_id);
-        if task.is_trashed() || task.is_logged() || !task.lifecycle.is_open() {
+        if task.is_trashed()
+            || task.is_logged()
+            || !task.lifecycle.is_open()
+            || is_in_archived_heading_from_set(task, &archived_headings)
+        {
             continue;
         }
 
@@ -1675,6 +1709,7 @@ fn build_anytime(
     local_today: CalendarDate,
 ) -> AnytimeView {
     let project_active = build_project_active_map(state, local_today);
+    let archived_headings = build_archived_heading_set(state);
     let checklists = build_checklist_counts(state);
     let mut plan_iter = user_plans_iter(state, user_id).peekable();
 
@@ -1683,6 +1718,9 @@ fn build_anytime(
 
     for (&task_id, task) in &state.tasks {
         let plan = advance_plan_cursor(&mut plan_iter, task_id);
+        if is_in_archived_heading_from_set(task, &archived_headings) {
+            continue;
+        }
         let parent_active = parent_active_from_map(task, &project_active);
         if !is_visible_in_anytime_with_parent_active(task, plan, parent_active, local_today) {
             continue;
@@ -2011,6 +2049,7 @@ fn build_project(
             lifecycle: LifecycleState::Open,
             unheaded_tasks: Vec::new(),
             headings: Vec::new(),
+            archived_headings: Vec::new(),
             later_tasks: Vec::new(),
             progress: ProjectProgress::default(),
         };
@@ -2019,26 +2058,39 @@ fn build_project(
     let checklists = build_checklist_counts(state);
     let project_is_active = is_project_active(project, local_today);
     let project_order = context_order_map(state, OrderContext::Project(project_id));
+    let archived_heading_set = build_archived_heading_set(state);
 
-    // Collect non-archived headings belonging to this project in manual order.
-    let mut heading_list: Vec<_> = state
+    // Partition headings belonging to this project into active vs. archived in manual order.
+    let mut heading_list: Vec<&Heading> = Vec::new();
+    let mut archived_heading_list: Vec<&Heading> = Vec::new();
+    for heading in state
         .headings
         .values()
-        .filter(|h| h.project_id == project_id && h.archived_at.is_none())
-        .collect();
-    heading_list.sort_by(|a, b| {
-        let ka = project_order.get(&a.id.as_uuid()).copied();
-        let kb = project_order.get(&b.id.as_uuid()).copied();
-        match (ka, kb) {
-            (Some(x), Some(y)) => x.cmp(y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a
-                .created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id)),
+        .filter(|h| h.project_id == project_id)
+    {
+        if heading.archived_at.is_some() {
+            archived_heading_list.push(heading);
+        } else {
+            heading_list.push(heading);
         }
-    });
+    }
+    let sort_headings = |list: &mut Vec<&Heading>| {
+        list.sort_by(|a, b| {
+            let ka = project_order.get(&a.id.as_uuid()).copied();
+            let kb = project_order.get(&b.id.as_uuid()).copied();
+            match (ka, kb) {
+                (Some(x), Some(y)) => x.cmp(y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a
+                    .created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id)),
+            }
+        });
+    };
+    sort_headings(&mut heading_list);
+    sort_headings(&mut archived_heading_list);
 
     let mut heading_tasks: HashMap<HeadingId, Vec<OrderedTaskRow<'_>>> =
         HashMap::with_capacity(heading_list.len());
@@ -2047,6 +2099,16 @@ fn build_project(
     for h in &heading_list {
         heading_tasks.insert(h.id, Vec::new());
         heading_order_maps.insert(h.id, context_order_map(state, OrderContext::Heading(h.id)));
+    }
+
+    let mut archived_heading_tasks: HashMap<HeadingId, Vec<OrderedTaskRow<'_>>> =
+        HashMap::with_capacity(archived_heading_list.len());
+    let mut archived_heading_order_maps: HashMap<HeadingId, HashMap<Uuid, &OrderKey>> =
+        HashMap::with_capacity(archived_heading_list.len());
+    for h in &archived_heading_list {
+        archived_heading_tasks.insert(h.id, Vec::new());
+        archived_heading_order_maps
+            .insert(h.id, context_order_map(state, OrderContext::Heading(h.id)));
     }
 
     let mut unheaded_rows = Vec::new();
@@ -2080,6 +2142,22 @@ fn build_project(
             continue;
         }
         if !tag_filter.matches_task(state, task) {
+            continue;
+        }
+
+        // Keep all tasks (open, completed, canceled, active, or later) under an archived heading
+        // tucked inside that archived heading — never spill into active/unheaded/later rows.
+        if let Some(hid) = heading_id
+            && let Some(bucket) = archived_heading_tasks.get_mut(&hid)
+        {
+            let item = make_task_item(task, plan, false, local_today, &checklists);
+            let key = archived_heading_order_maps
+                .get(&hid)
+                .and_then(|m| m.get(&task_id.as_uuid()).copied());
+            bucket.push((key, task.created_at.as_millis(), item));
+            continue;
+        }
+        if is_in_archived_heading_from_set(task, &archived_heading_set) {
             continue;
         }
 
@@ -2133,6 +2211,20 @@ fn build_project(
         });
     }
 
+    let mut archived_headings = Vec::with_capacity(archived_heading_list.len());
+    for h in archived_heading_list {
+        let mut rows = archived_heading_tasks.remove(&h.id).unwrap_or_default();
+        sort_by_order_key(&mut rows);
+        if let Some(archived_at) = h.archived_at {
+            archived_headings.push(ArchivedHeadingSection {
+                heading_id: h.id,
+                title: h.title.clone(),
+                archived_at,
+                tasks: rows.into_iter().map(|(_, _, t)| t).collect(),
+            });
+        }
+    }
+
     ProjectView {
         project_id,
         title: project.title.clone(),
@@ -2143,6 +2235,7 @@ fn build_project(
         lifecycle: project.lifecycle,
         unheaded_tasks: unheaded_rows.into_iter().map(|(_, _, t)| t).collect(),
         headings,
+        archived_headings,
         later_tasks: later_rows.into_iter().map(|(_, _, t)| t).collect(),
         progress: ProjectProgress::from_counts(completed_count, open_count, canceled_count),
     }
@@ -2157,6 +2250,7 @@ fn build_tomorrow(
 ) -> TomorrowView {
     let tomorrow = local_today.add_days(1).unwrap_or(local_today);
     let project_active = build_project_active_map(state, local_today);
+    let archived_headings = build_archived_heading_set(state);
     let checklists = build_checklist_counts(state);
     let mut plan_iter = user_plans_iter(state, user_id).peekable();
 
@@ -2165,7 +2259,11 @@ fn build_tomorrow(
 
     for (&task_id, task) in &state.tasks {
         let plan = advance_plan_cursor(&mut plan_iter, task_id);
-        if task.is_trashed() || task.is_logged() || !task.lifecycle.is_open() {
+        if task.is_trashed()
+            || task.is_logged()
+            || !task.lifecycle.is_open()
+            || is_in_archived_heading_from_set(task, &archived_headings)
+        {
             continue;
         }
         let is_scheduled_tomorrow = effective_planning(plan) == PlanningBucket::Scheduled(tomorrow);
@@ -2235,6 +2333,7 @@ fn build_deadlines(
     local_today: CalendarDate,
 ) -> DeadlinesView {
     let project_active = build_project_active_map(state, local_today);
+    let archived_headings = build_archived_heading_set(state);
     let progress_map = build_project_progress_map(state);
     let checklists = build_checklist_counts(state);
     let mut plan_iter = user_plans_iter(state, user_id).peekable();
@@ -2245,7 +2344,11 @@ fn build_deadlines(
         let Some(deadline) = task.deadline else {
             continue;
         };
-        if task.is_trashed() || task.is_logged() || !task.lifecycle.is_open() {
+        if task.is_trashed()
+            || task.is_logged()
+            || !task.lifecycle.is_open()
+            || is_in_archived_heading_from_set(task, &archived_headings)
+        {
             continue;
         }
         if !tag_filter.matches_task(state, task) {
@@ -2301,6 +2404,7 @@ fn build_repeating(
     local_today: CalendarDate,
 ) -> RepeatingView {
     let project_active = build_project_active_map(state, local_today);
+    let archived_headings = build_archived_heading_set(state);
     let checklists = build_checklist_counts(state);
     let horizon_end = local_today.add_days(365).unwrap_or(local_today);
 
@@ -2341,6 +2445,7 @@ fn build_repeating(
             || task.is_trashed()
             || task.is_logged()
             || !task.lifecycle.is_open()
+            || is_in_archived_heading_from_set(task, &archived_headings)
         {
             continue;
         }
@@ -2450,6 +2555,7 @@ fn build_global_tag(
     combined_tags.extend(query.tag_filter.iter().copied());
     let compiled = CompiledTagFilter::new(state, &combined_tags);
 
+    let archived_headings = build_archived_heading_set(state);
     let checklists = build_checklist_counts(state);
     let progress_map = build_project_progress_map(state);
     let mut plan_iter = user_plans_iter(state, user_id).peekable();
@@ -2457,7 +2563,11 @@ fn build_global_tag(
     let mut tasks = Vec::new();
     for (&task_id, task) in &state.tasks {
         let plan = advance_plan_cursor(&mut plan_iter, task_id);
-        if task.is_trashed() || task.is_logged() || !task.lifecycle.is_open() {
+        if task.is_trashed()
+            || task.is_logged()
+            || !task.lifecycle.is_open()
+            || is_in_archived_heading_from_set(task, &archived_headings)
+        {
             continue;
         }
         if !compiled.matches_task(state, task) {

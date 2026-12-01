@@ -2438,6 +2438,27 @@ fn apply_action_field_merge(
             Ok(false)
         }
 
+        DomainAction::UnarchiveHeading { heading_id } => {
+            let hid = Uuid::from(*heading_id);
+            let mut heading = state
+                .workspace
+                .headings
+                .get(heading_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("heading", heading_id))?;
+            state.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
+            state.check_project_write_access(heading.project_id, actor)?;
+
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::ArchivedAt, stamp) {
+                heading.archived_at = None;
+            }
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::UpdatedMeta, stamp) {
+                heading.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.headings.insert(*heading_id, heading);
+            Ok(false)
+        }
+
         DomainAction::UpsertChecklistItem {
             item_id,
             task_id,

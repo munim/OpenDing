@@ -1151,7 +1151,7 @@ fn insert_core_schemas(schemas: &mut serde_json::Map<String, Value>) {
                         "restore_task", "purge_trashed", "convert_task_to_project",
                         "create_project", "update_project", "complete_project",
                         "create_area", "update_area", "create_heading", "rename_heading",
-                        "archive_heading", "upsert_checklist_item", "toggle_checklist_item",
+                        "archive_heading", "unarchive_heading", "upsert_checklist_item", "toggle_checklist_item",
                         "delete_checklist_item", "upsert_tag", "set_item_tags",
                         "reorder_item", "upsert_reminder", "dismiss_reminder",
                         "snooze_reminder", "upsert_repeat_template", "pause_repeat_template",

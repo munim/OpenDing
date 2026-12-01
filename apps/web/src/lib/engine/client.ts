@@ -287,6 +287,10 @@ export type DomainAction =
       heading_id: string;
     }
   | {
+      type: 'unarchive_heading';
+      heading_id: string;
+    }
+  | {
       type: 'upsert_checklist_item';
       item_id: string;
       task_id: string;

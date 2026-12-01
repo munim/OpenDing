@@ -1207,6 +1207,7 @@ components:
             - create_heading
             - rename_heading
             - archive_heading
+            - unarchive_heading
             - upsert_checklist_item
             - toggle_checklist_item
             - delete_checklist_item

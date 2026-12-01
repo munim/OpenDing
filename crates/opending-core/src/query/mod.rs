@@ -11,17 +11,17 @@ use crate::model::{Snapshot, UserId};
 use crate::reducer::WorkspaceState;
 
 pub use views::{
-    AllProjectsView, AnytimeView, AreaView, CalendarAgendaEvent, DEFAULT_UPCOMING_FORECAST_DAYS,
-    DeadlineCallout, DeadlineTarget, DeadlinesView, GlobalTagView, GroupHeader, HeadingSection,
-    InboxView, LogbookFilter, LogbookView, LoggedProjectsView, ProjectProgress, ProjectSummary,
-    ProjectView, RepeatTemplateSummary, RepeatingView, SomedayView, TaskGroup, TaskViewItem,
-    TodayView, TomorrowView, TrashView, UPCOMING_DAILY_WINDOW_DAYS, UpcomingDayBucket,
-    UpcomingMonthBucket, UpcomingView, ViewKind, ViewQuery, ViewResult, WorkspaceSummary,
-    inspect_workspace,
+    AllProjectsView, AnytimeView, ArchivedHeadingSection, AreaView, CalendarAgendaEvent,
+    DEFAULT_UPCOMING_FORECAST_DAYS, DeadlineCallout, DeadlineTarget, DeadlinesView, GlobalTagView,
+    GroupHeader, HeadingSection, InboxView, LogbookFilter, LogbookView, LoggedProjectsView,
+    ProjectProgress, ProjectSummary, ProjectView, RepeatTemplateSummary, RepeatingView,
+    SomedayView, TaskGroup, TaskViewItem, TodayView, TomorrowView, TrashView,
+    UPCOMING_DAILY_WINDOW_DAYS, UpcomingDayBucket, UpcomingMonthBucket, UpcomingView, ViewKind,
+    ViewQuery, ViewResult, WorkspaceSummary, inspect_workspace,
 };
 pub use visibility::{
     OverdueInfo, START_AFTER_DEADLINE_WARNING_CODE, collect_date_warnings, compute_overdue_info,
-    date_warning_for_task, effective_planning, is_parent_project_active,
+    date_warning_for_task, effective_planning, is_in_archived_heading, is_parent_project_active,
     is_parent_project_open_container, is_project_active, is_project_visible_in_active_sidebar,
     is_unlogged_terminal_on, is_visible_in_anytime, is_visible_in_inbox, is_visible_in_someday,
     is_visible_in_this_evening, is_visible_in_today, is_visible_in_upcoming,

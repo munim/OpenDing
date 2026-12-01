@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::calendar::CalendarDate;
 use crate::model::{
-    LifecycleState, PlanningBucket, ProcessingState, Project, ProjectId, Tag, TagId, Task, TaskId,
-    TaskParent, Timestamp, UserId, UserTaskPlan,
+    HeadingId, LifecycleState, PlanningBucket, ProcessingState, Project, ProjectId, Tag, TagId,
+    Task, TaskId, TaskParent, Timestamp, UserId, UserTaskPlan,
 };
 use crate::reducer::WorkspaceState;
 use crate::tags::{ResolvedTags, expand_tag_groups};
@@ -80,6 +80,21 @@ pub fn is_project_active(project: &Project, local_today: CalendarDate) -> bool {
 #[must_use]
 pub fn is_project_visible_in_active_sidebar(project: &Project, local_today: CalendarDate) -> bool {
     is_project_active(project, local_today)
+}
+
+/// Returns `true` if `task` belongs to a project heading that has been archived.
+#[must_use]
+pub fn is_in_archived_heading(state: &WorkspaceState, task: &Task) -> bool {
+    match task.parent {
+        Some(TaskParent::Project {
+            heading_id: Some(heading_id),
+            ..
+        }) => state
+            .headings
+            .get(&heading_id)
+            .is_some_and(|heading| heading.archived_at.is_some()),
+        _ => false,
+    }
 }
 
 /// Returns `true` if `task`'s parent project (if any) is active on `local_today`.
@@ -202,6 +217,9 @@ pub fn collect_date_warnings(state: &WorkspaceState, user_id: UserId) -> Vec<Dat
 
     for (task_id, task) in &state.tasks {
         let plan = advance_plan_cursor(&mut plan_iter, *task_id);
+        if is_in_archived_heading(state, task) {
+            continue;
+        }
         if let Some(warning) = date_warning_for_task(task, plan) {
             warnings.push(warning);
         }
@@ -235,7 +253,7 @@ pub fn is_visible_in_today(
     local_today: CalendarDate,
     utc_offset_minutes: i32,
 ) -> bool {
-    if task.is_trashed() || task.is_logged() {
+    if task.is_trashed() || task.is_logged() || is_in_archived_heading(state, task) {
         return false;
     }
 
@@ -317,6 +335,9 @@ pub fn is_visible_in_anytime(
     plan: Option<&UserTaskPlan>,
     local_today: CalendarDate,
 ) -> bool {
+    if is_in_archived_heading(state, task) {
+        return false;
+    }
     let parent_active = is_parent_project_active(state, task, local_today);
     is_visible_in_anytime_with_parent_active(task, plan, parent_active, local_today)
 }
@@ -384,6 +405,9 @@ pub fn upcoming_deadline_callout_date(
     plan: Option<&UserTaskPlan>,
     local_today: CalendarDate,
 ) -> Option<CalendarDate> {
+    if is_in_archived_heading(state, task) {
+        return None;
+    }
     let parent_active = is_parent_project_active(state, task, local_today);
     upcoming_deadline_callout_date_with_parent_active(task, plan, parent_active, local_today)
 }
@@ -415,7 +439,11 @@ pub fn is_visible_in_someday(
     task: &Task,
     plan: Option<&UserTaskPlan>,
 ) -> bool {
-    if task.is_trashed() || task.is_logged() || !task.lifecycle.is_open() {
+    if task.is_trashed()
+        || task.is_logged()
+        || !task.lifecycle.is_open()
+        || is_in_archived_heading(state, task)
+    {
         return false;
     }
     if effective_planning(plan) != PlanningBucket::Someday {
@@ -537,6 +565,33 @@ pub(crate) fn build_project_active_map(
         .iter()
         .map(|(&id, project)| (id, is_project_active(project, local_today)))
         .collect()
+}
+
+/// Pre-computed set of archived heading identifiers for O(1) lookups during single-pass queries.
+pub(crate) fn build_archived_heading_set(state: &WorkspaceState) -> HashSet<HeadingId> {
+    state
+        .headings
+        .values()
+        .filter(|h| h.archived_at.is_some())
+        .map(|h| h.id)
+        .collect()
+}
+
+#[inline]
+pub(crate) fn is_in_archived_heading_from_set(
+    task: &Task,
+    archived_headings: &HashSet<HeadingId>,
+) -> bool {
+    if archived_headings.is_empty() {
+        return false;
+    }
+    matches!(
+        task.parent,
+        Some(TaskParent::Project {
+            heading_id: Some(heading_id),
+            ..
+        }) if archived_headings.contains(&heading_id)
+    )
 }
 
 /// Resolves direct + inherited tags for a [`Task`] using indexed `WorkspaceState` maps.
