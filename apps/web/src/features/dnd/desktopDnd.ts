@@ -4,7 +4,8 @@ import type { AppRoute } from '../views/router.svelte';
 
 export const DND_MIME_TYPE = 'text/opending-task-id';
 
-const HEADING_DROP_TARGET_SELECTOR = '.sec-head, .proj-sec-head, [data-heading-dropzone]';
+const HEADING_DROP_TARGET_SELECTOR = '[data-heading-dropzone]';
+const HEADING_HEADER_SELECTOR = '.sec-head, .proj-sec-head';
 
 /**
  * Interactive descendants inside a draggable task row that must never initiate
@@ -83,8 +84,16 @@ export function resolveHeadingDropTarget(
   target: Element | null,
   getProjectHeadings?: DesktopDndOptions['getProjectHeadings'],
 ): { element: HTMLElement; headingId: string } | null {
-  const element = target?.closest<HTMLElement>(HEADING_DROP_TARGET_SELECTOR);
-  if (!element || element.closest('[data-heading-readonly]')) return null;
+  if (!target || target.closest(HEADING_HEADER_SELECTOR)) return null;
+
+  const element = target.closest<HTMLElement>(HEADING_DROP_TARGET_SELECTOR);
+  if (
+    !element ||
+    element.closest(HEADING_HEADER_SELECTOR) ||
+    element.closest('[data-heading-readonly]')
+  ) {
+    return null;
+  }
 
   const groupEl = element.closest<HTMLElement>(
     '[data-heading-id], [data-testid^="project-heading-section-"]',
@@ -97,7 +106,13 @@ export function resolveHeadingDropTarget(
     return headingId ? { element, headingId } : null;
   }
 
-  const title = element.querySelector('h2.project-heading')?.textContent?.trim();
+  const title = (
+    element.closest('.proj-heading-group') ??
+    groupEl ??
+    element.parentElement
+  )
+    ?.querySelector('h2.project-heading')
+    ?.textContent?.trim();
   if (!title) return null;
   const headingId = getProjectHeadings?.().find((heading) => heading.title.trim() === title)?.id;
   return headingId ? { element, headingId } : null;
@@ -105,6 +120,21 @@ export function resolveHeadingDropTarget(
 
 let activeDragIds: string[] = [];
 const dragCleanupListeners = new Set<() => void>();
+const dragStateListeners = new Set<(dragging: boolean) => void>();
+
+function notifyTaskDragState(dragging: boolean): void {
+  for (const listener of dragStateListeners) {
+    listener(dragging);
+  }
+}
+
+export function isTaskDragActive(): boolean {
+  if (activeDragIds.length > 0) return true;
+  if (typeof document !== 'undefined') {
+    return document.body.classList.contains('is-dragging-task');
+  }
+  return false;
+}
 
 export function getActiveDragIds(): readonly string[] {
   return activeDragIds;
@@ -112,10 +142,19 @@ export function getActiveDragIds(): readonly string[] {
 
 export function setActiveDragIds(ids: readonly string[]): void {
   activeDragIds = [...ids];
+  notifyTaskDragState(isTaskDragActive());
 }
 
 export function clearActiveDragIds(): void {
   activeDragIds = [];
+  notifyTaskDragState(isTaskDragActive());
+}
+
+export function onTaskDragStateChange(listener: (dragging: boolean) => void): () => void {
+  dragStateListeners.add(listener);
+  return () => {
+    dragStateListeners.delete(listener);
+  };
 }
 
 export function onTaskDragCleanup(listener: () => void): () => void {
@@ -131,13 +170,14 @@ export function onTaskDragCleanup(listener: () => void): () => void {
  * dragged row causes browsers/WebViews to skip `dragend`.
  */
 export function finishTaskDrag(): void {
-  clearActiveDragIds();
+  activeDragIds = [];
   if (typeof document !== 'undefined') {
     document.body.classList.remove('is-dragging-task');
     document
       .querySelectorAll<HTMLElement>('[data-testid="engine-task-row"].dragging')
       .forEach((el) => el.classList.remove('dragging'));
   }
+  notifyTaskDragState(false);
   for (const listener of dragCleanupListeners) {
     listener();
   }
@@ -520,6 +560,7 @@ export function desktopDnd(
   node.addEventListener('dragenter', handleDragOver);
   node.addEventListener('dragover', handleDragOver);
   node.addEventListener('dragleave', handleDragLeave);
+  node.addEventListener('dragend', handleDragEnd);
   // Capture phase ensures row-to-row reorder intercepts drops BEFORE inner
   // daytime-zone / this-evening-section bubble handlers fire (while allowing Upcoming day blocks through).
   node.addEventListener('drop', handleDrop, { capture: true });
@@ -545,6 +586,7 @@ export function desktopDnd(
       node.removeEventListener('dragenter', handleDragOver);
       node.removeEventListener('dragover', handleDragOver);
       node.removeEventListener('dragleave', handleDragLeave);
+      node.removeEventListener('dragend', handleDragEnd);
       node.removeEventListener('drop', handleDrop, { capture: true });
       if (typeof window !== 'undefined') {
         window.removeEventListener('dragend', handleDragEnd);

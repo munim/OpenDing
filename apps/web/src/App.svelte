@@ -5366,13 +5366,6 @@
     box-shadow: 0 2px 0 var(--accent);
   }
 
-  :global(.sec-head.drop-target-active),
-  :global(.proj-sec-head.drop-target-active) {
-    background: var(--accent-soft);
-    box-shadow: inset 0 0 0 1px var(--select-border);
-    border-radius: 7px;
-  }
-
   :global(body.is-dragging-task .evening-inline-add) {
     opacity: 1;
   }

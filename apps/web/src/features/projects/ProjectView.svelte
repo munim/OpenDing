@@ -25,6 +25,11 @@
     TaskRowWithPeek,
     type ChecklistItemEntity,
   } from '../checklists';
+  import {
+    isTaskDragActive,
+    onTaskDragCleanup,
+    onTaskDragStateChange,
+  } from '../dnd';
   import { MarkdownNotes } from '../notes';
   import { EditingPresenceBanner } from '../presence';
   import {
@@ -443,6 +448,8 @@
     Boolean(activeProject?.deadline && activeProject.deadline < todayIso),
   );
   const isReadOnly = $derived(shareRole === 'viewer');
+  let taskDragActive = $state(isTaskDragActive());
+  const showHeadingDropPrompt = $derived(!isReadOnly && taskDragActive);
   const hasUncommittedLocalEdit = $derived.by(() => {
     if (isReadOnly || !activeProject) return false;
     const titleDirty = hasLiveTitleEdit && editingTitle && titleDraft.trim() !== titleBaseline;
@@ -857,6 +864,29 @@
   }
 
   onMount(() => {
+    const syncTaskDragActive = (): void => {
+      taskDragActive = isTaskDragActive();
+    };
+    syncTaskDragActive();
+    const unregisterDragState = onTaskDragStateChange(() => {
+      syncTaskDragActive();
+    });
+    const unregisterDragCleanup = onTaskDragCleanup(() => {
+      taskDragActive = false;
+    });
+    let bodyClassObserver: MutationObserver | null = null;
+    if (
+      typeof MutationObserver !== 'undefined' &&
+      typeof document !== 'undefined' &&
+      document.body
+    ) {
+      bodyClassObserver = new MutationObserver(syncTaskDragActive);
+      bodyClassObserver.observe(document.body, {
+        attributes: true,
+        attributeFilter: ['class'],
+      });
+    }
+
     const reacquirePresenceIfFocused = (): void => {
       if (isReadOnly || effectiveTextReadOnly) return;
       if (titleFocused) {
@@ -884,6 +914,10 @@
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('pageshow', onPageShow);
     return () => {
+      unregisterDragState();
+      unregisterDragCleanup();
+      bodyClassObserver?.disconnect();
+      taskDragActive = false;
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onPageShow);
@@ -1635,7 +1669,13 @@
       </div>
 
       {#if hTasks.length === 0}
-        <p class="quiet-hint" data-heading-dropzone>No active tasks under this heading.</p>
+        <p
+          class="quiet-hint"
+          class:heading-drop-ready={showHeadingDropPrompt}
+          data-heading-dropzone
+        >
+          {showHeadingDropPrompt ? 'Drop here' : 'No active tasks under this heading.'}
+        </p>
       {:else}
         <ul class="spine-list">
           {#each hTasks as task (task.id)}
@@ -2327,6 +2367,7 @@
 
   .quiet-hint {
     font-size: 12.5px;
+    line-height: 20px;
     color: var(--muted);
     margin: 4px 0 8px;
     box-sizing: border-box;
@@ -2335,11 +2376,22 @@
     border-radius: 7px;
     outline: 1px dashed transparent;
     outline-offset: -1px;
+    transition:
+      background 0.12s ease,
+      outline-color 0.12s ease,
+      color 0.12s ease;
+  }
+
+  .quiet-hint.heading-drop-ready {
+    color: var(--accent);
+    background: var(--row-hover);
+    outline-color: var(--select-border);
   }
 
   .quiet-hint:global(.drop-target-active) {
+    color: var(--accent);
     background: var(--accent-soft);
-    outline-color: var(--select-border);
+    outline-color: var(--accent);
   }
 
   .empty-state {
