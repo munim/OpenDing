@@ -3,12 +3,20 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   exportSnapshotToMarkdown,
+  getVisibleCategories,
+  groupSearchResultsByCategory,
   PreferencesView,
+  resolveValidCategory,
+  searchSettings,
   validateBackupJson,
 } from '..';
 import { createEmptySnapshot, type EngineClient, type Snapshot, type Task } from '../../../lib/engine';
 import { IndexedDbStorage } from '../../../lib/storage/indexeddb';
 import { theme } from '../../../lib/ui/theme.svelte';
+import { viewport } from '../../../lib/ui/viewport.svelte';
+import { AuthStore } from '../../auth';
+
+const EMOJI_PATTERN = /\p{Extended_Pictographic}/u;
 
 function makeTask(id: string, overrides: Partial<Task> = {}): Task {
   return {
@@ -203,6 +211,8 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
   afterEach(() => {
     cleanup();
     theme.setMode('paper');
+    viewport.setForTest(1360);
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });
 
   describe('validateBackupJson', () => {
@@ -478,9 +488,12 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
       expect(theme.mode).toBe('graphite');
       expect(document.documentElement.dataset.theme).toBe('graphite');
 
-      // Logging policy
+      // Logging policy (General category)
       await fireEvent.click(screen.getByTestId('pref-log-immediate'));
       expect(onChangeLogMode).toHaveBeenCalledWith('immediate');
+
+      // Switch to Data & Import category for backups and restore
+      await fireEvent.click(screen.getByTestId('pref-cat-data'));
 
       // JSON backup export
       await fireEvent.click(screen.getByTestId('pref-export-json'));
@@ -516,6 +529,360 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
       await fireEvent.click(screen.getByTestId('pref-import-confirm'));
       await waitFor(() => expect(importJson).toHaveBeenCalledTimes(1));
       expect(onImported).toHaveBeenCalledTimes(1);
+    });
+
+    it('renders 5 web categories by default, gates Desktop to desktop runtime, and uses monochrome SVGs with zero emojis', async () => {
+      const baseProps = {
+        engineClient: null,
+        logMode: 'manual' as const,
+        taskCount: 3,
+        projectCount: 1,
+        areaCount: 1,
+        tagCount: 2,
+        onBack: vi.fn(),
+        onChangeLogMode: vi.fn(),
+        onImported: vi.fn(),
+      };
+
+      const { container, unmount } = render(PreferencesView, { props: baseProps });
+
+      // 5 categories on web (Desktop hidden)
+      expect(screen.getByTestId('pref-cat-general')).toBeTruthy();
+      expect(screen.getByTestId('pref-cat-account')).toBeTruthy();
+      expect(screen.getByTestId('pref-cat-notifications')).toBeTruthy();
+      expect(screen.getByTestId('pref-cat-integrations')).toBeTruthy();
+      expect(screen.getByTestId('pref-cat-data')).toBeTruthy();
+      expect(screen.queryByTestId('pref-cat-desktop')).toBeNull();
+      expect(screen.getByTestId('pref-cat-cue-account')).toHaveTextContent('Local');
+
+      // Zero emojis across rendered chrome and monochrome SVGs present
+      expect(EMOJI_PATTERN.test(container.textContent ?? '')).toBe(false);
+      expect(container.querySelectorAll('svg').length).toBeGreaterThan(5);
+
+      // Category switching renders each category pane cleanly
+      await fireEvent.click(screen.getByTestId('pref-cat-account'));
+      expect(screen.getByTestId('pref-panel-account')).toBeTruthy();
+      expect(screen.getByTestId('account-settings-section')).toBeTruthy();
+
+      await fireEvent.click(screen.getByTestId('pref-cat-notifications'));
+      expect(screen.getByTestId('pref-panel-notifications')).toBeTruthy();
+      expect(screen.getByTestId('push-notifications-settings')).toBeTruthy();
+
+      await fireEvent.click(screen.getByTestId('pref-cat-data'));
+      expect(screen.getByTestId('pref-panel-data')).toBeTruthy();
+      expect(screen.getByTestId('pref-connection-status')).toHaveTextContent('Online');
+      unmount();
+
+      // Desktop runtime unlocks Desktop category + update badge cue
+      render(PreferencesView, {
+        props: {
+          ...baseProps,
+          showDesktopHotkeys: true,
+          showDesktopUpdater: true,
+          updateAvailable: true,
+          initialCategory: 'desktop',
+        },
+      });
+
+      expect(screen.getByTestId('pref-cat-desktop')).toBeTruthy();
+      expect(screen.getByTestId('pref-cat-cue-desktop')).toHaveTextContent('Update available');
+      expect(screen.getByTestId('pref-panel-desktop')).toBeTruthy();
+      expect(screen.getByTestId('desktop-hotkey-settings')).toBeTruthy();
+      expect(screen.getByTestId('desktop-updater-settings')).toBeTruthy();
+    });
+
+    it('renders compact expandable integration rows with status pills and accessible aria attributes', async () => {
+      const store = new AuthStore();
+      store.mode = 'authenticated';
+      store.user = {
+        id: 'u1',
+        email: 'alex@example.com',
+        username: 'alex',
+        display_name: 'Alex',
+        role: 'member',
+        scopes: ['read', 'write_tasks', 'sync'],
+        actor_type: 'human',
+        forbid_hard_delete: false,
+        totp_enabled: true,
+        passkey_count: 1,
+      };
+      store.tokens = [
+        {
+          id: 'pat-1',
+          name: 'MCP Agent',
+          token_prefix: 'od_pat_abc',
+          scopes: ['mcp', 'read'],
+          last_used_at: null,
+          expires_at: null,
+          created_at: 1000,
+        },
+      ];
+
+      render(PreferencesView, {
+        props: {
+          engineClient: null,
+          logMode: 'manual',
+          taskCount: 0,
+          projectCount: 0,
+          areaCount: 0,
+          tagCount: 0,
+          onBack: vi.fn(),
+          onChangeLogMode: vi.fn(),
+          onImported: vi.fn(),
+          initialCategory: 'integrations',
+          authStore: store,
+          integrationStatuses: {
+            calendar: { label: 'Connected', tone: 'ok' },
+          },
+        },
+      });
+
+      expect(screen.getByTestId('pref-cat-cue-account')).toHaveTextContent('Signed in');
+      expect(screen.getByTestId('integration-status-calendar')).toHaveTextContent('Connected');
+      expect(screen.getByTestId('integration-status-mcp')).toHaveTextContent('Enabled');
+      expect(screen.getByTestId('integration-status-webhooks')).toHaveTextContent('Not configured');
+      expect(screen.getByTestId('integration-status-email')).toHaveTextContent('Not configured');
+
+      // All 4 rows start collapsed
+      for (const key of ['calendar', 'mcp', 'webhooks', 'email'] as const) {
+        const toggle = screen.getByTestId(`integration-toggle-${key}`);
+        expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        expect(toggle).toHaveAttribute('aria-controls', `integration-panel-${key}`);
+        expect(screen.queryByTestId(`integration-panel-${key}`)).toBeNull();
+      }
+
+      // Clicking MCP row expands its configuration inline and collapses on second click
+      const mcpToggle = screen.getByTestId('integration-toggle-mcp');
+      await fireEvent.click(mcpToggle);
+      expect(mcpToggle).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.getByTestId('integration-panel-mcp')).toBeTruthy();
+      expect(screen.getByTestId('mcp-settings-section')).toBeTruthy();
+
+      await fireEvent.click(mcpToggle);
+      expect(mcpToggle).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.queryByTestId('integration-panel-mcp')).toBeNull();
+
+      // Clicking Email row expands EmailSettings inline
+      const emailToggle = screen.getByTestId('integration-toggle-email');
+      await fireEvent.click(emailToggle);
+      expect(emailToggle).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.getByTestId('email-settings-section')).toBeTruthy();
+    });
+
+    it('filters settings across all categories via search, handles empty/whitespace states, and restores category on clear', async () => {
+      render(PreferencesView, {
+        props: {
+          engineClient: null,
+          logMode: 'manual',
+          taskCount: 1,
+          projectCount: 1,
+          areaCount: 0,
+          tagCount: 0,
+          onBack: vi.fn(),
+          onChangeLogMode: vi.fn(),
+          onImported: vi.fn(),
+          showDesktopHotkeys: true,
+        },
+      });
+
+      const searchInput = screen.getByTestId('preferences-search') as HTMLInputElement;
+
+      // Whitespace-only query keeps active category view
+      await fireEvent.input(searchInput, { target: { value: '   ' } });
+      expect(screen.getByTestId('pref-panel-general')).toBeTruthy();
+      expect(screen.queryByTestId('preferences-search-results')).toBeNull();
+
+      // Case-insensitive keyword search across categories: 2FA -> Account & Security
+      await fireEvent.input(searchInput, { target: { value: '2FA' } });
+      expect(screen.getByTestId('pref-search-group-account')).toBeTruthy();
+      expect(screen.getByTestId('account-settings-section')).toBeTruthy();
+
+      // Search "webhook" -> Integrations
+      await fireEvent.input(searchInput, { target: { value: 'webhook' } });
+      expect(screen.getByTestId('pref-search-group-integrations')).toBeTruthy();
+      expect(screen.getByTestId('integration-toggle-webhooks')).toBeTruthy();
+
+      // Search "hotkey" -> Desktop (enabled via showDesktopHotkeys)
+      await fireEvent.input(searchInput, { target: { value: 'hotkey' } });
+      expect(screen.getByTestId('pref-search-group-desktop')).toBeTruthy();
+      expect(screen.getByTestId('desktop-hotkey-settings')).toBeTruthy();
+
+      // Non-matching query shows clean empty state with reset button
+      await fireEvent.input(searchInput, { target: { value: 'xyznonexistent' } });
+      expect(screen.getByTestId('preferences-search-empty')).toBeTruthy();
+
+      // Clearing search returns to previously selected General category
+      await fireEvent.click(screen.getByTestId('preferences-search-reset'));
+      expect(searchInput.value).toBe('');
+      expect(screen.getByTestId('pref-panel-general')).toBeTruthy();
+    });
+
+    it('supports modal presentation with dialog semantics, Escape close, backdrop click, close button, and unmount cleanup', async () => {
+      const onClose = vi.fn();
+      const onBack = vi.fn();
+
+      const { unmount } = render(PreferencesView, {
+        props: {
+          engineClient: null,
+          logMode: 'manual',
+          taskCount: 0,
+          projectCount: 0,
+          areaCount: 0,
+          tagCount: 0,
+          onBack,
+          onClose,
+          onChangeLogMode: vi.fn(),
+          onImported: vi.fn(),
+          presentation: 'modal',
+        },
+      });
+
+      const dialog = screen.getByRole('dialog', { name: 'Preferences' });
+      expect(dialog).toHaveAttribute('aria-modal', 'true');
+      expect(dialog).toHaveAttribute('data-presentation', 'modal');
+
+      // Clicking inside dialog does not close
+      await fireEvent.click(dialog);
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Clicking backdrop closes modal
+      await fireEvent.click(screen.getByTestId('preferences-backdrop'));
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      // Clicking close button closes modal
+      await fireEvent.click(screen.getByTestId('preferences-close'));
+      expect(onClose).toHaveBeenCalledTimes(2);
+
+      // Pressing Escape closes modal
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(3);
+
+      // Unmount cleans up window Escape listener
+      unmount();
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(3);
+    });
+
+    it('clears active search on first Escape when search input is focused and closes modal on second Escape', async () => {
+      const onClose = vi.fn();
+
+      render(PreferencesView, {
+        props: {
+          engineClient: null,
+          logMode: 'manual',
+          taskCount: 0,
+          projectCount: 0,
+          areaCount: 0,
+          tagCount: 0,
+          onBack: vi.fn(),
+          onClose,
+          onChangeLogMode: vi.fn(),
+          onImported: vi.fn(),
+          presentation: 'modal',
+        },
+      });
+
+      const searchInput = screen.getByTestId('preferences-search') as HTMLInputElement;
+      searchInput.focus();
+      await fireEvent.input(searchInput, { target: { value: 'webhook' } });
+      expect(screen.getByTestId('pref-search-group-integrations')).toBeTruthy();
+
+      // First Escape clears search without closing modal
+      await fireEvent.keyDown(searchInput, { key: 'Escape' });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(searchInput.value).toBe('');
+      expect(screen.queryByTestId('preferences-search-results')).toBeNull();
+      expect(screen.getByTestId('pref-panel-general')).toBeTruthy();
+
+      // Second Escape closes modal
+      await fireEvent.keyDown(searchInput, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('jumps to the selected category and clears search when clicking Open <Category>', async () => {
+      render(PreferencesView, {
+        props: {
+          engineClient: null,
+          logMode: 'manual',
+          taskCount: 0,
+          projectCount: 0,
+          areaCount: 0,
+          tagCount: 0,
+          onBack: vi.fn(),
+          onChangeLogMode: vi.fn(),
+          onImported: vi.fn(),
+        },
+      });
+
+      const searchInput = screen.getByTestId('preferences-search') as HTMLInputElement;
+      await fireEvent.input(searchInput, { target: { value: 'webhook' } });
+      expect(screen.getByTestId('pref-search-group-integrations')).toBeTruthy();
+
+      await fireEvent.click(screen.getByRole('button', { name: 'Open Integrations' }));
+      expect(searchInput.value).toBe('');
+      expect(screen.queryByTestId('preferences-search-results')).toBeNull();
+      expect(screen.getByTestId('pref-panel-integrations')).toBeTruthy();
+      expect(screen.getByTestId('pref-cat-integrations')).toHaveAttribute('aria-selected', 'true');
+    });
+
+    it('renders mobile full-screen sheet navigation with a single close button at <= 780px', () => {
+      viewport.setForTest(390);
+      const onClose = vi.fn();
+
+      render(PreferencesView, {
+        props: {
+          engineClient: null,
+          logMode: 'manual',
+          taskCount: 0,
+          projectCount: 0,
+          areaCount: 0,
+          tagCount: 0,
+          onBack: vi.fn(),
+          onClose,
+          onChangeLogMode: vi.fn(),
+          onImported: vi.fn(),
+          presentation: 'modal',
+        },
+      });
+
+      const closeButtons = screen.getAllByRole('button', { name: 'Close Preferences' });
+      expect(closeButtons).toHaveLength(1);
+      expect(screen.getByTestId('pref-cat-account')).toHaveTextContent('Account');
+      expect(screen.getByTestId('pref-cat-data')).toHaveTextContent('Data');
+    });
+  });
+
+  describe('settingsCatalog search & category helpers', () => {
+    it('matches key preference terms across categories and respects desktop runtime gating', () => {
+      expect(getVisibleCategories(false).map((c) => c.id)).toEqual([
+        'general',
+        'account',
+        'notifications',
+        'integrations',
+        'data',
+      ]);
+      expect(getVisibleCategories(true).map((c) => c.id)).toEqual([
+        'general',
+        'account',
+        'notifications',
+        'integrations',
+        'data',
+        'desktop',
+      ]);
+
+      expect(resolveValidCategory('desktop', false)).toBe('general');
+      expect(resolveValidCategory('desktop', true)).toBe('desktop');
+
+      expect(searchSettings('theme', false).some((e) => e.id === 'appearance')).toBe(true);
+      expect(searchSettings('logging', false).some((e) => e.id === 'logging')).toBe(true);
+      expect(searchSettings('2FA', false).some((e) => e.id === 'account')).toBe(true);
+      expect(searchSettings('passkey', false).some((e) => e.id === 'account')).toBe(true);
+      expect(searchSettings('webhook', false).some((e) => e.id === 'webhooks')).toBe(true);
+      expect(searchSettings('calendar', false).some((e) => e.id === 'calendar')).toBe(true);
+      expect(searchSettings('import', false).some((e) => e.id === 'import')).toBe(true);
+      expect(searchSettings('hotkey', false)).toHaveLength(0);
+      expect(searchSettings('hotkey', true).some((e) => e.id === 'desktop-hotkeys')).toBe(true);
+      expect(groupSearchResultsByCategory('   ', true)).toHaveLength(0);
     });
   });
 });
