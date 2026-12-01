@@ -10,6 +10,9 @@ import type {
 } from '../../lib/engine/client';
 import type { IconName } from '../../lib/icons/icons';
 import {
+  computeCarriedOverBadge,
+  computeTaskOverdueState,
+  diffIsoDateDays,
   formatShortDate,
   getTaskAreaId,
   getTaskHeadingId,
@@ -19,10 +22,20 @@ import {
   parseIsoDate,
   parseNaturalDateHint,
   toIsoDate,
+  type CarriedOverBadge,
   type HeadingEntity,
   type RepeatTemplateEntity,
   type TagEntity,
+  type TaskOverdueState,
 } from '../views/model';
+
+export {
+  computeCarriedOverBadge,
+  computeTaskOverdueState,
+  diffIsoDateDays,
+  type CarriedOverBadge,
+  type TaskOverdueState,
+};
 
 export interface ChecklistItemEntity {
   id: string;
@@ -352,6 +365,8 @@ export function absorbLiveTitleTokens(input: string): TitleAbsorptionResult {
 }
 
 export function diffIsoDays(targetIso: string, baseIso: string): number {
+  const strict = diffIsoDateDays(targetIso, baseIso);
+  if (strict !== null) return strict;
   const a = parseIsoDate(targetIso);
   const b = parseIsoDate(baseIso);
   return Math.round((a.getTime() - b.getTime()) / 86_400_000);
@@ -362,7 +377,8 @@ export function computeDeadlineBadge(
   todayIso: string,
 ): DeadlineBadge | null {
   if (!deadlineIso) return null;
-  const daysDiff = diffIsoDays(deadlineIso, todayIso);
+  const daysDiff = diffIsoDateDays(deadlineIso, todayIso);
+  if (daysDiff === null) return null;
   if (daysDiff < 0) {
     return {
       label: `${Math.abs(daysDiff)}d overdue`,

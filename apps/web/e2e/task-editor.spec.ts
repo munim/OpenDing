@@ -344,3 +344,130 @@ test('multi-tag URL absorption, When/Deadline independence, all floating pickers
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
+
+test('carried-over age pill, distinct red past-deadline badge, and completion clearing overdue styling', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Desktop 1360x880 check only');
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+  const dates = await page.evaluate(() => {
+    const offsetIso = (deltaDays: number): string => {
+      const d = new Date();
+      d.setHours(12, 0, 0, 0);
+      d.setDate(d.getDate() + deltaDays);
+      const y = String(d.getFullYear()).padStart(4, '0');
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    };
+    return {
+      yesterday: offsetIso(-1),
+      twoDaysAgo: offsetIso(-2),
+      threeDaysAgo: offsetIso(-3),
+      inFiveDays: offsetIso(5),
+    };
+  });
+
+  await page.getByTestId('nav-today').click();
+  await expect(page.getByTestId('today-view')).toBeVisible();
+
+  await page.getByTestId('schedule-popover-trigger').click();
+  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
+  await page.getByTestId('quick-capture-input').fill('Carry over yesterday task');
+  await page.getByTestId('quick-capture-submit').click();
+
+  await page.getByTestId('schedule-popover-trigger').click();
+  await page.getByTestId('schedule-surface').getByRole('button', { name: 'Today' }).click();
+  await page.getByTestId('quick-capture-input').fill('Carry over missed deadline task');
+  await page.getByTestId('quick-capture-submit').click();
+
+  const todayRows = page.getByTestId('today-flat-list').getByTestId('engine-task-row');
+  await expect(todayRows).toHaveCount(2);
+
+  // Task 1: carried over from yesterday with a future deadline -> Yesterday pill + neutral deadline
+  const yesterdayRow = todayRows.filter({ hasText: 'Carry over yesterday task' });
+  await yesterdayRow.dblclick();
+  const card = page.getByTestId('task-editor-card');
+  await expect(card).toBeVisible();
+
+  await card.getByTestId('pill-when').click();
+  await page.getByTestId('when-nl-input').fill(dates.yesterday);
+  await page.getByTestId('when-nl-input').press('Enter');
+  await expect(page.getByTestId('picker-when')).toBeHidden();
+
+  await card.getByTestId('pill-deadline').click();
+  await page.getByTestId('deadline-nl-input').fill(dates.inFiveDays);
+  await page.getByTestId('deadline-nl-input').press('Enter');
+  await expect(page.getByTestId('picker-deadline')).toBeHidden();
+
+  await page.getByTestId('today-status-strip').click();
+  await expect(card).toBeHidden();
+
+  await expect(yesterdayRow).toHaveClass(/is-overdue/);
+  await expect(yesterdayRow).toHaveAttribute('data-overdue', 'true');
+  await expect(yesterdayRow).toHaveAttribute('data-carried-over', 'true');
+  await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('Yesterday');
+  const futureDlBadge = yesterdayRow.locator('[data-testid^="row-deadline-"]');
+  await expect(futureDlBadge).toBeVisible();
+  await expect(futureDlBadge).not.toHaveClass(/is-overdue/);
+
+  // Task 2: carried over 3 days ago with a past deadline 2 days ago -> 3d overdue pill + distinct red deadline badge
+  const missedRow = todayRows.filter({ hasText: 'Carry over missed deadline task' });
+  await missedRow.dblclick();
+  await expect(card).toBeVisible();
+
+  await card.getByTestId('pill-when').click();
+  await page.getByTestId('when-nl-input').fill(dates.threeDaysAgo);
+  await page.getByTestId('when-nl-input').press('Enter');
+  await expect(page.getByTestId('picker-when')).toBeHidden();
+
+  await card.getByTestId('pill-deadline').click();
+  await page.getByTestId('deadline-nl-input').fill(dates.twoDaysAgo);
+  await page.getByTestId('deadline-nl-input').press('Enter');
+  await expect(page.getByTestId('picker-deadline')).toBeHidden();
+
+  await page.getByTestId('today-status-strip').click();
+  await expect(card).toBeHidden();
+
+  await expect(missedRow).toHaveClass(/is-overdue/);
+  await expect(missedRow).toHaveAttribute('data-overdue', 'true');
+  await expect(missedRow).toHaveAttribute('data-carried-over', 'true');
+  await expect(missedRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('3d overdue');
+  const pastDlBadge = missedRow.locator('[data-testid^="row-deadline-"]');
+  await expect(pastDlBadge).toBeVisible();
+  await expect(pastDlBadge).toHaveClass(/is-overdue/);
+
+  // Distinct color between neutral future deadline badge and red past-deadline badge
+  const [futureDlColor, pastDlColor] = await Promise.all([
+    futureDlBadge.evaluate((el) => getComputedStyle(el).color),
+    pastDlBadge.evaluate((el) => getComputedStyle(el).color),
+  ]);
+  expect(pastDlColor).not.toBe(futureDlColor);
+
+  // Completing the overdue task clears row overdue styling, age pill, and red deadline emphasis
+  await missedRow.locator('button.chk').click();
+  await expect(missedRow).not.toHaveClass(/is-overdue/);
+  await expect(missedRow).not.toHaveAttribute('data-overdue', 'true');
+  await expect(missedRow).not.toHaveAttribute('data-carried-over', 'true');
+  await expect(missedRow.locator('[data-testid^="row-overdue-age-"]')).toHaveCount(0);
+  await expect(missedRow.locator('[data-testid^="row-deadline-"]')).toHaveCount(0);
+
+  // Open carried-over task retains its overdue styling
+  await expect(yesterdayRow).toHaveClass(/is-overdue/);
+  await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('Yesterday');
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});

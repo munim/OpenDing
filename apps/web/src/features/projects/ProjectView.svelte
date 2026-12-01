@@ -551,6 +551,7 @@
       isEvening: false,
       isOverdue: isTaskOverdue(task, plan, todayIso),
       isToday: isTaskInToday(task, plan, todayIso),
+      todayIso,
       showProjectBadge: false,
       showStartPrefix: opts.showStartPrefix ?? false,
       showStopDate: opts.showStopDate ?? false,

@@ -43,6 +43,30 @@ export interface CalendarEvent {
   calendar?: string;
 }
 
+export interface CarriedOverBadge {
+  /** Number of calendar days past the scheduled start date (>= 1). */
+  startDaysOverdue: number;
+  /** Scheduled start date ISO string (YYYY-MM-DD). */
+  scheduledIso: string;
+  /** Human-readable age label: "Yesterday" for 1 day, "Nd overdue" for >= 2 days. */
+  label: string;
+  /** Accessible screen-reader description including the scheduled date. */
+  ariaLabel: string;
+}
+
+export interface TaskOverdueState {
+  /** Carried-over scheduled start date info (scheduled < todayIso on open task), or null. */
+  carriedOver: CarriedOverBadge | null;
+  /** Number of days past scheduled start date (0 if not carried over). */
+  startDaysOverdue: number;
+  /** Whether the task has a missed deadline (deadline < todayIso on open task). */
+  isDeadlineOverdue: boolean;
+  /** Number of days past deadline (0 if deadline not missed). */
+  deadlineDaysOverdue: number;
+  /** True when either start date is carried over or deadline is missed (open task only). */
+  isOverdue: boolean;
+}
+
 export interface TaskRowContext {
   task: Task;
   plan?: UserTaskPlan;
@@ -52,6 +76,7 @@ export interface TaskRowContext {
   isEvening: boolean;
   isOverdue: boolean;
   isToday: boolean;
+  todayIso?: string;
   showTodayStar?: boolean;
   showProjectBadge?: boolean;
   showStartPrefix?: boolean;
@@ -333,15 +358,95 @@ export function isTaskInToday(
   return scheduled !== null && scheduled <= todayIso;
 }
 
+const STRICT_ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function parseStrictIsoDayNumber(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const match = STRICT_ISO_DATE_RE.exec(iso.trim());
+  if (!match) return null;
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const utcMs = Date.UTC(year, month - 1, day);
+  const check = new Date(utcMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return Math.floor(utcMs / 86_400_000);
+}
+
+/**
+ * Timezone- and DST-safe calendar day difference (`targetIso - baseIso`) for
+ * strict `YYYY-MM-DD` strings. Returns `null` if either date is invalid.
+ */
+export function diffIsoDateDays(targetIso: string, baseIso: string): number | null {
+  const targetDay = parseStrictIsoDayNumber(targetIso);
+  const baseDay = parseStrictIsoDayNumber(baseIso);
+  if (targetDay === null || baseDay === null) return null;
+  return targetDay - baseDay;
+}
+
+export function computeCarriedOverBadge(
+  task: Task,
+  plan: UserTaskPlan | undefined,
+  todayIso: string,
+): CarriedOverBadge | null {
+  if (!isTaskOpen(task)) return null;
+  const scheduledIso = getTaskScheduledDate(plan);
+  if (!scheduledIso) return null;
+  const daysOverdue = diffIsoDateDays(todayIso, scheduledIso);
+  if (daysOverdue === null || daysOverdue < 1) return null;
+  const label = daysOverdue === 1 ? 'Yesterday' : `${daysOverdue}d overdue`;
+  const ariaLabel =
+    daysOverdue === 1
+      ? `Carried over from yesterday (${scheduledIso})`
+      : `Carried over ${daysOverdue} days from ${scheduledIso}`;
+  return {
+    startDaysOverdue: daysOverdue,
+    scheduledIso,
+    label,
+    ariaLabel,
+  };
+}
+
+export function computeTaskOverdueState(
+  task: Task,
+  plan: UserTaskPlan | undefined,
+  todayIso: string,
+): TaskOverdueState {
+  if (!isTaskOpen(task)) {
+    return {
+      carriedOver: null,
+      startDaysOverdue: 0,
+      isDeadlineOverdue: false,
+      deadlineDaysOverdue: 0,
+      isOverdue: false,
+    };
+  }
+  const carriedOver = computeCarriedOverBadge(task, plan, todayIso);
+  const deadlineDiff = task.deadline ? diffIsoDateDays(todayIso, task.deadline) : null;
+  const deadlineDaysOverdue = deadlineDiff !== null && deadlineDiff >= 1 ? deadlineDiff : 0;
+  const isDeadlineOverdue = deadlineDaysOverdue > 0;
+  return {
+    carriedOver,
+    startDaysOverdue: carriedOver?.startDaysOverdue ?? 0,
+    isDeadlineOverdue,
+    deadlineDaysOverdue,
+    isOverdue: carriedOver !== null || isDeadlineOverdue,
+  };
+}
+
 export function isTaskOverdue(
   task: Task,
   plan: UserTaskPlan | undefined,
   todayIso: string,
 ): boolean {
-  if (!isTaskOpen(task)) return false;
-  if (task.deadline && task.deadline < todayIso) return true;
-  const scheduled = getTaskScheduledDate(plan);
-  return scheduled !== null && scheduled < todayIso;
+  return computeTaskOverdueState(task, plan, todayIso).isOverdue;
 }
 
 export function isTaskEvening(

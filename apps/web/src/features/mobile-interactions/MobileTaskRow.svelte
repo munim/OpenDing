@@ -14,6 +14,7 @@
   import {
     cleanTagName,
     computeDeadlineBadge,
+    computeTaskOverdueState,
     formatMoveBreadcrumb,
     parseRepeatConfig,
     splitDirectAndInheritedTags,
@@ -22,6 +23,7 @@
     formatEffort,
     formatShortDate,
     getTaskScheduledDate,
+    isTaskOpen,
     type HeadingEntity,
     type RepeatTemplateEntity,
     type TagEntity,
@@ -143,8 +145,12 @@
     context.showProjectBadge ? formatMoveBreadcrumb(task, projects, areas, headings) : null,
   );
 
+  const isOpenTask = $derived(isTaskOpen(task));
+  const overdueState = $derived(computeTaskOverdueState(task, context.plan, todayIso));
+  const carriedOverBadge = $derived(overdueState.carriedOver);
+
   const deadlineBadge = $derived(
-    !isClosed ? computeDeadlineBadge(task.deadline, todayIso) : null,
+    isOpenTask ? computeDeadlineBadge(task.deadline, todayIso) : null,
   );
 
   const checklistTotal = $derived(checklistItems.length);
@@ -162,7 +168,8 @@
   );
 
   const hasMetaLine = $derived(
-    hasNotes ||
+    Boolean(carriedOverBadge) ||
+      hasNotes ||
       checklistTotal > 0 ||
       Boolean(effortLabel) ||
       splitTags.direct.length > 0 ||
@@ -407,6 +414,8 @@
   class="mob-task-item task-row"
   class:completed={isCompleted}
   class:canceled={isCanceled}
+  class:is-overdue={overdueState.isOverdue}
+  class:is-carried-over={Boolean(carriedOverBadge)}
   class:selected={selectMode && isSelected}
   class:focused={effectiveFocused}
   class:swiping-r={isSwiping && swipeDx > 24}
@@ -417,6 +426,8 @@
   data-task-id={task.id}
   data-selected={selectMode && isSelected ? 'true' : undefined}
   data-focused={effectiveFocused ? 'true' : undefined}
+  data-overdue={overdueState.isOverdue ? 'true' : undefined}
+  data-carried-over={carriedOverBadge ? 'true' : undefined}
 >
   <div class="mob-row-wrap" role="presentation" onpointerdown={onRowPointerDown}>
     {#if isSwiping}
@@ -476,15 +487,24 @@
 
       <div class="mob-content-col">
         <div class="mob-title-line">
-          {#if context.isOverdue && !isClosed}
-            <span class="mob-overdue-dot" aria-label="Overdue"></span>
-          {/if}
           <span class="mob-title">{task.title}</span>
         </div>
 
         {#if hasMetaLine}
           <div class="mob-meta-line" data-testid="mob-row-meta">
-            {#if context.showStartPrefix && scheduledDate}
+            {#if carriedOverBadge}
+              <span
+                class="mob-overdue-pill"
+                data-testid="mob-overdue-pill"
+                title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
+                aria-label={carriedOverBadge.ariaLabel}
+              >
+                <Icon name="calendar" size={11} />
+                <span>{carriedOverBadge.label}</span>
+              </span>
+            {/if}
+
+            {#if context.showStartPrefix && scheduledDate && !carriedOverBadge}
               <span class="mob-meta-chip">
                 <Icon name="calendar" size={11.5} />
                 <span>{formatShortDate(scheduledDate)}</span>
@@ -600,6 +620,8 @@
             class:urgent={deadlineBadge.tone === 'overdue' || deadlineBadge.tone === 'today'}
             class:soon={deadlineBadge.tone === 'soon'}
             data-testid="mob-dl-flag"
+            title={`Deadline: ${deadlineBadge.iso}`}
+            aria-label={`Deadline: ${deadlineBadge.label} (${deadlineBadge.iso})`}
           >
             <Icon name="flag" size={11.5} />
             <span>{deadlineBadge.label}</span>
@@ -716,6 +738,27 @@
     background: var(--row-hover);
   }
 
+  .mob-task-item.is-overdue:not(.selected):not(.focused) .mob-row-surface {
+    background: color-mix(in srgb, var(--danger) 5%, var(--paper));
+    box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 46%, transparent);
+  }
+
+  .mob-task-item.is-overdue:not(.selected):not(.focused) .mob-row-surface:active {
+    background: color-mix(in srgb, var(--danger) 8%, var(--paper));
+  }
+
+  :global([data-theme='graphite'])
+    .mob-task-item.is-overdue:not(.selected):not(.focused)
+    .mob-row-surface {
+    background: color-mix(in srgb, var(--danger) 7%, var(--paper));
+  }
+
+  :global([data-theme='graphite'])
+    .mob-task-item.is-overdue:not(.selected):not(.focused)
+    .mob-row-surface:active {
+    background: color-mix(in srgb, var(--danger) 10%, var(--paper));
+  }
+
   .mob-task-item.selected .mob-row-surface,
   .mob-task-item.focused .mob-row-surface {
     background: var(--accent-soft);
@@ -794,13 +837,30 @@
     min-width: 0;
   }
 
-  .mob-overdue-dot {
-    width: 7px;
-    height: 7px;
-    margin-block-start: calc((var(--task-title-line-height) - 7px) / 2);
+  .mob-overdue-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3.5px;
+    padding: 1px 7px;
     border-radius: 999px;
-    background: var(--danger);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
     flex: none;
+    font-variant-numeric: tabular-nums;
+    color: color-mix(in srgb, var(--danger) 84%, var(--ink));
+    background: color-mix(
+      in srgb,
+      var(--danger-soft) 72%,
+      color-mix(in srgb, var(--sun) 14%, transparent)
+    );
+    border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+  }
+
+  :global([data-theme='graphite']) .mob-overdue-pill {
+    color: color-mix(in srgb, var(--danger) 82%, var(--ink));
+    border-color: color-mix(in srgb, var(--danger) 32%, transparent);
   }
 
   .mob-title {

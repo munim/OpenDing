@@ -19,6 +19,7 @@
     formatShortDate,
     formatTimestampDate,
     getTaskScheduledDate,
+    isTaskOpen,
     parseNaturalDateHint,
     type HeadingEntity,
     type RepeatTemplateEntity,
@@ -28,6 +29,7 @@
   import {
     cleanTagName,
     computeDeadlineBadge,
+    computeTaskOverdueState,
     formatMoveBreadcrumb,
     parseRepeatConfig,
     splitDirectAndInheritedTags,
@@ -179,8 +181,12 @@
     context.showProjectBadge ? formatMoveBreadcrumb(task, projects, areas, headings) : null,
   );
 
+  const isOpenTask = $derived(isTaskOpen(task));
+  const overdueState = $derived(computeTaskOverdueState(task, context.plan, todayIso));
+  const carriedOverBadge = $derived(overdueState.carriedOver);
+
   const deadlineBadge = $derived(
-    !isClosed ? computeDeadlineBadge(task.deadline, todayIso) : null,
+    isOpenTask ? computeDeadlineBadge(task.deadline, todayIso) : null,
   );
 
   const checklistTotal = $derived(checklistItems.length);
@@ -354,10 +360,14 @@
   class="te-row-item"
   class:completed={isCompleted}
   class:canceled={isCanceled}
+  class:is-overdue={overdueState.isOverdue}
+  class:is-carried-over={Boolean(carriedOverBadge)}
   class:selected={isSelected}
   data-testid="engine-task-row"
   data-task-id={task.id}
   data-selected={isSelected ? 'true' : 'false'}
+  data-overdue={overdueState.isOverdue ? 'true' : undefined}
+  data-carried-over={carriedOverBadge ? 'true' : undefined}
   draggable={!isTrashed && !readOnly}
   tabindex="0"
   onpointerdowncapture={handlePointerOriginDown}
@@ -709,6 +719,19 @@
           </button>
         </div>
 
+        {#if carriedOverBadge}
+          <span
+            class="te-overdue-pill"
+            data-testid={`row-overdue-age-${task.id}`}
+            data-no-drag="true"
+            title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
+            aria-label={carriedOverBadge.ariaLabel}
+          >
+            <Icon name="calendar" size={11} />
+            <span>{carriedOverBadge.label}</span>
+          </span>
+        {/if}
+
         {#if deadlineBadge}
           <span
             class="te-dl-flag"
@@ -766,6 +789,15 @@
   .te-row-item:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 1px;
+  }
+
+  .te-row-item.is-overdue > .te-spine-row {
+    background: color-mix(in srgb, var(--danger-soft) 36%, transparent);
+    box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 46%, transparent);
+  }
+
+  .te-row-item.is-overdue:not(.selected):hover > .te-spine-row {
+    background: color-mix(in srgb, var(--danger-soft) 52%, var(--row-hover));
   }
 
   .te-row-item.selected > .te-spine-row {
@@ -1007,6 +1039,32 @@
   .te-row-item.selected .te-qa-btn:hover {
     color: var(--ink);
     background: color-mix(in srgb, var(--ink) 12%, transparent);
+  }
+
+  .te-overdue-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3.5px;
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
+    flex: none;
+    font-variant-numeric: tabular-nums;
+    color: color-mix(in srgb, var(--danger) 84%, var(--ink));
+    background: color-mix(
+      in srgb,
+      var(--danger-soft) 72%,
+      color-mix(in srgb, var(--sun) 14%, transparent)
+    );
+    border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+  }
+
+  :global([data-theme='graphite']) .te-overdue-pill {
+    color: color-mix(in srgb, var(--danger) 82%, var(--ink));
+    border-color: color-mix(in srgb, var(--danger) 32%, transparent);
   }
 
   .te-dl-flag {

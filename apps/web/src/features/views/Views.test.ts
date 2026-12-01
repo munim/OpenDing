@@ -406,4 +406,64 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
     expect(screen.getByTestId('special-view-global-tag')).toHaveTextContent('#design');
     expect(screen.getByTestId('global-tag-list')).toHaveTextContent('Audit contrast');
   });
+
+  it('highlights carried-over tasks inline in TodayView and AnytimeView while preserving order and suppressing closed tasks', () => {
+    const firstToday = makeTask({ id: 'ord-1', title: 'First manual task' });
+    const carriedOver = makeTask({
+      id: 'ord-2',
+      title: 'Carried over task',
+      deadline: '2026-12-05', // Future deadline must NOT be colored as overdue deadline
+    });
+    const completedCarried = makeTask({
+      id: 'ord-3',
+      title: 'Completed carried task',
+      lifecycle: { status: 'completed', at: new Date('2026-11-27T08:00:00').getTime() },
+    });
+
+    const plans = [
+      makePlan('ord-1', { scheduled: TODAY }, false),
+      makePlan('ord-2', { scheduled: '2026-11-24' }, false),
+      makePlan('ord-3', { scheduled: '2026-11-24' }, false),
+    ];
+
+    const todayView = render(TodayView, {
+      props: {
+        tasks: [firstToday, carriedOver, completedCarried],
+        plans,
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+      },
+    });
+
+    // Preserves manual Today order inline (no separate Overdue section)
+    const rows = screen.getAllByTestId('engine-task-row');
+    expect(rows.map((r) => r.getAttribute('data-task-id'))).toEqual(['ord-1', 'ord-2', 'ord-3']);
+    expect(rows[0]).not.toHaveClass('is-overdue');
+    expect(rows[1]).toHaveClass('is-overdue');
+    expect(rows[1]).toHaveAttribute('data-carried-over', 'true');
+    expect(screen.getByTestId('views-row-overdue-age-ord-2')).toHaveTextContent('3d overdue');
+    // Future deadline stays calm even when start date is carried over
+    expect(screen.getByTestId('views-row-deadline-ord-2')).not.toHaveClass('overdue-meta');
+    // Completed task is never highlighted as overdue
+    expect(rows[2]).not.toHaveClass('is-overdue');
+    expect(screen.queryByTestId('views-row-overdue-age-ord-3')).not.toBeInTheDocument();
+    todayView.unmount();
+
+    // AnytimeView highlights the same carried-over task consistently
+    const anytimeView = render(AnytimeView, {
+      props: {
+        tasks: [firstToday, carriedOver],
+        plans,
+        projects,
+        areas,
+        tags,
+        todayIso: TODAY,
+      },
+    });
+    expect(screen.getByTestId('views-row-overdue-age-ord-2')).toHaveTextContent('3d overdue');
+    expect(screen.queryByTestId('views-row-overdue-age-ord-1')).not.toBeInTheDocument();
+    anytimeView.unmount();
+  });
 });

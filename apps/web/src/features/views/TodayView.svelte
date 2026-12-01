@@ -158,6 +158,7 @@
       isEvening: isTaskEvening(task, plan, todayIso),
       isOverdue: isTaskOverdue(task, plan, todayIso),
       isToday: true,
+      todayIso,
       showProjectBadge,
     };
   }
