@@ -31,13 +31,32 @@ test.describe('Mobile overlay stacking', () => {
     await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
   });
 
-  test('Lists stays above Welcome, and sign-in stays above Preferences', async ({ page }) => {
-    await expect(page.getByTestId('first-run-welcome-modal')).toBeVisible();
-    await page.getByTestId('mtab-lists').tap();
+  test('Lists and its backdrop cover Welcome, and sign-in stays above Preferences', async ({ page }) => {
+    const welcome = page.getByTestId('first-run-welcome-modal');
+    const listsTab = page.getByTestId('mtab-lists');
+    await expect(welcome).toBeVisible();
+    await listsTab.tap();
     await expectAbove(page, 'mobile-drawer-backdrop', 'mobile-tabbar');
     await expectAbove(page, 'mobile-lists-drawer', 'mobile-drawer-backdrop');
     await expectAbove(page, 'mobile-lists-drawer', 'first-run-welcome-modal');
 
+    // Welcome's close button protrudes past the drawer on the phone viewport.
+    const welcomeClose = page.getByTestId('first-run-dismiss');
+    const point = await welcomeClose.evaluate((button) => {
+      const { left, top, width, height } = button.getBoundingClientRect();
+      return { x: left + width / 2, y: top + height / 2 };
+    });
+    const hit = await page.evaluate(({ x, y }) => (
+      document.elementFromPoint(x, y)?.closest('[data-testid]')?.getAttribute('data-testid')
+    ), point);
+    expect(hit).toBe('mobile-drawer-backdrop');
+    await page.touchscreen.tap(point.x, point.y);
+    await expect(page.getByTestId('mobile-lists-drawer')).toHaveCount(0);
+    await expect(welcome).toBeVisible();
+    await welcomeClose.tap();
+    await expect(welcome).toHaveCount(0);
+
+    await listsTab.tap();
     await page.getByTestId('drawer-prefs-btn').tap();
     await page.getByTestId('pref-cat-account').click();
     await page.getByTestId('account-signin-btn').click();

@@ -131,8 +131,8 @@
     position: fixed;
     right: 20px;
     bottom: 20px;
-    /* The non-modal card stays just below navigation and editing overlays. */
-    z-index: calc(var(--z-drawer) - 1);
+    /* Keep the non-modal card below the drawer scrim and above the dock. */
+    z-index: calc(var(--z-drawer-scrim) - 1);
     width: 344px;
     max-width: calc(100vw - 32px);
     padding: 18px 18px 16px;
