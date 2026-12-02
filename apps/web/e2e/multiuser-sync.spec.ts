@@ -232,8 +232,17 @@ async function registerUserViaUi(
   await page.getByTestId('account-signin-btn').click();
   await expect(page.getByTestId('auth-screen')).toBeVisible();
 
-  await page.getByTestId('auth-server-url').fill(serverUrl);
-  await page.getByTestId('auth-check-server').click();
+  const serverUrlInput = page.getByTestId('auth-server-url');
+  if (!(await serverUrlInput.isVisible())) {
+    await page.getByTestId('auth-change-server').click();
+    await expect(serverUrlInput).toBeVisible();
+  }
+  await serverUrlInput.fill(serverUrl);
+  await serverUrlInput.blur();
+  if (await page.getByTestId('auth-change-server').isVisible()) {
+    await page.getByTestId('auth-change-server').click();
+    await expect(page.getByTestId('auth-server-display')).toHaveText(serverUrl);
+  }
   await expect(page.getByTestId('auth-server-status')).toBeVisible({ timeout: 10_000 });
 
   await page.getByTestId('auth-tab-signup').click();
