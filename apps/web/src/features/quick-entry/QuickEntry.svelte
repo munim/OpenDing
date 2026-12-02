@@ -1272,10 +1272,6 @@
         </div>
 
         <div class="qe-foot-acts">
-          <span class="qe-kbd-hint">
-            <kbd>⌘S</kbd> when · <kbd>⇧⌘M</kbd> list · <kbd>⌘↵</kbd> next · <kbd>↵</kbd> save
-          </span>
-
           {#if sessionCapturedCount > 0}
             <span class="qe-session-chip" data-testid="qe-session-chip" role="status" aria-live="polite">
               ✓ {sessionCapturedCount} captured
@@ -1290,16 +1286,19 @@
             disabled={committing || !hasTitle}
             onclick={() => void handleCommit(true)}
           >
-            + Next
+            <span>+ Next</span>
+            <span class="qe-btn-kbd" aria-hidden="true">⌘↵</span>
           </button>
 
           <button
             type="submit"
             class="qe-save-btn"
             data-testid="qe-save"
+            title="Save task (↵)"
             disabled={committing || !hasTitle}
           >
-            Save
+            <span>Save</span>
+            <span class="qe-btn-kbd qe-btn-kbd-primary" aria-hidden="true">↵</span>
           </button>
         </div>
       </div>
@@ -1930,29 +1929,6 @@
     width: 100%;
   }
 
-  .qe-kbd-hint {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11px;
-    color: var(--muted-faint);
-    margin-right: auto;
-    letter-spacing: 0.01em;
-    white-space: nowrap;
-  }
-
-  .qe-kbd-hint kbd {
-    font-family: inherit;
-    font-size: 10.5px;
-    font-weight: 560;
-    color: var(--muted);
-    background: var(--card);
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    padding: 0 4px;
-    line-height: 1.5;
-  }
-
   .qe-session-chip {
     display: inline-flex;
     align-items: center;
@@ -1963,12 +1939,13 @@
     font-weight: 620;
     background: var(--mint-soft);
     color: var(--mint);
+    margin-right: auto;
     white-space: nowrap;
   }
 
   .qe-next-btn {
     height: 31px;
-    padding: 0 12px;
+    padding: 0 9px 0 12px;
     border-radius: 8px;
     font-size: 12px;
     font-weight: 560;
@@ -1979,6 +1956,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 6px;
     transition:
       border-color 120ms ease,
       color 120ms ease,
@@ -2006,7 +1984,7 @@
 
   .qe-save-btn {
     height: 31px;
-    padding: 0 16px;
+    padding: 0 11px 0 15px;
     border-radius: 8px;
     font-size: 12.5px;
     font-weight: 620;
@@ -2017,6 +1995,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 6px;
     transition:
       background-color 120ms ease,
       opacity 120ms ease;
@@ -2032,6 +2011,33 @@
     color: #0b1220;
   }
 
+  .qe-btn-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 520;
+    line-height: 1;
+    letter-spacing: 0.02em;
+    padding: 2px 4px;
+    border-radius: 4px;
+    color: color-mix(in srgb, var(--muted) 86%, transparent);
+    background: color-mix(in srgb, var(--line) 50%, transparent);
+    border: 1px solid color-mix(in srgb, var(--card-border) 75%, transparent);
+    pointer-events: none;
+  }
+
+  .qe-btn-kbd-primary {
+    color: color-mix(in srgb, currentColor 80%, transparent);
+    background: color-mix(in srgb, currentColor 14%, transparent);
+    border-color: color-mix(in srgb, currentColor 22%, transparent);
+  }
+
+  .qe-card.qe-mode-sheet .qe-btn-kbd {
+    display: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .qe-backdrop,
     .qe-sheet-backdrop,
@@ -2042,6 +2048,14 @@
   }
 
   @media (max-width: 780px) {
+    .qe-next-btn {
+      padding: 0 12px;
+    }
+
+    .qe-save-btn {
+      padding: 0 16px;
+    }
+
     .qe-card.qe-mode-sheet .qe-pill-btn {
       min-height: 34px;
       padding: 0 12px;
@@ -2060,7 +2074,7 @@
       font-size: 13px;
     }
 
-    .qe-kbd-hint {
+    .qe-btn-kbd {
       display: none;
     }
   }
