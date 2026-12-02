@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, type Snippet } from 'svelte';
   import Icon from '../../lib/icons/Icon.svelte';
+  import { overdueStyle } from '../../lib/ui/overdueStyle.svelte';
   import {
     DND_MIME_TYPE,
     finishTaskDrag,
@@ -56,7 +57,27 @@
   const isRowOverdue = $derived(
     overdueState ? overdueState.isOverdue : isOpenTask && context.isOverdue,
   );
-  const isDeadlineOverdue = $derived(overdueState?.isDeadlineOverdue ?? false);
+  const isDeadlineOverdue = $derived(
+    overdueState
+      ? overdueState.isDeadlineOverdue
+      : isOpenTask && Boolean(task.deadline) && context.isOverdue,
+  );
+  const activeOverdueStyle = $derived(overdueStyle.style);
+  const showCheckboxAge = $derived(
+    activeOverdueStyle === 'checkbox' && Boolean(carriedOverBadge),
+  );
+  const showSublineOverdue = $derived(
+    activeOverdueStyle === 'subline' && Boolean(carriedOverBadge),
+  );
+  const checkboxOverdueTone = $derived<'deadline' | 'amber' | null>(
+    activeOverdueStyle === 'checkbox' && isOpenTask
+      ? isDeadlineOverdue
+        ? 'deadline'
+        : carriedOverBadge
+          ? 'amber'
+          : null
+      : null,
+  );
   const stopDate = $derived.by(() => {
     if (task.lifecycle.status === 'completed' || task.lifecycle.status === 'canceled') {
       return formatTimestampDate(task.lifecycle.at);
@@ -150,12 +171,12 @@
   class="spine-row task-row"
   class:completed={isCompleted}
   class:canceled={isCanceled}
-  class:is-overdue={isRowOverdue}
   class:is-carried-over={Boolean(carriedOverBadge)}
   data-testid="engine-task-row"
   data-task-id={task.id}
   data-overdue={isRowOverdue ? 'true' : undefined}
   data-carried-over={carriedOverBadge ? 'true' : undefined}
+  data-overdue-style={activeOverdueStyle}
   draggable={!isTrashed}
   onpointerdowncapture={handlePointerOriginDown}
   onmousedowncapture={handlePointerOriginDown}
@@ -171,6 +192,9 @@
       class="chk"
       class:checked={isCompleted}
       class:is-canceled={isCanceled}
+      class:is-overdue-amber={checkboxOverdueTone === 'amber'}
+      class:is-overdue-deadline={checkboxOverdueTone === 'deadline'}
+      data-overdue-tone={checkboxOverdueTone ?? undefined}
       aria-pressed={isCompleted}
       aria-label={isCompleted ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
       onclick={() => onToggleComplete?.(task.id)}
@@ -241,7 +265,7 @@
       </div>
     </div>
 
-    {#if task.deadline || task.effort_minutes || task.repeat_occurrence || context.tags.length > 0 || (context.showProjectBadge && (context.project || context.area)) || (context.showStopDate && stopDate)}
+    {#if task.deadline || task.effort_minutes || task.repeat_occurrence || context.tags.length > 0 || (context.showProjectBadge && (context.project || context.area)) || showSublineOverdue || (context.showStopDate && stopDate)}
       <div class="spine-meta">
         {#if context.showProjectBadge && context.project}
           <button
@@ -259,6 +283,22 @@
           >
             {context.area.name}
           </button>
+        {/if}
+
+        {#if showSublineOverdue && carriedOverBadge}
+          {#if context.showProjectBadge && (context.project || context.area)}
+            <span class="views-sub-sep" aria-hidden="true">·</span>
+          {/if}
+          <span
+            class="views-overdue-subline"
+            data-testid={`views-row-overdue-subline-${task.id}`}
+            data-no-drag="true"
+            title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
+            aria-label={carriedOverBadge.ariaLabel}
+          >
+            <span class="views-overdue-dot" aria-hidden="true"></span>
+            <span>{carriedOverBadge.relativeAgeLabel}</span>
+          </span>
         {/if}
 
         {#if task.deadline}
@@ -310,16 +350,15 @@
   </div>
 
   <div class="spine-trailing views-trailing">
-    {#if carriedOverBadge}
+    {#if showCheckboxAge && carriedOverBadge}
       <span
-        class="views-overdue-pill"
+        class="views-overdue-age"
         data-testid={`views-row-overdue-age-${task.id}`}
         data-no-drag="true"
         title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
         aria-label={carriedOverBadge.ariaLabel}
       >
-        <Icon name="calendar" size={11} />
-        <span>{carriedOverBadge.label}</span>
+        {carriedOverBadge.compactAgeLabel}
       </span>
     {/if}
     {#if trailing}
@@ -329,45 +368,47 @@
 </li>
 
 <style>
-  .task-row.is-overdue {
-    background: color-mix(in srgb, var(--danger-soft) 36%, transparent);
-    box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 46%, transparent);
-  }
-
-  .task-row.is-overdue:hover {
-    background: color-mix(in srgb, var(--danger-soft) 52%, var(--row-hover));
-  }
-
   .views-trailing {
     display: inline-flex;
     align-items: center;
     gap: 6px;
   }
 
-  .views-overdue-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 3.5px;
-    padding: 1.5px 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    line-height: 1.35;
+  .views-overdue-age {
+    font-size: 11.5px;
+    font-weight: 580;
+    line-height: 1.2;
     white-space: nowrap;
     flex: none;
     font-variant-numeric: tabular-nums;
-    color: color-mix(in srgb, var(--danger) 84%, var(--ink));
-    background: color-mix(
-      in srgb,
-      var(--danger-soft) 72%,
-      color-mix(in srgb, var(--sun) 14%, transparent)
-    );
-    border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+    color: var(--overdue-amber-muted);
   }
 
-  :global([data-theme='graphite']) .views-overdue-pill {
-    color: color-mix(in srgb, var(--danger) 82%, var(--ink));
-    border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+  .views-sub-sep {
+    color: var(--muted-faint);
+    font-size: 11.5px;
+    line-height: 1;
+    user-select: none;
+  }
+
+  .views-overdue-subline {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 540;
+    line-height: 1.25;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    color: var(--overdue-amber-muted);
+  }
+
+  .views-overdue-dot {
+    width: 5.5px;
+    height: 5.5px;
+    border-radius: 999px;
+    background: var(--overdue-amber);
+    flex: none;
   }
 
   .today-star {

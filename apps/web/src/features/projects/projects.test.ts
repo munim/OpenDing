@@ -840,16 +840,14 @@ describe('ProjectView (v57)', () => {
     const carriedRow = container.querySelector('[data-task-id="t-carried-only"]')!;
     expect(carriedRow).toHaveAttribute('data-overdue', 'true');
     expect(carriedRow).toHaveAttribute('data-carried-over', 'true');
-    expect(screen.getByTestId('views-row-overdue-age-t-carried-only')).toHaveTextContent(
-      'Yesterday',
-    );
+    expect(carriedRow.querySelector('button.chk')).toHaveClass('is-overdue-amber');
+    expect(screen.getByTestId('views-row-overdue-age-t-carried-only')).toHaveTextContent('1d');
 
     const carriedFutureDlRow = container.querySelector('[data-task-id="t-carried-future-dl"]')!;
     expect(carriedFutureDlRow).toHaveAttribute('data-overdue', 'true');
     expect(carriedFutureDlRow).toHaveAttribute('data-carried-over', 'true');
-    expect(screen.getByTestId('views-row-overdue-age-t-carried-future-dl')).toHaveTextContent(
-      '3d overdue',
-    );
+    expect(carriedFutureDlRow.querySelector('button.chk')).toHaveClass('is-overdue-amber');
+    expect(screen.getByTestId('views-row-overdue-age-t-carried-future-dl')).toHaveTextContent('3d');
     expect(screen.getByTestId('views-row-deadline-t-carried-future-dl')).not.toHaveClass(
       'overdue-meta',
     );
@@ -857,6 +855,7 @@ describe('ProjectView (v57)', () => {
     const pastDlRow = container.querySelector('[data-task-id="t-past-dl"]')!;
     expect(pastDlRow).toHaveAttribute('data-overdue', 'true');
     expect(pastDlRow).not.toHaveAttribute('data-carried-over');
+    expect(pastDlRow.querySelector('button.chk')).toHaveClass('is-overdue-deadline');
     expect(screen.queryByTestId('views-row-overdue-age-t-past-dl')).not.toBeInTheDocument();
     expect(screen.getByTestId('views-row-deadline-t-past-dl')).toHaveClass('overdue-meta');
 

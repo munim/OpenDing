@@ -198,6 +198,16 @@ aside nav::-webkit-scrollbar-track,
     transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
+.chk.is-overdue-amber .chk-box {
+  border-color: var(--overdue-amber);
+  background: var(--overdue-amber-soft);
+}
+
+.chk.is-overdue-deadline .chk-box {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
 .chk:hover:not(:disabled) .chk-box {
   border-color: var(--accent);
   background: var(--accent-soft);

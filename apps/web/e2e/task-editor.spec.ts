@@ -400,15 +400,18 @@ test('carried-over age pill, distinct red past-deadline badge, and completion cl
   await page.getByTestId('today-status-strip').click();
   await expect(card).toBeHidden();
 
-  await expect(yesterdayRow).toHaveClass(/is-overdue/);
+  await expect(yesterdayRow).not.toHaveClass(/is-overdue/);
   await expect(yesterdayRow).toHaveAttribute('data-overdue', 'true');
   await expect(yesterdayRow).toHaveAttribute('data-carried-over', 'true');
-  await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('Yesterday');
+  await expect(yesterdayRow).toHaveAttribute('data-overdue-style', 'checkbox');
+  await expect(yesterdayRow.locator('button.chk')).toHaveClass(/is-overdue-amber/);
+  await expect(yesterdayRow.locator('button.chk')).toHaveAttribute('data-overdue-tone', 'amber');
+  await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('1d');
   const futureDlBadge = yesterdayRow.locator('[data-testid^="row-deadline-"]');
   await expect(futureDlBadge).toBeVisible();
   await expect(futureDlBadge).not.toHaveClass(/is-overdue/);
 
-  // Task 2: carried over 3 days ago with a past deadline 2 days ago -> 3d overdue pill + distinct red deadline badge
+  // Task 2: carried over 3 days ago with a past deadline 2 days ago -> red checkbox (deadline priority) + compact 3d age + distinct red deadline flag
   const missedRow = todayRows.filter({ hasText: 'Carry over missed deadline task' });
   await missedRow.dblclick();
   await expect(card).toBeVisible();
@@ -426,10 +429,12 @@ test('carried-over age pill, distinct red past-deadline badge, and completion cl
   await page.getByTestId('today-status-strip').click();
   await expect(card).toBeHidden();
 
-  await expect(missedRow).toHaveClass(/is-overdue/);
+  await expect(missedRow).not.toHaveClass(/is-overdue/);
   await expect(missedRow).toHaveAttribute('data-overdue', 'true');
   await expect(missedRow).toHaveAttribute('data-carried-over', 'true');
-  await expect(missedRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('3d overdue');
+  await expect(missedRow.locator('button.chk')).toHaveClass(/is-overdue-deadline/);
+  await expect(missedRow.locator('button.chk')).toHaveAttribute('data-overdue-tone', 'deadline');
+  await expect(missedRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('3d');
   const pastDlBadge = missedRow.locator('[data-testid^="row-deadline-"]');
   await expect(pastDlBadge).toBeVisible();
   await expect(pastDlBadge).toHaveClass(/is-overdue/);
@@ -441,15 +446,46 @@ test('carried-over age pill, distinct red past-deadline badge, and completion cl
   ]);
   expect(pastDlColor).not.toBe(futureDlColor);
 
+  // Switch overdue style live via Preferences quick menu (Checkbox -> Sub-line)
+  await page.getByTestId('surface-options-trigger').click();
+  await expect(page.getByTestId('options-surface')).toBeVisible();
+  const quickToggle = page.getByTestId('toggle-overdue-style');
+  await expect(quickToggle).toContainText('Overdue: Checkbox');
+  await quickToggle.click();
+  await expect(quickToggle).toContainText('Overdue: Sub-line');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('options-surface')).toBeHidden();
+
+  await expect(yesterdayRow).toHaveAttribute('data-overdue-style', 'subline');
+  await expect(yesterdayRow.locator('button.chk')).not.toHaveClass(/is-overdue-amber/);
+  await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveCount(0);
+  await expect(yesterdayRow.locator('[data-testid^="row-overdue-subline-"]')).toHaveText('Yesterday');
+  await expect(missedRow.locator('button.chk')).not.toHaveClass(/is-overdue-deadline/);
+  await expect(missedRow.locator('[data-testid^="row-overdue-age-"]')).toHaveCount(0);
+  await expect(missedRow.locator('[data-testid^="row-overdue-subline-"]')).toHaveText('3d ago');
+  await expect(pastDlBadge).toHaveClass(/is-overdue/);
+
+  // Switch back to Checkbox & Age via Command Palette (⌘K)
+  await page.keyboard.press('ControlOrMeta+k');
+  await page.getByTestId('command-palette-input').fill('overdue');
+  const paletteCmd = page.getByTestId('pal-item-cmd:toggle-overdue-style');
+  await expect(paletteCmd).toContainText('Toggle Overdue Style');
+  await expect(paletteCmd).toContainText('Sub-line Context');
+  await paletteCmd.click();
+
+  await expect(yesterdayRow).toHaveAttribute('data-overdue-style', 'checkbox');
+  await expect(yesterdayRow.locator('button.chk')).toHaveClass(/is-overdue-amber/);
+  await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('1d');
+
   // Completing the overdue task immediately logs it to Logbook and clears overdue styling
   await missedRow.locator('button.chk').click();
   await expect(missedRow).toHaveCount(0);
 
-  // Open carried-over task retains its overdue styling in Today
-  await expect(yesterdayRow).toHaveClass(/is-overdue/);
-  await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('Yesterday');
+  // Open carried-over task retains its overdue cue in Today
+  await expect(yesterdayRow).toHaveAttribute('data-overdue', 'true');
+  await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('1d');
 
-  // Verify the logged task in Logbook has no overdue styling, age pill, or red deadline emphasis
+  // Verify the logged task in Logbook has no overdue styling, checkbox tone, age, subline, or red deadline emphasis
   await page.getByTestId('nav-logbook').click();
   await expect(page.getByTestId('logbook-view')).toBeVisible();
   const loggedMissedRow = page
@@ -459,7 +495,11 @@ test('carried-over age pill, distinct red past-deadline badge, and completion cl
   await expect(loggedMissedRow).not.toHaveClass(/is-overdue/);
   await expect(loggedMissedRow).not.toHaveAttribute('data-overdue', 'true');
   await expect(loggedMissedRow).not.toHaveAttribute('data-carried-over', 'true');
+  await expect(loggedMissedRow.locator('button.chk')).not.toHaveClass(
+    /is-overdue-amber|is-overdue-deadline/,
+  );
   await expect(loggedMissedRow.locator('[data-testid^="row-overdue-age-"]')).toHaveCount(0);
+  await expect(loggedMissedRow.locator('[data-testid^="row-overdue-subline-"]')).toHaveCount(0);
   await expect(loggedMissedRow.locator('[data-testid^="row-deadline-"]')).toHaveCount(0);
 
   expect(consoleErrors).toEqual([]);

@@ -1,5 +1,6 @@
 import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
 import type { IconName } from '../../lib/icons/icons';
+import type { OverdueStyle } from '../../lib/ui/overdueStyle.svelte';
 import type { ChecklistItemEntity } from '../task-editor/model';
 import type { TagEntity } from '../views/model';
 import type { AppRoute } from '../views/router.svelte';
@@ -24,6 +25,7 @@ export type PaletteCommandId =
   | 'focus-mode'
   | 'log-completed'
   | 'switch-theme'
+  | 'toggle-overdue-style'
   | 'new-project'
   | 'new-area'
   | 'manage-tags'
@@ -75,6 +77,7 @@ export interface PaletteSearchInput {
   todayIso: string;
   userId?: string;
   resolvedTheme: 'paper' | 'graphite';
+  overdueStyle?: OverdueStyle;
   focusMode: boolean;
   unloggedCompletedCount: number;
 }

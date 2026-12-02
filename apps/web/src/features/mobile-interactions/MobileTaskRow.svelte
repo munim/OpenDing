@@ -6,6 +6,7 @@
     Project,
   } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
+  import { overdueStyle } from '../../lib/ui/overdueStyle.svelte';
   import type {
     ChecklistItemEntity,
     ChecklistPeekSlotProps,
@@ -148,6 +149,23 @@
   const isOpenTask = $derived(isTaskOpen(task));
   const overdueState = $derived(computeTaskOverdueState(task, context.plan, todayIso));
   const carriedOverBadge = $derived(overdueState.carriedOver);
+  const isDeadlineOverdue = $derived(overdueState.isDeadlineOverdue);
+  const activeOverdueStyle = $derived(overdueStyle.style);
+  const showCheckboxAge = $derived(
+    activeOverdueStyle === 'checkbox' && Boolean(carriedOverBadge),
+  );
+  const showSublineOverdue = $derived(
+    activeOverdueStyle === 'subline' && Boolean(carriedOverBadge),
+  );
+  const checkboxOverdueTone = $derived<'deadline' | 'amber' | null>(
+    activeOverdueStyle === 'checkbox' && isOpenTask
+      ? isDeadlineOverdue
+        ? 'deadline'
+        : carriedOverBadge
+          ? 'amber'
+          : null
+      : null,
+  );
 
   const deadlineBadge = $derived(
     isOpenTask ? computeDeadlineBadge(task.deadline, todayIso) : null,
@@ -168,7 +186,7 @@
   );
 
   const hasMetaLine = $derived(
-    Boolean(carriedOverBadge) ||
+    showSublineOverdue ||
       Boolean(effortLabel) ||
       splitTags.direct.length > 0 ||
       splitTags.inherited.length > 0 ||
@@ -414,7 +432,6 @@
   class="mob-task-item task-row"
   class:completed={isCompleted}
   class:canceled={isCanceled}
-  class:is-overdue={overdueState.isOverdue}
   class:is-carried-over={Boolean(carriedOverBadge)}
   class:selected={selectMode && isSelected}
   class:focused={effectiveFocused}
@@ -428,6 +445,7 @@
   data-focused={effectiveFocused ? 'true' : undefined}
   data-overdue={overdueState.isOverdue ? 'true' : undefined}
   data-carried-over={carriedOverBadge ? 'true' : undefined}
+  data-overdue-style={activeOverdueStyle}
 >
   <div class="mob-row-wrap" role="presentation" onpointerdown={onRowPointerDown}>
     {#if isSwiping}
@@ -474,6 +492,9 @@
             class:checked={isCompleted}
             class:canceled={isCanceled}
             class:later={isLater && !isClosed}
+            class:is-overdue-amber={checkboxOverdueTone === 'amber'}
+            class:is-overdue-deadline={checkboxOverdueTone === 'deadline'}
+            data-overdue-tone={checkboxOverdueTone ?? undefined}
             aria-pressed={isCompleted}
             aria-label={`Toggle "${task.title}"`}
             onclick={handleCheckboxClick}
@@ -515,18 +536,6 @@
 
         {#if hasMetaLine}
           <div class="mob-meta-line" data-testid="mob-row-meta">
-            {#if carriedOverBadge}
-              <span
-                class="mob-overdue-pill"
-                data-testid="mob-overdue-pill"
-                title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
-                aria-label={carriedOverBadge.ariaLabel}
-              >
-                <Icon name="calendar" size={11} />
-                <span>{carriedOverBadge.label}</span>
-              </span>
-            {/if}
-
             {#if context.showStartPrefix && scheduledDate && !carriedOverBadge}
               <span class="mob-meta-chip">
                 <Icon name="calendar" size={11.5} />
@@ -556,6 +565,21 @@
               >
                 {breadcrumb}
               </button>
+            {/if}
+
+            {#if showSublineOverdue && carriedOverBadge}
+              {#if breadcrumb}
+                <span class="mob-sub-sep" aria-hidden="true">·</span>
+              {/if}
+              <span
+                class="mob-overdue-subline"
+                data-testid="mob-overdue-subline"
+                title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
+                aria-label={carriedOverBadge.ariaLabel}
+              >
+                <span class="mob-overdue-dot" aria-hidden="true"></span>
+                <span>{carriedOverBadge.relativeAgeLabel}</span>
+              </span>
             {/if}
 
             {#if activeReminder}
@@ -612,18 +636,30 @@
           >
             Restore
           </button>
-        {:else if deadlineBadge}
-          <span
-            class="mob-dl-flag"
-            class:urgent={deadlineBadge.tone === 'overdue' || deadlineBadge.tone === 'today'}
-            class:soon={deadlineBadge.tone === 'soon'}
-            data-testid="mob-dl-flag"
-            title={`Deadline: ${deadlineBadge.iso}`}
-            aria-label={`Deadline: ${deadlineBadge.label} (${deadlineBadge.iso})`}
-          >
-            <Icon name="flag" size={11.5} />
-            <span>{deadlineBadge.label}</span>
-          </span>
+        {:else}
+          {#if showCheckboxAge && carriedOverBadge}
+            <span
+              class="mob-overdue-age"
+              data-testid="mob-overdue-age"
+              title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
+              aria-label={carriedOverBadge.ariaLabel}
+            >
+              {carriedOverBadge.compactAgeLabel}
+            </span>
+          {/if}
+          {#if deadlineBadge}
+            <span
+              class="mob-dl-flag"
+              class:urgent={deadlineBadge.tone === 'overdue' || deadlineBadge.tone === 'today'}
+              class:soon={deadlineBadge.tone === 'soon'}
+              data-testid="mob-dl-flag"
+              title={`Deadline: ${deadlineBadge.iso}`}
+              aria-label={`Deadline: ${deadlineBadge.label} (${deadlineBadge.iso})`}
+            >
+              <Icon name="flag" size={11.5} />
+              <span>{deadlineBadge.label}</span>
+            </span>
+          {/if}
         {/if}
       </div>
     </div>
@@ -736,27 +772,6 @@
     background: var(--row-hover);
   }
 
-  .mob-task-item.is-overdue:not(.selected):not(.focused) .mob-row-surface {
-    background: color-mix(in srgb, var(--danger) 5%, var(--paper));
-    box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 46%, transparent);
-  }
-
-  .mob-task-item.is-overdue:not(.selected):not(.focused) .mob-row-surface:active {
-    background: color-mix(in srgb, var(--danger) 8%, var(--paper));
-  }
-
-  :global([data-theme='graphite'])
-    .mob-task-item.is-overdue:not(.selected):not(.focused)
-    .mob-row-surface {
-    background: color-mix(in srgb, var(--danger) 7%, var(--paper));
-  }
-
-  :global([data-theme='graphite'])
-    .mob-task-item.is-overdue:not(.selected):not(.focused)
-    .mob-row-surface:active {
-    background: color-mix(in srgb, var(--danger) 10%, var(--paper));
-  }
-
   .mob-task-item.selected .mob-row-surface,
   .mob-task-item.focused .mob-row-surface {
     background: var(--accent-soft);
@@ -787,6 +802,16 @@
 
   .mob-chk.later {
     border-style: dashed;
+  }
+
+  .mob-chk.is-overdue-amber {
+    border-color: var(--overdue-amber);
+    background: var(--overdue-amber-soft);
+  }
+
+  .mob-chk.is-overdue-deadline {
+    border-color: var(--danger);
+    background: var(--danger-soft);
   }
 
   .mob-chk.checked {
@@ -836,30 +861,41 @@
     word-spacing: 2px;
   }
 
-  .mob-overdue-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 3.5px;
-    padding: 1px 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    line-height: 1.35;
+  .mob-overdue-age {
+    font-size: 11.5px;
+    font-weight: 580;
+    line-height: 1.2;
     white-space: nowrap;
     flex: none;
     font-variant-numeric: tabular-nums;
-    color: color-mix(in srgb, var(--danger) 84%, var(--ink));
-    background: color-mix(
-      in srgb,
-      var(--danger-soft) 72%,
-      color-mix(in srgb, var(--sun) 14%, transparent)
-    );
-    border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+    color: var(--overdue-amber-muted);
   }
 
-  :global([data-theme='graphite']) .mob-overdue-pill {
-    color: color-mix(in srgb, var(--danger) 82%, var(--ink));
-    border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+  .mob-sub-sep {
+    color: var(--muted-faint);
+    font-size: 11.5px;
+    line-height: 1;
+    user-select: none;
+  }
+
+  .mob-overdue-subline {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 540;
+    line-height: 1.25;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    color: var(--overdue-amber-muted);
+  }
+
+  .mob-overdue-dot {
+    width: 5.5px;
+    height: 5.5px;
+    border-radius: 999px;
+    background: var(--overdue-amber);
+    flex: none;
   }
 
   .mob-title {
