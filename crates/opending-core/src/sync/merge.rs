@@ -2,7 +2,7 @@
 //! Personal Today Overlay isolation, and idempotent remote op-log application.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -239,6 +239,104 @@ impl OpApplyResult {
     }
 }
 
+/// Per-heading trash/restore/purge cascade event recorded for order-independent replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum HeadingTrashOp {
+    Trash {
+        project_id: ProjectId,
+        trash_open_tasks: bool,
+        actor: UserId,
+    },
+    Restore {
+        actor: UserId,
+    },
+    Purged,
+}
+
+/// Direct (non-cascade) task trash-state transition recorded for order-independent replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum TaskTrashedDirectOp {
+    Initial,
+    Trash(Timestamp),
+    Restore,
+}
+
+/// Baseline cascade-relevant task state lazily captured before the first op mutates a
+/// hydrated task (so externally loaded persisted `field_clocks` are respected).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TaskInitialCascadeState {
+    parent: Option<TaskParent>,
+    parent_stamp: Option<FieldStamp>,
+    is_open: bool,
+    lifecycle_stamp: Option<FieldStamp>,
+    is_logged: bool,
+    logged_stamp: Option<FieldStamp>,
+    trashed_at: Option<Timestamp>,
+    trashed_stamp: Option<FieldStamp>,
+    linked_heading: Option<HeadingId>,
+}
+
+/// Per-task direct timeline for fields participating in heading trash/restore cascades.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct TaskCascadeHistory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial: Option<TaskInitialCascadeState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    parent_writes: BTreeMap<FieldStamp, Option<TaskParent>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    lifecycle_open_writes: BTreeMap<FieldStamp, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    logged_writes: BTreeMap<FieldStamp, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    trashed_writes: BTreeMap<FieldStamp, TaskTrashedDirectOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_updated_meta: Option<(FieldStamp, UserId)>,
+}
+
+impl TaskCascadeHistory {
+    fn touches_heading(&self, heading_id: HeadingId) -> bool {
+        if let Some(init) = &self.initial {
+            if init.linked_heading == Some(heading_id) {
+                return true;
+            }
+            if matches!(
+                init.parent,
+                Some(TaskParent::Project {
+                    heading_id: Some(h),
+                    ..
+                }) if h == heading_id
+            ) {
+                return true;
+            }
+        }
+        self.parent_writes.values().any(|parent| {
+            matches!(
+                parent,
+                Some(TaskParent::Project {
+                    heading_id: Some(h),
+                    ..
+                }) if *h == heading_id
+            )
+        })
+    }
+}
+
+/// Order-independent causal journal enabling exact commutativity and local-reducer parity
+/// for cascading [`DomainAction::TrashHeading`] and [`DomainAction::RestoreHeading`] merges.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct HeadingTrashJournal {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    heading_ops: BTreeMap<HeadingId, BTreeMap<FieldStamp, HeadingTrashOp>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tasks: BTreeMap<TaskId, TaskCascadeHistory>,
+}
+
+impl HeadingTrashJournal {
+    fn is_empty(&self) -> bool {
+        self.heading_ops.is_empty() && self.tasks.is_empty()
+    }
+}
+
 /// Full deterministic sync replica state wrapping [`WorkspaceState`] together with per-field
 /// LWW clocks, idempotent op deduplication, tombstones, and commutative Markdown note states.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +355,9 @@ pub struct SyncState {
     pub note_states: BTreeMap<(EntityKind, Uuid), NoteMergeState>,
     /// Local Hybrid Logical Clock.
     pub hlc: HlcClock,
+    /// Causal heading-trash/restore cascade journal ensuring commutative out-of-order replay.
+    #[serde(default, skip_serializing_if = "HeadingTrashJournal::is_empty")]
+    heading_trash_journal: HeadingTrashJournal,
 }
 
 impl SyncState {
@@ -361,6 +462,19 @@ impl SyncState {
             self.note_states.remove(&(kind, id));
             self.field_clocks
                 .retain(|&(k, eid, _), _| !(k == kind && eid == id));
+            match kind {
+                EntityKind::Heading => {
+                    self.heading_trash_journal
+                        .heading_ops
+                        .remove(&HeadingId::from_uuid(id));
+                }
+                EntityKind::Task => {
+                    self.heading_trash_journal
+                        .tasks
+                        .remove(&TaskId::from_uuid(id));
+                }
+                _ => {}
+            }
         }
         count
     }
@@ -934,6 +1048,7 @@ impl SyncState {
     }
 
     fn apply_task_updated_meta(&mut self, task: &mut Task, stamp: FieldStamp, actor: UserId) {
+        self.record_task_direct_updated_meta(task.id, stamp, actor);
         if self.lww_wins(
             EntityKind::Task,
             Uuid::from(task.id),
@@ -1028,6 +1143,501 @@ impl SyncState {
             .retain(|_, ids| !ids.is_empty());
         for links in self.workspace.heading_trash_links.values_mut() {
             links.retain(|&id| id != task_id);
+        }
+        self.workspace
+            .heading_trash_links
+            .retain(|_, ids| !ids.is_empty());
+        self.heading_trash_journal.tasks.remove(&task_id);
+    }
+
+    fn ensure_task_cascade_baseline(&mut self, task_id: TaskId) {
+        if self.heading_trash_journal.tasks.contains_key(&task_id) {
+            return;
+        }
+        let Some(task) = self.workspace.tasks.get(&task_id) else {
+            return;
+        };
+        let tu = Uuid::from(task_id);
+        let linked_heading = self
+            .workspace
+            .heading_trash_links
+            .iter()
+            .find_map(|(&hid, ids)| ids.contains(&task_id).then_some(hid));
+        let updated_meta = self
+            .current_stamp(EntityKind::Task, tu, FieldKey::UpdatedMeta)
+            .map(|s| (s, task.updated_by));
+        self.heading_trash_journal.tasks.insert(
+            task_id,
+            TaskCascadeHistory {
+                initial: Some(TaskInitialCascadeState {
+                    parent: task.parent,
+                    parent_stamp: self.current_stamp(EntityKind::Task, tu, FieldKey::Parent),
+                    is_open: task.lifecycle.is_open(),
+                    lifecycle_stamp: self.current_stamp(EntityKind::Task, tu, FieldKey::Lifecycle),
+                    is_logged: task.is_logged(),
+                    logged_stamp: self.current_stamp(EntityKind::Task, tu, FieldKey::LoggedAt),
+                    trashed_at: task.trashed_at,
+                    trashed_stamp: self.current_stamp(EntityKind::Task, tu, FieldKey::TrashedAt),
+                    linked_heading,
+                }),
+                parent_writes: BTreeMap::new(),
+                lifecycle_open_writes: BTreeMap::new(),
+                logged_writes: BTreeMap::new(),
+                trashed_writes: BTreeMap::new(),
+                direct_updated_meta: updated_meta,
+            },
+        );
+    }
+
+    fn record_task_created(
+        &mut self,
+        task_id: TaskId,
+        stamp: FieldStamp,
+        actor: UserId,
+        parent: Option<TaskParent>,
+    ) {
+        let mut hist = TaskCascadeHistory::default();
+        hist.parent_writes.insert(stamp, parent);
+        hist.lifecycle_open_writes.insert(stamp, true);
+        hist.logged_writes.insert(stamp, false);
+        hist.trashed_writes
+            .insert(stamp, TaskTrashedDirectOp::Initial);
+        hist.direct_updated_meta = Some((stamp, actor));
+        self.heading_trash_journal.tasks.insert(task_id, hist);
+    }
+
+    fn record_task_direct_updated_meta(
+        &mut self,
+        task_id: TaskId,
+        stamp: FieldStamp,
+        actor: UserId,
+    ) {
+        self.ensure_task_cascade_baseline(task_id);
+        let hist = self.heading_trash_journal.tasks.entry(task_id).or_default();
+        if hist.direct_updated_meta.is_none_or(|(s, _)| stamp > s) {
+            hist.direct_updated_meta = Some((stamp, actor));
+        }
+    }
+
+    fn record_task_parent_write(
+        &mut self,
+        task_id: TaskId,
+        stamp: FieldStamp,
+        parent: Option<TaskParent>,
+    ) {
+        self.ensure_task_cascade_baseline(task_id);
+        self.heading_trash_journal
+            .tasks
+            .entry(task_id)
+            .or_default()
+            .parent_writes
+            .insert(stamp, parent);
+    }
+
+    fn record_task_lifecycle_write(&mut self, task_id: TaskId, stamp: FieldStamp, is_open: bool) {
+        self.ensure_task_cascade_baseline(task_id);
+        self.heading_trash_journal
+            .tasks
+            .entry(task_id)
+            .or_default()
+            .lifecycle_open_writes
+            .insert(stamp, is_open);
+    }
+
+    fn record_task_logged_write(&mut self, task_id: TaskId, stamp: FieldStamp, is_logged: bool) {
+        self.ensure_task_cascade_baseline(task_id);
+        self.heading_trash_journal
+            .tasks
+            .entry(task_id)
+            .or_default()
+            .logged_writes
+            .insert(stamp, is_logged);
+    }
+
+    fn record_task_trashed_write(
+        &mut self,
+        task_id: TaskId,
+        stamp: FieldStamp,
+        op: TaskTrashedDirectOp,
+    ) {
+        self.ensure_task_cascade_baseline(task_id);
+        self.heading_trash_journal
+            .tasks
+            .entry(task_id)
+            .or_default()
+            .trashed_writes
+            .insert(stamp, op);
+    }
+
+    fn record_heading_trash_op(
+        &mut self,
+        heading_id: HeadingId,
+        stamp: FieldStamp,
+        op: HeadingTrashOp,
+    ) {
+        self.heading_trash_journal
+            .heading_ops
+            .entry(heading_id)
+            .or_default()
+            .insert(stamp, op);
+    }
+
+    fn reconcile_heading_cascades(&mut self, heading_id: HeadingId) {
+        let mut candidate_ids: BTreeSet<TaskId> = BTreeSet::new();
+        for (&tid, task) in &self.workspace.tasks {
+            if matches!(
+                task.parent,
+                Some(TaskParent::Project {
+                    heading_id: Some(h),
+                    ..
+                }) if h == heading_id
+            ) {
+                candidate_ids.insert(tid);
+            }
+        }
+        if let Some(linked) = self.workspace.heading_trash_links.get(&heading_id) {
+            candidate_ids.extend(linked.iter().copied());
+        }
+        for (&tid, hist) in &self.heading_trash_journal.tasks {
+            if self.workspace.tasks.contains_key(&tid) && hist.touches_heading(heading_id) {
+                candidate_ids.insert(tid);
+            }
+        }
+        for tid in candidate_ids {
+            self.reconcile_task_heading_cascades(tid);
+        }
+    }
+
+    fn reconcile_task_heading_cascades(&mut self, task_id: TaskId) {
+        if !self.workspace.tasks.contains_key(&task_id) {
+            return;
+        }
+        self.ensure_task_cascade_baseline(task_id);
+        let Some(hist) = self.heading_trash_journal.tasks.get(&task_id).cloned() else {
+            return;
+        };
+
+        let mut touched_headings: BTreeSet<HeadingId> = BTreeSet::new();
+        if let Some(init) = &hist.initial {
+            if let Some(TaskParent::Project {
+                heading_id: Some(h),
+                ..
+            }) = init.parent
+            {
+                touched_headings.insert(h);
+            }
+            if let Some(h) = init.linked_heading {
+                touched_headings.insert(h);
+            }
+        }
+        for parent in hist.parent_writes.values() {
+            if let Some(TaskParent::Project {
+                heading_id: Some(h),
+                ..
+            }) = parent
+            {
+                touched_headings.insert(*h);
+            }
+        }
+
+        let has_relevant_heading_ops = touched_headings
+            .iter()
+            .any(|h| self.heading_trash_journal.heading_ops.contains_key(h));
+        let has_initial_link = hist
+            .initial
+            .as_ref()
+            .is_some_and(|i| i.linked_heading.is_some());
+        let has_existing_link = self
+            .workspace
+            .heading_trash_links
+            .values()
+            .any(|ids| ids.contains(&task_id));
+        if !has_relevant_heading_ops && !has_initial_link && !has_existing_link {
+            return;
+        }
+
+        enum ReplayStep {
+            DirectTask {
+                parent: Option<Option<TaskParent>>,
+                is_open: Option<bool>,
+                is_logged: Option<bool>,
+                trashed: Option<TaskTrashedDirectOp>,
+            },
+            HeadingOp {
+                heading_id: HeadingId,
+                op: HeadingTrashOp,
+            },
+        }
+
+        let mut timeline: BTreeMap<FieldStamp, ReplayStep> = BTreeMap::new();
+        for (&stamp, &parent) in &hist.parent_writes {
+            timeline
+                .entry(stamp)
+                .and_modify(|step| {
+                    if let ReplayStep::DirectTask { parent: p, .. } = step {
+                        *p = Some(parent);
+                    }
+                })
+                .or_insert(ReplayStep::DirectTask {
+                    parent: Some(parent),
+                    is_open: None,
+                    is_logged: None,
+                    trashed: None,
+                });
+        }
+        for (&stamp, &is_open) in &hist.lifecycle_open_writes {
+            timeline
+                .entry(stamp)
+                .and_modify(|step| {
+                    if let ReplayStep::DirectTask { is_open: o, .. } = step {
+                        *o = Some(is_open);
+                    }
+                })
+                .or_insert(ReplayStep::DirectTask {
+                    parent: None,
+                    is_open: Some(is_open),
+                    is_logged: None,
+                    trashed: None,
+                });
+        }
+        for (&stamp, &is_logged) in &hist.logged_writes {
+            timeline
+                .entry(stamp)
+                .and_modify(|step| {
+                    if let ReplayStep::DirectTask { is_logged: l, .. } = step {
+                        *l = Some(is_logged);
+                    }
+                })
+                .or_insert(ReplayStep::DirectTask {
+                    parent: None,
+                    is_open: None,
+                    is_logged: Some(is_logged),
+                    trashed: None,
+                });
+        }
+        for (&stamp, &trashed) in &hist.trashed_writes {
+            timeline
+                .entry(stamp)
+                .and_modify(|step| {
+                    if let ReplayStep::DirectTask { trashed: t, .. } = step {
+                        *t = Some(trashed);
+                    }
+                })
+                .or_insert(ReplayStep::DirectTask {
+                    parent: None,
+                    is_open: None,
+                    is_logged: None,
+                    trashed: Some(trashed),
+                });
+        }
+        for hid in &touched_headings {
+            if let Some(ops) = self.heading_trash_journal.heading_ops.get(hid) {
+                for (&stamp, &op) in ops {
+                    timeline.insert(
+                        stamp,
+                        ReplayStep::HeadingOp {
+                            heading_id: *hid,
+                            op,
+                        },
+                    );
+                }
+            }
+        }
+
+        let (
+            mut cur_parent,
+            mut parent_stamp,
+            mut cur_open,
+            mut cur_logged,
+            mut cur_trashed,
+            mut trashed_stamp,
+            mut linked_heading,
+            init_parent_stamp,
+            init_lifecycle_stamp,
+            init_logged_stamp,
+            init_trashed_stamp,
+        ) = if let Some(init) = &hist.initial {
+            (
+                init.parent,
+                init.parent_stamp,
+                init.is_open,
+                init.is_logged,
+                init.trashed_at,
+                init.trashed_stamp,
+                init.linked_heading,
+                init.parent_stamp,
+                init.lifecycle_stamp,
+                init.logged_stamp,
+                init.trashed_stamp,
+            )
+        } else {
+            (
+                None, None, true, false, None, None, None, None, None, None, None,
+            )
+        };
+        let mut cascade_updated_meta: Option<(FieldStamp, UserId)> = None;
+
+        for (step_stamp, step) in timeline {
+            match step {
+                ReplayStep::DirectTask {
+                    parent,
+                    is_open,
+                    is_logged,
+                    trashed,
+                } => {
+                    if let Some(p) = parent
+                        && init_parent_stamp.is_none_or(|s| step_stamp > s)
+                    {
+                        cur_parent = p;
+                        parent_stamp = Some(step_stamp);
+                    }
+                    if let Some(open) = is_open
+                        && init_lifecycle_stamp.is_none_or(|s| step_stamp > s)
+                    {
+                        cur_open = open;
+                    }
+                    if let Some(logged) = is_logged
+                        && init_logged_stamp.is_none_or(|s| step_stamp > s)
+                    {
+                        cur_logged = logged;
+                    }
+                    if let Some(trash_op) = trashed
+                        && init_trashed_stamp.is_none_or(|s| step_stamp > s)
+                    {
+                        match trash_op {
+                            TaskTrashedDirectOp::Initial => {
+                                if trashed_stamp.is_none() {
+                                    cur_trashed = None;
+                                    trashed_stamp = Some(step_stamp);
+                                }
+                            }
+                            TaskTrashedDirectOp::Trash(ts) => {
+                                if cur_trashed.is_none() {
+                                    cur_trashed = Some(ts);
+                                    linked_heading = None;
+                                }
+                                trashed_stamp = Some(step_stamp);
+                            }
+                            TaskTrashedDirectOp::Restore => {
+                                cur_trashed = None;
+                                trashed_stamp = Some(step_stamp);
+                                linked_heading = None;
+                            }
+                        }
+                    }
+                }
+                ReplayStep::HeadingOp { heading_id, op } => match op {
+                    HeadingTrashOp::Trash {
+                        project_id,
+                        trash_open_tasks,
+                        actor,
+                    } => {
+                        let under_h = matches!(
+                            cur_parent,
+                            Some(TaskParent::Project {
+                                heading_id: Some(h),
+                                ..
+                            }) if h == heading_id
+                        );
+                        let eligible = under_h && cur_trashed.is_none() && !cur_logged && cur_open;
+                        if eligible {
+                            if trash_open_tasks {
+                                if init_trashed_stamp.is_none_or(|s| step_stamp > s) {
+                                    cur_trashed = Some(step_stamp.timestamp_ms);
+                                    trashed_stamp = Some(step_stamp);
+                                    linked_heading = Some(heading_id);
+                                    cascade_updated_meta = Some((step_stamp, actor));
+                                }
+                            } else if init_parent_stamp.is_none_or(|s| step_stamp > s) {
+                                cur_parent = Some(TaskParent::Project {
+                                    project_id,
+                                    heading_id: None,
+                                });
+                                parent_stamp = Some(step_stamp);
+                                cascade_updated_meta = Some((step_stamp, actor));
+                            }
+                        }
+                    }
+                    HeadingTrashOp::Restore { actor } => {
+                        if linked_heading == Some(heading_id)
+                            && init_trashed_stamp.is_none_or(|s| step_stamp > s)
+                        {
+                            linked_heading = None;
+                            let under_h = matches!(
+                                cur_parent,
+                                Some(TaskParent::Project {
+                                    heading_id: Some(h),
+                                    ..
+                                }) if h == heading_id
+                            );
+                            if cur_trashed.is_some() && under_h {
+                                cur_trashed = None;
+                                trashed_stamp = Some(step_stamp);
+                                cascade_updated_meta = Some((step_stamp, actor));
+                            }
+                        }
+                    }
+                    HeadingTrashOp::Purged => {
+                        if linked_heading == Some(heading_id) {
+                            linked_heading = None;
+                        }
+                    }
+                },
+            }
+        }
+
+        let tu = Uuid::from(task_id);
+        let is_purged = self.is_purged(EntityKind::Task, tu);
+        if let Some(task) = self.workspace.tasks.get_mut(&task_id) {
+            task.parent = cur_parent;
+            if let Some(ps) = parent_stamp {
+                self.field_clocks
+                    .insert((EntityKind::Task, tu, FieldKey::Parent), ps);
+            }
+            task.trashed_at = cur_trashed;
+            if let Some(ts) = trashed_stamp {
+                self.field_clocks
+                    .insert((EntityKind::Task, tu, FieldKey::TrashedAt), ts);
+            }
+            let effective_updated_meta = match (hist.direct_updated_meta, cascade_updated_meta) {
+                (Some(d), Some(c)) => Some(if c.0 > d.0 { c } else { d }),
+                (Some(d), None) => Some(d),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            if let Some((um_stamp, um_actor)) = effective_updated_meta {
+                task.updated_at = um_stamp.timestamp_ms;
+                task.updated_by = um_actor;
+                self.field_clocks
+                    .insert((EntityKind::Task, tu, FieldKey::UpdatedMeta), um_stamp);
+            }
+        }
+        if !is_purged {
+            if let Some(trashed_at) = cur_trashed {
+                let hlc = trashed_stamp
+                    .map(FieldStamp::hlc)
+                    .unwrap_or_else(|| HlcTimestamp::from_timestamp(trashed_at, 0, 0));
+                self.tombstones.insert(
+                    (EntityKind::Task, tu),
+                    TombstoneRecord {
+                        trashed_at: Some(trashed_at),
+                        purged_at: None,
+                        tombstone_hlc: hlc,
+                    },
+                );
+            } else {
+                self.tombstones.remove(&(EntityKind::Task, tu));
+            }
+        }
+
+        for links in self.workspace.heading_trash_links.values_mut() {
+            links.retain(|&id| id != task_id);
+        }
+        if let Some(hid) = linked_heading {
+            let entry = self.workspace.heading_trash_links.entry(hid).or_default();
+            if let Err(idx) = entry.binary_search(&task_id) {
+                entry.insert(idx, task_id);
+            }
         }
         self.workspace
             .heading_trash_links
@@ -1194,6 +1804,7 @@ fn apply_action_field_merge(
                     actor,
                     "viewer role cannot mutate existing shared task",
                 )?;
+                state.ensure_task_cascade_baseline(*task_id);
                 // Concurrent creation with identical UUID: merge fields deterministically.
                 if state.lww_wins(EntityKind::Task, tid, FieldKey::Title, stamp) {
                     existing.title = trimmed.to_string();
@@ -1235,6 +1846,8 @@ fn apply_action_field_merge(
                 }
                 state.apply_task_updated_meta(&mut existing, stamp, actor);
                 state.workspace.tasks.insert(*task_id, existing);
+                state.record_task_parent_write(*task_id, stamp, *parent);
+                state.reconcile_task_heading_cascades(*task_id);
                 return Ok(merge_res.had_conflict);
             }
 
@@ -1264,6 +1877,8 @@ fn apply_action_field_merge(
             state
                 .note_states
                 .insert((EntityKind::Task, tid), NoteMergeState::new(notes.clone()));
+            state.record_task_created(*task_id, stamp, actor, *parent);
+            state.reconcile_task_heading_cascades(*task_id);
             Ok(false)
         }
 
@@ -1522,6 +2137,7 @@ fn apply_action_field_merge(
                 "viewer role cannot move task into shared container",
             )?;
 
+            state.ensure_task_cascade_baseline(*task_id);
             if state.lww_wins(EntityKind::Task, tid, FieldKey::Parent, stamp) {
                 task.parent = *parent;
             }
@@ -1530,6 +2146,8 @@ fn apply_action_field_merge(
             }
             state.apply_task_updated_meta(&mut task, stamp, actor);
             state.workspace.tasks.insert(*task_id, task);
+            state.record_task_parent_write(*task_id, stamp, *parent);
+            state.reconcile_task_heading_cascades(*task_id);
             Ok(false)
         }
 
@@ -1551,19 +2169,24 @@ fn apply_action_field_merge(
                 "viewer role cannot complete shared task",
             )?;
 
+            state.ensure_task_cascade_baseline(*task_id);
             if state.lww_wins(EntityKind::Task, tid, FieldKey::Lifecycle, stamp) {
                 task.lifecycle = LifecycleState::Completed {
                     at: meta.timestamp_ms,
                 };
                 task.completed_by = Some(*completed_by);
             }
-            if state.workspace.logging_policy == LoggingPolicy::Immediate
-                && state.lww_wins(EntityKind::Task, tid, FieldKey::LoggedAt, stamp)
-            {
+            let immediate_log = state.workspace.logging_policy == LoggingPolicy::Immediate;
+            if immediate_log && state.lww_wins(EntityKind::Task, tid, FieldKey::LoggedAt, stamp) {
                 task.logged_at = Some(meta.timestamp_ms);
             }
             state.apply_task_updated_meta(&mut task, stamp, actor);
             state.workspace.tasks.insert(*task_id, task);
+            state.record_task_lifecycle_write(*task_id, stamp, false);
+            if immediate_log {
+                state.record_task_logged_write(*task_id, stamp, true);
+            }
+            state.reconcile_task_heading_cascades(*task_id);
             Ok(false)
         }
 
@@ -1582,19 +2205,24 @@ fn apply_action_field_merge(
                 "viewer role cannot cancel shared task",
             )?;
 
+            state.ensure_task_cascade_baseline(*task_id);
             if state.lww_wins(EntityKind::Task, tid, FieldKey::Lifecycle, stamp) {
                 task.lifecycle = LifecycleState::Canceled {
                     at: meta.timestamp_ms,
                 };
                 task.completed_by = None;
             }
-            if state.workspace.logging_policy == LoggingPolicy::Immediate
-                && state.lww_wins(EntityKind::Task, tid, FieldKey::LoggedAt, stamp)
-            {
+            let immediate_log = state.workspace.logging_policy == LoggingPolicy::Immediate;
+            if immediate_log && state.lww_wins(EntityKind::Task, tid, FieldKey::LoggedAt, stamp) {
                 task.logged_at = Some(meta.timestamp_ms);
             }
             state.apply_task_updated_meta(&mut task, stamp, actor);
             state.workspace.tasks.insert(*task_id, task);
+            state.record_task_lifecycle_write(*task_id, stamp, false);
+            if immediate_log {
+                state.record_task_logged_write(*task_id, stamp, true);
+            }
+            state.reconcile_task_heading_cascades(*task_id);
             Ok(false)
         }
 
@@ -1613,6 +2241,7 @@ fn apply_action_field_merge(
                 "viewer role cannot reopen shared task",
             )?;
 
+            state.ensure_task_cascade_baseline(*task_id);
             if state.lww_wins(EntityKind::Task, tid, FieldKey::Lifecycle, stamp) {
                 task.lifecycle = LifecycleState::Open;
                 task.completed_by = None;
@@ -1622,6 +2251,9 @@ fn apply_action_field_merge(
             }
             state.apply_task_updated_meta(&mut task, stamp, actor);
             state.workspace.tasks.insert(*task_id, task);
+            state.record_task_lifecycle_write(*task_id, stamp, true);
+            state.record_task_logged_write(*task_id, stamp, false);
+            state.reconcile_task_heading_cascades(*task_id);
             Ok(false)
         }
 
@@ -1677,12 +2309,15 @@ fn apply_action_field_merge(
 
             for task_id in task_ids {
                 let tid = Uuid::from(task_id);
+                state.ensure_task_cascade_baseline(task_id);
                 let mut task = state.workspace.tasks[&task_id].clone();
                 if state.lww_wins(EntityKind::Task, tid, FieldKey::LoggedAt, stamp) {
                     task.logged_at = Some(meta.timestamp_ms);
                 }
                 state.apply_task_updated_meta(&mut task, stamp, actor);
                 state.workspace.tasks.insert(task_id, task);
+                state.record_task_logged_write(task_id, stamp, true);
+                state.reconcile_task_heading_cascades(task_id);
             }
             for project_id in project_ids {
                 let pid = Uuid::from(project_id);
@@ -1711,6 +2346,7 @@ fn apply_action_field_merge(
                 "viewer role cannot trash shared task",
             )?;
 
+            state.ensure_task_cascade_baseline(*task_id);
             if state.lww_wins(EntityKind::Task, tid, FieldKey::TrashedAt, stamp) {
                 task.trashed_at = Some(meta.timestamp_ms);
                 state.tombstones.insert(
@@ -1721,16 +2357,15 @@ fn apply_action_field_merge(
                         tombstone_hlc: stamp.hlc(),
                     },
                 );
-                for links in state.workspace.heading_trash_links.values_mut() {
-                    links.retain(|&id| id != *task_id);
-                }
-                state
-                    .workspace
-                    .heading_trash_links
-                    .retain(|_, ids| !ids.is_empty());
             }
             state.apply_task_updated_meta(&mut task, stamp, actor);
             state.workspace.tasks.insert(*task_id, task);
+            state.record_task_trashed_write(
+                *task_id,
+                stamp,
+                TaskTrashedDirectOp::Trash(meta.timestamp_ms),
+            );
+            state.reconcile_task_heading_cascades(*task_id);
             Ok(false)
         }
 
@@ -1749,6 +2384,7 @@ fn apply_action_field_merge(
                 "viewer role cannot restore shared task",
             )?;
 
+            state.ensure_task_cascade_baseline(*task_id);
             if state.lww_wins(EntityKind::Task, tid, FieldKey::TrashedAt, stamp) {
                 task.trashed_at = None;
                 state.tombstones.remove(&(EntityKind::Task, tid));
@@ -1762,6 +2398,8 @@ fn apply_action_field_merge(
             }
             state.apply_task_updated_meta(&mut task, stamp, actor);
             state.workspace.tasks.insert(*task_id, task);
+            state.record_task_trashed_write(*task_id, stamp, TaskTrashedDirectOp::Restore);
+            state.reconcile_task_heading_cascades(*task_id);
             Ok(false)
         }
 
@@ -1838,6 +2476,7 @@ fn apply_action_field_merge(
                         .remove(hid)
                         .and_then(|h| h.trashed_at);
                     state.workspace.heading_trash_links.remove(hid);
+                    state.record_heading_trash_op(*hid, stamp, HeadingTrashOp::Purged);
                     let hu = Uuid::from(*hid);
                     state.workspace.order_entries.retain(|&(ctx, item_id), _| {
                         item_id != hu && ctx != OrderContext::Heading(*hid)
@@ -1875,12 +2514,14 @@ fn apply_action_field_merge(
                         );
                     } else if let Some(mut child) = state.workspace.tasks.get(&child_id).cloned() {
                         let cid = Uuid::from(child_id);
+                        state.ensure_task_cascade_baseline(child_id);
                         // Unconditionally detach any child task referencing a permanently purged project
                         // so no dangling parent pointer can remain regardless of parent clock ordering.
                         child.parent = None;
                         let _ = state.lww_wins(EntityKind::Task, cid, FieldKey::Parent, stamp);
                         state.apply_task_updated_meta(&mut child, stamp, actor);
                         state.workspace.tasks.insert(child_id, child);
+                        state.record_task_parent_write(child_id, stamp, None);
                     }
                 }
 
@@ -1940,14 +2581,17 @@ fn apply_action_field_merge(
                     if let Some(mut child) = state.workspace.tasks.get(&child_id).cloned()
                         && let Some(TaskParent::Project { project_id, .. }) = child.parent
                     {
-                        child.parent = Some(TaskParent::Project {
+                        state.ensure_task_cascade_baseline(child_id);
+                        let detached = Some(TaskParent::Project {
                             project_id,
                             heading_id: None,
                         });
+                        child.parent = detached;
                         let cid = Uuid::from(child_id);
                         let _ = state.lww_wins(EntityKind::Task, cid, FieldKey::Parent, stamp);
                         state.apply_task_updated_meta(&mut child, stamp, actor);
                         state.workspace.tasks.insert(child_id, child);
+                        state.record_task_parent_write(child_id, stamp, detached);
                     }
                 }
 
@@ -1995,6 +2639,7 @@ fn apply_action_field_merge(
 
                 state.workspace.headings.remove(&heading_id);
                 state.workspace.heading_trash_links.remove(&heading_id);
+                state.record_heading_trash_op(heading_id, stamp, HeadingTrashOp::Purged);
                 state.workspace.order_entries.retain(|&(ctx, item_id), _| {
                     item_id != hid && ctx != OrderContext::Heading(heading_id)
                 });
@@ -2651,89 +3296,22 @@ fn apply_action_field_merge(
                         tombstone_hlc: stamp.hlc(),
                     },
                 );
-
-                let mut child_task_ids: Vec<TaskId> = state
-                    .workspace
-                    .tasks
-                    .values()
-                    .filter(|t| {
-                        let tu = Uuid::from(t.id);
-                        let under_heading = matches!(
-                            t.parent,
-                            Some(TaskParent::Project {
-                                heading_id: Some(h),
-                                ..
-                            }) if h == *heading_id
-                        );
-                        if !under_heading {
-                            return false;
-                        }
-                        let parent_newer = state
-                            .current_stamp(EntityKind::Task, tu, FieldKey::Parent)
-                            .is_some_and(|s| s > stamp);
-                        if parent_newer {
-                            return false;
-                        }
-                        let logged_before_or_at_stamp = t.is_logged()
-                            && !state
-                                .current_stamp(EntityKind::Task, tu, FieldKey::LoggedAt)
-                                .is_some_and(|s| s > stamp);
-                        !logged_before_or_at_stamp
-                    })
-                    .map(|t| t.id)
-                    .collect();
-                child_task_ids.sort();
-
-                if *trash_open_tasks {
-                    let mut cascaded = Vec::new();
-                    for tid in child_task_ids {
-                        let tu = Uuid::from(tid);
-                        if state.lww_wins(EntityKind::Task, tu, FieldKey::TrashedAt, stamp)
-                            && let Some(mut task) = state.workspace.tasks.get(&tid).cloned()
-                        {
-                            task.trashed_at = Some(meta.timestamp_ms);
-                            state.tombstones.insert(
-                                (EntityKind::Task, tu),
-                                TombstoneRecord {
-                                    trashed_at: Some(meta.timestamp_ms),
-                                    purged_at: None,
-                                    tombstone_hlc: stamp.hlc(),
-                                },
-                            );
-                            state.apply_task_updated_meta(&mut task, stamp, actor);
-                            state.workspace.tasks.insert(tid, task);
-                            cascaded.push(tid);
-                        }
-                    }
-                    if cascaded.is_empty() {
-                        state.workspace.heading_trash_links.remove(heading_id);
-                    } else {
-                        state
-                            .workspace
-                            .heading_trash_links
-                            .insert(*heading_id, cascaded);
-                    }
-                } else {
-                    state.workspace.heading_trash_links.remove(heading_id);
-                    for tid in child_task_ids {
-                        let tu = Uuid::from(tid);
-                        if state.lww_wins(EntityKind::Task, tu, FieldKey::Parent, stamp)
-                            && let Some(mut task) = state.workspace.tasks.get(&tid).cloned()
-                        {
-                            task.parent = Some(TaskParent::Project {
-                                project_id,
-                                heading_id: None,
-                            });
-                            state.apply_task_updated_meta(&mut task, stamp, actor);
-                            state.workspace.tasks.insert(tid, task);
-                        }
-                    }
-                }
             }
             if state.lww_wins(EntityKind::Heading, hid, FieldKey::UpdatedMeta, stamp) {
                 heading.updated_at = stamp.timestamp_ms;
             }
             state.workspace.headings.insert(*heading_id, heading);
+
+            state.record_heading_trash_op(
+                *heading_id,
+                stamp,
+                HeadingTrashOp::Trash {
+                    project_id,
+                    trash_open_tasks: *trash_open_tasks,
+                    actor,
+                },
+            );
+            state.reconcile_heading_cascades(*heading_id);
             Ok(false)
         }
 
@@ -2755,33 +3333,14 @@ fn apply_action_field_merge(
             if state.lww_wins(EntityKind::Heading, hid, FieldKey::TrashedAt, stamp) {
                 heading.trashed_at = None;
                 state.tombstones.remove(&(EntityKind::Heading, hid));
-
-                if let Some(linked_ids) = state.workspace.heading_trash_links.remove(heading_id) {
-                    for tid in linked_ids {
-                        let tu = Uuid::from(tid);
-                        if let Some(mut task) = state.workspace.tasks.get(&tid).cloned()
-                            && task.is_trashed()
-                            && matches!(
-                                task.parent,
-                                Some(TaskParent::Project {
-                                    heading_id: Some(h),
-                                    ..
-                                }) if h == *heading_id
-                            )
-                            && state.lww_wins(EntityKind::Task, tu, FieldKey::TrashedAt, stamp)
-                        {
-                            task.trashed_at = None;
-                            state.tombstones.remove(&(EntityKind::Task, tu));
-                            state.apply_task_updated_meta(&mut task, stamp, actor);
-                            state.workspace.tasks.insert(tid, task);
-                        }
-                    }
-                }
             }
             if state.lww_wins(EntityKind::Heading, hid, FieldKey::UpdatedMeta, stamp) {
                 heading.updated_at = stamp.timestamp_ms;
             }
             state.workspace.headings.insert(*heading_id, heading);
+
+            state.record_heading_trash_op(*heading_id, stamp, HeadingTrashOp::Restore { actor });
+            state.reconcile_heading_cascades(*heading_id);
             Ok(false)
         }
 
