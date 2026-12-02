@@ -15,9 +15,9 @@ use opending_core::wire::{
 };
 use opending_core::{
     ActorCapabilities, ActorId, ActorType, Area, AreaId, ChecklistItem, DomainAction, ExternalRef,
-    FieldPatch, Heading, OpId, OrderContext, OrderEntry, Project, ProjectId, PurgeTarget, Reminder,
-    RepeatTemplate, ShareGrant, ShareRole, ShareScope, Snapshot, Tag, TagTarget, Task, TaskId,
-    TaskParent, Timestamp, UserId, UserTaskPlan, WorkspaceState,
+    FieldPatch, Heading, HeadingId, OpId, OrderContext, OrderEntry, Project, ProjectId,
+    PurgeTarget, Reminder, RepeatTemplate, ShareGrant, ShareRole, ShareScope, Snapshot, Tag,
+    TagTarget, Task, TaskId, TaskParent, Timestamp, UserId, UserTaskPlan, WorkspaceState,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -28,7 +28,7 @@ use crate::auth::{AuthContext, Scope};
 use crate::db::{FieldClock, NewSyncOp, Repository, SyncOpStatus};
 use crate::observability::MetricsRegistry;
 use crate::realtime::{
-    LiveDeltaEvent, RealtimeHub, is_op_visible_to_user, is_personal_plan_action,
+    LiveDeltaEvent, PresenceEntityKind, RealtimeHub, is_op_visible_to_user, is_personal_plan_action,
 };
 use crate::sharing::{
     AclService, AssigneeResource, EntityRef, ResourceType, ScopeRevokedEvent, SharingService,
@@ -53,6 +53,10 @@ pub const SCOPE_REVOKED_ENTITY_TYPE: &str = "scope_revoked";
 
 /// Sentinel field name stored in `entity_field_clocks` to persist permanent purge tombstones.
 const PURGED_AT_FIELD_NAME: &str = "__purged_at";
+
+/// Sentinel field prefix stored in `entity_field_clocks` alongside [`PURGED_AT_FIELD_NAME`]
+/// to record the owning project of a purged heading for post-purge ACL enforcement.
+const PURGED_PROJECT_FIELD_PREFIX: &str = "__purged_project:";
 
 /// Maximum number of `op_id -> server_seq` entries kept in the in-memory fast-path dedup cache.
 const OP_CACHE_MAX_ENTRIES: usize = 50_000;
@@ -103,6 +107,9 @@ pub struct SyncSnapshotResponse {
     pub order_entries: Vec<OrderEntry>,
     /// Share grants on containers authorized for the authenticated user.
     pub shares: Vec<ShareGrant>,
+    /// Cascade-trashed task IDs linked to authorized trashed headings (for restore-with-tasks).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
     /// Highest server sequence number at snapshot time.
     pub latest_seq: u64,
     /// Current compaction watermark sequence (`0` when uncompacted).
@@ -525,6 +532,23 @@ impl SyncService {
             );
         }
 
+        // Collect cascade-trash links strictly for authorized trashed headings and authorized tasks.
+        let mut heading_trash_links = BTreeMap::new();
+        for heading in &headings {
+            if heading.trashed_at.is_some() {
+                let linked: Vec<TaskId> = self
+                    .repo
+                    .list_heading_trash_links(heading.id)
+                    .await?
+                    .into_iter()
+                    .filter(|tid| tasks_map.contains_key(tid))
+                    .collect();
+                if !linked.is_empty() {
+                    heading_trash_links.insert(heading.id, linked);
+                }
+            }
+        }
+
         let latest_seq = self.repo.latest_server_seq().await?.max(0) as u64;
         let compaction_watermark = self
             .effective_compaction_watermark(&authorized_scopes)
@@ -547,6 +571,7 @@ impl SyncService {
             user_task_plans,
             order_entries,
             shares,
+            heading_trash_links,
             latest_seq,
             compaction_watermark,
             server_time_ms: now_timestamp(),
@@ -695,6 +720,7 @@ impl SyncService {
         let mut rejected = Vec::new();
         let mut acks = Vec::with_capacity(req.ops.len());
         let mut fanout_items: Vec<(Vec<String>, ServerOpRecord)> = Vec::new();
+        let mut cascade_trashed_task_ids: Vec<TaskId> = Vec::new();
 
         for envelope in req.ops {
             let op_id = envelope.op_id;
@@ -772,6 +798,21 @@ impl SyncService {
                 }
                 _ => None,
             };
+            let old_heading_project = match &envelope.action {
+                DomainAction::PurgeTrashed {
+                    target: PurgeTarget::Heading(heading_id),
+                } => match self.repo.get_heading(*heading_id).await? {
+                    Some(h) => Some(h.project_id),
+                    None => self.purged_heading_project(*heading_id).await?,
+                },
+                DomainAction::TrashHeading { heading_id, .. }
+                | DomainAction::RestoreHeading { heading_id } => self
+                    .repo
+                    .get_heading(*heading_id)
+                    .await?
+                    .map(|h| h.project_id),
+                _ => None,
+            };
 
             let mut sync_state = self
                 .hydrate_sync_state_for_action(auth.user_id, &envelope.action)
@@ -821,6 +862,7 @@ impl SyncService {
                     &envelope.action,
                     &sync_state.workspace,
                     old_task_parent,
+                    old_heading_project,
                 )
                 .await?;
 
@@ -870,6 +912,7 @@ impl SyncService {
                     )
                     .await?;
                     self.persist_field_clock_diff(
+                        &before_workspace,
                         &before_clocks,
                         &sync_state.field_clocks,
                         &before_tombstones,
@@ -879,6 +922,19 @@ impl SyncService {
                     )
                     .await?;
                     self.save_cached_note_states(&sync_state);
+
+                    if matches!(envelope.action, DomainAction::TrashHeading { .. }) {
+                        for (&tid, after_task) in &sync_state.workspace.tasks {
+                            if after_task.trashed_at.is_some()
+                                && before_workspace
+                                    .tasks
+                                    .get(&tid)
+                                    .is_none_or(|b| b.trashed_at.is_none())
+                            {
+                                cascade_trashed_task_ids.push(tid);
+                            }
+                        }
+                    }
 
                     // 10. If UpdateProject moved a project out of a shared Area, emit ScopeRevoked.
                     if let Some((project_id, old_area_id)) = old_project_area {
@@ -935,6 +991,16 @@ impl SyncService {
             );
             if let Some(hook) = &self.post_commit_hook {
                 Arc::clone(hook).on_committed(scopes, record);
+            }
+        }
+        if !cascade_trashed_task_ids.is_empty() {
+            let now_ms = now_timestamp();
+            for tid in cascade_trashed_task_ids {
+                self.realtime.invalidate_entity_presence(
+                    PresenceEntityKind::Task,
+                    &tid.to_string(),
+                    now_ms,
+                );
             }
         }
 
@@ -1225,6 +1291,110 @@ impl SyncService {
         Ok(tasks)
     }
 
+    async fn purged_heading_project(
+        &self,
+        heading_id: HeadingId,
+    ) -> Result<Option<ProjectId>, SyncError> {
+        let clocks = self
+            .repo
+            .get_field_clocks(EntityKind::Heading.as_str(), &heading_id.to_string())
+            .await?;
+        Ok(clocks.iter().find_map(|clock| {
+            clock
+                .field_name
+                .strip_prefix(PURGED_PROJECT_FIELD_PREFIX)
+                .and_then(|raw| ProjectId::from_str(raw).ok())
+        }))
+    }
+
+    async fn has_writable_heading_op_history(
+        &self,
+        user_id: UserId,
+        heading_id: HeadingId,
+    ) -> Result<bool, SyncError> {
+        let scopes = self.acl.resolve_authorized_scopes(user_id).await?;
+        let hid_str = heading_id.to_string();
+        let mut cursor: i64 = 0;
+        loop {
+            let batch = self.repo.pull_sync_ops(cursor, &scopes, 500).await?;
+            if batch.is_empty() {
+                return Ok(false);
+            }
+            for rec in &batch {
+                if rec.entity_type == EntityKind::Heading.as_str()
+                    && rec.entity_id == hid_str
+                    && let Some(raw_pid) = rec.scope_key.strip_prefix("project:")
+                    && let Ok(pid) = ProjectId::from_str(raw_pid)
+                    && self
+                        .acl
+                        .can_write_shared(user_id, EntityRef::Project(pid))
+                        .await?
+                {
+                    return Ok(true);
+                }
+                cursor = cursor.max(rec.server_seq);
+            }
+            if batch.len() < 500 {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Authorizes write/purge actions targeting a heading that no longer exists in `headings`.
+    ///
+    /// - If no `__purged_at` tombstone exists, returns `Ok(Ok(()))` so `apply_remote_op` emits its
+    ///   standard `not_found` error.
+    /// - If a purge tombstone exists, verifies that `user_id` currently has write access to the
+    ///   heading's owning project (recorded via `__purged_project:<pid>` or authorized op history,
+    ///   falling back to the purging actor only when the owning project itself was also purged).
+    /// - Unauthorized callers (outsiders, viewers, or revoked members) receive the exact same
+    ///   `not_found` error as an unknown heading — eliminating any `Applied` or `tombstone_conflict`
+    ///   existence oracle while preserving idempotent purges and `tombstone_conflict` for authorized
+    ///   project editors/owners.
+    async fn authorize_purged_heading_write(
+        &self,
+        user_id: UserId,
+        heading_id: HeadingId,
+    ) -> Result<Result<(), ApiError>, SyncError> {
+        let clocks = self
+            .repo
+            .get_field_clocks(EntityKind::Heading.as_str(), &heading_id.to_string())
+            .await?;
+
+        let Some(purged_clock) = clocks.iter().find(|c| c.field_name == PURGED_AT_FIELD_NAME)
+        else {
+            return Ok(Ok(()));
+        };
+
+        let recorded_project_id = clocks.iter().find_map(|c| {
+            c.field_name
+                .strip_prefix(PURGED_PROJECT_FIELD_PREFIX)
+                .and_then(|raw| ProjectId::from_str(raw).ok())
+        });
+
+        let authorized = if let Some(pid) = recorded_project_id {
+            if self.repo.get_project(pid).await?.is_some() {
+                self.acl
+                    .can_write_shared(user_id, EntityRef::Project(pid))
+                    .await?
+            } else {
+                purged_clock.actor_id == ActorId::from_uuid(user_id.as_uuid())
+            }
+        } else {
+            self.has_writable_heading_op_history(user_id, heading_id)
+                .await?
+        };
+
+        if authorized {
+            Ok(Ok(()))
+        } else {
+            Ok(Err(ApiError::new(
+                "not_found",
+                format!("heading not found: {heading_id}"),
+            )))
+        }
+    }
+
     /// Enforces server-side RBAC, container ownership, assignee validity, and
     /// `UserTaskPlan` isolation BEFORE `apply_remote_op` or `sync_ops` insertion.
     async fn authorize_op(
@@ -1441,16 +1611,21 @@ impl SyncService {
                     }
                 }
                 PurgeTarget::Heading(hid) => {
-                    if self.repo.get_heading(*hid).await?.is_some()
-                        && !self
+                    if self.repo.get_heading(*hid).await?.is_some() {
+                        if !self
                             .acl
                             .can_write_shared(user_id, EntityRef::Heading(*hid))
                             .await?
+                        {
+                            return Ok(Err(ApiError::new(
+                                "permission_denied",
+                                "not authorized to purge heading in shared project",
+                            )));
+                        }
+                    } else if let Err(err) =
+                        self.authorize_purged_heading_write(user_id, *hid).await?
                     {
-                        return Ok(Err(ApiError::new(
-                            "permission_denied",
-                            "not authorized to purge heading in shared project",
-                        )));
+                        return Ok(Err(err));
                     }
                 }
             },
@@ -1650,16 +1825,22 @@ impl SyncService {
             | DomainAction::UnarchiveHeading { heading_id }
             | DomainAction::TrashHeading { heading_id, .. }
             | DomainAction::RestoreHeading { heading_id } => {
-                if self.repo.get_heading(*heading_id).await?.is_some()
-                    && !self
+                if self.repo.get_heading(*heading_id).await?.is_some() {
+                    if !self
                         .acl
                         .can_write_shared(user_id, EntityRef::Heading(*heading_id))
                         .await?
+                    {
+                        return Ok(Err(ApiError::new(
+                            "permission_denied",
+                            "not authorized to mutate heading in shared project",
+                        )));
+                    }
+                } else if let Err(err) = self
+                    .authorize_purged_heading_write(user_id, *heading_id)
+                    .await?
                 {
-                    return Ok(Err(ApiError::new(
-                        "permission_denied",
-                        "not authorized to mutate heading in shared project",
-                    )));
+                    return Ok(Err(err));
                 }
             }
 
@@ -1805,16 +1986,21 @@ impl SyncService {
                     }
                 }
                 OrderContext::Heading(hid) => {
-                    if self.repo.get_heading(*hid).await?.is_some()
-                        && !self
+                    if self.repo.get_heading(*hid).await?.is_some() {
+                        if !self
                             .acl
                             .can_write_shared(user_id, EntityRef::Heading(*hid))
                             .await?
+                        {
+                            return Ok(Err(ApiError::new(
+                                "permission_denied",
+                                "not authorized to reorder shared heading",
+                            )));
+                        }
+                    } else if let Err(err) =
+                        self.authorize_purged_heading_write(user_id, *hid).await?
                     {
-                        return Ok(Err(ApiError::new(
-                            "permission_denied",
-                            "not authorized to reorder shared heading",
-                        )));
+                        return Ok(Err(err));
                     }
                 }
                 OrderContext::Area(aid) => {
@@ -2180,6 +2366,10 @@ impl SyncService {
                         .await?;
                     for heading in self.repo.list_headings_by_project(*pid).await? {
                         clock_targets.insert((EntityKind::Heading, heading.id.as_uuid()));
+                        let linked = self.repo.list_heading_trash_links(heading.id).await?;
+                        if !linked.is_empty() {
+                            ws.heading_trash_links.insert(heading.id, linked);
+                        }
                         ws.headings.insert(heading.id, heading);
                     }
                     for task in self.repo.list_tasks_by_project(*pid, None, true).await? {
@@ -2197,6 +2387,83 @@ impl SyncService {
                         ws.headings.insert(heading.id, heading);
                         self.load_project_with_area(&mut ws, &mut clock_targets, pid)
                             .await?;
+                        for task in self
+                            .repo
+                            .list_tasks_by_project(pid, Some(*hid), true)
+                            .await?
+                        {
+                            clock_targets.insert((EntityKind::Task, task.id.as_uuid()));
+                            ws.tasks.insert(task.id, task);
+                        }
+                        let linked = self.repo.list_heading_trash_links(*hid).await?;
+                        if !linked.is_empty() {
+                            for &tid in &linked {
+                                if !ws.tasks.contains_key(&tid) {
+                                    self.load_task_with_ancestors(&mut ws, &mut clock_targets, tid)
+                                        .await?;
+                                } else {
+                                    clock_targets.insert((EntityKind::Task, tid.as_uuid()));
+                                }
+                            }
+                            ws.heading_trash_links.insert(*hid, linked);
+                        }
+                        for entry in self
+                            .repo
+                            .list_order_entries(user_id, OrderContext::Heading(*hid))
+                            .await?
+                        {
+                            ws.order_entries
+                                .insert((entry.context, entry.item_id), entry);
+                        }
+                        for entry in self
+                            .repo
+                            .list_order_entries(user_id, OrderContext::Project(pid))
+                            .await?
+                        {
+                            if entry.item_id == hid.as_uuid() {
+                                ws.order_entries
+                                    .insert((entry.context, entry.item_id), entry);
+                            }
+                        }
+                        let mut template_owners = BTreeSet::new();
+                        template_owners.insert(user_id);
+                        if let Some(project) = ws.projects.get(&pid) {
+                            template_owners.insert(project.created_by);
+                            if let Some(aid) = project.area_id {
+                                if let Some(area) = ws.areas.get(&aid) {
+                                    template_owners.insert(area.created_by);
+                                }
+                                for grant in self
+                                    .repo
+                                    .list_resource_shares(ShareScope::Area(aid))
+                                    .await?
+                                {
+                                    template_owners.insert(grant.user_id);
+                                }
+                            }
+                        }
+                        for grant in self
+                            .repo
+                            .list_resource_shares(ShareScope::Project(pid))
+                            .await?
+                        {
+                            template_owners.insert(grant.user_id);
+                        }
+                        for owner_id in template_owners {
+                            for tpl in self.repo.list_repeat_templates_by_owner(owner_id).await? {
+                                if matches!(
+                                    tpl.parent,
+                                    Some(TaskParent::Project {
+                                        heading_id: Some(h),
+                                        ..
+                                    }) if h == *hid
+                                ) {
+                                    clock_targets
+                                        .insert((EntityKind::RepeatTemplate, tpl.id.as_uuid()));
+                                    ws.repeat_templates.insert(tpl.id, tpl);
+                                }
+                            }
+                        }
                     }
                 }
             },
@@ -2266,8 +2533,16 @@ impl SyncService {
             }
             DomainAction::RenameHeading { heading_id, .. }
             | DomainAction::ArchiveHeading { heading_id }
-            | DomainAction::UnarchiveHeading { heading_id }
-            | DomainAction::TrashHeading { heading_id, .. }
+            | DomainAction::UnarchiveHeading { heading_id } => {
+                clock_targets.insert((EntityKind::Heading, heading_id.as_uuid()));
+                if let Some(heading) = self.repo.get_heading(*heading_id).await? {
+                    let pid = heading.project_id;
+                    ws.headings.insert(heading.id, heading);
+                    self.load_project_with_area(&mut ws, &mut clock_targets, pid)
+                        .await?;
+                }
+            }
+            DomainAction::TrashHeading { heading_id, .. }
             | DomainAction::RestoreHeading { heading_id } => {
                 clock_targets.insert((EntityKind::Heading, heading_id.as_uuid()));
                 if let Some(heading) = self.repo.get_heading(*heading_id).await? {
@@ -2275,6 +2550,26 @@ impl SyncService {
                     ws.headings.insert(heading.id, heading);
                     self.load_project_with_area(&mut ws, &mut clock_targets, pid)
                         .await?;
+                    for task in self
+                        .repo
+                        .list_tasks_by_project(pid, Some(*heading_id), true)
+                        .await?
+                    {
+                        clock_targets.insert((EntityKind::Task, task.id.as_uuid()));
+                        ws.tasks.insert(task.id, task);
+                    }
+                    let linked = self.repo.list_heading_trash_links(*heading_id).await?;
+                    if !linked.is_empty() {
+                        for &tid in &linked {
+                            if !ws.tasks.contains_key(&tid) {
+                                self.load_task_with_ancestors(&mut ws, &mut clock_targets, tid)
+                                    .await?;
+                            } else {
+                                clock_targets.insert((EntityKind::Task, tid.as_uuid()));
+                            }
+                        }
+                        ws.heading_trash_links.insert(*heading_id, linked);
+                    }
                 }
             }
             DomainAction::UpsertChecklistItem {
@@ -2584,6 +2879,14 @@ impl SyncService {
             ws.tasks.insert(task.id, task);
             self.load_parent_ancestors(ws, clock_targets, parent)
                 .await?;
+            if let Some(linked_hid) = self.repo.find_heading_trash_link_for_task(task_id).await?
+                && !ws.heading_trash_links.contains_key(&linked_hid)
+            {
+                let linked = self.repo.list_heading_trash_links(linked_hid).await?;
+                if !linked.is_empty() {
+                    ws.heading_trash_links.insert(linked_hid, linked);
+                }
+            }
         }
         Ok(())
     }
@@ -2709,6 +3012,20 @@ impl SyncService {
             }
         }
 
+        // Heading trash links (headings and tasks already upserted for FK integrity).
+        for (heading_id, task_ids) in &after.heading_trash_links {
+            if before.heading_trash_links.get(heading_id) != Some(task_ids) {
+                self.repo
+                    .set_heading_trash_links(*heading_id, task_ids)
+                    .await?;
+            }
+        }
+        for heading_id in before.heading_trash_links.keys() {
+            if !after.heading_trash_links.contains_key(heading_id) {
+                self.repo.clear_heading_trash_links(*heading_id).await?;
+            }
+        }
+
         // Checklist items.
         for (id, item) in &after.checklist_items {
             if before.checklist_items.get(id) != Some(item) {
@@ -2736,7 +3053,9 @@ impl SyncService {
         // Repeat templates.
         for (id, tpl) in &after.repeat_templates {
             if before.repeat_templates.get(id) != Some(tpl) {
-                self.repo.upsert_repeat_template(actor_id, tpl).await?;
+                self.repo
+                    .upsert_repeat_template(tpl.created_by, tpl)
+                    .await?;
             }
         }
         for id in before.repeat_templates.keys() {
@@ -2806,8 +3125,10 @@ impl SyncService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn persist_field_clock_diff(
         &self,
+        before_workspace: &WorkspaceState,
         before_clocks: &BTreeMap<(EntityKind, Uuid, FieldKey), FieldStamp>,
         after_clocks: &BTreeMap<(EntityKind, Uuid, FieldKey), FieldStamp>,
         before_tombstones: &BTreeMap<(EntityKind, Uuid), TombstoneRecord>,
@@ -2844,6 +3165,23 @@ impl SyncService {
                         actor_id,
                         op_id,
                     });
+                    if kind == EntityKind::Heading
+                        && let Some(heading) = before_workspace
+                            .headings
+                            .get(&HeadingId::from_uuid(entity_uuid))
+                    {
+                        updates.push(FieldClock {
+                            entity_type: kind.as_str().to_string(),
+                            entity_id: entity_uuid.to_string(),
+                            field_name: format!(
+                                "{PURGED_PROJECT_FIELD_PREFIX}{}",
+                                heading.project_id
+                            ),
+                            hlc_timestamp: purged_at,
+                            actor_id,
+                            op_id,
+                        });
+                    }
                 }
             }
         }
@@ -2864,6 +3202,7 @@ impl SyncService {
         action: &DomainAction,
         after: &WorkspaceState,
         old_task_parent: Option<TaskParent>,
+        old_heading_project: Option<ProjectId>,
     ) -> Result<OpRouting, SyncError> {
         let user_scope = user_scope_key(actor_id);
 
@@ -2989,12 +3328,21 @@ impl SyncService {
                         fanout_scopes: vec![pscope, user_scope],
                     })
                 }
-                PurgeTarget::Heading(hid) => Ok(OpRouting {
-                    scope_key: user_scope.clone(),
-                    entity_type: EntityKind::Heading.as_str().to_string(),
-                    entity_id: hid.to_string(),
-                    fanout_scopes: vec![user_scope],
-                }),
+                PurgeTarget::Heading(hid) => {
+                    let (scope_key, fanout_scopes) = match old_heading_project {
+                        Some(pid) => {
+                            let ps = project_scope_key(pid);
+                            (ps.clone(), vec![ps, user_scope])
+                        }
+                        None => (user_scope.clone(), vec![user_scope]),
+                    };
+                    Ok(OpRouting {
+                        scope_key,
+                        entity_type: EntityKind::Heading.as_str().to_string(),
+                        entity_id: hid.to_string(),
+                        fanout_scopes,
+                    })
+                }
             },
             DomainAction::ConvertTaskToProject { new_project_id, .. } => {
                 let pscope = project_scope_key(*new_project_id);
@@ -3058,7 +3406,11 @@ impl SyncService {
             | DomainAction::UnarchiveHeading { heading_id }
             | DomainAction::TrashHeading { heading_id, .. }
             | DomainAction::RestoreHeading { heading_id } => {
-                let pid = after.headings.get(heading_id).map(|h| h.project_id);
+                let pid = after
+                    .headings
+                    .get(heading_id)
+                    .map(|h| h.project_id)
+                    .or(old_heading_project);
                 let (scope_key, fanout) = match pid {
                     Some(p) => {
                         let ps = project_scope_key(p);

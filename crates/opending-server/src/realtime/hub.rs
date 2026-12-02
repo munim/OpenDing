@@ -1746,6 +1746,8 @@ fn collect_presence_invalidations(
             PurgeTarget::Project(project_id) => {
                 out.push((PresenceEntityKind::Project, project_id.to_string()));
             }
+            // Headings do not carry presence leases (`PresenceEntityKind` is `Task | Project`);
+            // cascade-trashed tasks from `TrashHeading` are invalidated by `SyncService::push`.
             PurgeTarget::Heading(_) => {}
         },
         DomainAction::UpdateProject {

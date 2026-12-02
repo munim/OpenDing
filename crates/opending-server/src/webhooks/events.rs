@@ -298,6 +298,13 @@ pub fn map_op_to_event(
                 "project_id": project_id,
             }),
         ),
+        DomainAction::CreateHeading { .. }
+        | DomainAction::RenameHeading { .. }
+        | DomainAction::ArchiveHeading { .. }
+        | DomainAction::UnarchiveHeading { .. }
+        | DomainAction::TrashHeading { .. }
+        | DomainAction::RestoreHeading { .. }
+        | DomainAction::PurgeTrashed { .. } => return None,
         _ => return None,
     };
 

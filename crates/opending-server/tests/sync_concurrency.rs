@@ -7,9 +7,9 @@ use opending_core::sync::{
 };
 use opending_core::wire::{OpEnvelope, PushOpStatus};
 use opending_core::{
-    ActorCapabilities, AreaId, CalendarDate, ChecklistItemId, DomainAction, FieldPatch,
-    OrderContext, OrderKey, PlanningBucket, ProcessingState, ProjectId, ShareRole, Snapshot,
-    TaskId, TaskParent, Timestamp, WorkspaceState,
+    ActorCapabilities, AreaId, CalendarDate, ChecklistItemId, DomainAction, FieldPatch, HeadingId,
+    OrderContext, OrderKey, PlanningBucket, ProcessingState, ProjectId, PurgeTarget, ShareRole,
+    Snapshot, TaskId, TaskParent, Timestamp, WorkspaceState,
 };
 use opending_server::realtime::LiveDeltaEvent;
 use opending_server::sharing::{CreateInviteInput, ResourceType, project_scope_key};
@@ -1763,4 +1763,353 @@ async fn scenario_4_scope_revoked_live_offline_and_area_move() {
         .await;
     assert_eq!(blocked_y.rejected.len(), 1);
     assert_eq!(blocked_y.rejected[0].code, "permission_denied");
+}
+
+#[tokio::test]
+async fn scenario_5_heading_trash_restore_and_purge_multi_client_sync_and_realtime() {
+    let server = TestServer::start().await;
+    let alice = server.register_user("alice").await;
+    let bob = server.register_user("bob").await;
+    let eve = server.register_user("eve").await;
+    let ts = 1_750_200_000_000_i64;
+
+    let project_id = ProjectId::new();
+    let h_detach = HeadingId::new();
+    let h_cascade = HeadingId::new();
+    let task_detach = TaskId::new();
+    let task_cascade = TaskId::new();
+
+    // Seed shared project, headings, and open tasks.
+    let seed = server
+        .push(
+            &alice.pat,
+            "alice-dev",
+            vec![
+                make_op(
+                    alice.id,
+                    ts,
+                    1,
+                    DomainAction::CreateProject {
+                        project_id,
+                        title: "Heading Sync Shared Project".to_string(),
+                        notes: String::new(),
+                        area_id: None,
+                        planning: PlanningBucket::Active,
+                        deadline: None,
+                        tag_ids: vec![],
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 1,
+                    2,
+                    DomainAction::CreateHeading {
+                        heading_id: h_detach,
+                        project_id,
+                        title: "Detach Section".to_string(),
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 2,
+                    3,
+                    DomainAction::CreateHeading {
+                        heading_id: h_cascade,
+                        project_id,
+                        title: "Cascade Section".to_string(),
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 3,
+                    4,
+                    DomainAction::CreateTask {
+                        task_id: task_detach,
+                        title: "Detach Task".to_string(),
+                        notes: String::new(),
+                        processing: ProcessingState::Processed,
+                        parent: Some(TaskParent::Project {
+                            project_id,
+                            heading_id: Some(h_detach),
+                        }),
+                        deadline: None,
+                        effort_minutes: None,
+                        assignee_id: None,
+                        source_url: None,
+                        tag_ids: vec![],
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 4,
+                    5,
+                    DomainAction::CreateTask {
+                        task_id: task_cascade,
+                        title: "Cascade Task".to_string(),
+                        notes: String::new(),
+                        processing: ProcessingState::Processed,
+                        parent: Some(TaskParent::Project {
+                            project_id,
+                            heading_id: Some(h_cascade),
+                        }),
+                        deadline: None,
+                        effort_minutes: None,
+                        assignee_id: None,
+                        source_url: None,
+                        tag_ids: vec![],
+                    },
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(seed.accepted_op_ids.len(), 5);
+
+    // Share project with Bob as Editor; Eve remains an outsider.
+    let (inv_status, inv_body) = server
+        .create_invite(
+            &alice.pat,
+            ResourceType::Project,
+            project_id.as_uuid(),
+            CreateInviteInput {
+                role: ShareRole::Editor,
+                email: None,
+                username: None,
+                max_uses: Some(1),
+                expires_in_secs: Some(3600),
+                expires_at: None,
+            },
+        )
+        .await;
+    assert_eq!(inv_status, StatusCode::CREATED);
+    let invite_token = inv_body["token"].as_str().expect("invite token");
+    let (accept_status, _) = server.accept_invite(&bob.pat, invite_token).await;
+    assert_eq!(accept_status, StatusCode::OK);
+
+    // Bootstrap client states from snapshots and open WS connections.
+    let alice_snap = server.snapshot(&alice.pat).await;
+    let bob_snap = server.snapshot(&bob.pat).await;
+    let mut alice_state = SyncState::from_workspace(opending_core::workspace_state_from_snapshot(
+        alice_snap.to_core_snapshot(),
+    ));
+    let mut bob_state = SyncState::from_workspace(opending_core::workspace_state_from_snapshot(
+        bob_snap.to_core_snapshot(),
+    ));
+    let alice_cursor = alice_snap.latest_seq;
+    let mut bob_cursor = bob_snap.latest_seq;
+
+    let mut alice_ws = server.connect_ws_bearer(&alice.pat).await;
+    let mut bob_ws = server.connect_ws_bearer(&bob.pat).await;
+    let mut eve_ws = server.connect_ws_bearer(&eve.pat).await;
+
+    // 1. Alice pushes TrashHeading (detach + cascade).
+    let op_trash_detach = make_op(
+        alice.id,
+        ts + 10,
+        6,
+        DomainAction::TrashHeading {
+            heading_id: h_detach,
+            trash_open_tasks: false,
+        },
+    );
+    let op_trash_cascade = make_op(
+        alice.id,
+        ts + 11,
+        7,
+        DomainAction::TrashHeading {
+            heading_id: h_cascade,
+            trash_open_tasks: true,
+        },
+    );
+    let trash_cascade_id = op_trash_cascade.op_id;
+    let push_trash = server
+        .push(
+            &alice.pat,
+            "alice-dev",
+            vec![op_trash_detach, op_trash_cascade],
+        )
+        .await;
+    assert_eq!(push_trash.accepted_op_ids.len(), 2);
+
+    // Bob receives live WS delta for TrashHeading.
+    let bob_trash_frames = bob_ws
+        .recv_until(WS_TIMEOUT, |ev| {
+            matches!(ev, LiveDeltaEvent::OpsAvailable { ops, .. } if ops.iter().any(|r| r.envelope.op_id == trash_cascade_id))
+        })
+        .await;
+    assert!(bob_trash_frames.iter().any(|ev| matches!(
+        ev,
+        LiveDeltaEvent::OpsAvailable { ops, .. } if ops.iter().any(|r| r.envelope.op_id == trash_cascade_id)
+    )));
+
+    // Bob pulls and applies; snapshot also reflects heading_trash_links.
+    let (bob_ops_1, next_bob) = pull_all_since(&server, &bob.pat, bob_cursor, 100).await;
+    bob_cursor = next_bob;
+    for rec in &bob_ops_1 {
+        let res = apply_remote_op(&mut bob_state, &rec.envelope, client_apply_ctx());
+        assert_eq!(res.status, PushOpStatus::Applied);
+    }
+    assert!(bob_state.workspace.headings[&h_detach].trashed_at.is_some());
+    assert_eq!(
+        bob_state.workspace.tasks[&task_detach].parent,
+        Some(TaskParent::Project {
+            project_id,
+            heading_id: None,
+        })
+    );
+    assert!(
+        bob_state.workspace.headings[&h_cascade]
+            .trashed_at
+            .is_some()
+    );
+    assert!(
+        bob_state.workspace.tasks[&task_cascade]
+            .trashed_at
+            .is_some()
+    );
+    assert_eq!(
+        bob_state.workspace.heading_trash_links.get(&h_cascade),
+        Some(&vec![task_cascade])
+    );
+
+    let mid_bob_snap = server.snapshot(&bob.pat).await;
+    assert_eq!(
+        mid_bob_snap.heading_trash_links.get(&h_cascade),
+        Some(&vec![task_cascade])
+    );
+
+    // 2. Bob (Editor) pushes RestoreHeading on h_cascade.
+    let op_restore = make_op(
+        bob.id,
+        ts + 20,
+        1,
+        DomainAction::RestoreHeading {
+            heading_id: h_cascade,
+        },
+    );
+    let restore_id = op_restore.op_id;
+    let push_restore = server.push(&bob.pat, "bob-dev", vec![op_restore]).await;
+    assert_eq!(push_restore.accepted_op_ids.len(), 1);
+
+    // Alice receives live WS delta for RestoreHeading.
+    let _alice_restore_frames = alice_ws
+        .recv_until(WS_TIMEOUT, |ev| {
+            matches!(ev, LiveDeltaEvent::OpsAvailable { ops, .. } if ops.iter().any(|r| r.envelope.op_id == restore_id))
+        })
+        .await;
+
+    // 3. Alice purges trashed h_detach; Bob MUST receive live WS delta + pull op!
+    let op_purge = make_op(
+        alice.id,
+        ts + 30,
+        8,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Heading(h_detach),
+        },
+    );
+    let purge_id = op_purge.op_id;
+    let push_purge = server.push(&alice.pat, "alice-dev", vec![op_purge]).await;
+    assert_eq!(push_purge.accepted_op_ids.len(), 1);
+
+    let bob_purge_frames = bob_ws
+        .recv_until(WS_TIMEOUT, |ev| {
+            matches!(ev, LiveDeltaEvent::OpsAvailable { ops, .. } if ops.iter().any(|r| r.envelope.op_id == purge_id))
+        })
+        .await;
+    assert!(bob_purge_frames.iter().any(|ev| matches!(
+        ev,
+        LiveDeltaEvent::OpsAvailable { ops, .. } if ops.iter().any(|r| r.envelope.op_id == purge_id)
+    )));
+
+    // Final convergence: both Alice and Bob pull all remaining ops and match server snapshot.
+    let (alice_ops, _) = pull_all_since(&server, &alice.pat, alice_cursor, 100).await;
+    for rec in &alice_ops {
+        let _ = apply_remote_op(&mut alice_state, &rec.envelope, client_apply_ctx());
+    }
+    let (bob_ops_2, _) = pull_all_since(&server, &bob.pat, bob_cursor, 100).await;
+    for rec in &bob_ops_2 {
+        let _ = apply_remote_op(&mut bob_state, &rec.envelope, client_apply_ctx());
+    }
+
+    assert!(!alice_state.workspace.headings.contains_key(&h_detach));
+    assert!(!bob_state.workspace.headings.contains_key(&h_detach));
+    assert!(
+        alice_state.workspace.headings[&h_cascade]
+            .trashed_at
+            .is_none()
+    );
+    assert!(
+        bob_state.workspace.headings[&h_cascade]
+            .trashed_at
+            .is_none()
+    );
+    assert!(
+        alice_state.workspace.tasks[&task_cascade]
+            .trashed_at
+            .is_none()
+    );
+    assert!(
+        bob_state.workspace.tasks[&task_cascade]
+            .trashed_at
+            .is_none()
+    );
+    assert!(alice_state.workspace.heading_trash_links.is_empty());
+    assert!(bob_state.workspace.heading_trash_links.is_empty());
+
+    assert_eq!(
+        canonical_workspace_json(&alice_state.workspace),
+        canonical_workspace_json(&bob_state.workspace)
+    );
+
+    // 4. Outsider Eve MUST NOT receive any heading ops via WS or /pull or /snapshot.
+    let eve_sentinel = make_op(
+        eve.id,
+        ts + 40,
+        1,
+        DomainAction::CreateTask {
+            task_id: TaskId::new(),
+            title: "Eve sentinel".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Inbox,
+            parent: None,
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+    );
+    let eve_sentinel_id = eve_sentinel.op_id;
+    let _ = server.push(&eve.pat, "eve-dev", vec![eve_sentinel]).await;
+    let eve_frames = eve_ws
+        .recv_until(WS_TIMEOUT, |ev| {
+            matches!(ev, LiveDeltaEvent::OpsAvailable { ops, .. } if ops.iter().any(|r| r.envelope.op_id == eve_sentinel_id))
+        })
+        .await;
+    for ev in &eve_frames {
+        if let LiveDeltaEvent::OpsAvailable { ops, .. } = ev {
+            assert!(
+                !ops.iter().any(|r| matches!(
+                    r.envelope.action,
+                    DomainAction::TrashHeading { .. }
+                        | DomainAction::RestoreHeading { .. }
+                        | DomainAction::PurgeTrashed {
+                            target: PurgeTarget::Heading(_)
+                        }
+                )),
+                "Outsider Eve must never receive heading trash/restore/purge WS frames"
+            );
+        }
+    }
+    let eve_pull = server.pull(&eve.pat, 0, 200).await;
+    assert!(!eve_pull.ops.iter().any(|r| matches!(
+        r.envelope.action,
+        DomainAction::TrashHeading { .. }
+            | DomainAction::RestoreHeading { .. }
+            | DomainAction::PurgeTrashed {
+                target: PurgeTarget::Heading(_)
+            }
+    )));
+    let eve_snap = server.snapshot(&eve.pat).await;
+    assert!(eve_snap.entities.headings.is_empty());
+    assert!(eve_snap.heading_trash_links.is_empty());
 }
