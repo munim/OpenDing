@@ -480,6 +480,104 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
     expect(onEmptyTrash).toHaveBeenCalledWith([], ['h-tr-1']);
   });
 
+  it('disables read-only heading Restore and excludes read-only headings and tasks from Empty Trash', async () => {
+    const onRestoreTask = vi.fn();
+    const onRestoreHeading = vi.fn();
+    const onEmptyTrash = vi.fn();
+    const editableTask = makeTask({
+      id: 'tr-edit',
+      title: 'Editable draft',
+      trashed_at: 2000,
+    });
+    const readOnlyTask = makeTask({
+      id: 'tr-ro',
+      title: 'Viewer shared task',
+      trashed_at: 2100,
+    });
+    const mixedHeadings: HeadingEntity[] = [
+      {
+        id: 'h-tr-edit',
+        project_id: 'p-web',
+        title: 'Editable Phase',
+        archived_at: 1000,
+        trashed_at: 2200,
+      },
+      {
+        id: 'h-tr-ro',
+        project_id: 'p-web',
+        title: 'Shared Read-Only Phase',
+        archived_at: 1000,
+        trashed_at: 2300,
+      },
+    ];
+
+    const mixed = render(TrashView, {
+      props: {
+        tasks: [editableTask, readOnlyTask],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        headings: mixedHeadings,
+        isTaskReadOnly: (t) => t.id === 'tr-ro',
+        isHeadingReadOnly: (h) => h.id === 'h-tr-ro',
+        onRestoreTask,
+        onRestoreHeading,
+        onEmptyTrash,
+      },
+    });
+
+    const roHeadingBtn = screen.getByTestId('restore-heading-h-tr-ro');
+    expect(roHeadingBtn).toBeDisabled();
+    expect(roHeadingBtn).toHaveAttribute('title', expect.stringContaining('read-only'));
+    expect(roHeadingBtn).toHaveAttribute('aria-label', expect.stringContaining('read-only'));
+    await fireEvent.click(roHeadingBtn);
+    expect(onRestoreHeading).not.toHaveBeenCalled();
+
+    const editHeadingBtn = screen.getByTestId('restore-heading-h-tr-edit');
+    expect(editHeadingBtn).not.toBeDisabled();
+    await fireEvent.click(editHeadingBtn);
+    expect(onRestoreHeading).toHaveBeenCalledWith('h-tr-edit');
+
+    expect(screen.getByTestId('restore-task-tr-ro')).toBeDisabled();
+
+    // Empty Trash counts and purges only editable items
+    expect(screen.getByTestId('empty-trash-trigger')).toHaveTextContent('Empty Trash (2)');
+    await fireEvent.click(screen.getByTestId('empty-trash-trigger'));
+    expect(screen.getByTestId('empty-trash-confirm')).toHaveTextContent(
+      'Permanently delete 2 items?',
+    );
+    await fireEvent.click(screen.getByTestId('confirm-empty-trash'));
+    expect(onEmptyTrash).toHaveBeenCalledWith(['tr-edit'], ['h-tr-edit']);
+
+    mixed.unmount();
+
+    // When all trashed items are read-only, Empty Trash is disabled and blocked
+    const onEmptyReadOnly = vi.fn();
+    render(TrashView, {
+      props: {
+        tasks: [readOnlyTask],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        headings: [mixedHeadings[1]],
+        isTaskReadOnly: () => true,
+        isHeadingReadOnly: () => true,
+        onRestoreTask,
+        onRestoreHeading,
+        onEmptyTrash: onEmptyReadOnly,
+      },
+    });
+
+    const emptyTrigger = screen.getByTestId('empty-trash-trigger');
+    expect(emptyTrigger).toBeDisabled();
+    expect(emptyTrigger).toHaveAttribute('title', expect.stringContaining('Read-only'));
+    await fireEvent.click(emptyTrigger);
+    expect(screen.queryByTestId('empty-trash-confirm')).not.toBeInTheDocument();
+    expect(onEmptyReadOnly).not.toHaveBeenCalled();
+  });
+
   it('renders SpecialViews global-tag and all-projects cleanly', () => {
     const tagged = makeTask({
       id: 'gt-1',

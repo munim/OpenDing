@@ -21,6 +21,8 @@
     tags: readonly TagEntity[];
     headings?: readonly HeadingEntity[];
     userId?: string;
+    isHeadingReadOnly?: (heading: HeadingEntity) => boolean;
+    isTaskReadOnly?: (task: Task) => boolean;
     onRestoreTask?: (taskId: string) => void | Promise<void>;
     onRestoreHeading?: (headingId: string) => void | Promise<void>;
     onEmptyTrash?: (taskIds: string[], headingIds?: string[]) => void | Promise<void>;
@@ -37,6 +39,8 @@
     tags,
     headings = [],
     userId,
+    isHeadingReadOnly,
+    isTaskReadOnly,
     onRestoreTask,
     onRestoreHeading,
     onEmptyTrash,
@@ -66,6 +70,15 @@
   );
 
   const totalTrashedCount = $derived(trashedTasks.length + trashedHeadings.length);
+  const editableTrashedTasks = $derived(
+    trashedTasks.filter((t) => !(isTaskReadOnly?.(t) ?? false)),
+  );
+  const editableTrashedHeadings = $derived(
+    trashedHeadings.filter((h) => !(isHeadingReadOnly?.(h) ?? false)),
+  );
+  const editableTrashedCount = $derived(
+    editableTrashedTasks.length + editableTrashedHeadings.length,
+  );
 
   function buildContext(task: Task): TaskRowContext {
     const plan = planByTask.get(task.id);
@@ -88,11 +101,11 @@
   }
 
   async function handleConfirmEmpty(): Promise<void> {
-    if (!onEmptyTrash || busy || totalTrashedCount === 0) return;
+    if (!onEmptyTrash || busy || editableTrashedCount === 0) return;
     busy = true;
     try {
-      const taskIds = trashedTasks.map((t) => t.id);
-      const headingIds = trashedHeadings.map((h) => h.id);
+      const taskIds = editableTrashedTasks.map((t) => t.id);
+      const headingIds = editableTrashedHeadings.map((h) => h.id);
       if (headingIds.length > 0) {
         await onEmptyTrash(taskIds, headingIds);
       } else {
@@ -125,9 +138,19 @@
           type="button"
           class="danger-pill"
           data-testid="empty-trash-trigger"
-          onclick={() => (confirmingEmpty = true)}
+          disabled={editableTrashedCount === 0}
+          title={editableTrashedCount === 0
+            ? 'Read-only items cannot be permanently deleted'
+            : undefined}
+          aria-label={editableTrashedCount === 0
+            ? 'Empty Trash unavailable for read-only items'
+            : `Empty Trash (${editableTrashedCount})`}
+          onclick={() => {
+            if (editableTrashedCount === 0) return;
+            confirmingEmpty = true;
+          }}
         >
-          Empty Trash ({totalTrashedCount})
+          Empty Trash ({editableTrashedCount})
         </button>
       {:else}
         <div
@@ -137,8 +160,8 @@
           aria-label="Confirm empty trash"
         >
           <span class="confirm-text">
-            Permanently delete {totalTrashedCount}
-            {totalTrashedCount === 1 ? 'item' : 'items'}? This cannot be undone.
+            Permanently delete {editableTrashedCount}
+            {editableTrashedCount === 1 ? 'item' : 'items'}? This cannot be undone.
           </span>
           <div class="confirm-actions">
             <button
@@ -154,7 +177,7 @@
               type="button"
               class="danger-solid"
               data-testid="confirm-empty-trash"
-              disabled={busy}
+              disabled={busy || editableTrashedCount === 0}
               onclick={() => void handleConfirmEmpty()}
             >
               Delete Permanently
@@ -172,6 +195,13 @@
         <ul class="spine-list trash-heading-list" data-testid="trash-heading-list">
           {#each trashedHeadings as heading (heading.id)}
             {@const parentProject = projectById.get(heading.project_id)}
+            {@const headingReadOnly = isHeadingReadOnly?.(heading) ?? false}
+            {@const headingRestoreDisabled = Boolean(parentProject?.trashed_at) || headingReadOnly}
+            {@const headingRestoreTitle = headingReadOnly
+              ? `Cannot restore heading ${heading.title} (read-only)`
+              : parentProject?.trashed_at
+                ? 'Restore parent project first'
+                : `Restore heading ${heading.title}`}
             <li
               class="trashed-heading-row"
               data-testid={`trashed-heading-${heading.id}`}
@@ -214,11 +244,13 @@
                   type="button"
                   class="restore-btn"
                   data-testid={`restore-heading-${heading.id}`}
-                  disabled={Boolean(parentProject?.trashed_at)}
-                  title={parentProject?.trashed_at
-                    ? 'Restore parent project first'
-                    : `Restore heading ${heading.title}`}
-                  onclick={() => void onRestoreHeading?.(heading.id)}
+                  disabled={headingRestoreDisabled}
+                  title={headingRestoreTitle}
+                  aria-label={headingRestoreTitle}
+                  onclick={() => {
+                    if (headingRestoreDisabled) return;
+                    void onRestoreHeading?.(heading.id);
+                  }}
                 >
                   <Icon name="undo" size={13} />
                   <span>Restore</span>
@@ -248,11 +280,22 @@
               >
                 {#snippet trailing()}
                   {#if onRestoreTask}
+                    {@const taskReadOnly = isTaskReadOnly?.(task) ?? false}
                     <button
                       type="button"
                       class="restore-btn"
                       data-testid={`restore-task-${task.id}`}
-                      onclick={() => void onRestoreTask?.(task.id)}
+                      disabled={taskReadOnly}
+                      title={taskReadOnly
+                        ? `Cannot restore ${task.title} (read-only)`
+                        : `Restore ${task.title}`}
+                      aria-label={taskReadOnly
+                        ? `Cannot restore ${task.title} (read-only)`
+                        : `Restore ${task.title}`}
+                      onclick={() => {
+                        if (taskReadOnly) return;
+                        void onRestoreTask?.(task.id);
+                      }}
                     >
                       <Icon name="undo" size={13} />
                       <span>Restore</span>
@@ -293,8 +336,13 @@
     border-radius: 8px;
   }
 
-  .danger-pill:hover {
+  .danger-pill:hover:not(:disabled) {
     background: color-mix(in srgb, var(--danger) 18%, transparent);
+  }
+
+  .danger-pill:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .inline-confirm {
@@ -353,7 +401,7 @@
     border-radius: 7px;
   }
 
-  .restore-btn:hover {
+  .restore-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--accent) 18%, transparent);
   }
 

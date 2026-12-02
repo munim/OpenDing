@@ -1845,6 +1845,7 @@
 
   async function handleRestoreTask(taskId: string): Promise<void> {
     if (!engineClient || !engineReady) return;
+    if (blockReadOnlyTask(taskId)) return;
     try {
       await engineClient.dispatch({ type: 'restore_task', task_id: taskId });
       await refreshSnapshot();
@@ -1857,6 +1858,15 @@
   async function handleRestoreHeading(headingId: string): Promise<void> {
     if (!engineClient || !engineReady) return;
     const heading = allHeadings.find((h) => h.id === headingId);
+    if (
+      heading &&
+      isTargetContainerReadOnly({
+        project: { project_id: heading.project_id, heading_id: null },
+      })
+    ) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return;
+    }
     const beforeOpenUnderHeading = new Set(
       allTasks
         .filter((t) => isTaskOpen(t) && getTaskHeadingId(t) === headingId)
@@ -1898,25 +1908,53 @@
   }
 
   async function handleEmptyTrash(taskIds: string[], headingIds: string[] = []): Promise<void> {
-    const total = taskIds.length + headingIds.length;
-    if (!engineClient || !engineReady || total === 0) return;
+    if (!engineClient || !engineReady) return;
+    if (taskIds.length + headingIds.length === 0) return;
+    const editableTaskIds = taskIds.filter((id) => !isTaskReadOnly(id));
+    const editableHeadingIds = headingIds.filter((id) => {
+      const heading = allHeadings.find((h) => h.id === id);
+      return (
+        !heading ||
+        !isTargetContainerReadOnly({
+          project: { project_id: heading.project_id, heading_id: null },
+        })
+      );
+    });
+    const total = editableTaskIds.length + editableHeadingIds.length;
+    if (total === 0) {
+      toast.show(VIEWER_LOCK_TOAST);
+      return;
+    }
+    let anyPurged = false;
+    let refreshed = false;
     try {
-      for (const id of taskIds) {
+      for (const id of editableTaskIds) {
         await engineClient.dispatch(
           { type: 'purge_trashed', target: { task: id } },
           { capabilities: { allow_permanent_purge: true } },
         );
+        anyPurged = true;
       }
-      for (const id of headingIds) {
+      for (const id of editableHeadingIds) {
         await engineClient.dispatch(
           { type: 'purge_trashed', target: { heading: id } },
           { capabilities: { allow_permanent_purge: true } },
         );
+        anyPurged = true;
       }
       await refreshSnapshot();
+      refreshed = true;
       toast.show(`Emptied ${total} ${total === 1 ? 'item' : 'items'} from Trash`);
     } catch (err) {
       toast.show(`Empty Trash failed: ${formatError(err)}`);
+    } finally {
+      if (anyPurged && !refreshed) {
+        try {
+          await refreshSnapshot();
+        } catch {
+          // Ignore secondary refresh error after partial purge failure.
+        }
+      }
     }
   }
 
@@ -5064,6 +5102,11 @@
             tags={allTags}
             headings={allHeadings}
             userId={activeUserId || undefined}
+            isHeadingReadOnly={(heading) =>
+              isTargetContainerReadOnly({
+                project: { project_id: heading.project_id, heading_id: null },
+              })}
+            isTaskReadOnly={(task) => isTaskReadOnly(task.id)}
             onRestoreTask={handleRestoreTask}
             onRestoreHeading={handleRestoreHeading}
             onEmptyTrash={handleEmptyTrash}
