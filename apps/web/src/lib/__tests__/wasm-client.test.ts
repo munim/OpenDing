@@ -1,6 +1,7 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  createEmptySnapshot,
   createEngineClient,
   isTauriRuntime,
   TauriEngineClient,
@@ -48,7 +49,125 @@ beforeAll(async () => {
   };
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
 describe('WasmEngineClient + IndexedDB integration', () => {
+  it('overlaps WASM preload with IndexedDB reads, previews the snapshot, and queues mutation until ready', async () => {
+    const storage = new IndexedDbStorage({ indexedDB: new IDBFactory() });
+    const db = await storage.open();
+    const userId = '01936c8a-0000-7000-8000-000000000101';
+    const areaId = '01936c8a-0000-7000-8000-000000000102';
+    const snapshot = createEmptySnapshot();
+    const openGate = deferred<IDBDatabase>();
+    const snapshotGate = deferred<typeof snapshot>();
+    const userGate = deferred<string>();
+    const preloadGate = deferred<void>();
+    const engineGate = deferred<void>();
+    const engineStarted = deferred<void>();
+    const preview = deferred<typeof snapshot>();
+    const open = vi.spyOn(storage, 'open').mockReturnValueOnce(openGate.promise);
+    const loadSnapshot = vi.spyOn(storage, 'loadSnapshot').mockReturnValueOnce(snapshotGate.promise);
+    const getMeta = vi.spyOn(storage, 'getMeta').mockReturnValueOnce(userGate.promise);
+    const commit = vi.spyOn(storage, 'commitMutation');
+    const preload = vi.fn(() => preloadGate.promise);
+    const createEngine = vi.fn(async (snapshotJson?: string | null) => {
+      engineStarted.resolve();
+      await engineGate.promise;
+      return realWasmRuntime.createEngine(snapshotJson);
+    });
+    const client = new WasmEngineClient({
+      storage,
+      wasmRuntime: { ...realWasmRuntime, preload, createEngine },
+    });
+    const events: string[] = [];
+    client.subscribe((evt) => events.push(evt.type));
+    const init = client.init({
+      onHydratedSnapshot(value, id) {
+        expect(id).toBe(userId);
+        preview.resolve(value);
+      },
+    });
+
+    expect(open).toHaveBeenCalledOnce();
+    expect(preload).toHaveBeenCalledOnce();
+    openGate.resolve(db);
+    await Promise.resolve();
+    expect(loadSnapshot).toHaveBeenCalledOnce();
+    expect(getMeta).toHaveBeenCalledWith('user_id');
+    snapshotGate.resolve(snapshot);
+    userGate.resolve(userId);
+    expect(await preview.promise).toBe(snapshot);
+    expect(createEngine).not.toHaveBeenCalled();
+
+    const mutation = client.dispatch({
+      type: 'create_area',
+      area_id: areaId,
+      name: 'Queued at boot',
+      tag_ids: [],
+    });
+    preloadGate.resolve();
+    await engineStarted.promise;
+    expect(createEngine).toHaveBeenCalledWith(JSON.stringify(snapshot));
+    expect(commit).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+    await expect(client.queryView({ view: 'all' })).rejects.toThrow(/not been initialized/);
+
+    engineGate.resolve();
+    await init;
+    expect((await mutation).affected_ids).toEqual([areaId]);
+    expect(commit).toHaveBeenCalledOnce();
+    expect(events).toEqual(['initialized', 'mutation_committed']);
+    await client.close();
+  });
+
+  it('does not deliver a stale preview or queued import after closing during snapshot read', async () => {
+    const storage = new IndexedDbStorage({ indexedDB: new IDBFactory() });
+    const reading = deferred<void>();
+    const snapshotGate = deferred<ReturnType<typeof createEmptySnapshot>>();
+    vi.spyOn(storage, 'loadSnapshot').mockImplementationOnce(() => {
+      reading.resolve();
+      return snapshotGate.promise;
+    });
+    const replaceSnapshot = vi.spyOn(storage, 'replaceSnapshot');
+    const createEngine = vi.fn(realWasmRuntime.createEngine);
+    const client = new WasmEngineClient({
+      storage,
+      wasmRuntime: { ...realWasmRuntime, createEngine },
+    });
+    const onHydratedSnapshot = vi.fn();
+    const init = client.init({ onHydratedSnapshot });
+    await reading.promise;
+    const rejectedImport = expect(client.importJson('{}')).rejects.toThrow(/closed before/);
+    const close = client.close();
+    const reopen = client.init();
+    snapshotGate.resolve(createEmptySnapshot());
+
+    await Promise.all([init, close, reopen, rejectedImport]);
+    expect(onHydratedSnapshot).not.toHaveBeenCalled();
+    expect(replaceSnapshot).not.toHaveBeenCalled();
+    expect(createEngine).toHaveBeenCalledOnce();
+    await client.close();
+  });
+
+  it('still creates the engine after a failed speculative preload', async () => {
+    const client = new WasmEngineClient({
+      storage: new IndexedDbStorage({ indexedDB: new IDBFactory() }),
+      wasmRuntime: {
+        ...realWasmRuntime,
+        preload: vi.fn().mockRejectedValue(new Error('speculative fetch failed')),
+      },
+    });
+    await client.init();
+    await expect(client.queryView({ view: 'all' })).resolves.toMatchObject({ tasks: [] });
+    await client.close();
+  });
+
   it('persists mutations through real opending-wasm and survives close + reopen reload', async () => {
     const idb = new IDBFactory();
     const dbName = 'opending_wasm_roundtrip';

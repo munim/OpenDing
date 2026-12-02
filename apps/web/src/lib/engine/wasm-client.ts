@@ -57,6 +57,7 @@ export class WasmEngineClient implements EngineClient {
   private actorType: ActorType = 'human';
   private initialized = false;
   private initPromise: Promise<void> | null = null;
+  private closePromise: Promise<void> | null = null;
   private initGeneration = 0;
   private mutationQueue: Promise<unknown> = Promise.resolve();
 
@@ -66,6 +67,9 @@ export class WasmEngineClient implements EngineClient {
   }
 
   init(config: EngineInitConfig = {}): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise.then(() => this.init(config));
+    }
     if (this.initialized) {
       return Promise.resolve();
     }
@@ -75,21 +79,26 @@ export class WasmEngineClient implements EngineClient {
 
     const generation = ++this.initGeneration;
     const pending = (async () => {
-      if (!this.storage) {
-        this.storage = new IndexedDbStorage({ dbName: config.dbName });
-      }
+      const storage = (this.storage ??= new IndexedDbStorage({ dbName: config.dbName }));
+      const preload = this.wasmRuntime.preload?.().catch(() => undefined);
+      await storage.open();
+      if (this.initGeneration !== generation) return;
 
-      await this.storage.open();
-      const persistedSnapshot = await this.storage.loadSnapshot();
+      const [persistedSnapshot, storedUserId] = await Promise.all([
+        storage.loadSnapshot(),
+        storage.getMeta<string>('user_id'),
+      ]);
+      if (this.initGeneration !== generation) return;
 
-      const storedUserId = await this.storage.getMeta<string>('user_id');
-      this.userId = config.userId ?? storedUserId ?? generateUuid();
-      this.actorType = config.actorType ?? 'human';
-
+      const userId = config.userId ?? storedUserId ?? generateUuid();
+      config.onHydratedSnapshot?.(persistedSnapshot, userId);
+      if (this.initGeneration !== generation) return;
       if (!storedUserId || (config.userId && config.userId !== storedUserId)) {
-        await this.storage.setMeta('user_id', this.userId);
+        await storage.setMeta('user_id', userId);
       }
 
+      await preload;
+      if (this.initGeneration !== generation) return;
       const createdEngine = await this.wasmRuntime.createEngine(JSON.stringify(persistedSnapshot));
       if (this.initGeneration !== generation) {
         createdEngine.free?.();
@@ -97,6 +106,8 @@ export class WasmEngineClient implements EngineClient {
       }
 
       this.engine = createdEngine;
+      this.userId = userId;
+      this.actorType = config.actorType ?? 'human';
       this.initialized = true;
       this.initPromise = null;
       this.emit({ type: 'initialized' });
@@ -123,9 +134,7 @@ export class WasmEngineClient implements EngineClient {
   }
 
   async dispatch(action: DomainAction, options: DispatchOptions = {}): Promise<DispatchResult> {
-    const run = async (): Promise<DispatchResult> => {
-      const { engine, storage } = this.requireReady();
-
+    return this.enqueueMutation(async ({ engine, storage }) => {
       const previousSnapshotJson = engine.export_snapshot_json();
       const envelope = {
         action,
@@ -154,14 +163,7 @@ export class WasmEngineClient implements EngineClient {
 
       this.emit({ type: 'mutation_committed', result });
       return result;
-    };
-
-    const next = this.mutationQueue.then(run, run);
-    this.mutationQueue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+    });
   }
 
   async queryView(view: ViewQuery): Promise<ViewSnapshot> {
@@ -180,8 +182,7 @@ export class WasmEngineClient implements EngineClient {
   }
 
   async importJson(payload: string): Promise<ImportSummary> {
-    const run = async (): Promise<ImportSummary> => {
-      const { engine, storage } = this.requireReady();
+    return this.enqueueMutation(async ({ engine, storage }) => {
       const previousSnapshotJson = engine.export_snapshot_json();
       const summary = engine.import_snapshot_json(payload) as ImportSummary;
       const normalizedSnapshot = JSON.parse(engine.export_snapshot_json()) as Snapshot;
@@ -195,8 +196,21 @@ export class WasmEngineClient implements EngineClient {
 
       this.emit({ type: 'snapshot_imported', summary });
       return summary;
-    };
+    });
+  }
 
+  private enqueueMutation<T>(
+    mutate: (ready: ReturnType<WasmEngineClient['requireReady']>) => Promise<T>,
+  ): Promise<T> {
+    const generation = this.initGeneration;
+    const pendingInit = this.initPromise;
+    const run = async (): Promise<T> => {
+      if (pendingInit) await pendingInit;
+      if (this.initGeneration !== generation) {
+        throw new Error('WasmEngineClient closed before the mutation could run');
+      }
+      return mutate(this.requireReady());
+    };
     const next = this.mutationQueue.then(run, run);
     this.mutationQueue = next.then(
       () => undefined,
@@ -210,23 +224,24 @@ export class WasmEngineClient implements EngineClient {
     return engine.parse_quick_entry(input, todayIso ?? localTodayIso()) as QuickEntryParsed;
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.initialized = false;
     this.initGeneration += 1;
     const pendingInit = this.initPromise;
     this.initPromise = null;
     this.listeners.clear();
 
-    if (pendingInit) {
-      await pendingInit.catch(() => undefined);
-    }
-    await this.mutationQueue.catch(() => undefined);
-
-    if (this.engine?.free) {
-      this.engine.free();
-    }
-    this.engine = null;
-    this.storage?.close();
+    this.closePromise = (async () => {
+      if (pendingInit) await pendingInit.catch(() => undefined);
+      await this.mutationQueue;
+      this.engine?.free?.();
+      this.engine = null;
+      this.storage?.close();
+    })().finally(() => {
+      this.closePromise = null;
+    });
+    return this.closePromise;
   }
 
   private requireReady(): { engine: WasmEngineInstance; storage: IndexedDbStorage } {

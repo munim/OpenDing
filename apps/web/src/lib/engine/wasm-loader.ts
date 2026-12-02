@@ -12,6 +12,7 @@ export interface WasmEngineInstance {
 }
 
 export interface WasmRuntimeAdapter {
+  preload?(): Promise<void>;
   createEngine(snapshotJson?: string | null): Promise<WasmEngineInstance>;
   coreVersion(): Promise<string>;
 }
@@ -24,19 +25,28 @@ interface GeneratedWasmModule {
 
 let wasmModulePromise: Promise<GeneratedWasmModule> | null = null;
 
-async function loadGeneratedWasmModule(): Promise<GeneratedWasmModule> {
+function loadGeneratedWasmModule(): Promise<GeneratedWasmModule> {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
       const mod = (await import('../wasm-pkg/opending_wasm.js')) as unknown as GeneratedWasmModule;
       await mod.default();
       return mod;
-    })();
+    })().catch((err: unknown) => {
+      // A failed speculative fetch must not poison the actual engine initialization.
+      wasmModulePromise = null;
+      throw err;
+    });
   }
   return wasmModulePromise;
 }
 
+export async function preloadWasm(): Promise<void> {
+  await loadGeneratedWasmModule();
+}
+
 export function createBrowserWasmRuntime(): WasmRuntimeAdapter {
   return {
+    preload: preloadWasm,
     async createEngine(snapshotJson?: string | null): Promise<WasmEngineInstance> {
       const mod = await loadGeneratedWasmModule();
       return new mod.WasmEngine(snapshotJson ?? null);
