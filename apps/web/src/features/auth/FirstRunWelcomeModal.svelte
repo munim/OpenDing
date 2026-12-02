@@ -131,7 +131,8 @@
     position: fixed;
     right: 20px;
     bottom: 20px;
-    z-index: var(--z-modal);
+    /* Keep the non-modal card below the drawer scrim and above the dock. */
+    z-index: calc(var(--z-drawer-scrim) - 1);
     width: 344px;
     max-width: calc(100vw - 32px);
     padding: 18px 18px 16px;
