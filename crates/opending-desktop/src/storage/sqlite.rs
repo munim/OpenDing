@@ -15,7 +15,9 @@ use opending_core::query::{
     ViewKind as CoreViewKind, ViewQuery as CoreViewQuery, ViewResult as CoreViewResult,
     evaluate_view, inspect_workspace,
 };
-use opending_core::reducer::{ActionContext, StateMutation, apply_action_with_context, apply_undo};
+use opending_core::reducer::{
+    ActionContext, StateMutation, WorkspaceState, apply_action_with_context, apply_undo,
+};
 use opending_core::sync::{
     EntityKind, FieldKey, FieldStamp, HlcTimestamp, SyncApplyContext, SyncState, TombstoneRecord,
     apply_remote_op,
@@ -35,8 +37,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
-/// Current SQLite storage schema version (v2 adds `field_clocks`, `tombstones`, `sync_meta`, `op_outbox`).
-pub const SCHEMA_VERSION: &str = "2";
+/// Current SQLite storage schema version (v3 adds `heading_trash_links`).
+pub const SCHEMA_VERSION: &str = "3";
 
 const KIND_TASK: &str = "task";
 const KIND_PROJECT: &str = "project";
@@ -147,6 +149,13 @@ CREATE TABLE IF NOT EXISTS op_outbox (
 
 CREATE INDEX IF NOT EXISTS idx_op_outbox_status_seq
     ON op_outbox (status, client_seq);
+"#;
+
+const MIGRATION_V3_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS heading_trash_links (
+    heading_id TEXT PRIMARY KEY,
+    task_ids_json TEXT NOT NULL
+);
 "#;
 
 /// Resolves the platform-appropriate SQLite database path for OpenDing Desktop
@@ -291,6 +300,15 @@ pub struct OrderContextRecord {
     pub entries: Vec<OrderEntry>,
 }
 
+/// Record representing cascading heading-trash recovery links for a trashed heading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadingTrashLinkRecord {
+    /// Trashed heading identifier.
+    pub heading_id: HeadingId,
+    /// Child task identifiers cascaded into Trash alongside the heading.
+    pub task_ids: Vec<TaskId>,
+}
+
 /// Entity, plan, and order deltas produced by a local mutation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntityDeltas {
@@ -306,6 +324,79 @@ pub struct EntityDeltas {
     pub upserted_orders: Vec<OrderContextRecord>,
     /// Ordering context keys cleared.
     pub deleted_order_keys: Vec<String>,
+    /// Cascading heading-trash recovery links inserted or updated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upserted_heading_trash_links: Vec<HeadingTrashLinkRecord>,
+    /// Heading identifiers whose cascading trash recovery links were cleared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_heading_trash_link_ids: Vec<HeadingId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct EngineSnapshotPayload {
+    tasks: Vec<Task>,
+    user_task_plans: Vec<UserTaskPlan>,
+    projects: Vec<Project>,
+    areas: Vec<Area>,
+    headings: Vec<Heading>,
+    checklist_items: Vec<ChecklistItem>,
+    tags: Vec<Tag>,
+    reminders: Vec<Reminder>,
+    repeat_templates: Vec<RepeatTemplate>,
+    order_entries: Vec<OrderEntry>,
+    external_refs: Vec<ExternalRef>,
+    share_grants: Vec<ShareGrant>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
+}
+
+impl EngineSnapshotPayload {
+    fn from_workspace(workspace: &WorkspaceState) -> Self {
+        let snapshot = workspace.to_snapshot();
+        Self {
+            tasks: snapshot.tasks,
+            user_task_plans: snapshot.user_task_plans,
+            projects: snapshot.projects,
+            areas: snapshot.areas,
+            headings: snapshot.headings,
+            checklist_items: snapshot.checklist_items,
+            tags: snapshot.tags,
+            reminders: snapshot.reminders,
+            repeat_templates: snapshot.repeat_templates,
+            order_entries: snapshot.order_entries,
+            external_refs: snapshot.external_refs,
+            share_grants: snapshot.share_grants,
+            heading_trash_links: workspace
+                .heading_trash_links
+                .iter()
+                .filter(|(_, ids)| !ids.is_empty())
+                .map(|(&hid, ids)| (hid, ids.clone()))
+                .collect(),
+        }
+    }
+
+    fn into_snapshot_and_links(self) -> (Snapshot, BTreeMap<HeadingId, Vec<TaskId>>) {
+        (
+            Snapshot {
+                tasks: self.tasks,
+                user_task_plans: self.user_task_plans,
+                projects: self.projects,
+                areas: self.areas,
+                headings: self.headings,
+                checklist_items: self.checklist_items,
+                tags: self.tags,
+                reminders: self.reminders,
+                repeat_templates: self.repeat_templates,
+                order_entries: self.order_entries,
+                external_refs: self.external_refs,
+                share_grants: self.share_grants,
+            },
+            self.heading_trash_links
+                .into_iter()
+                .filter(|(_, ids)| !ids.is_empty())
+                .collect(),
+        )
+    }
 }
 
 /// Structured result returned after a successful local mutation (`EngineClient.dispatch`).
@@ -828,7 +919,9 @@ impl SqliteStorage {
             return Err(err);
         }
 
-        let snapshot_json = serde_json::to_string(&guard.sync_state.workspace.to_snapshot())?;
+        let snapshot_json = serde_json::to_string(&EngineSnapshotPayload::from_workspace(
+            &guard.sync_state.workspace,
+        ))?;
 
         Ok(DispatchResult {
             op: entry,
@@ -892,6 +985,7 @@ impl SqliteStorage {
         let tx_result = run_sqlite_tx(&guard.conn, |conn| {
             if applied_count > 0 {
                 write_full_snapshot_sql(conn, &next_state.workspace.to_snapshot())?;
+                replace_heading_trash_links_sql(conn, &next_state.workspace.heading_trash_links)?;
                 replace_field_clocks_sql(conn, &next_state.field_clocks)?;
                 replace_tombstones_sql(conn, &next_state.tombstones)?;
             }
@@ -941,11 +1035,36 @@ impl SqliteStorage {
         new_cursor: u64,
         synced_at: Timestamp,
     ) -> Result<usize, DomainError> {
+        self.replace_snapshot_with_trash_links_preserving_outbox(
+            snapshot,
+            BTreeMap::new(),
+            new_cursor,
+            synced_at,
+        )
+        .await
+    }
+
+    /// Replaces local workspace state with a server snapshot and optional cascading heading-trash
+    /// recovery links, replaying all pending unpushed `op_outbox` operations on top.
+    ///
+    /// Returns the number of preserved pending outbox entries.
+    pub async fn replace_snapshot_with_trash_links_preserving_outbox(
+        &self,
+        snapshot: Snapshot,
+        heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
+        new_cursor: u64,
+        synced_at: Timestamp,
+    ) -> Result<usize, DomainError> {
         let mut guard = self.inner.lock().await;
         let pending = query_outbox_by_status(&guard.conn, OutboxStatus::Pending, None)?;
         let preserved_count = pending.len();
 
-        let mut merged_state = SyncState::from_snapshot(snapshot).with_server_cursor(new_cursor);
+        let mut workspace = WorkspaceState::from_snapshot(snapshot);
+        workspace.heading_trash_links = heading_trash_links
+            .into_iter()
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect();
+        let mut merged_state = SyncState::from_workspace(workspace).with_server_cursor(new_cursor);
         let ctx = SyncApplyContext::default();
         for entry in &pending {
             let _ = apply_remote_op(&mut merged_state, &entry.envelope, ctx);
@@ -954,6 +1073,7 @@ impl SqliteStorage {
 
         let tx_result = run_sqlite_tx(&guard.conn, |conn| {
             write_full_snapshot_sql(conn, &merged_state.workspace.to_snapshot())?;
+            replace_heading_trash_links_sql(conn, &merged_state.workspace.heading_trash_links)?;
             replace_field_clocks_sql(conn, &merged_state.field_clocks)?;
             replace_tombstones_sql(conn, &merged_state.tombstones)?;
             upsert_sync_meta(conn, META_CURSOR, &new_cursor.to_string())?;
@@ -1085,26 +1205,29 @@ impl SqliteStorage {
         ))
     }
 
-    /// Exports the current workspace [`Snapshot`] as JSON.
+    /// Exports the current workspace [`Snapshot`] (plus non-empty `heading_trash_links`) as JSON.
     pub async fn export_snapshot_json(&self) -> Result<String, DomainError> {
         let mut guard = self.inner.lock().await;
         guard.ensure_hydrated()?;
         Ok(serde_json::to_string(
-            &guard.sync_state.workspace.to_snapshot(),
+            &EngineSnapshotPayload::from_workspace(&guard.sync_state.workspace),
         )?)
     }
 
     /// Validates and imports a full workspace [`Snapshot`] JSON payload atomically into SQLite.
     pub async fn import_snapshot_json(&self, payload: &str) -> Result<ImportSummary, DomainError> {
-        let snapshot: Snapshot = serde_json::from_str(payload)?;
+        let parsed: EngineSnapshotPayload = serde_json::from_str(payload)?;
+        let (snapshot, heading_trash_links) = parsed.into_snapshot_and_links();
         let summary = ImportSummary::from_snapshot(&snapshot);
         let mut guard = self.inner.lock().await;
         let current_cursor = read_sync_meta(&guard.conn)?.cursor;
-        let new_state =
-            SyncState::from_snapshot(snapshot.clone()).with_server_cursor(current_cursor);
+        let mut workspace = WorkspaceState::from_snapshot(snapshot.clone());
+        workspace.heading_trash_links = heading_trash_links;
+        let new_state = SyncState::from_workspace(workspace).with_server_cursor(current_cursor);
 
         let tx_result = run_sqlite_tx(&guard.conn, |conn| {
             write_full_snapshot_sql(conn, &snapshot)?;
+            replace_heading_trash_links_sql(conn, &new_state.workspace.heading_trash_links)?;
             replace_field_clocks_sql(conn, &new_state.field_clocks)?;
             replace_tombstones_sql(conn, &new_state.tombstones)?;
             Ok(())
@@ -1678,6 +1801,9 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), DomainError> {
                     .execute_batch(MIGRATION_V2_SCHEMA)
                     .map_err(map_sql_err)?;
                 tx_conn
+                    .execute_batch(MIGRATION_V3_SCHEMA)
+                    .map_err(map_sql_err)?;
+                tx_conn
                     .execute(
                         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
                          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1687,7 +1813,22 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), DomainError> {
                 Ok(())
             })?;
         }
-        Some("2") => {}
+        Some("2") => {
+            run_sqlite_tx(conn, |tx_conn| {
+                tx_conn
+                    .execute_batch(MIGRATION_V3_SCHEMA)
+                    .map_err(map_sql_err)?;
+                tx_conn
+                    .execute(
+                        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![SCHEMA_VERSION],
+                    )
+                    .map_err(map_sql_err)?;
+                Ok(())
+            })?;
+        }
+        Some("3") => {}
         Some(other) => {
             return Err(DomainError::Storage(format!(
                 "unsupported SQLite schema version: {other}"
@@ -1739,7 +1880,9 @@ where
 fn hydrate_sync_state(conn: &Connection) -> Result<SyncState, DomainError> {
     let snapshot = load_snapshot_from_conn(conn)?;
     let sync_meta = read_sync_meta(conn)?;
-    let mut state = SyncState::from_snapshot(snapshot).with_server_cursor(sync_meta.cursor);
+    let mut workspace = WorkspaceState::from_snapshot(snapshot);
+    workspace.heading_trash_links = load_heading_trash_links_from_conn(conn)?;
+    let mut state = SyncState::from_workspace(workspace).with_server_cursor(sync_meta.cursor);
 
     let persisted_clocks = load_field_clocks_from_conn(conn)?;
     for (key, stamp) in persisted_clocks {
@@ -1933,8 +2076,10 @@ fn load_snapshot_from_conn(conn: &Connection) -> Result<Snapshot, DomainError> {
 }
 
 fn write_full_snapshot_sql(conn: &Connection, snapshot: &Snapshot) -> Result<(), DomainError> {
-    conn.execute_batch("DELETE FROM entities; DELETE FROM user_plans; DELETE FROM orders;")
-        .map_err(map_sql_err)?;
+    conn.execute_batch(
+        "DELETE FROM entities; DELETE FROM user_plans; DELETE FROM orders; DELETE FROM heading_trash_links;",
+    )
+    .map_err(map_sql_err)?;
 
     for task in &snapshot.tasks {
         upsert_entity(
@@ -2158,11 +2303,84 @@ fn apply_state_mutation_sql(
         StateMutation::DeleteExternalRef(id) => {
             delete_entity(conn, KIND_EXTERNAL_REF, &id.to_string())
         }
+        StateMutation::SetHeadingTrashLinks {
+            heading_id,
+            task_ids,
+        } => upsert_heading_trash_links(conn, *heading_id, task_ids),
+        StateMutation::ClearHeadingTrashLinks { heading_id } => {
+            delete_heading_trash_links(conn, *heading_id)
+        }
         StateMutation::SetProjectTrashLinks { .. }
-        | StateMutation::ClearProjectTrashLinks { .. }
-        | StateMutation::SetHeadingTrashLinks { .. }
-        | StateMutation::ClearHeadingTrashLinks { .. } => Ok(()),
+        | StateMutation::ClearProjectTrashLinks { .. } => Ok(()),
     }
+}
+
+fn upsert_heading_trash_links(
+    conn: &Connection,
+    heading_id: HeadingId,
+    task_ids: &[TaskId],
+) -> Result<(), DomainError> {
+    if task_ids.is_empty() {
+        return delete_heading_trash_links(conn, heading_id);
+    }
+    let task_ids_json = serde_json::to_string(task_ids)?;
+    conn.execute(
+        "INSERT INTO heading_trash_links (heading_id, task_ids_json)
+         VALUES (?1, ?2)
+         ON CONFLICT(heading_id) DO UPDATE SET task_ids_json = excluded.task_ids_json",
+        params![heading_id.to_string(), task_ids_json],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn delete_heading_trash_links(conn: &Connection, heading_id: HeadingId) -> Result<(), DomainError> {
+    conn.execute(
+        "DELETE FROM heading_trash_links WHERE heading_id = ?1",
+        params![heading_id.to_string()],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn replace_heading_trash_links_sql(
+    conn: &Connection,
+    links: &BTreeMap<HeadingId, Vec<TaskId>>,
+) -> Result<(), DomainError> {
+    conn.execute("DELETE FROM heading_trash_links", [])
+        .map_err(map_sql_err)?;
+    for (&heading_id, task_ids) in links {
+        if !task_ids.is_empty() {
+            upsert_heading_trash_links(conn, heading_id, task_ids)?;
+        }
+    }
+    Ok(())
+}
+
+fn load_heading_trash_links_from_conn(
+    conn: &Connection,
+) -> Result<BTreeMap<HeadingId, Vec<TaskId>>, DomainError> {
+    let mut stmt = conn
+        .prepare("SELECT heading_id, task_ids_json FROM heading_trash_links")
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(map_sql_err)?;
+
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (heading_raw, task_ids_json) = row.map_err(map_sql_err)?;
+        let heading_id = HeadingId::from_str(&heading_raw).map_err(|err| {
+            DomainError::Storage(format!("invalid heading_trash_links heading_id: {err}"))
+        })?;
+        let task_ids: Vec<TaskId> = serde_json::from_str(&task_ids_json)?;
+        if !task_ids.is_empty() {
+            out.insert(heading_id, task_ids);
+        }
+    }
+    Ok(out)
 }
 
 fn upsert_field_clock(
@@ -2409,6 +2627,8 @@ fn collect_deltas_and_clocks(
     let mut sql_mutations: Vec<StateMutation> = Vec::with_capacity(reducer_mutations.len());
     let mut touched_tombstone_keys: Vec<(EntityKind, Uuid)> = Vec::new();
     let mut seen_tombstone_keys: HashSet<(EntityKind, Uuid)> = HashSet::new();
+    let mut seen_upserted_heading_links: HashSet<HeadingId> = HashSet::new();
+    let mut seen_deleted_heading_links: HashSet<HeadingId> = HashSet::new();
     let mut touched_order_contexts: Vec<OrderContext> = Vec::new();
 
     let mut push_affected = |id: String| {
@@ -2521,6 +2741,7 @@ fn collect_deltas_and_clocks(
                     .upserted_entities
                     .push(entity_record(KIND_HEADING, &id_str, heading)?);
                 push_affected(id_str);
+                track_tombstone(EntityKind::Heading, Uuid::from(heading.id));
                 sql_mutations.push(StateMutation::UpsertHeading(heading.clone()));
             }
             StateMutation::DeleteHeading(id) => {
@@ -2530,6 +2751,7 @@ fn collect_deltas_and_clocks(
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
+                track_tombstone(EntityKind::Heading, Uuid::from(*id));
                 sql_mutations.push(StateMutation::DeleteHeading(*id));
             }
             StateMutation::UpsertChecklistItem(reducer_item) => {
@@ -2657,10 +2879,35 @@ fn collect_deltas_and_clocks(
                 push_affected(id_str);
                 sql_mutations.push(StateMutation::DeleteExternalRef(*id));
             }
+            StateMutation::SetHeadingTrashLinks { heading_id, .. }
+            | StateMutation::ClearHeadingTrashLinks { heading_id } => {
+                push_affected(heading_id.to_string());
+                if let Some(task_ids) = workspace
+                    .heading_trash_links
+                    .get(heading_id)
+                    .filter(|ids| !ids.is_empty())
+                {
+                    if seen_upserted_heading_links.insert(*heading_id) {
+                        deltas
+                            .upserted_heading_trash_links
+                            .push(HeadingTrashLinkRecord {
+                                heading_id: *heading_id,
+                                task_ids: task_ids.clone(),
+                            });
+                        sql_mutations.push(StateMutation::SetHeadingTrashLinks {
+                            heading_id: *heading_id,
+                            task_ids: task_ids.clone(),
+                        });
+                    }
+                } else if seen_deleted_heading_links.insert(*heading_id) {
+                    deltas.deleted_heading_trash_link_ids.push(*heading_id);
+                    sql_mutations.push(StateMutation::ClearHeadingTrashLinks {
+                        heading_id: *heading_id,
+                    });
+                }
+            }
             StateMutation::SetProjectTrashLinks { .. }
-            | StateMutation::ClearProjectTrashLinks { .. }
-            | StateMutation::SetHeadingTrashLinks { .. }
-            | StateMutation::ClearHeadingTrashLinks { .. } => {}
+            | StateMutation::ClearProjectTrashLinks { .. } => {}
         }
     }
 
@@ -3017,7 +3264,7 @@ mod tests {
         assert_eq!(storage.busy_timeout_ms().await.unwrap(), 5000);
         assert_eq!(
             storage.schema_version().await.unwrap().as_deref(),
-            Some("2")
+            Some(SCHEMA_VERSION)
         );
 
         let user_id = UserId::new();
@@ -3141,7 +3388,7 @@ mod tests {
         let storage = SqliteStorage::open(&db_path).unwrap();
         assert_eq!(
             storage.schema_version().await.unwrap().as_deref(),
-            Some("2")
+            Some(SCHEMA_VERSION)
         );
         let snap = storage.load_snapshot().await.unwrap();
         assert_eq!(snap.tasks, vec![task]);
@@ -3469,6 +3716,302 @@ mod tests {
 
         drop(tx);
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_migrates_v2_database_to_v3_preserving_rows() {
+        let temp_dir = std::env::temp_dir().join(format!("opending-v2-migrate-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("local.db");
+
+        let user_id = UserId::new();
+        let task = sample_task(user_id);
+
+        // Seed a v2 database lacking `heading_trash_links` before opening with v3 SqliteStorage.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(INIT_PRAGMAS_AND_V1_SCHEMA).unwrap();
+            conn.execute_batch(MIGRATION_V2_SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '2')",
+                [],
+            )
+            .unwrap();
+            upsert_entity(
+                &conn,
+                KIND_TASK,
+                &task.id.to_string(),
+                "",
+                &task,
+                task.updated_at.as_millis(),
+            )
+            .unwrap();
+        }
+
+        let storage = SqliteStorage::open(&db_path).unwrap();
+        assert_eq!(
+            storage.schema_version().await.unwrap().as_deref(),
+            Some(SCHEMA_VERSION)
+        );
+        let snap = storage.load_snapshot().await.unwrap();
+        assert_eq!(snap.tasks, vec![task]);
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn heading_trash_restore_and_purge_persist_across_restarts() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("opending-heading-trash-{}", Uuid::now_v7()));
+        let db_path = temp_dir.join("local.db");
+
+        let project_id = ProjectId::new();
+        let heading_id = HeadingId::new();
+        let linked_task_id = TaskId::new();
+        let actor_id;
+        let user_id;
+
+        {
+            let storage = SqliteStorage::open(&db_path).unwrap();
+            user_id = storage.ensure_user_id(None).await.unwrap();
+            actor_id = ActorId::from_uuid(user_id.as_uuid());
+
+            async fn dispatch(
+                storage: &SqliteStorage,
+                actor_id: ActorId,
+                action: DomainAction,
+                ts: i64,
+            ) -> Result<DispatchResult, DomainError> {
+                let meta = ActionMetadata {
+                    op_id: OpId::new(),
+                    actor_id,
+                    actor_type: ActorType::Human,
+                    timestamp_ms: Timestamp::from_millis(ts),
+                };
+                storage
+                    .dispatch_local_action(action, meta, ActionContext::default())
+                    .await
+            }
+
+            dispatch(
+                &storage,
+                actor_id,
+                DomainAction::CreateProject {
+                    project_id,
+                    title: "Launch".to_string(),
+                    notes: String::new(),
+                    area_id: None,
+                    planning: PlanningBucket::Active,
+                    deadline: None,
+                    tag_ids: vec![],
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+
+            dispatch(
+                &storage,
+                actor_id,
+                DomainAction::CreateHeading {
+                    heading_id,
+                    project_id,
+                    title: "Milestone 1".to_string(),
+                },
+                2_000,
+            )
+            .await
+            .unwrap();
+
+            dispatch(
+                &storage,
+                actor_id,
+                DomainAction::CreateTask {
+                    task_id: linked_task_id,
+                    title: "Ship checklist".to_string(),
+                    notes: String::new(),
+                    processing: opending_core::ProcessingState::Processed,
+                    parent: Some(opending_core::TaskParent::Project {
+                        project_id,
+                        heading_id: Some(heading_id),
+                    }),
+                    deadline: None,
+                    effort_minutes: None,
+                    assignee_id: None,
+                    source_url: None,
+                    tag_ids: vec![],
+                },
+                3_000,
+            )
+            .await
+            .unwrap();
+
+            dispatch(
+                &storage,
+                actor_id,
+                DomainAction::ArchiveHeading { heading_id },
+                4_000,
+            )
+            .await
+            .unwrap();
+
+            let trashed = dispatch(
+                &storage,
+                actor_id,
+                DomainAction::TrashHeading {
+                    heading_id,
+                    trash_open_tasks: true,
+                },
+                5_000,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                trashed.entity_deltas.upserted_heading_trash_links,
+                vec![HeadingTrashLinkRecord {
+                    heading_id,
+                    task_ids: vec![linked_task_id],
+                }]
+            );
+            assert!(
+                trashed
+                    .entity_deltas
+                    .deleted_heading_trash_link_ids
+                    .is_empty()
+            );
+
+            let snap_val: Value = serde_json::from_str(&trashed.snapshot_json).unwrap();
+            assert_eq!(
+                snap_val["heading_trash_links"][heading_id.to_string()],
+                serde_json::json!([linked_task_id.to_string()])
+            );
+        }
+
+        // Restart 1: verify trashed_at + heading_trash_links survive reopen and RestoreHeading cascades.
+        {
+            let reopened = SqliteStorage::open(&db_path).unwrap();
+            let exported: Value =
+                serde_json::from_str(&reopened.export_snapshot_json().await.unwrap()).unwrap();
+            assert_eq!(
+                exported["heading_trash_links"][heading_id.to_string()],
+                serde_json::json!([linked_task_id.to_string()])
+            );
+            assert_eq!(
+                exported["headings"][0]["trashed_at"],
+                serde_json::json!(5_000)
+            );
+
+            let restored = reopened
+                .dispatch_local_action(
+                    DomainAction::RestoreHeading { heading_id },
+                    ActionMetadata {
+                        op_id: OpId::new(),
+                        actor_id,
+                        actor_type: ActorType::Human,
+                        timestamp_ms: Timestamp::from_millis(6_000),
+                    },
+                    ActionContext::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                restored.entity_deltas.deleted_heading_trash_link_ids,
+                vec![heading_id]
+            );
+
+            let snap = reopened.load_snapshot().await.unwrap();
+            assert_eq!(snap.headings[0].trashed_at, None);
+            assert!(snap.headings[0].archived_at.is_some());
+            assert_eq!(snap.tasks[0].trashed_at, None);
+
+            // Trash again with detach (trash_open_tasks: false), then permanently purge the heading.
+            reopened
+                .dispatch_local_action(
+                    DomainAction::TrashHeading {
+                        heading_id,
+                        trash_open_tasks: false,
+                    },
+                    ActionMetadata {
+                        op_id: OpId::new(),
+                        actor_id,
+                        actor_type: ActorType::Human,
+                        timestamp_ms: Timestamp::from_millis(7_000),
+                    },
+                    ActionContext::default(),
+                )
+                .await
+                .unwrap();
+
+            let purged = reopened
+                .dispatch_local_action(
+                    DomainAction::PurgeTrashed {
+                        target: opending_core::PurgeTarget::Heading(heading_id),
+                    },
+                    ActionMetadata {
+                        op_id: OpId::new(),
+                        actor_id,
+                        actor_type: ActorType::Human,
+                        timestamp_ms: Timestamp::from_millis(8_000),
+                    },
+                    ActionContext {
+                        capabilities: opending_core::ActorCapabilities {
+                            allow_permanent_purge: true,
+                        },
+                        today: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                purged
+                    .entity_deltas
+                    .deleted_entities
+                    .iter()
+                    .any(|k| { k.kind == KIND_HEADING && k.id == heading_id.to_string() })
+            );
+        }
+
+        // Restart 2: heading stays purged, child task is detached at project root, and purge tombstone rejects stale remote rename.
+        {
+            let reopened = SqliteStorage::open(&db_path).unwrap();
+            let snap = reopened.load_snapshot().await.unwrap();
+            assert!(snap.headings.is_empty());
+            assert_eq!(
+                snap.tasks[0].parent,
+                Some(opending_core::TaskParent::Project {
+                    project_id,
+                    heading_id: None,
+                })
+            );
+
+            let stale_remote = ServerOpRecord {
+                server_seq: 1,
+                received_at_ms: Timestamp::from_millis(7_500),
+                envelope: OpEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    op_id: OpId::new(),
+                    actor_id: ActorId::new(),
+                    actor_type: ActorType::Human,
+                    timestamp_ms: Timestamp::from_millis(7_500),
+                    client_seq: 1,
+                    action: DomainAction::RenameHeading {
+                        heading_id,
+                        title: "Zombie Heading".to_string(),
+                    },
+                },
+            };
+            let summary = reopened
+                .apply_remote_records(&[stale_remote], Some(1))
+                .await
+                .unwrap();
+            assert_eq!(summary.applied_count, 0);
+            assert_eq!(summary.rejected_count, 1);
+            assert!(reopened.load_snapshot().await.unwrap().headings.is_empty());
+        }
+
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

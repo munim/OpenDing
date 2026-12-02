@@ -7,6 +7,7 @@
 //! deterministically via `opending_core::sync::apply_remote_op` and notifying open
 //! Tauri webviews over `opending://state-changed` and `opending://sync-status`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -16,8 +17,8 @@ use opending_core::wire::{
     OpEnvelope, PROTOCOL_VERSION, PushOpStatus, ServerOpRecord, SyncPushAck, SyncPushRequest,
 };
 use opending_core::{
-    Area, ChecklistItem, ExternalRef, Heading, OpId, OrderEntry, Project, Reminder, RepeatTemplate,
-    ShareGrant, Snapshot, Tag, Task, Timestamp, UserId, UserTaskPlan,
+    Area, ChecklistItem, ExternalRef, Heading, HeadingId, OpId, OrderEntry, Project, Reminder,
+    RepeatTemplate, ShareGrant, Snapshot, Tag, Task, TaskId, Timestamp, UserId, UserTaskPlan,
 };
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
@@ -572,25 +573,30 @@ struct WireSnapshotResponse {
     #[serde(default)]
     shares: Vec<ShareGrant>,
     #[serde(default)]
+    heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
+    #[serde(default)]
     latest_seq: u64,
 }
 
 impl WireSnapshotResponse {
-    fn into_core_snapshot(self) -> Snapshot {
-        Snapshot {
-            tasks: self.entities.tasks,
-            user_task_plans: self.user_task_plans,
-            projects: self.entities.projects,
-            areas: self.entities.areas,
-            headings: self.entities.headings,
-            checklist_items: self.entities.checklist_items,
-            tags: self.entities.tags,
-            reminders: self.entities.reminders,
-            repeat_templates: self.entities.repeat_templates,
-            order_entries: self.order_entries,
-            external_refs: self.entities.external_refs,
-            share_grants: self.shares,
-        }
+    fn into_core_snapshot_and_links(self) -> (Snapshot, BTreeMap<HeadingId, Vec<TaskId>>) {
+        (
+            Snapshot {
+                tasks: self.entities.tasks,
+                user_task_plans: self.user_task_plans,
+                projects: self.entities.projects,
+                areas: self.entities.areas,
+                headings: self.entities.headings,
+                checklist_items: self.entities.checklist_items,
+                tags: self.entities.tags,
+                reminders: self.entities.reminders,
+                repeat_templates: self.entities.repeat_templates,
+                order_entries: self.order_entries,
+                external_refs: self.entities.external_refs,
+                share_grants: self.shares,
+            },
+            self.heading_trash_links,
+        )
     }
 }
 
@@ -1214,11 +1220,16 @@ impl SyncWorkerRunner {
 
         let snap_resp: WireSnapshotResponse = parse_json_response(response).await?;
         let latest_seq = snap_resp.latest_seq;
-        let core_snapshot = snap_resp.into_core_snapshot();
+        let (core_snapshot, heading_trash_links) = snap_resp.into_core_snapshot_and_links();
         let synced_at = now_timestamp();
 
         self.storage
-            .replace_snapshot_preserving_outbox(core_snapshot, latest_seq, synced_at)
+            .replace_snapshot_with_trash_links_preserving_outbox(
+                core_snapshot,
+                heading_trash_links,
+                latest_seq,
+                synced_at,
+            )
             .await
             .map_err(|e| SyncCycleError::Storage(e.to_string()))?;
 

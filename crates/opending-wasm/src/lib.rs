@@ -11,8 +11,8 @@ use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
 pub use engine::{
     ActionEnvelope, ActionInput, DispatchResult, EngineCore, EntityDeltas, EntityKey, EntityRecord,
-    ImportSummary, OrderContextRecord, PartialActionMetadata, UserPlanKey, ViewCounts, ViewKind,
-    ViewQuery, ViewSnapshot,
+    HeadingTrashLinkRecord, ImportSummary, OrderContextRecord, PartialActionMetadata, UserPlanKey,
+    ViewCounts, ViewKind, ViewQuery, ViewSnapshot,
 };
 pub use quick_entry::{QuickEntryParsed, parse_quick_entry as parse_quick_entry_core};
 

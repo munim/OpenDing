@@ -15,7 +15,11 @@ import {
 } from '../../engine/client';
 import { SyncOutbox } from '../outbox';
 import type { EventSourceLike, WebSocketLike } from '../realtime';
-import { evictRevokedScope, buildMergeEnvelopesFromSnapshot } from '../reconcile';
+import {
+  evictRevokedScope,
+  buildMergeEnvelopesFromSnapshot,
+  serverSnapshotToCoreSnapshot,
+} from '../reconcile';
 import { SyncRuntime } from '../runtime.svelte';
 import {
   PROTOCOL_VERSION,
@@ -1694,5 +1698,124 @@ describe('SyncRuntime', () => {
     expect(runtime.presence.getActiveEditors('task', 'task-after-reactivate')).toEqual([]);
 
     runtime.dispose();
+  });
+
+  it('reconciles heading_trash_links across server snapshots, scope eviction, and local merge envelopes', () => {
+    const projectShared = 'proj-shared-h';
+    const projectPrivate = 'proj-private-h';
+    const headingShared = 'head-shared-trashed';
+    const headingPrivate = 'head-private-trashed';
+    const taskShared = 'task-shared-linked';
+    const taskPrivate = 'task-private-linked';
+
+    const serverResp: SyncSnapshotResponse = {
+      protocol_version: PROTOCOL_VERSION,
+      entities: {
+        tasks: [
+          makeTask(taskShared, 'Shared linked', {
+            parent: { project: { project_id: projectShared, heading_id: headingShared } },
+            trashed_at: 5_000,
+          }),
+          makeTask(taskPrivate, 'Private linked', {
+            parent: { project: { project_id: projectPrivate, heading_id: headingPrivate } },
+            trashed_at: 6_000,
+          }),
+        ],
+        projects: [
+          {
+            id: projectShared,
+            title: 'Shared',
+            notes: '',
+            area_id: null,
+            planning: 'active',
+            deadline: null,
+            evening_intent: false,
+            lifecycle: { status: 'open' },
+            logged_at: null,
+            trashed_at: null,
+            tag_ids: [],
+            created_by: USER_ID,
+            updated_by: USER_ID,
+            created_at: 1_000,
+            updated_at: 1_000,
+          },
+          {
+            id: projectPrivate,
+            title: 'Private',
+            notes: '',
+            area_id: null,
+            planning: 'active',
+            deadline: null,
+            evening_intent: false,
+            lifecycle: { status: 'open' },
+            logged_at: null,
+            trashed_at: null,
+            tag_ids: [],
+            created_by: USER_ID,
+            updated_by: USER_ID,
+            created_at: 1_000,
+            updated_at: 1_000,
+          },
+        ],
+        areas: [],
+        headings: [
+          {
+            id: headingShared,
+            project_id: projectShared,
+            title: 'Shared Archived',
+            archived_at: 4_000,
+            trashed_at: 5_000,
+            created_at: 2_000,
+            updated_at: 5_000,
+          },
+          {
+            id: headingPrivate,
+            project_id: projectPrivate,
+            title: 'Private Archived',
+            archived_at: 4_500,
+            trashed_at: 6_000,
+            created_at: 2_500,
+            updated_at: 6_000,
+          },
+        ],
+        checklist_items: [],
+        tags: [],
+        reminders: [],
+        repeat_templates: [],
+        external_refs: [],
+      },
+      user_task_plans: [],
+      order_entries: [],
+      shares: [],
+      heading_trash_links: {
+        [headingShared]: [taskShared],
+        [headingPrivate]: [taskPrivate],
+      },
+      latest_seq: 10,
+      compaction_watermark: 0,
+      server_time_ms: 10_000,
+    };
+
+    const coreSnap = serverSnapshotToCoreSnapshot(serverResp);
+    expect(coreSnap.heading_trash_links).toEqual({
+      [headingShared]: [taskShared],
+      [headingPrivate]: [taskPrivate],
+    });
+
+    const evicted = evictRevokedScope(coreSnap, 'project', projectShared);
+    expect(evicted.snapshot.heading_trash_links).toEqual({
+      [headingPrivate]: [taskPrivate],
+    });
+
+    const mergeOps = buildMergeEnvelopesFromSnapshot(evicted.snapshot, USER_ID);
+    const trashHeadingOps = mergeOps.filter((op) => op.action.type === 'trash_heading');
+    expect(trashHeadingOps).toHaveLength(1);
+    expect(trashHeadingOps[0]?.action).toEqual({
+      type: 'trash_heading',
+      heading_id: headingPrivate,
+      trash_open_tasks: true,
+    });
+    // Cascade-linked task is trashed by trash_heading rather than duplicate trash_task.
+    expect(mergeOps.filter((op) => op.action.type === 'trash_task')).toHaveLength(0);
   });
 });

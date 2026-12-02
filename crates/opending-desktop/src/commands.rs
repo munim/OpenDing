@@ -957,4 +957,148 @@ mod tests {
         assert!(offline_logout.is_err());
         assert!(creds.get_secret(SESSION_COOKIE_ACCOUNT).unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn dispatch_action_heading_trash_restore_and_purge_wire_parity() {
+        let storage = SqliteStorage::open_in_memory().unwrap();
+        let project_id = opending_core::ProjectId::new();
+        let heading_id = opending_core::HeadingId::new();
+        let task_id = opending_core::TaskId::new();
+
+        dispatch_action(
+            &storage,
+            &serde_json::json!({
+                "type": "create_project",
+                "project_id": project_id,
+                "title": "Wire Test",
+                "notes": "",
+                "area_id": null,
+                "planning": "active",
+                "deadline": null,
+                "tag_ids": []
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+        dispatch_action(
+            &storage,
+            &serde_json::json!({
+                "type": "create_heading",
+                "heading_id": heading_id,
+                "project_id": project_id,
+                "title": "Section A"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+        dispatch_action(
+            &storage,
+            &serde_json::json!({
+                "type": "create_task",
+                "task_id": task_id,
+                "title": "Child",
+                "notes": "",
+                "processing": "processed",
+                "parent": { "project": { "project_id": project_id, "heading_id": heading_id } },
+                "deadline": null,
+                "effort_minutes": null,
+                "assignee_id": null,
+                "source_url": null,
+                "tag_ids": []
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+        dispatch_action(
+            &storage,
+            &serde_json::json!({
+                "type": "archive_heading",
+                "heading_id": heading_id
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let trash_raw = dispatch_action(
+            &storage,
+            &serde_json::json!({
+                "type": "trash_heading",
+                "heading_id": heading_id,
+                "trash_open_tasks": true
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let trash_res: DispatchResult = serde_json::from_str(&trash_raw).unwrap();
+        assert_eq!(
+            trash_res.entity_deltas.upserted_heading_trash_links.len(),
+            1
+        );
+        assert_eq!(
+            trash_res.entity_deltas.upserted_heading_trash_links[0].heading_id,
+            heading_id
+        );
+        assert_eq!(
+            trash_res.entity_deltas.upserted_heading_trash_links[0].task_ids,
+            vec![task_id]
+        );
+
+        let restore_raw = dispatch_action(
+            &storage,
+            &serde_json::json!({
+                "type": "restore_heading",
+                "heading_id": heading_id
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let restore_res: DispatchResult = serde_json::from_str(&restore_raw).unwrap();
+        assert_eq!(
+            restore_res.entity_deltas.deleted_heading_trash_link_ids,
+            vec![heading_id]
+        );
+
+        dispatch_action(
+            &storage,
+            &serde_json::json!({
+                "type": "trash_heading",
+                "heading_id": heading_id,
+                "trash_open_tasks": false
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let purge_raw = dispatch_action(
+            &storage,
+            &serde_json::json!({
+                "action": {
+                    "type": "purge_trashed",
+                    "target": { "heading": heading_id }
+                },
+                "capabilities": { "allow_permanent_purge": true }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let purge_res: DispatchResult = serde_json::from_str(&purge_raw).unwrap();
+        assert!(
+            purge_res
+                .entity_deltas
+                .deleted_entities
+                .iter()
+                .any(|e| e.kind == "heading" && e.id == heading_id.to_string())
+        );
+    }
 }

@@ -172,6 +172,21 @@ function shareGrantId(grant: Record<string, unknown>): string {
   return `${scope}:${userId}`;
 }
 
+function normalizeHeadingTrashLinks(raw: unknown): Record<string, string[]> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return {};
+  }
+  const normalized: Record<string, string[]> = {};
+  for (const [headingId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!headingId || !Array.isArray(value)) continue;
+    const taskIds = value.filter((tid): tid is string => typeof tid === 'string' && tid.length > 0);
+    if (taskIds.length > 0) {
+      normalized[headingId] = taskIds;
+    }
+  }
+  return normalized;
+}
+
 function snapshotToRecords(snapshot: Snapshot): {
   entities: EntityRecord[];
   userPlans: UserTaskPlan[];
@@ -195,6 +210,15 @@ function snapshotToRecords(snapshot: Snapshot): {
   pushAll('repeat_template', snapshot.repeat_templates);
   pushAll('external_ref', snapshot.external_refs);
   pushAll('share_grant', snapshot.share_grants, shareGrantId);
+
+  const headingTrashLinks = normalizeHeadingTrashLinks(snapshot.heading_trash_links);
+  for (const [headingId, taskIds] of Object.entries(headingTrashLinks)) {
+    entities.push({
+      kind: 'heading_trash_link',
+      id: headingId,
+      data: { heading_id: headingId, task_ids: taskIds },
+    });
+  }
 
   const groupedOrders = new Map<string, OrderContextRecord>();
   for (const entry of snapshot.order_entries) {
@@ -257,6 +281,20 @@ function recordsToSnapshot(
       case 'share_grant':
         snapshot.share_grants.push(record.data);
         break;
+      case 'heading_trash_link': {
+        const headingId =
+          typeof record.data.heading_id === 'string' && record.data.heading_id.length > 0
+            ? record.data.heading_id
+            : record.id;
+        const taskIds = Array.isArray(record.data.task_ids)
+          ? record.data.task_ids.filter((tid): tid is string => typeof tid === 'string' && tid.length > 0)
+          : [];
+        if (headingId && taskIds.length > 0) {
+          snapshot.heading_trash_links = snapshot.heading_trash_links ?? {};
+          snapshot.heading_trash_links[headingId] = taskIds;
+        }
+        break;
+      }
       default:
         break;
     }
@@ -578,6 +616,27 @@ export class IndexedDbStorage {
           req.onerror = () => fail(req.error);
         }
 
+        for (const link of commit.deltas.upserted_heading_trash_links ?? []) {
+          const taskIds = link.task_ids.filter(
+            (tid): tid is string => typeof tid === 'string' && tid.length > 0,
+          );
+          if (taskIds.length > 0) {
+            const req = entitiesStore.put({
+              kind: 'heading_trash_link',
+              id: link.heading_id,
+              data: { heading_id: link.heading_id, task_ids: taskIds },
+            } satisfies EntityRecord);
+            req.onerror = () => fail(req.error);
+          } else {
+            const req = entitiesStore.delete(['heading_trash_link', link.heading_id]);
+            req.onerror = () => fail(req.error);
+          }
+        }
+        for (const headingId of commit.deltas.deleted_heading_trash_link_ids ?? []) {
+          const req = entitiesStore.delete(['heading_trash_link', headingId]);
+          req.onerror = () => fail(req.error);
+        }
+
         const outboxRecord: OpOutboxRecord = {
           op_id: commit.op.meta.op_id,
           meta: commit.op.meta,
@@ -771,6 +830,7 @@ export class IndexedDbStorage {
         ? record.external_refs
         : base.external_refs,
       share_grants: Array.isArray(record.share_grants) ? record.share_grants : base.share_grants,
+      heading_trash_links: normalizeHeadingTrashLinks(record.heading_trash_links),
     };
 
     await this.replaceSnapshot(snapshot);

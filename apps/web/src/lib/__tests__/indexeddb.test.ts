@@ -238,4 +238,90 @@ describe('IndexedDbStorage', () => {
 
     storage.close();
   });
+
+  it('persists heading_trash_links deltas across reload and hydrates legacy DBs without links', async () => {
+    const idb = new IDBFactory();
+    const dbName = 'opending_heading_trash_links';
+    const headingId = '01936c8a-0000-7000-8000-000000000801';
+    const taskId = '01936c8a-0000-7000-8000-000000000802';
+    const task = makeTask(taskId, 'Linked child');
+
+    // Legacy DB with only a task and no heading_trash_links hydrates with empty map.
+    const storage1 = new IndexedDbStorage({ dbName, indexedDB: idb });
+    await storage1.commitMutation(makeCommit('01936c8a-0000-7000-8000-000000000810', task));
+    const legacySnap = await storage1.loadSnapshot();
+    expect(legacySnap.heading_trash_links).toEqual({});
+
+    // Commit SetHeadingTrashLinks delta.
+    await storage1.commitMutation({
+      op: {
+        meta: {
+          op_id: '01936c8a-0000-7000-8000-000000000811',
+          actor_id: task.created_by,
+          actor_type: 'human',
+          timestamp_ms: task.created_at + 1000,
+        },
+        action: {
+          type: 'trash_heading',
+          heading_id: headingId,
+          trash_open_tasks: true,
+        },
+        synced: false,
+      },
+      deltas: {
+        upserted_entities: [],
+        deleted_entities: [],
+        upserted_user_plans: [],
+        deleted_user_plans: [],
+        upserted_orders: [],
+        deleted_order_keys: [],
+        upserted_heading_trash_links: [{ heading_id: headingId, task_ids: [taskId] }],
+      },
+    });
+    storage1.close();
+
+    // Reload and verify heading_trash_links persisted and roundtrips via exportJson/importJson.
+    const storage2 = new IndexedDbStorage({ dbName, indexedDB: idb });
+    const reloaded = await storage2.loadSnapshot();
+    expect(reloaded.heading_trash_links).toEqual({ [headingId]: [taskId] });
+
+    const exported = await storage2.exportJson();
+    const storageCopy = new IndexedDbStorage({ dbName: `${dbName}_copy`, indexedDB: idb });
+    await storageCopy.importJson(exported);
+    expect((await storageCopy.loadSnapshot()).heading_trash_links).toEqual({
+      [headingId]: [taskId],
+    });
+    storageCopy.close();
+
+    // Commit ClearHeadingTrashLinks delta and verify removal persists across reload.
+    await storage2.commitMutation({
+      op: {
+        meta: {
+          op_id: '01936c8a-0000-7000-8000-000000000812',
+          actor_id: task.created_by,
+          actor_type: 'human',
+          timestamp_ms: task.created_at + 2000,
+        },
+        action: {
+          type: 'restore_heading',
+          heading_id: headingId,
+        },
+        synced: false,
+      },
+      deltas: {
+        upserted_entities: [],
+        deleted_entities: [],
+        upserted_user_plans: [],
+        deleted_user_plans: [],
+        upserted_orders: [],
+        deleted_order_keys: [],
+        deleted_heading_trash_link_ids: [headingId],
+      },
+    });
+    storage2.close();
+
+    const storage3 = new IndexedDbStorage({ dbName, indexedDB: idb });
+    expect((await storage3.loadSnapshot()).heading_trash_links).toEqual({});
+    storage3.close();
+  });
 });
