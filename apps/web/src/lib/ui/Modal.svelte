@@ -27,7 +27,12 @@
   }: Props = $props();
 
   let registration: ReturnType<typeof registerSurfaceLayer> | undefined;
+  let afterClose: Props['onClose'];
   let layerDepth = $state(0);
+  // A preceding surface may occupy both the scrim and panel slots at its depth.
+  const layerZIndex = $derived(layerDepth === 0
+    ? 'var(--z-modal, 44)'
+    : `calc(var(--z-surface, 50) + ${layerDepth * 2})`);
 
   function isTopLayer(): boolean {
     return registration !== undefined && registration.getDepth() === getSurfaceStackSize() - 1;
@@ -35,8 +40,8 @@
 
   function close(): void {
     if (!open || !isTopLayer()) return;
+    afterClose = onClose;
     open = false;
-    onClose?.();
   }
 
   function closeFromBackdrop(): void {
@@ -64,13 +69,16 @@
         layer.unregister();
         registration = undefined;
         trap.destroy();
+        const notify = afterClose;
+        afterClose = undefined;
+        notify?.();
       },
     };
   }
 </script>
 
 {#if open}
-  <div class="modal-layer" class:sheet={viewport.isMobile} style:--modal-depth={layerDepth}>
+  <div class="modal-layer" class:sheet={viewport.isMobile} style:z-index={layerZIndex}>
     <div class="modal-backdrop" role="presentation" aria-hidden="true" onclick={closeFromBackdrop}></div>
     <div
       class="modal-panel"
@@ -91,7 +99,6 @@
   .modal-layer {
     position: fixed;
     inset: 0;
-    z-index: calc(var(--z-modal, 44) + var(--modal-depth) * 2);
     display: grid;
     place-items: center;
     padding: 24px;

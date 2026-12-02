@@ -159,10 +159,93 @@ describe('focusTrap', () => {
     one.dispatchEvent(shortcut);
     expect(shortcut.defaultPrevented).toBe(false);
     expect(one).toHaveFocus();
-    tab(one);
+    expect(tab(one)).toBe(true);
     expect(two).toHaveFocus();
-    tab(two);
+    expect(tab(two)).toBe(true);
     expect(within(container).getByRole('button', { name: 'Natural' })).toHaveFocus();
+  });
+
+  it('lets the browser Tab between internal stops in either direction', () => {
+    const { container } = trapFixture(`
+      <button type="button">First</button>
+      <input aria-label="Unchecked" type="radio" name="choice">
+      <input aria-label="Checked" type="radio" name="choice" checked>
+      <button type="button">Last</button>
+    `, { active: true });
+    const first = within(container).getByRole('button', { name: 'First' });
+    const checked = within(container).getByRole('radio', { name: 'Checked' });
+    const last = within(container).getByRole('button', { name: 'Last' });
+    expect(first).toHaveFocus();
+    expect(tab(first)).toBe(false);
+    // jsdom does not move focus for an uncancelled Tab.
+    checked.focus();
+    expect(tab(checked)).toBe(false);
+    expect(tab(checked, true)).toBe(false);
+    last.focus();
+    expect(tab(last, true)).toBe(false);
+    expect(tab(last)).toBe(true);
+    expect(first).toHaveFocus();
+  });
+
+  it('uses the checked enabled radio or first enabled radio per name and form owner', () => {
+    const { container } = trapFixture(`
+      <form id="primary">
+        <input aria-label="Disabled" type="radio" name="size" disabled>
+        <input aria-label="Primary first" type="radio" name="size">
+        <input aria-label="Primary checked" type="radio" name="size" checked>
+      </form>
+      <form id="secondary">
+        <input aria-label="Secondary first" type="radio" name="size">
+      </form>
+      <input aria-label="Secondary last" type="radio" name="size" form="secondary">
+    `, { active: true });
+    const radios = within(container);
+    const chosen = radios.getByRole<HTMLInputElement>('radio', { name: 'Primary checked' });
+    const secondary = radios.getByRole('radio', { name: 'Secondary first' });
+    expect(chosen).toHaveFocus();
+    expect(tab(chosen)).toBe(true);
+    expect(secondary).toHaveFocus();
+    expect(tab(secondary)).toBe(true);
+    expect(chosen).toHaveFocus();
+    expect(tab(chosen, true)).toBe(true);
+    expect(secondary).toHaveFocus();
+
+    chosen.disabled = true;
+    expect(tab(secondary)).toBe(true);
+    expect(radios.getByRole('radio', { name: 'Primary first' })).toHaveFocus();
+  });
+
+  it('uses the first unchecked radio when entering backwards and skips manually focused group members', () => {
+    const { container } = trapFixture(`
+      <button type="button">Before</button>
+      <input aria-label="First option" type="radio" name="option">
+      <input aria-label="Second option" type="radio" name="option">
+      <button type="button">After</button>
+    `, { active: true });
+    const after = within(container).getByRole('button', { name: 'After' });
+    const first = within(container).getByRole('radio', { name: 'First option' });
+    const second = within(container).getByRole('radio', { name: 'Second option' });
+    after.focus();
+    expect(tab(after, true)).toBe(true);
+    expect(first).toHaveFocus();
+    second.focus();
+    expect(tab(second)).toBe(true);
+    expect(after).toHaveFocus();
+  });
+
+  it('does not handle Tab while composing with an IME, even at the edge', () => {
+    const { container } = trapFixture(`
+      <button type="button">First</button>
+      <input aria-label="Last">
+    `, { active: true });
+    const last = within(container).getByRole('textbox', { name: 'Last' });
+    last.focus();
+    const event = new KeyboardEvent('keydown', { key: 'Tab', isComposing: true, bubbles: true, cancelable: true });
+    last.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+    expect(last).toHaveFocus();
+    expect(tab(last)).toBe(true);
+    expect(within(container).getByRole('button', { name: 'First' })).toHaveFocus();
   });
 });
 
@@ -187,6 +270,7 @@ describe('Modal', () => {
     const save = within(dialog).getByRole('button', { name: 'Save' });
     expect(dialog).toHaveAttribute('aria-modal', 'true');
     expect(dialog).toHaveAttribute('data-surface-mode', 'dialog');
+    expect(dialog.parentElement).toHaveStyle('z-index: var(--z-modal, 44)');
     expect(within(dialog).getByRole('heading', { name: 'Project details' })).toBeInTheDocument();
     expect(save).toHaveFocus();
     expect(getSurfaceStackSize()).toBe(1);
@@ -298,5 +382,66 @@ describe('Modal', () => {
     }
     expect(getSurfaceStackSize()).toBe(0);
     expect(tab(document)).toBe(false);
+  });
+
+  it('puts a modal in the next z-index pair above a registered surface and traps only the top', async () => {
+    const surface = document.body.appendChild(document.createElement('button'));
+    surface.style.cssText = 'position: fixed; z-index: 49'; // Legacy CommandPalette panel at depth 0.
+    const below = registerSurfaceLayer({
+      id: Symbol('preceding surface'),
+      close: () => below.unregister(),
+      containsTarget: (target) => target === surface,
+      containsAnchor: () => false,
+    });
+    surface.focus();
+    try {
+      render(Modal, {
+        props: { open: true, label: 'Top', children: snippet('<button type="button">Top action</button>') },
+      });
+      const dialog = screen.getByRole('dialog', { name: 'Top' });
+      const top = within(dialog).getByRole('button');
+      expect(dialog.parentElement).toHaveStyle('z-index: calc(var(--z-surface, 50) + 2)');
+      expect(getSurfaceStackSize()).toBe(2);
+      expect(top).toHaveFocus();
+      surface.focus();
+      expect(top).toHaveFocus();
+      expect(tab(top)).toBe(true);
+      expect(top).toHaveFocus();
+
+      await fireEvent.keyDown(top, { key: 'Escape' });
+      expect(dialog).not.toBeInTheDocument();
+      expect(getSurfaceStackSize()).toBe(1);
+      expect(surface).toHaveFocus();
+      expect(tab(surface)).toBe(false);
+    } finally {
+      below.unregister();
+      surface.remove();
+    }
+  });
+
+  it('notifies after unregistering and restoring focus so the callback can move focus', async () => {
+    const opener = document.body.appendChild(document.createElement('button'));
+    const destination = document.body.appendChild(document.createElement('button'));
+    opener.focus();
+    const onClose = vi.fn(() => {
+      expect(getSurfaceStackSize()).toBe(0);
+      expect(opener).toHaveFocus();
+      destination.focus();
+    });
+    try {
+      const { rerender } = render(Modal, {
+        props: { open: true, label: 'Modal', onClose, children: snippet('<button type="button">Action</button>') },
+      });
+      await fireEvent.keyDown(screen.getByRole('button', { name: 'Action' }), { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(destination).toHaveFocus();
+
+      await rerender({ open: true });
+      await rerender({ open: false });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      opener.remove();
+      destination.remove();
+    }
   });
 });

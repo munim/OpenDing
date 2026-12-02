@@ -33,16 +33,38 @@ function canFocus(element: HTMLElement): boolean {
   return true;
 }
 
-function tabStops(node: HTMLElement): HTMLElement[] {
-  return Array.from(node.querySelectorAll(TAB_STOP_SELECTOR))
+function isNamedRadio(element: Element | null): element is HTMLInputElement {
+  return element instanceof HTMLInputElement && element.type === 'radio' && element.name !== '';
+}
+
+function tabSequence(node: HTMLElement) {
+  const ordered = Array.from(node.querySelectorAll(TAB_STOP_SELECTOR))
     .filter((element): element is HTMLElement =>
       element instanceof HTMLElement &&
       (element.tabIndex >= 0 || (
         !element.hasAttribute('tabindex') && element.matches('summary, [contenteditable]')
       )) &&
       canFocus(element),
-    )
-    .sort((a, b) => tabOrder(a) - tabOrder(b));
+    );
+  const groups = new Map<HTMLFormElement | null, Map<string, HTMLInputElement>>();
+  for (const element of ordered) {
+    if (!isNamedRadio(element)) continue;
+    let radios = groups.get(element.form);
+    if (!radios) {
+      radios = new Map();
+      groups.set(element.form, radios);
+    }
+    if (element.checked || !radios.has(element.name)) radios.set(element.name, element);
+  }
+  function radioStop(element: Element | null) {
+    return isNamedRadio(element) ? groups.get(element.form)?.get(element.name) : undefined;
+  }
+  ordered.sort((a, b) => tabOrder(a) - tabOrder(b));
+  const stops = ordered.filter((element) => {
+    const representative = radioStop(element);
+    return !representative || representative === element;
+  });
+  return { ordered, stops, radioStop };
 }
 
 function tabOrder(element: HTMLElement): number {
@@ -85,13 +107,26 @@ export function createFocusTrap(ownsFocus: () => boolean) {
 
     function handleKeydown(event: KeyboardEvent): void {
       if (
-        event.key !== 'Tab' || event.defaultPrevented ||
+        event.key !== 'Tab' || event.defaultPrevented || event.isComposing ||
         event.altKey || event.ctrlKey || event.metaKey || !ownsFocus()
       ) return;
-      event.preventDefault();
-      const stops = tabStops(node);
+      const { ordered, stops, radioStop } = tabSequence(node);
       if (event.shiftKey) stops.reverse();
-      const index = stops.indexOf(doc.activeElement as HTMLElement);
+      const current = doc.activeElement;
+      let index = stops.findIndex((stop) => stop === current);
+      const next = stops[index + 1];
+      // Positive tabindex participates in document-wide ordering, so an outside stop can intervene.
+      if (index >= 0 && next && stops[index].tabIndex <= 0 && next.tabIndex <= 0) {
+        const from = ordered.indexOf(stops[index]);
+        const to = ordered.indexOf(next);
+        const traversed = event.shiftKey ? ordered.slice(to, from) : ordered.slice(from + 1, to + 1);
+        // Browsers can pick a different member of an unchecked group, especially on Shift+Tab.
+        if (!traversed.some((candidate) => radioStop(candidate)?.checked === false)) return;
+      } else if (index === -1 && current instanceof HTMLElement && ordered.includes(current)) {
+        const representative = radioStop(current);
+        if (representative) index = stops.indexOf(representative);
+      }
+      event.preventDefault();
       focusInside([...stops.slice(index + 1), ...stops.slice(0, index + 1)]);
     }
 
@@ -100,7 +135,7 @@ export function createFocusTrap(ownsFocus: () => boolean) {
       // A focus handler on a candidate can synchronously move focus again.
       redirectingFocus = true;
       try {
-        focusInside(tabStops(node));
+        focusInside(tabSequence(node).stops);
       } finally {
         redirectingFocus = false;
       }
@@ -136,7 +171,7 @@ export function createFocusTrap(ownsFocus: () => boolean) {
       doc.addEventListener('focusin', handleFocusin, true);
       if (!ownsFocus()) return;
       const preferred = resolveInitialFocus(node, next.initialFocus);
-      const stops = tabStops(node);
+      const { stops } = tabSequence(node);
       if (preferred instanceof HTMLElement && node.contains(preferred) && canFocus(preferred)) {
         stops.unshift(preferred);
       }
