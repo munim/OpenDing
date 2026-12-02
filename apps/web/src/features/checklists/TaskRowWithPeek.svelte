@@ -61,11 +61,11 @@
   {onOpenArea}
   {onDragTaskStart}
 >
-  {#snippet trailing(ctx)}
+  {#snippet titleInline(ctx)}
     {#if orderedItems.length > 0}
       <button
         type="button"
-        class="chk-badge-btn"
+        class="spine-title-chip chk-badge-btn"
         class:open={peekOpen}
         data-testid={`checklist-badge-${ctx.task.id}`}
         aria-expanded={peekOpen}
@@ -76,10 +76,13 @@
           peekOpen = !peekOpen;
         }}
       >
-        <Icon name="checklist" size={12.5} />
+        <Icon name="checklist" size={12} />
         <span>{doneCount}/{orderedItems.length}</span>
       </button>
-    {:else if allowInlineCreate && !isClosed}
+    {/if}
+  {/snippet}
+  {#snippet trailing(ctx)}
+    {#if orderedItems.length === 0 && allowInlineCreate && !isClosed}
       <button
         type="button"
         class="chk-add-trigger"
@@ -117,18 +120,15 @@
 
 <style>
   .chk-badge-btn {
-    display: inline-flex;
-    align-items: center;
     gap: 4px;
-    padding: 2px 7px;
+    padding: 0 7px;
     border-radius: 999px;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     color: var(--ink-soft);
     background: var(--line-soft);
     border: 1px solid var(--line);
-    line-height: 1.3;
   }
 
   .chk-badge-btn:hover,

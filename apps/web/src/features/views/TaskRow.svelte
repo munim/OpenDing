@@ -25,6 +25,7 @@
     onOpenProject?: (projectId: string) => void;
     onOpenArea?: (areaId: string) => void;
     onDragTaskStart?: (taskId: string, event: DragEvent) => void;
+    titleInline?: Snippet<[TaskRowContext]>;
     trailing?: Snippet<[TaskRowContext]>;
   }
 
@@ -36,10 +37,12 @@
     onOpenProject,
     onOpenArea,
     onDragTaskStart,
+    titleInline,
     trailing,
   }: Props = $props();
 
   const task = $derived(context.task);
+  const hasNotes = $derived(task.notes.trim().length > 0);
   const isCompleted = $derived(task.lifecycle.status === 'completed');
   const isCanceled = $derived(task.lifecycle.status === 'canceled');
   const isTrashed = $derived(task.trashed_at !== null);
@@ -137,6 +140,8 @@
     }
     onDragTaskStart?.(task.id, event);
   }
+
+  const INLINE_SPACE = ' ';
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -218,10 +223,25 @@
           <Icon name="star" size={13} />
         </span>
       {/if}
-      <span class="spine-title">{task.title}</span>
+      <div class="spine-title-flow">
+        <span class="spine-title">{task.title}</span>
+        {#if hasNotes}
+          {INLINE_SPACE}<span
+            class="spine-title-chip views-notes-glyph"
+            data-testid={`notes-glyph-${task.id}`}
+            data-no-drag="true"
+            title="Has notes"
+          >
+            <Icon name="notes" size={12.5} />
+          </span>
+        {/if}
+        {#if titleInline}
+          {INLINE_SPACE}{@render titleInline(context)}
+        {/if}
+      </div>
     </div>
 
-    {#if task.deadline || task.effort_minutes || task.notes || task.repeat_occurrence || context.tags.length > 0 || (context.showProjectBadge && (context.project || context.area)) || (context.showStopDate && stopDate)}
+    {#if task.deadline || task.effort_minutes || task.repeat_occurrence || context.tags.length > 0 || (context.showProjectBadge && (context.project || context.area)) || (context.showStopDate && stopDate)}
       <div class="spine-meta">
         {#if context.showProjectBadge && context.project}
           <button
@@ -267,12 +287,6 @@
         {#if task.repeat_occurrence}
           <span class="spine-meta-item" data-no-drag="true" title="Repeating occurrence">
             <Icon name="repeat" size={12.5} />
-          </span>
-        {/if}
-
-        {#if task.notes.trim().length > 0}
-          <span class="spine-meta-item" data-no-drag="true" title="Has notes">
-            <Icon name="notes" size={12.5} />
           </span>
         {/if}
 
@@ -358,6 +372,10 @@
 
   .today-star {
     color: var(--sun);
+  }
+
+  .views-notes-glyph {
+    color: var(--muted-faint);
   }
 
   .start-prefix {

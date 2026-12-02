@@ -352,6 +352,8 @@
       onOpenArea?.(context.area.id);
     }
   }
+
+  const INLINE_SPACE = ' ';
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -462,11 +464,11 @@
           </span>
         {/if}
 
-        <div class="te-title-line">
+        <div class="spine-title-flow te-title-line">
           <span class="spine-title">{task.title}</span>
 
           {#if task.notes.trim().length > 0}
-            <span
+            {INLINE_SPACE}<span
               class="spine-title-chip te-notes-glyph"
               data-testid={`notes-glyph-${task.id}`}
               data-no-drag="true"
@@ -477,7 +479,7 @@
           {/if}
 
           {#if checklistTotal > 0}
-            <button
+            {INLINE_SPACE}<button
               type="button"
               class="spine-title-chip te-chk-badge"
               class:is-open={checklistPeekOpen}
@@ -491,20 +493,20 @@
           {/if}
 
           {#if activeReminder}
-            <span class="spine-title-chip te-quiet-chip" data-no-drag="true" title={`Reminder ${activeReminder.time}`}>
+            {INLINE_SPACE}<span class="spine-title-chip te-quiet-chip" data-no-drag="true" title={`Reminder ${activeReminder.time}`}>
               <Icon name="clock" size={11.5} />
               <span>{activeReminder.time}</span>
             </span>
           {/if}
 
           {#if hasRepeat}
-            <span class="spine-title-chip te-repeat-chip" data-no-drag="true" title="Repeating task">
+            {INLINE_SPACE}<span class="spine-title-chip te-repeat-chip" data-no-drag="true" title="Repeating task">
               <Icon name="repeat" size={11.5} />
             </span>
           {/if}
 
           {#if task.effort_minutes}
-            <span
+            {INLINE_SPACE}<span
               class="spine-title-chip te-effort-chip"
               data-testid={`effort-chip-${task.id}`}
               data-no-drag="true"
@@ -515,7 +517,7 @@
           {/if}
 
           {#if isShared && assigneeLabel}
-            <span
+            {INLINE_SPACE}<span
               class="spine-title-chip te-assignee-pill"
               data-testid={`row-assignee-${task.id}`}
               data-no-drag="true"
@@ -526,7 +528,7 @@
           {/if}
 
           {#each splitTags.direct as tag (tag.id)}
-            <button
+            {INLINE_SPACE}<button
               type="button"
               class="spine-title-chip te-tag"
               data-testid={`row-tag-${cleanTagName(tag.name)}`}
@@ -540,7 +542,7 @@
           {/each}
 
           {#each splitTags.inherited as tag (tag.id)}
-            <button
+            {INLINE_SPACE}<button
               type="button"
               class="spine-title-chip te-tag inherited"
               data-testid={`row-inherited-tag-${cleanTagName(tag.name)}`}
@@ -862,11 +864,10 @@
   }
 
   .te-title-line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    gap: 6px;
+    display: block;
+    flex: 1 1 auto;
     min-width: 0;
+    word-spacing: 2px;
   }
 
   .te-start-prefix {

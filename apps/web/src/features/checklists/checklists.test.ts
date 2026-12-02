@@ -212,10 +212,10 @@ describe('InlineChecklistPeek & TaskRowWithPeek', () => {
   });
 
   it('expands InlineChecklistPeek directly beneath a collapsed TaskRow when badge is clicked', async () => {
-    const task = makeTask('t1', 'Release checklist');
+    const task = { ...makeTask('t1', 'Release checklist'), notes: 'Double-check changelog' };
     const items = [makeStep('c1', 'Tag release', true, 't1', 1), makeStep('c2', 'Notify team', false, 't1', 2)];
 
-    render(TaskRowWithPeek, {
+    const { container } = render(TaskRowWithPeek, {
       props: {
         context: {
           task,
@@ -228,7 +228,12 @@ describe('InlineChecklistPeek & TaskRowWithPeek', () => {
       },
     });
 
+    const titleFlow = container.querySelector('.spine-title-flow')!;
     const badge = screen.getByTestId('checklist-badge-t1');
+    const notesGlyph = screen.getByTestId('notes-glyph-t1');
+    expect(titleFlow).toContainElement(notesGlyph);
+    expect(titleFlow).toContainElement(badge);
+    expect(container.querySelector('.spine-meta')).toBeNull();
     expect(badge).toHaveTextContent('1/2');
     expect(screen.queryByTestId('inline-chk-peek-t1')).toBeNull();
 

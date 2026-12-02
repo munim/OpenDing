@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import taskRowWithPeek from '../checklists/TaskRowWithPeek.svelte?raw';
 import mobileEditor from '../mobile-interactions/MobileTaskEditor.svelte?raw';
 import mobileRow from '../mobile-interactions/MobileTaskRow.svelte?raw';
 import viewRow from '../views/TaskRow.svelte?raw';
@@ -40,11 +41,46 @@ describe('first-line checkbox alignment', () => {
 
   it('keeps collapsed titles at the top even with wrapped text and metadata', () => {
     expect(declarations(layout, '.spine-row')).toContain('align-items: start;');
-    expect(declarations(layout, '.spine-title-line')).toContain('line-height: var(--task-title-line-height);');
-    expect(declarations(desktopRow, '.te-title-line')).toContain('align-items: flex-start;');
+    const spineTitleLine = declarations(layout, '.spine-title-line');
+    expect(spineTitleLine).toContain('display: flex;');
+    expect(spineTitleLine).toContain('align-items: flex-start;');
+    expect(spineTitleLine).toContain('line-height: var(--task-title-line-height);');
     expect(declarations(mobileRow, '.mob-row-surface')).toContain('align-items: start;');
-    expect(declarations(mobileRow, '.mob-title-line')).toContain('align-items: flex-start;');
+    const mobTitleLine = declarations(mobileRow, '.mob-title-line');
+    expect(mobTitleLine).toContain('display: block;');
+    expect(mobTitleLine).toContain('line-height: var(--task-title-line-height);');
     expect(declarations(mobileRow, '.mob-title')).toContain('line-height: var(--task-title-line-height);');
+  });
+
+  it('flows notes, checklist badges, and trailing chips inline after wrapped titles on desktop and mobile', () => {
+    const spineTitleFlow = declarations(layout, '.spine-title-flow');
+    expect(spineTitleFlow).toContain('display: block;');
+    expect(spineTitleFlow).not.toContain('display: flex;');
+
+    const teTitleLine = declarations(desktopRow, '.te-title-line');
+    expect(teTitleLine).toContain('display: block;');
+    expect(teTitleLine).not.toContain('display: flex;');
+
+    const inlineChip = declarations(layout, '.spine-title-flow > .spine-title-chip');
+    expect(inlineChip).toContain('margin-block: 0;');
+    expect(inlineChip).toContain('vertical-align: middle;');
+
+    expect(desktopRow).toContain('class="spine-title-flow te-title-line"');
+    expect(viewRow).toContain('class="spine-title-flow"');
+    expect(viewRow).toContain('class="spine-title-chip views-notes-glyph"');
+    expect(viewRow).toContain('{@render titleInline(context)}');
+    expect(taskRowWithPeek).toContain('{#snippet titleInline(ctx)}');
+    expect(taskRowWithPeek).toContain('class="spine-title-chip chk-badge-btn"');
+
+    const mobTitleLine = declarations(mobileRow, '.mob-title-line');
+    expect(mobTitleLine).toContain('display: block;');
+    expect(mobTitleLine).not.toContain('display: flex;');
+    const mobTitleChip = declarations(mobileRow, '.mob-title-chip');
+    expect(mobTitleChip).toContain('block-size: 19px;');
+    expect(mobTitleChip).toContain('vertical-align: middle;');
+    expect(mobileRow).toMatch(
+      /class="mob-title-line">[\s\S]*data-testid="mob-notes-glyph"[\s\S]*data-testid="mob-checklist-peek-btn"[\s\S]*<\/div>\s*\{#if hasMetaLine\}/,
+    );
   });
 
   it('keeps title markers and chips within the row title line height', () => {

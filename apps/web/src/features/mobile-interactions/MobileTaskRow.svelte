@@ -169,8 +169,6 @@
 
   const hasMetaLine = $derived(
     Boolean(carriedOverBadge) ||
-      hasNotes ||
-      checklistTotal > 0 ||
       Boolean(effortLabel) ||
       splitTags.direct.length > 0 ||
       splitTags.inherited.length > 0 ||
@@ -407,6 +405,8 @@
     event.stopPropagation();
     checklistPeekOpen = !checklistPeekOpen;
   }
+
+  const INLINE_SPACE = ' ';
 </script>
 
 <li
@@ -488,6 +488,29 @@
       <div class="mob-content-col">
         <div class="mob-title-line">
           <span class="mob-title">{task.title}</span>
+          {#if hasNotes}
+            {INLINE_SPACE}<span
+              class="mob-title-chip mob-notes-glyph"
+              title="Has notes"
+              aria-label="Has notes"
+              data-testid="mob-notes-glyph"
+            >
+              <Icon name="notes" size={12} />
+            </span>
+          {/if}
+          {#if checklistTotal > 0}
+            {INLINE_SPACE}<button
+              type="button"
+              class="mob-title-chip mob-chk-peek"
+              class:is-open={checklistPeekOpen}
+              data-testid="mob-checklist-peek-btn"
+              aria-expanded={checklistPeekOpen}
+              onclick={toggleChecklistPeek}
+            >
+              <Icon name="checklist" size={11.5} />
+              <span>{checklistDone}/{checklistTotal}</span>
+            </button>
+          {/if}
         </div>
 
         {#if hasMetaLine}
@@ -509,31 +532,6 @@
                 <Icon name="calendar" size={11.5} />
                 <span>{formatShortDate(scheduledDate)}</span>
               </span>
-            {/if}
-
-            {#if hasNotes}
-              <span
-                class="mob-meta-glyph"
-                title="Has notes"
-                aria-label="Has notes"
-                data-testid="mob-notes-glyph"
-              >
-                <Icon name="notes" size={12} />
-              </span>
-            {/if}
-
-            {#if checklistTotal > 0}
-              <button
-                type="button"
-                class="mob-chk-peek"
-                class:is-open={checklistPeekOpen}
-                data-testid="mob-checklist-peek-btn"
-                aria-expanded={checklistPeekOpen}
-                onclick={toggleChecklistPeek}
-              >
-                <Icon name="checklist" size={11.5} />
-                <span>{checklistDone}/{checklistTotal}</span>
-              </button>
             {/if}
 
             {#if effortLabel}
@@ -831,10 +829,11 @@
   }
 
   .mob-title-line {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
+    display: block;
     min-width: 0;
+    font-size: 15px;
+    line-height: var(--task-title-line-height);
+    word-spacing: 2px;
   }
 
   .mob-overdue-pill {
@@ -868,9 +867,23 @@
     font-weight: 500;
     line-height: var(--task-title-line-height);
     color: var(--ink);
+    overflow-wrap: anywhere;
     word-break: break-word;
-    flex: 1 1 auto;
-    min-width: 0;
+    word-spacing: normal;
+  }
+
+  .mob-title-chip {
+    display: inline-flex;
+    align-items: center;
+    block-size: 19px;
+    line-height: 1;
+    white-space: nowrap;
+    vertical-align: middle;
+    word-spacing: normal;
+  }
+
+  .mob-notes-glyph {
+    color: var(--muted);
   }
 
   .mob-task-item.completed .mob-title,
@@ -907,16 +920,21 @@
   }
 
   .mob-chk-peek {
-    display: inline-flex;
-    align-items: center;
+    position: relative;
     gap: 4px;
-    padding: 2px 8px;
-    min-height: 24px;
+    padding: 0 7px;
     border-radius: 999px;
     background: var(--line-soft);
     color: var(--ink-soft);
     font-size: 11.5px;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mob-chk-peek::after {
+    content: '';
+    position: absolute;
+    inset: -6px -4px;
   }
 
   .mob-chk-peek.is-open {

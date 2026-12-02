@@ -337,11 +337,20 @@ main {
   line-height: var(--task-title-line-height);
 }
 
+/* Inline flow container so trailing notes, checklist, and chips follow the last wrapped word. */
+.spine-title-flow {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  word-spacing: 2px;
+}
+
 .spine-title {
   min-width: 0;
   font-weight: 500;
   color: var(--ink);
   overflow-wrap: anywhere;
+  word-spacing: normal;
 }
 
 /* Center metadata in the first line without letting it change the line box. */
@@ -353,6 +362,13 @@ main {
   margin-block-start: calc((var(--task-title-line-height) - 18px) / 2);
   line-height: 1;
   white-space: nowrap;
+  word-spacing: normal;
+}
+
+/* Inline trailing chips flow with wrapped title text without inflating the line box. */
+.spine-title-flow > .spine-title-chip {
+  margin-block: 0;
+  vertical-align: middle;
 }
 
 .task-title-field {
