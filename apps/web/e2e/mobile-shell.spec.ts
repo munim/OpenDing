@@ -17,6 +17,7 @@ test.describe('M1-10 Mobile Shell', () => {
     await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
     await expect(page.getByTestId('mobile-topbar')).toBeVisible();
     await expect(page.getByTestId('mobile-tabbar')).toBeVisible();
+    await expect(page.getByTestId('quick-capture-input')).toHaveCount(0);
 
     // 1. Today header height <= 175px (both compact header alone and combined topbar + compact header)
     const topBarBox = await page.getByTestId('mobile-topbar').boundingBox();
@@ -245,7 +246,8 @@ test.describe('M1-10 Mobile Shell', () => {
     await expect(page.getByTestId('workspace-sheet')).toBeVisible();
     await expect(page.getByTestId('focus-toggle')).toBeVisible();
     await expect(page.getByTestId('quick-find-trigger')).toBeVisible();
-    await expect(page.getByTestId('quick-entry-trigger')).toBeVisible();
+    await expect(page.getByTestId('quick-entry-trigger')).toHaveCount(0);
+    await expect(page.getByTestId('dock-new-task')).toBeVisible();
     await expect(page.getByTestId('quick-capture-input')).toHaveCount(0);
     await expect(page.getByTestId('mobile-topbar')).toHaveCount(0);
     await expect(page.getByTestId('mobile-tabbar')).toHaveCount(0);

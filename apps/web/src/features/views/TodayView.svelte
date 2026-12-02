@@ -30,7 +30,6 @@
     type TagEntity,
     type TaskRowContext,
   } from './model';
-  import InlineTaskComposer from './InlineTaskComposer.svelte';
   import TagFilterBar from './TagFilterBar.svelte';
   import TaskRow from './TaskRow.svelte';
   import ThisEveningSection from './ThisEveningSection.svelte';
@@ -47,10 +46,6 @@
     logMode?: LogMode;
     calendarVisible?: boolean;
     calendarEvents?: readonly CalendarEvent[];
-    inlineCreateOpen?: boolean;
-    onCreateInlineTask?: (title: string) => Promise<boolean | void> | boolean | void;
-    onOpenInlineCreate?: () => void;
-    onCloseInlineCreate?: () => void;
     onToggleGroupByProject?: () => void;
     onToggleLogMode?: () => void;
     onToggleCalendar?: () => void;
@@ -80,10 +75,6 @@
     logMode = $bindable<LogMode>('immediate'),
     calendarVisible = $bindable(true),
     calendarEvents = [],
-    inlineCreateOpen,
-    onCreateInlineTask,
-    onOpenInlineCreate,
-    onCloseInlineCreate,
     onToggleGroupByProject,
     onToggleLogMode,
     onToggleCalendar,
@@ -103,25 +94,6 @@
 
   let selectedTagIds = $state<string[]>([]);
   let daytimeDragHover = $state(false);
-  let localInlineOpen = $state(false);
-
-  const isInlineCreateOpen = $derived(
-    inlineCreateOpen !== undefined ? inlineCreateOpen : localInlineOpen,
-  );
-
-  function openInlineCreate(): void {
-    if (inlineCreateOpen === undefined) {
-      localInlineOpen = true;
-    }
-    onOpenInlineCreate?.();
-  }
-
-  function closeInlineCreate(): void {
-    if (inlineCreateOpen === undefined) {
-      localInlineOpen = false;
-    }
-    onCloseInlineCreate?.();
-  }
 
   const planByTask = $derived(buildPlanMap(plans, userId));
   const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
@@ -500,31 +472,6 @@
         {/each}
       </ul>
     {/if}
-
-    {#if onCreateInlineTask}
-      <div class="inline-create-slot">
-        {#if isInlineCreateOpen}
-          <InlineTaskComposer
-            open={true}
-            placeholder="New Today to-do…"
-            ariaLabel="New Today to-do"
-            testId="today-inline-composer"
-            onCreate={onCreateInlineTask}
-            onClose={closeInlineCreate}
-          />
-        {:else}
-          <button
-            type="button"
-            class="inline-create-trigger"
-            data-testid="today-inline-create-btn"
-            onclick={openInlineCreate}
-          >
-            <Icon name="plus" size={14} />
-            <span>New To-Do</span>
-          </button>
-        {/if}
-      </div>
-    {/if}
   </div>
 
   <ThisEveningSection
@@ -767,26 +714,5 @@
 
   .quick-eve-btn:hover {
     color: var(--moon);
-  }
-
-  .inline-create-slot {
-    margin-top: 6px;
-  }
-
-  .inline-create-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 5px 8px 5px 2px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--muted);
-    transition: background 0.12s ease, color 0.12s ease;
-  }
-
-  .inline-create-trigger:hover {
-    background: var(--row-hover);
-    color: var(--ink);
   }
 </style>

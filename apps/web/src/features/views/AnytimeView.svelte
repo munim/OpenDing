@@ -18,7 +18,6 @@
     type TagEntity,
     type TaskRowContext,
   } from './model';
-  import InlineTaskComposer from './InlineTaskComposer.svelte';
   import TagFilterBar from './TagFilterBar.svelte';
   import TaskRow from './TaskRow.svelte';
 
@@ -30,10 +29,6 @@
     tags: readonly TagEntity[];
     todayIso: string;
     userId?: string;
-    inlineCreateOpen?: boolean;
-    onCreateInlineTask?: (title: string) => Promise<boolean | void> | boolean | void;
-    onOpenInlineCreate?: () => void;
-    onCloseInlineCreate?: () => void;
     onToggleComplete?: (taskId: string) => void;
     onSelectTag?: (tagName: string) => void;
     onOpenProject?: (projectId: string) => void;
@@ -49,10 +44,6 @@
     tags,
     todayIso,
     userId,
-    inlineCreateOpen,
-    onCreateInlineTask,
-    onOpenInlineCreate,
-    onCloseInlineCreate,
     onToggleComplete,
     onSelectTag,
     onOpenProject,
@@ -61,25 +52,6 @@
   }: Props = $props();
 
   let selectedTagIds = $state<string[]>([]);
-  let localInlineOpen = $state(false);
-
-  const isInlineCreateOpen = $derived(
-    inlineCreateOpen !== undefined ? inlineCreateOpen : localInlineOpen,
-  );
-
-  function openInlineCreate(): void {
-    if (inlineCreateOpen === undefined) {
-      localInlineOpen = true;
-    }
-    onOpenInlineCreate?.();
-  }
-
-  function closeInlineCreate(): void {
-    if (inlineCreateOpen === undefined) {
-      localInlineOpen = false;
-    }
-    onCloseInlineCreate?.();
-  }
 
   const planByTask = $derived(buildPlanMap(plans, userId));
   const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
@@ -219,31 +191,6 @@
       </div>
     {/each}
   {/if}
-
-  {#if onCreateInlineTask}
-    <div class="inline-create-slot">
-      {#if isInlineCreateOpen}
-        <InlineTaskComposer
-          open={true}
-          placeholder="New Anytime to-do…"
-          ariaLabel="New Anytime to-do"
-          testId="anytime-inline-composer"
-          onCreate={onCreateInlineTask}
-          onClose={closeInlineCreate}
-        />
-      {:else}
-        <button
-          type="button"
-          class="inline-create-trigger"
-          data-testid="anytime-inline-create-btn"
-          onclick={openInlineCreate}
-        >
-          <Icon name="plus" size={14} />
-          <span>New To-Do</span>
-        </button>
-      {/if}
-    </div>
-  {/if}
 </section>
 
 <style>
@@ -299,26 +246,5 @@
   .group-area {
     font-size: 11.5px;
     color: var(--muted-faint);
-  }
-
-  .inline-create-slot {
-    margin-top: 8px;
-  }
-
-  .inline-create-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 5px 8px 5px 2px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--muted);
-    transition: background 0.12s ease, color 0.12s ease;
-  }
-
-  .inline-create-trigger:hover {
-    background: var(--row-hover);
-    color: var(--ink);
   }
 </style>

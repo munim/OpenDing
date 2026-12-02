@@ -8,7 +8,7 @@ async function getModKey(page: Page): Promise<'Meta' | 'Control'> {
 }
 
 async function captureViaQuickEntry(page: Page, title: string): Promise<void> {
-  await page.getByTestId('quick-entry-trigger').click();
+  await page.getByTestId('dock-new-task').click();
   await expect(page.getByTestId('qe-card')).toBeVisible();
   await page.getByTestId('qe-title').fill(title);
   await page.getByTestId('qe-title').press('Enter');
@@ -194,23 +194,35 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
   const daytimeRows = page.getByTestId('today-flat-list').getByTestId('engine-task-row');
   await expect(daytimeRows).toHaveCount(3);
 
-  // 1. Multi-select via Mod+Click on row 1, then Shift+Click on row 3 -> 3 selected
+  // 1. Multi-select via Mod+Click on row 1, then Shift+Click on row 3 -> 3 selected without dock shift
+  const dockNewBoxBefore = (await page.getByTestId('dock-new-task').boundingBox())!;
+  const dockWhenBoxBefore = (await page.getByTestId('dock-when').boundingBox())!;
   const modKey = await getModKey(page);
   await daytimeRows.nth(0).click({ modifiers: [modKey] });
-  await expect(page.getByTestId('selection-count')).toContainText('1 selected');
+  await expect(page.getByTestId('selection-count')).toHaveCount(0);
+  await expect(daytimeRows.nth(0)).toHaveAttribute('data-selected', 'true');
+  await expect(page.getByTestId('dock-when')).not.toBeDisabled();
   await expect(page.getByTestId('task-editor-card')).toHaveCount(0);
 
+  const dockNewBoxAfter1 = (await page.getByTestId('dock-new-task').boundingBox())!;
+  const dockWhenBoxAfter1 = (await page.getByTestId('dock-when').boundingBox())!;
+  expect(Math.abs(dockNewBoxAfter1.x - dockNewBoxBefore.x)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(dockWhenBoxAfter1.x - dockWhenBoxBefore.x)).toBeLessThanOrEqual(0.5);
+
   await daytimeRows.nth(2).click({ modifiers: ['Shift'] });
-  await expect(page.getByTestId('selection-count')).toContainText('3 selected');
+  await expect(page.getByTestId('selection-count')).toHaveCount(0);
   await expect(daytimeRows.nth(0)).toHaveAttribute('data-selected', 'true');
   await expect(daytimeRows.nth(1)).toHaveAttribute('data-selected', 'true');
   await expect(daytimeRows.nth(2)).toHaveAttribute('data-selected', 'true');
 
-  // Toggle middle task off -> 2 selected
+  // Toggle middle task off -> 2 selected (verify overflow menu batch counts)
   const middleTitle = (await daytimeRows.nth(1).locator('.spine-title').innerText()).trim();
   await daytimeRows.nth(1).click({ modifiers: [modKey] });
-  await expect(page.getByTestId('selection-count')).toContainText('2 selected');
   await expect(daytimeRows.nth(1)).toHaveAttribute('data-selected', 'false');
+  await page.getByTestId('dock-more').click();
+  await expect(page.getByTestId('dock-duplicate')).toContainText('Duplicate (2)');
+  await expect(page.getByTestId('dock-trash')).toContainText('Move to Trash (2)');
+  await page.keyboard.press('Escape');
 
   // Batch schedule both selected tasks to Tomorrow via BatchDock WhenPicker
   await page.getByTestId('dock-when').click();
@@ -228,7 +240,10 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
 
   // Clear selection via Esc
   await page.keyboard.press('Escape');
-  await expect(page.getByTestId('selection-count')).toHaveCount(0);
+  await expect(
+    page.locator('[data-testid="today-flat-list"] [data-testid="engine-task-row"][data-selected="true"]'),
+  ).toHaveCount(0);
+  await expect(page.getByTestId('dock-when')).toBeDisabled();
 
   // 2. Desktop drag-to-Evening (single task) and drag back to Daytime
   const firstRow = page
@@ -254,7 +269,9 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
   await expect(freshRows).toHaveCount(3);
   await freshRows.nth(0).click({ modifiers: [modKey] });
   await freshRows.nth(1).click({ modifiers: ['Shift'] });
-  await expect(page.getByTestId('selection-count')).toContainText('2 selected');
+  await expect(
+    page.locator('[data-testid="today-flat-list"] [data-testid="engine-task-row"][data-selected="true"]'),
+  ).toHaveCount(2);
 
   await freshRows.nth(0).dragTo(eveningZone);
   await expect(page.getByTestId('evening-task-list').getByTestId('engine-task-row')).toHaveCount(2);
@@ -284,7 +301,9 @@ test('desktop Shift+Click multi-select, BatchDock When + single-step Undo, and d
   // 5. Select-all via Mod+A, batch drag onto Sidebar (Someday), and single-step Dock Undo
   await page.getByTestId('today-status-strip').click();
   await page.keyboard.press(`${modKey}+a`);
-  await expect(page.getByTestId('selection-count')).toContainText('3 selected');
+  await expect(
+    page.locator('[data-testid="today-flat-list"] [data-testid="engine-task-row"][data-selected="true"]'),
+  ).toHaveCount(3);
   await reorderRows.nth(0).dragTo(page.getByTestId('nav-someday'));
   await expect(page.getByTestId('today-flat-list').getByTestId('engine-task-row')).toHaveCount(0);
 

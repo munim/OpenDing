@@ -474,12 +474,14 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
 
     // 1. Live <500ms WS propagation from Context A -> Context B
     const liveTaskTitle = 'Live WS Sync Task Alpha';
-    let submitBtnA = pageA.getByTestId('quick-capture-submit');
+    let submitBtnA = pageA.getByTestId('qe-save');
     if (isMobile) {
-      const captureInputA = pageA.getByTestId('quick-capture-input');
-      await captureInputA.fill(liveTaskTitle);
+      await pageA.getByTestId('mtab-add').click();
+      await expect(pageA.getByTestId('qe-card')).toBeVisible();
+      await pageA.getByTestId('mob-quick-entry-input').fill(liveTaskTitle);
+      submitBtnA = pageA.getByTestId('mob-quick-entry-submit');
     } else {
-      await pageA.getByTestId('quick-entry-trigger').click();
+      await pageA.getByTestId('dock-new-task').click();
       await expect(pageA.getByTestId('qe-card')).toBeVisible();
       await pageA.getByTestId('qe-title').fill(liveTaskTitle);
       submitBtnA = pageA.getByTestId('qe-save');
@@ -549,10 +551,13 @@ test('propagates tasks live in <500ms over WebSocket between two browser context
 
     const offlineTaskTitle = 'Captured Offline In Tunnel';
     if (isMobile) {
-      await pageA.getByTestId('quick-capture-input').fill(offlineTaskTitle);
-      await pageA.getByTestId('quick-capture-submit').click();
+      await pageA.getByTestId('mtab-add').click();
+      await expect(pageA.getByTestId('qe-card')).toBeVisible();
+      await pageA.getByTestId('mob-quick-entry-input').fill(offlineTaskTitle);
+      await pageA.getByTestId('mob-quick-entry-submit').click();
+      await expect(pageA.getByTestId('qe-card')).toBeHidden();
     } else {
-      await pageA.getByTestId('quick-entry-trigger').click();
+      await pageA.getByTestId('dock-new-task').click();
       await expect(pageA.getByTestId('qe-card')).toBeVisible();
       await pageA.getByTestId('qe-title').fill(offlineTaskTitle);
       await pageA.getByTestId('qe-save').click();

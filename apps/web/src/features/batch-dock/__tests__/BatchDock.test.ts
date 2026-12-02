@@ -307,40 +307,78 @@ describe('batchOps single-step Undo semantics', () => {
 });
 
 describe('BatchDock component', () => {
-  it('shows selection badge, enables batch actions, opens anchored WhenPicker, and triggers Undo', async () => {
+  it('omits selection pill and Heading button, enables batch actions and overflow counts, opens WhenPicker, and triggers New & Undo', async () => {
+    const onNewTask = vi.fn();
     const onBatchWhen = vi.fn();
     const onBatchEvening = vi.fn();
+    const onBatchDuplicate = vi.fn();
+    const onBatchTrash = vi.fn();
     const onUndo = vi.fn();
-    const onClearSelection = vi.fn();
 
-    render(BatchDock, {
+    const { rerender } = render(BatchDock, {
       props: {
-        selectedCount: 2,
-        canUndo: true,
-        inProjectView: true,
+        selectedCount: 0,
+        canUndo: false,
         todayIso: TODAY,
         areas: [],
         projects: [],
         headings: [],
-        onNewTask: vi.fn(),
-        onCreateHeading: vi.fn(),
+        onNewTask,
         onBatchWhen,
         onBatchClearWhen: vi.fn(),
         onBatchEvening,
         onBatchMove: vi.fn(),
         onCreateProjectAndMove: vi.fn(),
         onBatchDone: vi.fn(),
-        onBatchDuplicate: vi.fn(),
-        onBatchTrash: vi.fn(),
+        onBatchDuplicate,
+        onBatchTrash,
         onUndo,
-        onClearSelection,
       },
     });
 
-    expect(screen.getByTestId('selection-count')).toHaveTextContent('2 selected');
-    expect(screen.getByTestId('dock-new-heading')).toBeInTheDocument();
+    // Zero selection: no selection-count pill, no Heading button, batch buttons + overflow disabled
+    expect(screen.queryByTestId('selection-count')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('dock-new-heading')).not.toBeInTheDocument();
+    expect(screen.getByTestId('dock-new-task')).not.toBeDisabled();
+    expect(screen.getByTestId('dock-when')).toBeDisabled();
+    expect(screen.getByTestId('dock-more')).toBeDisabled();
+    expect(screen.getByTestId('dock-undo')).toBeDisabled();
+
+    await fireEvent.click(screen.getByTestId('dock-new-task'));
+    expect(onNewTask).toHaveBeenCalledTimes(1);
+
+    // With 2 selected: still no selection-count pill or Heading button; batch actions & overflow enabled
+    await rerender({
+      selectedCount: 2,
+      canUndo: true,
+      todayIso: TODAY,
+      areas: [],
+      projects: [],
+      headings: [],
+      onNewTask,
+      onBatchWhen,
+      onBatchClearWhen: vi.fn(),
+      onBatchEvening,
+      onBatchMove: vi.fn(),
+      onCreateProjectAndMove: vi.fn(),
+      onBatchDone: vi.fn(),
+      onBatchDuplicate,
+      onBatchTrash,
+      onUndo,
+    });
+
+    expect(screen.queryByTestId('selection-count')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('dock-new-heading')).not.toBeInTheDocument();
     expect(screen.getByTestId('dock-when')).not.toBeDisabled();
+    expect(screen.getByTestId('dock-more')).not.toBeDisabled();
     expect(screen.getByTestId('dock-undo')).not.toBeDisabled();
+
+    // Overflow menu still surfaces batch counts
+    await fireEvent.click(screen.getByTestId('dock-more'));
+    expect(screen.getByTestId('dock-duplicate')).toHaveTextContent('Duplicate (2)');
+    expect(screen.getByTestId('dock-trash')).toHaveTextContent('Move to Trash (2)');
+    await fireEvent.click(screen.getByTestId('dock-duplicate'));
+    expect(onBatchDuplicate).toHaveBeenCalledTimes(1);
 
     // Open anchored WhenPicker and choose Tomorrow
     await fireEvent.click(screen.getByTestId('dock-when'));

@@ -213,10 +213,13 @@ test.describe('Milestone 1 Exit Gate', () => {
       await expect(page.getByTestId('inbox-view')).toBeVisible();
 
       if (isPhone) {
-        await page.getByTestId('quick-capture-input').fill('Offline resilient task');
-        await page.getByTestId('quick-capture-submit').click();
+        await page.getByTestId('mtab-add').click();
+        await expect(page.getByTestId('qe-card')).toBeVisible();
+        await page.getByTestId('mob-quick-entry-input').fill('Offline resilient task');
+        await page.getByTestId('mob-quick-entry-submit').click();
+        await expect(page.getByTestId('qe-card')).toBeHidden();
       } else {
-        await page.getByTestId('quick-entry-trigger').click();
+        await page.getByTestId('dock-new-task').click();
         await expect(page.getByTestId('qe-card')).toBeVisible();
         await page.getByTestId('qe-title').fill('Offline resilient task');
         await page.getByTestId('qe-save').click();
@@ -298,10 +301,13 @@ test.describe('Milestone 1 Exit Gate', () => {
 
     // Capture a task for checklists + markdown notes + full lifecycle
     if (isPhone) {
-      await page.getByTestId('quick-capture-input').fill('Verify export pipeline');
-      await page.getByTestId('quick-capture-submit').click();
+      await page.getByTestId('mtab-add').click();
+      await expect(page.getByTestId('qe-card')).toBeVisible();
+      await page.getByTestId('mob-quick-entry-input').fill('Verify export pipeline');
+      await page.getByTestId('mob-quick-entry-submit').click();
+      await expect(page.getByTestId('qe-card')).toBeHidden();
     } else {
-      await page.getByTestId('quick-entry-trigger').click();
+      await page.getByTestId('dock-new-task').click();
       await expect(page.getByTestId('qe-card')).toBeVisible();
       await page.getByTestId('qe-title').fill('Verify export pipeline');
       await page.getByTestId('qe-save').click();

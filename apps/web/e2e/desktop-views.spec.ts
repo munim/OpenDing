@@ -71,7 +71,7 @@ for (const themeCase of THEMES) {
           .filter((btn) => getComputedStyle(btn).display !== 'none')
           .map((btn) => btn.textContent?.trim() ?? ''),
       );
-    expect(visibleHeaderButtons).toEqual(['Focus', 'Quick Entry']);
+    expect(visibleHeaderButtons).toEqual(['Focus']);
 
     const bodyText = await page.locator('body').innerText();
     for (const pattern of PRUNED_V62_PATTERNS) {
@@ -95,7 +95,7 @@ for (const themeCase of THEMES) {
     await expect(page.getByTestId('inbox-view')).toBeVisible();
     await assertZeroOverflowAndNoDialogs(page);
 
-    await page.getByTestId('quick-entry-trigger').click();
+    await page.getByTestId('dock-new-task').click();
     await expect(page.getByTestId('qe-card')).toBeVisible();
     await page.getByTestId('qe-title').fill('Triage QA checklist');
     await page.getByTestId('qe-title').press('Enter');
