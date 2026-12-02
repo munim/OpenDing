@@ -120,7 +120,7 @@
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 25;
+    z-index: var(--z-dock);
     background: color-mix(in srgb, var(--paper) 94%, transparent);
     backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
@@ -164,7 +164,7 @@
     margin: 0 4px;
     border-radius: 13px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     display: inline-grid;
     place-items: center;
     box-shadow: 0 4px 14px -2px rgba(37, 99, 235, 0.42);
@@ -184,7 +184,7 @@
     padding: 0 4px;
     border-radius: 999px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     font-size: 9.5px;
     font-weight: 700;
     display: inline-flex;

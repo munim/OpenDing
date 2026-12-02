@@ -4,22 +4,8 @@
 @import './styles/base.css';
 @import './styles/layout.css' layer(layout);
 
-/* The live mobile shell still has scoped styles. Remove these overrides when
-   those components consume the tokens directly. */
+/* Keep the add button's accent on hover instead of the base button background. */
 @media (max-width: 780px) {
-  .shell > button.drawer-scrim {
-    z-index: var(--z-drawer-scrim);
-  }
-
-  .shell > div.mobile-drawer {
-    z-index: var(--z-drawer);
-  }
-
-  .mobile-tabbar button.mtab-add-btn,
-  .mobile-tabbar span.mtab-badge {
-    color: var(--accent-ink);
-  }
-
   .mtab-add-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--accent) 90%, #000000);
   }

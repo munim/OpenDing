@@ -480,7 +480,7 @@
   .drawer-scrim {
     position: fixed;
     inset: 0;
-    z-index: 39;
+    z-index: var(--z-drawer-scrim);
     border: 0;
     border-radius: 0;
     padding: 0;
@@ -495,7 +495,7 @@
     top: 0;
     bottom: 0;
     width: min(82vw, 308px);
-    z-index: 40;
+    z-index: var(--z-drawer);
     background: var(--rail);
     border-right: 1px solid var(--rail-border);
     border-radius: 0 20px 20px 0;
