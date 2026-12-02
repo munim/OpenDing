@@ -7,8 +7,8 @@ import ProgressPie from '../ui/ProgressPie.svelte';
 const EMOJI_PATTERN = /\p{Extended_Pictographic}/u;
 
 describe('Unified Monochrome SVG Icon Kit', () => {
-  it('exposes all 29 required monochrome SVG icons with zero emojis', () => {
-    expect(ICON_NAMES).toHaveLength(29);
+  it('exposes all 30 required monochrome SVG icons with zero emojis', () => {
+    expect(ICON_NAMES).toHaveLength(30);
 
     for (const name of ICON_NAMES) {
       const { container, unmount } = render(Icon, { props: { name } });
