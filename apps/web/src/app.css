@@ -1,3 +1,26 @@
-@import './styles/tokens.css';
+@layer reset, tokens, base, layout, components, utilities;
+
+@import './styles/tokens.css' layer(tokens);
 @import './styles/base.css';
-@import './styles/layout.css';
+@import './styles/layout.css' layer(layout);
+
+/* The live mobile shell still has scoped styles. Remove these overrides when
+   those components consume the tokens directly. */
+@media (max-width: 780px) {
+  .shell > button.drawer-scrim {
+    z-index: var(--z-drawer-scrim);
+  }
+
+  .shell > div.mobile-drawer {
+    z-index: var(--z-drawer);
+  }
+
+  .mobile-tabbar button.mtab-add-btn,
+  .mobile-tabbar span.mtab-badge {
+    color: var(--accent-ink);
+  }
+
+  .mtab-add-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 90%, #000000);
+  }
+}

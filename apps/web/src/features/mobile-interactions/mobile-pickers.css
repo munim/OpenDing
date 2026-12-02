@@ -7,10 +7,10 @@
   position: fixed;
   left: 16px;
   right: 16px;
-  z-index: 80;
+  z-index: var(--z-mobile-picker);
   pointer-events: none;
   padding: 10px 14px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: var(--card);
   color: var(--ink);
   border: 1.5px solid var(--accent);
@@ -38,7 +38,7 @@
 
 .magic-drop-line {
   height: 3px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent);
   margin: 4px 0;
   box-shadow: 0 0 0 3px var(--accent-soft);
@@ -50,6 +50,7 @@ body.is-dragging-task {
   -webkit-user-select: none;
 }
 
+/* Keep these overrides unlayered so they can size scoped picker content. */
 @media (max-width: 780px) {
   .float-sheet {
     border-radius: 22px 22px 0 0;
