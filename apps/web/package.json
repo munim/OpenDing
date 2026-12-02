@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "build:wasm": "wasm-pack build ../../crates/opending-wasm --target web --out-dir ../../apps/web/src/lib/wasm-pkg",
+    "build:wasm": "wasm-pack build ../../crates/opending-wasm --target web --profile wasm-release --out-dir ../../apps/web/src/lib/wasm-pkg",
     "preview": "vite preview",
     "lint": "eslint .",
     "typecheck": "svelte-check --tsconfig ./tsconfig.json",

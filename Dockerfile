@@ -11,7 +11,7 @@ FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS node-base
 # ==============================================================================
 FROM --platform=$BUILDPLATFORM rust:1-trixie AS web-builder
 
-ARG WASM_PACK_VERSION=0.13.1
+ARG WASM_PACK_VERSION=0.15.1
 ARG PNPM_VERSION=12
 
 # Copy Node.js 22 from official image to avoid remote install scripts
