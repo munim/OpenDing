@@ -184,6 +184,7 @@ mod tests {
             project_id,
             title: "M0 Foundation".to_string(),
             archived_at: None,
+            trashed_at: None,
             created_at: now,
             updated_at: now,
         };

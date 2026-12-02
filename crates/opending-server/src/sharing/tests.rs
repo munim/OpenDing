@@ -104,6 +104,7 @@ async fn create_heading(repo: &SqliteRepository, project_id: ProjectId, title: &
         project_id,
         title: title.to_string(),
         archived_at: None,
+        trashed_at: None,
         created_at: ts(1_700_000_002_500),
         updated_at: ts(1_700_000_002_500),
     };

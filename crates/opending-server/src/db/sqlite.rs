@@ -306,6 +306,7 @@ fn map_heading(row: &SqliteRow) -> DbResult<Heading> {
         archived_at: row
             .try_get::<Option<i64>, _>("archived_at")?
             .map(Timestamp::from_millis),
+        trashed_at: None,
         created_at: Timestamp::from_millis(row.try_get("created_at")?),
         updated_at: Timestamp::from_millis(row.try_get("updated_at")?),
     })

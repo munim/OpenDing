@@ -782,7 +782,9 @@ fn collect_entity_deltas(
                 }
             }
             StateMutation::SetProjectTrashLinks { .. }
-            | StateMutation::ClearProjectTrashLinks { .. } => {}
+            | StateMutation::ClearProjectTrashLinks { .. }
+            | StateMutation::SetHeadingTrashLinks { .. }
+            | StateMutation::ClearHeadingTrashLinks { .. } => {}
         }
     }
 

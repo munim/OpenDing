@@ -632,6 +632,7 @@ impl PortableBackupV1 {
                     .unwrap_or(h.project_id),
                 title: h.title.clone(),
                 archived_at: h.archived_at,
+                trashed_at: h.trashed_at,
                 created_at: h.created_at,
                 updated_at: h.updated_at,
             })

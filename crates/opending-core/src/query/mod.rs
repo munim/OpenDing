@@ -16,8 +16,8 @@ pub use views::{
     GroupHeader, HeadingSection, InboxView, LogbookFilter, LogbookView, LoggedProjectsView,
     ProjectProgress, ProjectSummary, ProjectView, RepeatTemplateSummary, RepeatingView,
     SomedayView, TaskGroup, TaskViewItem, TodayView, TomorrowView, TrashView,
-    UPCOMING_DAILY_WINDOW_DAYS, UpcomingDayBucket, UpcomingMonthBucket, UpcomingView, ViewKind,
-    ViewQuery, ViewResult, WorkspaceSummary, inspect_workspace,
+    TrashedHeadingSummary, UPCOMING_DAILY_WINDOW_DAYS, UpcomingDayBucket, UpcomingMonthBucket,
+    UpcomingView, ViewKind, ViewQuery, ViewResult, WorkspaceSummary, inspect_workspace,
 };
 pub use visibility::{
     OverdueInfo, START_AFTER_DEADLINE_WARNING_CODE, collect_date_warnings, compute_overdue_info,

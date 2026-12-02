@@ -48,6 +48,8 @@ pub enum PurgeTarget {
     Task(TaskId),
     /// Permanently purge a trashed project.
     Project(ProjectId),
+    /// Permanently purge a trashed heading.
+    Heading(HeadingId),
 }
 
 /// Operation metadata attached to every domain command in the op-log.
@@ -84,7 +86,7 @@ pub struct ActorCapabilities {
     pub allow_permanent_purge: bool,
 }
 
-/// Exhaustive set of 36 domain mutations supported by `opending-core`.
+/// Exhaustive set of 38 domain mutations supported by `opending-core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainAction {
@@ -308,6 +310,20 @@ pub enum DomainAction {
 
     /// Restore an archived Heading within its Project.
     UnarchiveHeading {
+        /// Target heading identifier.
+        heading_id: HeadingId,
+    },
+
+    /// Soft-delete an archived Heading into recoverable Trash.
+    TrashHeading {
+        /// Target heading identifier.
+        heading_id: HeadingId,
+        /// When `true`, cascade Trash to open child tasks; when `false`, detach them to project root.
+        trash_open_tasks: bool,
+    },
+
+    /// Restore a soft-deleted Heading from Trash back to Archived state.
+    RestoreHeading {
         /// Target heading identifier.
         heading_id: HeadingId,
     },
@@ -754,6 +770,11 @@ mod tests {
             },
             DomainAction::ArchiveHeading { heading_id },
             DomainAction::UnarchiveHeading { heading_id },
+            DomainAction::TrashHeading {
+                heading_id,
+                trash_open_tasks: true,
+            },
+            DomainAction::RestoreHeading { heading_id },
             DomainAction::UpsertChecklistItem {
                 item_id: checklist_id,
                 task_id,
@@ -824,7 +845,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(actions.len(), 36);
+        assert_eq!(actions.len(), 38);
 
         let mut seen_tags = std::collections::HashSet::new();
         for action in actions {
@@ -846,7 +867,17 @@ mod tests {
             let decoded: OpLogEntry = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, entry);
         }
-        assert_eq!(seen_tags.len(), 36);
+        assert_eq!(seen_tags.len(), 38);
+
+        // Cover PurgeTarget::Heading serde roundtrip.
+        let purge_heading = DomainAction::PurgeTrashed {
+            target: PurgeTarget::Heading(heading_id),
+        };
+        let encoded_purge = serde_json::to_string(&purge_heading).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DomainAction>(&encoded_purge).unwrap(),
+            purge_heading
+        );
 
         // Also cover Monthly and Yearly cadence variants roundtrip.
         let yearly = RepeatCadence::Yearly {

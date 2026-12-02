@@ -97,6 +97,7 @@ fn rich_snapshot(user_id: UserId) -> Snapshot {
             project_id,
             title: "Importers".to_string(),
             archived_at: None,
+            trashed_at: None,
             created_at: now,
             updated_at: now,
         }],

@@ -638,7 +638,7 @@ pub fn search(state: &WorkspaceState, query: &SearchQuery) -> SearchResults {
     // 5. Active Headings (non-archived headings belonging to non-trashed, non-logged projects)
     if include_lists_and_projects && tag_filter.is_empty() {
         for heading in state.headings.values() {
-            if heading.archived_at.is_some() {
+            if heading.archived_at.is_some() || heading.is_trashed() {
                 continue;
             }
             let project_eligible = state.projects.get(&heading.project_id).is_some_and(|p| {
@@ -1161,6 +1161,7 @@ mod tests {
                 project_id,
                 title: "Query Predicates Milestone".to_string(),
                 archived_at: None,
+                trashed_at: None,
                 created_at: ts(100),
                 updated_at: ts(100),
             },
@@ -1684,6 +1685,7 @@ mod tests {
                 project_id,
                 title: "ArchivedSecretHeading".to_string(),
                 archived_at: Some(ts(102)),
+                trashed_at: None,
                 created_at: ts(100),
                 updated_at: ts(102),
             },
@@ -1814,6 +1816,7 @@ mod tests {
                 project_id,
                 title: "ArchivedPhaseHeading".to_string(),
                 archived_at: Some(ts(200)),
+                trashed_at: None,
                 created_at: ts(100),
                 updated_at: ts(200),
             },

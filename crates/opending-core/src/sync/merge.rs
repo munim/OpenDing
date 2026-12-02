@@ -16,8 +16,8 @@ use crate::error::DomainError;
 use crate::model::{
     Area, AreaId, ChecklistItem, ChecklistItemId, ExternalRef, Heading, HeadingId, LifecycleState,
     OpId, OrderContext, OrderEntry, PlanningBucket, ProcessingState, Project, ProjectId, Reminder,
-    ReminderState, RepeatTemplate, ShareRole, ShareScope, Snapshot, Tag, Task, TaskId, TaskParent,
-    Timestamp, UserId, UserTaskPlan,
+    ReminderState, RepeatTemplate, RepeatTemplateId, ShareRole, ShareScope, Snapshot, Tag, Task,
+    TaskId, TaskParent, Timestamp, UserId, UserTaskPlan,
 };
 use crate::order::rebalance_keys;
 use crate::reducer::{LoggingPolicy, WorkspaceState};
@@ -442,6 +442,7 @@ impl SyncState {
                 FieldKey::ProjectId,
                 FieldKey::Title,
                 FieldKey::ArchivedAt,
+                FieldKey::TrashedAt,
                 FieldKey::UpdatedMeta,
             ] {
                 self.field_clocks
@@ -451,6 +452,16 @@ impl SyncState {
                 (EntityKind::Heading, id, FieldKey::CreatedMeta),
                 FieldStamp::initial(heading.created_at),
             );
+            if let Some(trashed_at) = heading.trashed_at {
+                self.tombstones.insert(
+                    (EntityKind::Heading, id),
+                    TombstoneRecord {
+                        trashed_at: Some(trashed_at),
+                        purged_at: None,
+                        tombstone_hlc: HlcTimestamp::from_timestamp(trashed_at, 0, 0),
+                    },
+                );
+            }
         }
 
         let checklists: Vec<ChecklistItem> =
@@ -676,6 +687,10 @@ impl SyncState {
                     "cannot mutate permanently purged project".to_string(),
                     json!({ "project_id": entity_id.to_string() }),
                 ),
+                EntityKind::Heading => (
+                    "cannot mutate permanently purged heading".to_string(),
+                    json!({ "heading_id": entity_id.to_string() }),
+                ),
                 other => (
                     format!("cannot mutate permanently purged {}", other.as_str()),
                     json!({ "entity_id": entity_id.to_string() }),
@@ -838,9 +853,11 @@ impl SyncState {
             OrderContext::Project(pid) => {
                 self.check_not_purged(EntityKind::Project, Uuid::from(pid))?;
                 self.check_not_purged(EntityKind::Task, item_id)?;
+                self.check_not_purged(EntityKind::Heading, item_id)?;
                 self.check_project_write_access(pid, actor_user_id)
             }
             OrderContext::Heading(hid) => {
+                self.check_not_purged(EntityKind::Heading, Uuid::from(hid))?;
                 let heading = self
                     .workspace
                     .headings
@@ -897,6 +914,7 @@ impl SyncState {
                     return Err(not_found_err("project", project_id));
                 }
                 if let Some(hid) = heading_id {
+                    self.check_not_purged(EntityKind::Heading, Uuid::from(hid))?;
                     let Some(heading) = self.workspace.headings.get(&hid) else {
                         return Err(not_found_err("heading", hid));
                     };
@@ -1007,6 +1025,12 @@ impl SyncState {
         }
         self.workspace
             .project_trash_links
+            .retain(|_, ids| !ids.is_empty());
+        for links in self.workspace.heading_trash_links.values_mut() {
+            links.retain(|&id| id != task_id);
+        }
+        self.workspace
+            .heading_trash_links
             .retain(|_, ids| !ids.is_empty());
     }
 }
@@ -1721,6 +1745,13 @@ fn apply_action_field_merge(
             if state.lww_wins(EntityKind::Task, tid, FieldKey::TrashedAt, stamp) {
                 task.trashed_at = None;
                 state.tombstones.remove(&(EntityKind::Task, tid));
+                for links in state.workspace.heading_trash_links.values_mut() {
+                    links.retain(|&id| id != *task_id);
+                }
+                state
+                    .workspace
+                    .heading_trash_links
+                    .retain(|_, ids| !ids.is_empty());
             }
             state.apply_task_updated_meta(&mut task, stamp, actor);
             state.workspace.tasks.insert(*task_id, task);
@@ -1794,11 +1825,24 @@ fn apply_action_field_merge(
                     .map(|h| h.id)
                     .collect();
                 for hid in &heading_ids {
-                    state.workspace.headings.remove(hid);
+                    let trashed_at = state
+                        .workspace
+                        .headings
+                        .remove(hid)
+                        .and_then(|h| h.trashed_at);
+                    state.workspace.heading_trash_links.remove(hid);
                     let hu = Uuid::from(*hid);
                     state.workspace.order_entries.retain(|&(ctx, item_id), _| {
                         item_id != hu && ctx != OrderContext::Heading(*hid)
                     });
+                    state.tombstones.insert(
+                        (EntityKind::Heading, hu),
+                        TombstoneRecord {
+                            trashed_at,
+                            purged_at: Some(meta.timestamp_ms),
+                            tombstone_hlc: stamp.hlc(),
+                        },
+                    );
                 }
 
                 let child_tasks: Vec<(TaskId, bool)> = state
@@ -1842,6 +1886,115 @@ fn apply_action_field_merge(
                     (EntityKind::Project, pid),
                     TombstoneRecord {
                         trashed_at: project.trashed_at,
+                        purged_at: Some(meta.timestamp_ms),
+                        tombstone_hlc: stamp.hlc(),
+                    },
+                );
+                Ok(false)
+            }
+            PurgeTarget::Heading(heading_id) => {
+                let hid = Uuid::from(heading_id);
+                if let Some(existing) = state.tombstones.get_mut(&(EntityKind::Heading, hid))
+                    && existing.is_purged()
+                {
+                    if stamp.hlc() > existing.tombstone_hlc {
+                        existing.tombstone_hlc = stamp.hlc();
+                    }
+                    return Ok(false);
+                }
+
+                let heading = state
+                    .workspace
+                    .headings
+                    .get(&heading_id)
+                    .cloned()
+                    .ok_or_else(|| not_found_err("heading", heading_id))?;
+                state.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
+                state.check_project_write_access(heading.project_id, actor)?;
+                DomainAction::validate_purge_trashed(meta, ctx.capabilities, heading.trashed_at)
+                    .map_err(domain_error_to_api_error)?;
+
+                let child_task_ids: Vec<TaskId> = state
+                    .workspace
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        matches!(
+                            t.parent,
+                            Some(TaskParent::Project {
+                                heading_id: Some(h),
+                                ..
+                            }) if h == heading_id
+                        )
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                for child_id in child_task_ids {
+                    if let Some(mut child) = state.workspace.tasks.get(&child_id).cloned()
+                        && let Some(TaskParent::Project { project_id, .. }) = child.parent
+                    {
+                        child.parent = Some(TaskParent::Project {
+                            project_id,
+                            heading_id: None,
+                        });
+                        let cid = Uuid::from(child_id);
+                        let _ = state.lww_wins(EntityKind::Task, cid, FieldKey::Parent, stamp);
+                        state.apply_task_updated_meta(&mut child, stamp, actor);
+                        state.workspace.tasks.insert(child_id, child);
+                    }
+                }
+
+                let template_ids: Vec<RepeatTemplateId> = state
+                    .workspace
+                    .repeat_templates
+                    .values()
+                    .filter(|tpl| {
+                        matches!(
+                            tpl.parent,
+                            Some(TaskParent::Project {
+                                heading_id: Some(h),
+                                ..
+                            }) if h == heading_id
+                        )
+                    })
+                    .map(|tpl| tpl.id)
+                    .collect();
+                for tpl_id in template_ids {
+                    if let Some(mut tpl) = state.workspace.repeat_templates.get(&tpl_id).cloned()
+                        && let Some(TaskParent::Project { project_id, .. }) = tpl.parent
+                    {
+                        tpl.parent = Some(TaskParent::Project {
+                            project_id,
+                            heading_id: None,
+                        });
+                        let tid = Uuid::from(tpl_id);
+                        let _ = state.lww_wins(
+                            EntityKind::RepeatTemplate,
+                            tid,
+                            FieldKey::Parent,
+                            stamp,
+                        );
+                        if state.lww_wins(
+                            EntityKind::RepeatTemplate,
+                            tid,
+                            FieldKey::UpdatedMeta,
+                            stamp,
+                        ) {
+                            tpl.updated_at = stamp.timestamp_ms;
+                        }
+                        state.workspace.repeat_templates.insert(tpl_id, tpl);
+                    }
+                }
+
+                state.workspace.headings.remove(&heading_id);
+                state.workspace.heading_trash_links.remove(&heading_id);
+                state.workspace.order_entries.retain(|&(ctx, item_id), _| {
+                    item_id != hid && ctx != OrderContext::Heading(heading_id)
+                });
+                state.tombstones.insert(
+                    (EntityKind::Heading, hid),
+                    TombstoneRecord {
+                        trashed_at: heading.trashed_at,
                         purged_at: Some(meta.timestamp_ms),
                         tombstone_hlc: stamp.hlc(),
                     },
@@ -2347,6 +2500,7 @@ fn apply_action_field_merge(
             }
 
             let hid = Uuid::from(*heading_id);
+            state.check_not_purged(EntityKind::Heading, hid)?;
             if let Some(mut existing) = state.workspace.headings.get(heading_id).cloned() {
                 state.check_not_purged(EntityKind::Project, Uuid::from(existing.project_id))?;
                 state.check_project_write_access(existing.project_id, actor)?;
@@ -2371,6 +2525,7 @@ fn apply_action_field_merge(
                 project_id: *project_id,
                 title: trimmed.to_string(),
                 archived_at: None,
+                trashed_at: None,
                 created_at: meta.timestamp_ms,
                 updated_at: meta.timestamp_ms,
             };
@@ -2379,6 +2534,7 @@ fn apply_action_field_merge(
                 FieldKey::ProjectId,
                 FieldKey::Title,
                 FieldKey::ArchivedAt,
+                FieldKey::TrashedAt,
                 FieldKey::CreatedMeta,
                 FieldKey::UpdatedMeta,
             ] {
@@ -2391,6 +2547,7 @@ fn apply_action_field_merge(
 
         DomainAction::RenameHeading { heading_id, title } => {
             let hid = Uuid::from(*heading_id);
+            state.check_not_purged(EntityKind::Heading, hid)?;
             let mut heading = state
                 .workspace
                 .headings
@@ -2419,6 +2576,7 @@ fn apply_action_field_merge(
 
         DomainAction::ArchiveHeading { heading_id } => {
             let hid = Uuid::from(*heading_id);
+            state.check_not_purged(EntityKind::Heading, hid)?;
             let mut heading = state
                 .workspace
                 .headings
@@ -2440,6 +2598,7 @@ fn apply_action_field_merge(
 
         DomainAction::UnarchiveHeading { heading_id } => {
             let hid = Uuid::from(*heading_id);
+            state.check_not_purged(EntityKind::Heading, hid)?;
             let mut heading = state
                 .workspace
                 .headings
@@ -2451,6 +2610,156 @@ fn apply_action_field_merge(
 
             if state.lww_wins(EntityKind::Heading, hid, FieldKey::ArchivedAt, stamp) {
                 heading.archived_at = None;
+            }
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::UpdatedMeta, stamp) {
+                heading.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.headings.insert(*heading_id, heading);
+            Ok(false)
+        }
+
+        DomainAction::TrashHeading {
+            heading_id,
+            trash_open_tasks,
+        } => {
+            let hid = Uuid::from(*heading_id);
+            state.check_not_purged(EntityKind::Heading, hid)?;
+            let mut heading = state
+                .workspace
+                .headings
+                .get(heading_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("heading", heading_id))?;
+            state.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
+            state.check_project_write_access(heading.project_id, actor)?;
+
+            let project_id = heading.project_id;
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::TrashedAt, stamp) {
+                heading.trashed_at = Some(meta.timestamp_ms);
+                state.tombstones.insert(
+                    (EntityKind::Heading, hid),
+                    TombstoneRecord {
+                        trashed_at: Some(meta.timestamp_ms),
+                        purged_at: None,
+                        tombstone_hlc: stamp.hlc(),
+                    },
+                );
+
+                let open_task_ids: Vec<TaskId> = state
+                    .workspace
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        !t.is_trashed()
+                            && !t.is_logged()
+                            && t.lifecycle.is_open()
+                            && matches!(
+                                t.parent,
+                                Some(TaskParent::Project {
+                                    heading_id: Some(h),
+                                    ..
+                                }) if h == *heading_id
+                            )
+                    })
+                    .map(|t| t.id)
+                    .collect();
+
+                if *trash_open_tasks {
+                    let mut cascaded = Vec::new();
+                    for tid in open_task_ids {
+                        let tu = Uuid::from(tid);
+                        if state.lww_wins(EntityKind::Task, tu, FieldKey::TrashedAt, stamp)
+                            && let Some(mut task) = state.workspace.tasks.get(&tid).cloned()
+                        {
+                            task.trashed_at = Some(meta.timestamp_ms);
+                            state.tombstones.insert(
+                                (EntityKind::Task, tu),
+                                TombstoneRecord {
+                                    trashed_at: Some(meta.timestamp_ms),
+                                    purged_at: None,
+                                    tombstone_hlc: stamp.hlc(),
+                                },
+                            );
+                            state.apply_task_updated_meta(&mut task, stamp, actor);
+                            state.workspace.tasks.insert(tid, task);
+                            cascaded.push(tid);
+                        }
+                    }
+                    if !cascaded.is_empty() {
+                        let entry = state
+                            .workspace
+                            .heading_trash_links
+                            .entry(*heading_id)
+                            .or_default();
+                        for tid in cascaded {
+                            if !entry.contains(&tid) {
+                                entry.push(tid);
+                            }
+                        }
+                    }
+                } else {
+                    for tid in open_task_ids {
+                        let tu = Uuid::from(tid);
+                        if state.lww_wins(EntityKind::Task, tu, FieldKey::Parent, stamp)
+                            && let Some(mut task) = state.workspace.tasks.get(&tid).cloned()
+                        {
+                            task.parent = Some(TaskParent::Project {
+                                project_id,
+                                heading_id: None,
+                            });
+                            state.apply_task_updated_meta(&mut task, stamp, actor);
+                            state.workspace.tasks.insert(tid, task);
+                        }
+                    }
+                }
+            }
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::UpdatedMeta, stamp) {
+                heading.updated_at = stamp.timestamp_ms;
+            }
+            state.workspace.headings.insert(*heading_id, heading);
+            Ok(false)
+        }
+
+        DomainAction::RestoreHeading { heading_id } => {
+            let hid = Uuid::from(*heading_id);
+            state.check_not_purged(EntityKind::Heading, hid)?;
+            let mut heading = state
+                .workspace
+                .headings
+                .get(heading_id)
+                .cloned()
+                .ok_or_else(|| not_found_err("heading", heading_id))?;
+            state.check_not_purged(EntityKind::Project, Uuid::from(heading.project_id))?;
+            if !state.workspace.projects.contains_key(&heading.project_id) {
+                return Err(not_found_err("project", heading.project_id));
+            }
+            state.check_project_write_access(heading.project_id, actor)?;
+
+            if state.lww_wins(EntityKind::Heading, hid, FieldKey::TrashedAt, stamp) {
+                heading.trashed_at = None;
+                state.tombstones.remove(&(EntityKind::Heading, hid));
+
+                if let Some(linked_ids) = state.workspace.heading_trash_links.remove(heading_id) {
+                    for tid in linked_ids {
+                        let tu = Uuid::from(tid);
+                        if let Some(mut task) = state.workspace.tasks.get(&tid).cloned()
+                            && task.is_trashed()
+                            && matches!(
+                                task.parent,
+                                Some(TaskParent::Project {
+                                    heading_id: Some(h),
+                                    ..
+                                }) if h == *heading_id
+                            )
+                            && state.lww_wins(EntityKind::Task, tu, FieldKey::TrashedAt, stamp)
+                        {
+                            task.trashed_at = None;
+                            state.tombstones.remove(&(EntityKind::Task, tu));
+                            state.apply_task_updated_meta(&mut task, stamp, actor);
+                            state.workspace.tasks.insert(tid, task);
+                        }
+                    }
+                }
             }
             if state.lww_wins(EntityKind::Heading, hid, FieldKey::UpdatedMeta, stamp) {
                 heading.updated_at = stamp.timestamp_ms;

@@ -724,6 +724,7 @@ fn area_project_headings_later_progress_and_someday_sidebar_hiding() {
             project_id: pid_active,
             title: "Backend".to_string(),
             archived_at: None,
+            trashed_at: None,
             created_at: ts(1),
             updated_at: ts(1),
         },
@@ -935,6 +936,7 @@ fn archived_heading_contains_all_tasks_hides_across_views_and_unarchive_restores
             project_id: pid,
             title: "Active Phase".to_string(),
             archived_at: None,
+            trashed_at: None,
             created_at: ts(3),
             updated_at: ts(3),
         },
@@ -946,6 +948,7 @@ fn archived_heading_contains_all_tasks_hides_across_views_and_unarchive_restores
             project_id: pid,
             title: "Old Phase".to_string(),
             archived_at: Some(ts(500)),
+            trashed_at: None,
             created_at: ts(4),
             updated_at: ts(500),
         },
@@ -2383,6 +2386,7 @@ fn project_headings_follow_manual_order_context_and_preserve_grouped_tasks() {
                 project_id,
                 title: title.into(),
                 archived_at: None,
+                trashed_at: None,
                 created_at: ts(created_ms),
                 updated_at: ts(created_ms),
             },
@@ -2465,4 +2469,113 @@ fn project_headings_follow_manual_order_context_and_preserve_grouped_tasks() {
     assert_eq!(heading_ids, vec![h2, h1, h3]);
     let h1_task_ids: Vec<TaskId> = proj.headings[1].tasks.iter().map(|t| t.task_id).collect();
     assert_eq!(h1_task_ids, vec![t1_id, t2_id]);
+}
+
+#[test]
+fn project_view_trash_view_and_search_handle_trashed_headings() {
+    let user = UserId::new();
+    let today = CalendarDate::new(2026, 12, 1).unwrap();
+    let mut state = WorkspaceState::new();
+
+    let project = make_project(user, "Release", None, PlanningBucket::Active);
+    let project_id = project.id;
+    state.projects.insert(project_id, project);
+
+    let active_hid = HeadingId::new();
+    let archived_hid = HeadingId::new();
+    let trashed_hid = HeadingId::new();
+    let trashed_newer_hid = HeadingId::new();
+
+    state.headings.insert(
+        active_hid,
+        Heading {
+            id: active_hid,
+            project_id,
+            title: "ActiveSection".to_string(),
+            archived_at: None,
+            trashed_at: None,
+            created_at: ts(10),
+            updated_at: ts(10),
+        },
+    );
+    state.headings.insert(
+        archived_hid,
+        Heading {
+            id: archived_hid,
+            project_id,
+            title: "ArchivedSection".to_string(),
+            archived_at: Some(ts(20)),
+            trashed_at: None,
+            created_at: ts(11),
+            updated_at: ts(20),
+        },
+    );
+    state.headings.insert(
+        trashed_hid,
+        Heading {
+            id: trashed_hid,
+            project_id,
+            title: "TrashedSectionOld".to_string(),
+            archived_at: Some(ts(30)),
+            trashed_at: Some(ts(100)),
+            created_at: ts(12),
+            updated_at: ts(100),
+        },
+    );
+    state.headings.insert(
+        trashed_newer_hid,
+        Heading {
+            id: trashed_newer_hid,
+            project_id,
+            title: "TrashedSectionNew".to_string(),
+            archived_at: Some(ts(35)),
+            trashed_at: Some(ts(200)),
+            created_at: ts(13),
+            updated_at: ts(200),
+        },
+    );
+
+    // ProjectView excludes trashed headings from both active and archived heading lists.
+    let ViewResult::Project(proj) = evaluate_view(
+        &state,
+        user,
+        ViewQuery::new(ViewKind::Project { project_id }),
+        today,
+    ) else {
+        unreachable!()
+    };
+    let active_ids: Vec<HeadingId> = proj.headings.iter().map(|h| h.heading_id).collect();
+    let archived_ids: Vec<HeadingId> = proj
+        .archived_headings
+        .iter()
+        .map(|h| h.heading_id)
+        .collect();
+    assert_eq!(active_ids, vec![active_hid]);
+    assert_eq!(archived_ids, vec![archived_hid]);
+
+    // TrashView lists trashed headings ordered by trashed_at descending.
+    let ViewResult::Trash(trash) =
+        evaluate_view(&state, user, ViewQuery::new(ViewKind::Trash), today)
+    else {
+        unreachable!()
+    };
+    let trashed_ids: Vec<HeadingId> = trash.headings.iter().map(|h| h.heading_id).collect();
+    assert_eq!(trashed_ids, vec![trashed_newer_hid, trashed_hid]);
+    assert_eq!(trash.headings[0].project_title.as_deref(), Some("Release"));
+    assert_eq!(trash.headings[0].archived_at, Some(ts(35)));
+    assert_eq!(trash.headings[0].trashed_at, ts(200));
+
+    // Search excludes trashed headings.
+    let hits = crate::search::quick_find(
+        &state,
+        "TrashedSection",
+        crate::search::CommandPaletteTab::All,
+    );
+    assert!(hits.matched_heading_ids().is_empty());
+    let active_hits = crate::search::quick_find(
+        &state,
+        "ActiveSection",
+        crate::search::CommandPaletteTab::All,
+    );
+    assert_eq!(active_hits.matched_heading_ids(), vec![active_hid]);
 }

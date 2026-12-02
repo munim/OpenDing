@@ -2159,7 +2159,9 @@ fn apply_state_mutation_sql(
             delete_entity(conn, KIND_EXTERNAL_REF, &id.to_string())
         }
         StateMutation::SetProjectTrashLinks { .. }
-        | StateMutation::ClearProjectTrashLinks { .. } => Ok(()),
+        | StateMutation::ClearProjectTrashLinks { .. }
+        | StateMutation::SetHeadingTrashLinks { .. }
+        | StateMutation::ClearHeadingTrashLinks { .. } => Ok(()),
     }
 }
 
@@ -2656,7 +2658,9 @@ fn collect_deltas_and_clocks(
                 sql_mutations.push(StateMutation::DeleteExternalRef(*id));
             }
             StateMutation::SetProjectTrashLinks { .. }
-            | StateMutation::ClearProjectTrashLinks { .. } => {}
+            | StateMutation::ClearProjectTrashLinks { .. }
+            | StateMutation::SetHeadingTrashLinks { .. }
+            | StateMutation::ClearHeadingTrashLinks { .. } => {}
         }
     }
 
@@ -2725,6 +2729,7 @@ fn action_target_ids(action: &DomainAction) -> Vec<String> {
         DomainAction::PurgeTrashed { target } => match target {
             opending_core::PurgeTarget::Task(id) => vec![id.to_string()],
             opending_core::PurgeTarget::Project(id) => vec![id.to_string()],
+            opending_core::PurgeTarget::Heading(id) => vec![id.to_string()],
         },
         DomainAction::CreateProject { project_id, .. }
         | DomainAction::UpdateProject { project_id, .. }
@@ -2735,7 +2740,9 @@ fn action_target_ids(action: &DomainAction) -> Vec<String> {
         DomainAction::CreateHeading { heading_id, .. }
         | DomainAction::RenameHeading { heading_id, .. }
         | DomainAction::ArchiveHeading { heading_id }
-        | DomainAction::UnarchiveHeading { heading_id } => vec![heading_id.to_string()],
+        | DomainAction::UnarchiveHeading { heading_id }
+        | DomainAction::TrashHeading { heading_id, .. }
+        | DomainAction::RestoreHeading { heading_id } => vec![heading_id.to_string()],
         DomainAction::UpsertChecklistItem { item_id, .. }
         | DomainAction::ToggleChecklistItem { item_id, .. }
         | DomainAction::DeleteChecklistItem { item_id } => vec![item_id.to_string()],
