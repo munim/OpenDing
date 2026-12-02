@@ -285,6 +285,7 @@
   let mobileSwipeWhenTaskId = $state<string | null>(null);
   let mobileFocusedTaskId = $state<string | null>(null);
   let mobileSelectedIds = $state<string[]>([]);
+  let projectAddHeadingSignal = $state(0);
 
   let engineClient = $state<EngineClient | null>(null);
   let engineReady = $state(false);
@@ -1275,6 +1276,7 @@
     quickEntryContextOverride = null;
     mobileSwipeWhenTaskId = null;
     mobileFocusedTaskId = null;
+    projectAddHeadingSignal = 0;
     cancelEditingTask();
     selectionStore.clear();
     viewRouter.navigate(route);
@@ -1581,13 +1583,18 @@
     return handleSaveProjectNotes(targetId, notes, originScope);
   }
 
+  function requestProjectAddHeading(): void {
+    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || blockReadOnlyRoute()) return;
+    projectAddHeadingSignal += 1;
+  }
+
   async function handleMobileProjectAction(action: MobileProjectAction): Promise<void> {
     if (!engineClient || !engineReady || activeRoute.kind !== 'project' || blockReadOnlyRoute()) return;
     const project = projectById[activeRoute.id];
     if (!project) return;
     try {
       if (action === 'add-heading') {
-        toast.show(`Added heading to "${project.title}"`);
+        requestProjectAddHeading();
       } else if (action === 'park-someday') {
         const nextPlanning: PlanningBucket =
           project.planning === 'someday' ? 'active' : 'someday';
@@ -2849,25 +2856,6 @@
     }
   }
 
-  async function handleCreateHeading(title: string): Promise<void> {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || blockReadOnlyRoute()) return;
-    const trimmed = title.trim();
-    if (!trimmed) return;
-    const headingId = crypto.randomUUID();
-    try {
-      await engineClient.dispatch({
-        type: 'create_heading',
-        heading_id: headingId,
-        project_id: activeRoute.id,
-        title: trimmed,
-      } as unknown as DomainAction);
-      await refreshSnapshot();
-      toast.show(`Added heading "${trimmed}"`);
-    } catch (err) {
-      toast.show(`Create heading failed: ${formatError(err)}`);
-    }
-  }
-
   async function handleReorderRow(payload: RowReorderPayload): Promise<void> {
     if (!engineClient || !engineReady || payload.draggedIds.length === 0) return;
     // Block reordering inside read-only shared Projects/Areas while still allowing personal Today reorder.
@@ -4003,7 +3991,7 @@
         id: 'new-heading',
         keys: 'Shift+Mod+n',
         when: () => noOverlayOpen() && activeRoute.kind === 'project',
-        handler: () => void handleCreateHeading('New Heading'),
+        handler: () => requestProjectAddHeading(),
       });
 
       keyboard.register({
@@ -5022,6 +5010,10 @@
             onBeginEditing={(id, field) => syncRuntime.presence.beginEditing('project', id, field)}
             onEndEditing={(id) => syncRuntime.presence.endEditing('project', id)}
             {engineClient}
+            addHeadingSignal={projectAddHeadingSignal}
+            onAddHeadingHandled={() => {
+              projectAddHeadingSignal = 0;
+            }}
             onMutated={refreshSnapshot}
             onPushUndo={handlePushUndo}
             onUndoEntry={handleUndoEntry}
@@ -5656,8 +5648,7 @@
 
   /* Mobile compact layout overrides inside M1-5 view bodies */
   .mobile-sheet-body :global(.page-head),
-  .mobile-sheet-body :global(.tag-filter-bar),
-  .mobile-sheet-body :global([data-archive-heading]) {
+  .mobile-sheet-body :global(.tag-filter-bar) {
     display: none;
   }
 

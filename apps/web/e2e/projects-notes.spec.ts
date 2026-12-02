@@ -94,7 +94,9 @@ for (const themeId of THEMES) {
     await page.getByTestId('toggle-later').click();
     await expect(page.getByTestId('project-later-list')).toContainText('Post-launch retrospective');
 
-    // 3. Verify single-row v57 27px project metadata bar (Plan, Deadline, Tags, Effort sum, + Heading, •••)
+    // 3. Verify single-row v57 27px project metadata bar (Plan, Deadline, Tags, Effort sum, •••) without duplicate creation buttons
+    await expect(page.getByTestId('proj-add-heading-inline')).toHaveCount(0);
+    await expect(page.getByTestId('project-inline-create-btn')).toHaveCount(0);
     await expect(page.getByTestId('proj-effort-sum')).toContainText('45m');
     const metaBarBox = await page.getByTestId('proj-meta-bar').boundingBox();
     expect(metaBarBox).not.toBeNull();
@@ -348,7 +350,8 @@ for (const themeId of THEMES) {
     await captureInActiveView(page, 'Archive candidate beta');
     await expect(page.getByTestId('project-unheaded-list')).toContainText('Archive candidate beta');
 
-    await page.getByTestId('proj-add-heading-inline').click();
+    await page.getByTestId('proj-more-btn').click();
+    await page.getByTestId('proj-menu-add-heading').click();
     await page.getByTestId('inline-heading-input').fill('Phase 1');
     await page.getByTestId('inline-heading-submit').click();
 
