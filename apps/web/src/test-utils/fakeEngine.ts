@@ -10,17 +10,28 @@ import {
 } from '../lib/engine/client';
 
 export interface FakeEngineClient extends EngineClient {
+  /** Dispatch arguments are recorded by reference, not snapshotted. */
   readonly dispatchCalls: ReadonlyArray<{ action: DomainAction; options?: DispatchOptions }>;
 }
 
+function applyDefinedSeed<T extends Snapshot>(snapshot: T, seed: Partial<T> = {}): T {
+  for (const key in seed) {
+    if (!Object.hasOwn(seed, key)) continue;
+    const value = seed[key];
+    if (value !== undefined) snapshot[key] = value;
+  }
+  return snapshot;
+}
+
 /**
- * Fixture engine, usable without init(). Dispatch records calls and emits a result
- * with no entity changes. To change the snapshot, seed it or call importJson().
+ * Fixture engine, usable without init(). Dispatch emits and returns the same
+ * result object with the original action and no entity changes. To change the
+ * snapshot, seed it or call importJson().
  * Every view returns the fixture collections unfiltered. Inbox counts tasks
  * marked `inbox`; other counts are zero. Quick Entry echoes input as the title.
  */
 export function createFakeEngineClient(initial?: Partial<Snapshot>): FakeEngineClient {
-  let snapshot = structuredClone({ ...createEmptySnapshot(), ...initial });
+  let snapshot = structuredClone(applyDefinedSeed(createEmptySnapshot(), initial));
   let userId = 'fake-user';
   let actorType: ActorType = 'human';
   const dispatchCalls: Array<FakeEngineClient['dispatchCalls'][number]> = [];

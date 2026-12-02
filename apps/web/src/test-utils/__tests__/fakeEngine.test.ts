@@ -46,6 +46,16 @@ describe('createFakeEngineClient', () => {
     });
   });
 
+  it('keeps defaults when seed values are explicitly undefined', async () => {
+    const headings = [{ id: 'heading' }];
+    const engine = createFakeEngineClient({
+      tasks: undefined, user_task_plans: undefined, headings, heading_trash_links: undefined,
+    });
+
+    expect((await engine.queryView({ view: 'inbox' })).counts.inbox).toBe(0);
+    expect(await engine.exportJson()).toBe(JSON.stringify({ ...createEmptySnapshot(), headings }));
+  });
+
   it('isolates seed and query results and uses the same deterministic counts for every view', async () => {
     const tasks = [makeTask('a', 'inbox'), makeTask('b', 'processed')];
     const engine = createFakeEngineClient({ tasks });

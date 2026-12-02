@@ -1,13 +1,23 @@
 import { cleanup, render, screen, within } from '@testing-library/svelte';
 import { createRawSnippet } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Button, EmptyState, SettingsRow, SettingsSection } from '../index';
+import { Button, EmptyState, focusTrap, Modal, SettingsRow, SettingsSection, type FocusTrapOptions } from '../index';
 
 function snippet(html: string) {
   return createRawSnippet(() => ({ render: () => html }));
 }
 
 afterEach(cleanup);
+
+it('exports Modal and the standalone focus trap', () => {
+  render(Modal, { open: true, label: 'Details', children: snippet('<p>Details body</p>') });
+  expect(screen.getByRole('dialog', { name: 'Details' })).toBeVisible();
+
+  const options: FocusTrapOptions = { active: false };
+  const trap = focusTrap(document.createElement('div'), options);
+  expect(trap.update).toBeTypeOf('function');
+  trap.destroy();
+});
 
 describe('Button', () => {
   it.each(['primary', 'secondary', 'ghost', 'danger'] as const)('renders the %s variant', (variant) => {
