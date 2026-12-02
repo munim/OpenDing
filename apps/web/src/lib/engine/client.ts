@@ -29,7 +29,7 @@ export type ActorType = 'human' | 'agent' | 'integration';
 
 export type TagTarget = { task: string } | { project: string } | { area: string };
 
-export type PurgeTarget = { task: string } | { project: string };
+export type PurgeTarget = { task: string } | { project: string } | { heading: string };
 
 export type OrderContext =
   | 'inbox'
@@ -104,6 +104,21 @@ export interface Area {
   updated_at: number;
 }
 
+export interface HeadingRecord {
+  id: string;
+  project_id: string;
+  title: string;
+  archived_at: number | null;
+  trashed_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface HeadingTrashLinkRecord {
+  heading_id: string;
+  task_ids: string[];
+}
+
 export interface OrderEntry {
   context: OrderContext;
   item_id: string;
@@ -124,6 +139,7 @@ export interface Snapshot {
   order_entries: OrderEntry[];
   external_refs: Array<Record<string, unknown>>;
   share_grants: Array<Record<string, unknown>>;
+  heading_trash_links?: Record<string, string[]>;
 }
 
 export function createEmptySnapshot(): Snapshot {
@@ -140,6 +156,7 @@ export function createEmptySnapshot(): Snapshot {
     order_entries: [],
     external_refs: [],
     share_grants: [],
+    heading_trash_links: {},
   };
 }
 
@@ -291,6 +308,15 @@ export type DomainAction =
       heading_id: string;
     }
   | {
+      type: 'trash_heading';
+      heading_id: string;
+      trash_open_tasks: boolean;
+    }
+  | {
+      type: 'restore_heading';
+      heading_id: string;
+    }
+  | {
       type: 'upsert_checklist_item';
       item_id: string;
       task_id: string;
@@ -408,6 +434,8 @@ export interface EntityDeltas {
   deleted_user_plans: UserPlanKey[];
   upserted_orders: OrderContextRecord[];
   deleted_order_keys: string[];
+  upserted_heading_trash_links?: HeadingTrashLinkRecord[];
+  deleted_heading_trash_link_ids?: string[];
 }
 
 export interface DispatchResult {

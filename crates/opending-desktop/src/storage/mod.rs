@@ -9,7 +9,7 @@ pub use credentials::{
 };
 pub use sqlite::{
     ClientViewKind, ClientViewQuery, DispatchResult, EntityDeltas, EntityKey, EntityRecord,
-    ImportSummary, OrderContextRecord, OutboxEntry, OutboxStatus, QuickEntryParsed,
-    RejectedOpError, RemoteApplySummary, SqliteStorage, SqliteTransaction, SyncMeta, UserPlanKey,
-    ViewCounts, ViewSnapshot, default_db_path,
+    HeadingTrashLinkRecord, ImportSummary, OrderContextRecord, OutboxEntry, OutboxStatus,
+    QuickEntryParsed, RejectedOpError, RemoteApplySummary, SqliteStorage, SqliteTransaction,
+    SyncMeta, UserPlanKey, ViewCounts, ViewSnapshot, default_db_path,
 };

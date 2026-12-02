@@ -22,6 +22,7 @@ export interface HeadingEntity {
   project_id: string;
   title: string;
   archived_at: number | null;
+  trashed_at?: number | null;
   created_at?: number;
 }
 

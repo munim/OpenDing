@@ -112,6 +112,7 @@ export interface SyncSnapshotResponse {
   user_task_plans: UserTaskPlan[];
   order_entries: OrderEntry[];
   shares: Array<Record<string, unknown>>;
+  heading_trash_links?: Record<string, string[]>;
   latest_seq: number;
   compaction_watermark: number;
   server_time_ms: number;

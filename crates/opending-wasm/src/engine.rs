@@ -3,15 +3,16 @@
 //! Separated from `wasm_bindgen` wrappers so all domain transitions, view queries,
 //! delta generation, and snapshot roundtrips run under native `cargo test`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use opending_core::reducer::{
     ActionContext, StateMutation, WorkspaceState, apply_action_with_context, apply_undo,
 };
 use opending_core::{
-    ActionMetadata, ActorCapabilities, ActorId, ActorType, Area, CalendarDate, DomainAction,
-    DomainError, OpId, OpLogEntry, OrderContext, OrderEntry, PlanningBucket, ProcessingState,
-    Project, Snapshot, Task, TaskId, Timestamp, UserId, UserTaskPlan,
+    ActionMetadata, ActorCapabilities, ActorId, ActorType, Area, CalendarDate, ChecklistItem,
+    DomainAction, DomainError, ExternalRef, Heading, HeadingId, OpId, OpLogEntry, OrderContext,
+    OrderEntry, PlanningBucket, ProcessingState, Project, Reminder, RepeatTemplate, ShareGrant,
+    Snapshot, Tag, Task, TaskId, Timestamp, UserId, UserTaskPlan,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -95,6 +96,15 @@ pub struct OrderContextRecord {
     pub entries: Vec<OrderEntry>,
 }
 
+/// Record representing cascading heading-trash recovery links for a trashed heading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadingTrashLinkRecord {
+    /// Trashed heading identifier.
+    pub heading_id: HeadingId,
+    /// Child task identifiers cascaded into Trash alongside the heading.
+    pub task_ids: Vec<TaskId>,
+}
+
 /// Exact entity, plan, and ordering deltas produced by a single mutation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntityDeltas {
@@ -110,6 +120,12 @@ pub struct EntityDeltas {
     pub upserted_orders: Vec<OrderContextRecord>,
     /// Ordering context keys deleted from IndexedDB `orders`.
     pub deleted_order_keys: Vec<String>,
+    /// Cascading heading-trash recovery links inserted or updated in IndexedDB.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upserted_heading_trash_links: Vec<HeadingTrashLinkRecord>,
+    /// Heading identifiers whose cascading trash recovery links were cleared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_heading_trash_link_ids: Vec<HeadingId>,
 }
 
 /// Structured result returned after a successful `apply_action`.
@@ -246,6 +262,73 @@ impl ImportSummary {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct EngineSnapshotPayload {
+    tasks: Vec<Task>,
+    user_task_plans: Vec<UserTaskPlan>,
+    projects: Vec<Project>,
+    areas: Vec<Area>,
+    headings: Vec<Heading>,
+    checklist_items: Vec<ChecklistItem>,
+    tags: Vec<Tag>,
+    reminders: Vec<Reminder>,
+    repeat_templates: Vec<RepeatTemplate>,
+    order_entries: Vec<OrderEntry>,
+    external_refs: Vec<ExternalRef>,
+    share_grants: Vec<ShareGrant>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
+}
+
+impl EngineSnapshotPayload {
+    fn from_snapshot_and_links(
+        snapshot: Snapshot,
+        heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
+    ) -> Self {
+        Self {
+            tasks: snapshot.tasks,
+            user_task_plans: snapshot.user_task_plans,
+            projects: snapshot.projects,
+            areas: snapshot.areas,
+            headings: snapshot.headings,
+            checklist_items: snapshot.checklist_items,
+            tags: snapshot.tags,
+            reminders: snapshot.reminders,
+            repeat_templates: snapshot.repeat_templates,
+            order_entries: snapshot.order_entries,
+            external_refs: snapshot.external_refs,
+            share_grants: snapshot.share_grants,
+            heading_trash_links: heading_trash_links
+                .into_iter()
+                .filter(|(_, ids)| !ids.is_empty())
+                .collect(),
+        }
+    }
+
+    fn into_workspace(self) -> WorkspaceState {
+        let mut workspace = WorkspaceState::from_snapshot(Snapshot {
+            tasks: self.tasks,
+            user_task_plans: self.user_task_plans,
+            projects: self.projects,
+            areas: self.areas,
+            headings: self.headings,
+            checklist_items: self.checklist_items,
+            tags: self.tags,
+            reminders: self.reminders,
+            repeat_templates: self.repeat_templates,
+            order_entries: self.order_entries,
+            external_refs: self.external_refs,
+            share_grants: self.share_grants,
+        });
+        workspace.heading_trash_links = self
+            .heading_trash_links
+            .into_iter()
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect();
+        workspace
+    }
+}
+
 /// Pure-Rust in-memory state machine wrapped by [`crate::WasmEngine`].
 #[derive(Debug, Clone)]
 pub struct EngineCore {
@@ -258,10 +341,12 @@ impl EngineCore {
     /// Creates a new engine hydrated from an optional JSON [`Snapshot`].
     pub fn from_snapshot_json(snapshot_json: Option<&str>) -> Result<Self, DomainError> {
         let parsed = match snapshot_json {
-            Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<Snapshot>(raw)?,
-            _ => Snapshot::default(),
+            Some(raw) if !raw.trim().is_empty() => {
+                serde_json::from_str::<EngineSnapshotPayload>(raw)?
+            }
+            _ => EngineSnapshotPayload::default(),
         };
-        let workspace = WorkspaceState::from_snapshot(parsed);
+        let workspace = parsed.into_workspace();
         let snapshot = workspace.to_snapshot();
         Ok(Self {
             workspace,
@@ -276,15 +361,25 @@ impl EngineCore {
         &self.snapshot
     }
 
-    /// Exports the current workspace [`Snapshot`] as JSON.
+    /// Returns cascading heading-trash recovery links in the current workspace.
+    #[must_use]
+    pub const fn heading_trash_links(&self) -> &BTreeMap<HeadingId, Vec<TaskId>> {
+        &self.workspace.heading_trash_links
+    }
+
+    /// Exports the current workspace [`Snapshot`] (plus non-empty `heading_trash_links`) as JSON.
     pub fn export_snapshot_json(&self) -> Result<String, DomainError> {
-        Ok(serde_json::to_string(&self.snapshot)?)
+        let payload = EngineSnapshotPayload::from_snapshot_and_links(
+            self.snapshot.clone(),
+            self.workspace.heading_trash_links.clone(),
+        );
+        Ok(serde_json::to_string(&payload)?)
     }
 
     /// Replaces the current workspace [`Snapshot`] from a JSON payload.
     pub fn import_snapshot_json(&mut self, payload: &str) -> Result<ImportSummary, DomainError> {
-        let parsed: Snapshot = serde_json::from_str(payload)?;
-        let workspace = WorkspaceState::from_snapshot(parsed);
+        let parsed: EngineSnapshotPayload = serde_json::from_str(payload)?;
+        let workspace = parsed.into_workspace();
         let snapshot = workspace.to_snapshot();
         let summary = ImportSummary::from_snapshot(&snapshot);
         self.workspace = workspace;
@@ -336,7 +431,11 @@ impl EngineCore {
             let (deltas, affected_ids) =
                 collect_entity_deltas(&self.workspace, &effect.op_patch.mutations)?;
             let next_snapshot = self.workspace.to_snapshot();
-            let snapshot_json = serde_json::to_string(&next_snapshot)?;
+            let snapshot_json =
+                serde_json::to_string(&EngineSnapshotPayload::from_snapshot_and_links(
+                    next_snapshot.clone(),
+                    self.workspace.heading_trash_links.clone(),
+                ))?;
             self.snapshot = next_snapshot;
 
             Ok(DispatchResult {
@@ -534,6 +633,8 @@ fn collect_entity_deltas(
     let mut seen_deleted: HashSet<(&'static str, String)> = HashSet::new();
     let mut seen_upserted_plans: HashSet<(UserId, TaskId)> = HashSet::new();
     let mut seen_deleted_plans: HashSet<(UserId, TaskId)> = HashSet::new();
+    let mut seen_upserted_heading_links: HashSet<HeadingId> = HashSet::new();
+    let mut seen_deleted_heading_links: HashSet<HeadingId> = HashSet::new();
     let mut touched_order_contexts: Vec<OrderContext> = Vec::new();
 
     let mut push_affected = |id: String| {
@@ -781,10 +882,28 @@ fn collect_entity_deltas(
                     });
                 }
             }
+            StateMutation::SetHeadingTrashLinks { heading_id, .. }
+            | StateMutation::ClearHeadingTrashLinks { heading_id } => {
+                push_affected(heading_id.to_string());
+                if let Some(task_ids) = workspace
+                    .heading_trash_links
+                    .get(heading_id)
+                    .filter(|ids| !ids.is_empty())
+                {
+                    if seen_upserted_heading_links.insert(*heading_id) {
+                        deltas
+                            .upserted_heading_trash_links
+                            .push(HeadingTrashLinkRecord {
+                                heading_id: *heading_id,
+                                task_ids: task_ids.clone(),
+                            });
+                    }
+                } else if seen_deleted_heading_links.insert(*heading_id) {
+                    deltas.deleted_heading_trash_link_ids.push(*heading_id);
+                }
+            }
             StateMutation::SetProjectTrashLinks { .. }
-            | StateMutation::ClearProjectTrashLinks { .. }
-            | StateMutation::SetHeadingTrashLinks { .. }
-            | StateMutation::ClearHeadingTrashLinks { .. } => {}
+            | StateMutation::ClearProjectTrashLinks { .. } => {}
         }
     }
 
@@ -1430,5 +1549,198 @@ mod tests {
                 .iter()
                 .any(|p| p.id == new_project_id)
         );
+    }
+
+    #[test]
+    fn heading_trash_restore_purge_deltas_and_snapshot_hydration_roundtrip() {
+        let mut engine = EngineCore::from_snapshot_json(None).unwrap();
+        let project_id = ProjectId::new();
+        let heading_id = HeadingId::new();
+        let task_id = TaskId::new();
+
+        engine
+            .apply_action(
+                DomainAction::CreateProject {
+                    project_id,
+                    title: "Roadmap".to_string(),
+                    notes: String::new(),
+                    area_id: None,
+                    planning: PlanningBucket::Active,
+                    deadline: None,
+                    tag_ids: vec![],
+                },
+                meta(1000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        engine
+            .apply_action(
+                DomainAction::CreateHeading {
+                    heading_id,
+                    project_id,
+                    title: "Archive Me".to_string(),
+                },
+                meta(2000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        engine
+            .apply_action(
+                DomainAction::CreateTask {
+                    task_id,
+                    title: "Linked task".to_string(),
+                    notes: String::new(),
+                    processing: ProcessingState::Processed,
+                    parent: Some(TaskParent::Project {
+                        project_id,
+                        heading_id: Some(heading_id),
+                    }),
+                    deadline: None,
+                    effort_minutes: None,
+                    assignee_id: None,
+                    source_url: None,
+                    tag_ids: vec![],
+                },
+                meta(3000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        engine
+            .apply_action(
+                DomainAction::ArchiveHeading { heading_id },
+                meta(4000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+
+        let trashed = engine
+            .apply_action(
+                DomainAction::TrashHeading {
+                    heading_id,
+                    trash_open_tasks: true,
+                },
+                meta(5000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            trashed.entity_deltas.upserted_heading_trash_links,
+            vec![HeadingTrashLinkRecord {
+                heading_id,
+                task_ids: vec![task_id],
+            }]
+        );
+        assert!(
+            trashed
+                .entity_deltas
+                .deleted_heading_trash_link_ids
+                .is_empty()
+        );
+        assert_eq!(
+            engine.snapshot().headings[0].trashed_at,
+            Some(Timestamp::from_millis(5000))
+        );
+        assert_eq!(
+            engine.snapshot().tasks[0].trashed_at,
+            Some(Timestamp::from_millis(5000))
+        );
+
+        // Export & re-hydrate into a fresh EngineCore and verify RestoreHeading cascades.
+        let exported = engine.export_snapshot_json().unwrap();
+        let mut hydrated = EngineCore::from_snapshot_json(Some(&exported)).unwrap();
+        assert_eq!(
+            hydrated.heading_trash_links().get(&heading_id),
+            Some(&vec![task_id])
+        );
+        assert_eq!(
+            hydrated.snapshot().headings[0].trashed_at,
+            Some(Timestamp::from_millis(5000))
+        );
+
+        let restored = hydrated
+            .apply_action(
+                DomainAction::RestoreHeading { heading_id },
+                meta(6000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            restored.entity_deltas.deleted_heading_trash_link_ids,
+            vec![heading_id]
+        );
+        assert!(hydrated.heading_trash_links().is_empty());
+        assert_eq!(hydrated.snapshot().headings[0].trashed_at, None);
+        assert_eq!(hydrated.snapshot().tasks[0].trashed_at, None);
+
+        // Trash again and permanently purge the heading.
+        hydrated
+            .apply_action(
+                DomainAction::TrashHeading {
+                    heading_id,
+                    trash_open_tasks: true,
+                },
+                meta(7000),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+        let purged = hydrated
+            .apply_action(
+                DomainAction::PurgeTrashed {
+                    target: opending_core::PurgeTarget::Heading(heading_id),
+                },
+                meta(8000),
+                ActorCapabilities {
+                    allow_permanent_purge: true,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            purged
+                .entity_deltas
+                .deleted_entities
+                .iter()
+                .any(|k| { k.kind == "heading" && k.id == heading_id.to_string() })
+        );
+        assert_eq!(
+            purged.entity_deltas.deleted_heading_trash_link_ids,
+            vec![heading_id]
+        );
+        assert!(hydrated.snapshot().headings.is_empty());
+        assert!(hydrated.heading_trash_links().is_empty());
+
+        // Legacy snapshot JSON without `heading_trash_links` or `heading.trashed_at` hydrates cleanly.
+        let legacy_json = serde_json::json!({
+            "tasks": [],
+            "user_task_plans": [],
+            "projects": [],
+            "areas": [],
+            "headings": [{
+                "id": heading_id,
+                "project_id": project_id,
+                "title": "Legacy",
+                "archived_at": null,
+                "created_at": 1000,
+                "updated_at": 1000
+            }],
+            "checklist_items": [],
+            "tags": [],
+            "reminders": [],
+            "repeat_templates": [],
+            "order_entries": [],
+            "external_refs": [],
+            "share_grants": []
+        })
+        .to_string();
+        let legacy_engine = EngineCore::from_snapshot_json(Some(&legacy_json)).unwrap();
+        assert!(legacy_engine.heading_trash_links().is_empty());
+        assert_eq!(legacy_engine.snapshot().headings[0].trashed_at, None);
     }
 }

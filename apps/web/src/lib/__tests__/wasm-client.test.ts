@@ -442,4 +442,139 @@ describe('WasmEngineClient + IndexedDB integration', () => {
     });
     await reloaded.close();
   });
+
+  it('round-trips trash_heading, restore_heading, heading_trash_links, and purge_trashed heading across reload', async () => {
+    const idb = new IDBFactory();
+    const dbName = 'opending_heading_trash_wasm_roundtrip';
+    const userId = '01936c8a-0000-7000-8000-000000004001';
+    const projectId = '01936c8a-0000-7000-8000-000000004002';
+    const headingId = '01936c8a-0000-7000-8000-000000004003';
+    const taskId = '01936c8a-0000-7000-8000-000000004004';
+
+    const client1 = new WasmEngineClient({
+      storage: new IndexedDbStorage({ dbName, indexedDB: idb }),
+      wasmRuntime: realWasmRuntime,
+    });
+    await client1.init({ dbName, userId });
+
+    await client1.dispatch(
+      {
+        type: 'create_project',
+        project_id: projectId,
+        title: 'Launch Plan',
+        notes: '',
+        area_id: null,
+        planning: 'active',
+        deadline: null,
+        tag_ids: [],
+      },
+      { timestampMs: 1_000 },
+    );
+    await client1.dispatch(
+      {
+        type: 'create_heading',
+        heading_id: headingId,
+        project_id: projectId,
+        title: 'Phase Zero',
+      },
+      { timestampMs: 2_000 },
+    );
+    await client1.dispatch(
+      {
+        type: 'create_task',
+        task_id: taskId,
+        title: 'Verify cascade',
+        notes: '',
+        processing: 'processed',
+        parent: { project: { project_id: projectId, heading_id: headingId } },
+        deadline: null,
+        effort_minutes: null,
+        assignee_id: null,
+        source_url: null,
+        tag_ids: [],
+      },
+      { timestampMs: 3_000 },
+    );
+    await client1.dispatch({ type: 'archive_heading', heading_id: headingId }, { timestampMs: 4_000 });
+
+    const trashRes = await client1.dispatch(
+      {
+        type: 'trash_heading',
+        heading_id: headingId,
+        trash_open_tasks: true,
+      },
+      { timestampMs: 5_000 },
+    );
+    expect(trashRes.entity_deltas.upserted_heading_trash_links).toEqual([
+      { heading_id: headingId, task_ids: [taskId] },
+    ]);
+    await client1.close();
+
+    // Reload fresh WASM + IndexedDB instance and verify heading.trashed_at + heading_trash_links survive.
+    const client2 = new WasmEngineClient({
+      storage: new IndexedDbStorage({ dbName, indexedDB: idb }),
+      wasmRuntime: realWasmRuntime,
+    });
+    await client2.init({ dbName });
+
+    const trashedSnap = JSON.parse(await client2.exportJson()) as {
+      headings: Array<{ id: string; trashed_at: number | null; archived_at: number | null }>;
+      tasks: Array<{ id: string; trashed_at: number | null }>;
+      heading_trash_links?: Record<string, string[]>;
+    };
+    expect(trashedSnap.headings[0]?.trashed_at).toBe(5_000);
+    expect(trashedSnap.tasks[0]?.trashed_at).toBe(5_000);
+    expect(trashedSnap.heading_trash_links).toEqual({ [headingId]: [taskId] });
+
+    // RestoreHeading after reload must cascade-restore linked task and clear links.
+    const restoreRes = await client2.dispatch(
+      { type: 'restore_heading', heading_id: headingId },
+      { timestampMs: 6_000 },
+    );
+    expect(restoreRes.entity_deltas.deleted_heading_trash_link_ids).toEqual([headingId]);
+
+    const restoredSnap = JSON.parse(await client2.exportJson()) as {
+      headings: Array<{ id: string; trashed_at: number | null; archived_at: number | null }>;
+      tasks: Array<{ id: string; trashed_at: number | null }>;
+      heading_trash_links?: Record<string, string[]>;
+    };
+    expect(restoredSnap.headings[0]?.trashed_at).toBeNull();
+    expect(restoredSnap.headings[0]?.archived_at).not.toBeNull();
+    expect(restoredSnap.tasks[0]?.trashed_at).toBeNull();
+    expect(restoredSnap.heading_trash_links).toBeUndefined();
+
+    // Trash again (detach open tasks) and permanently purge heading.
+    await client2.dispatch(
+      { type: 'trash_heading', heading_id: headingId, trash_open_tasks: false },
+      { timestampMs: 7_000 },
+    );
+    const purgeRes = await client2.dispatch(
+      { type: 'purge_trashed', target: { heading: headingId } },
+      { timestampMs: 8_000, capabilities: { allow_permanent_purge: true } },
+    );
+    expect(purgeRes.entity_deltas.deleted_entities).toContainEqual({
+      kind: 'heading',
+      id: headingId,
+    });
+    await client2.close();
+
+    // Reload after purge: heading stays gone and child task is detached at project root.
+    const client3 = new WasmEngineClient({
+      storage: new IndexedDbStorage({ dbName, indexedDB: idb }),
+      wasmRuntime: realWasmRuntime,
+    });
+    await client3.init({ dbName });
+    const finalSnap = JSON.parse(await client3.exportJson()) as {
+      headings: Array<{ id: string }>;
+      tasks: Array<{
+        id: string;
+        parent: { project?: { project_id: string; heading_id: string | null } } | null;
+      }>;
+    };
+    expect(finalSnap.headings).toHaveLength(0);
+    expect(finalSnap.tasks[0]?.parent).toEqual({
+      project: { project_id: projectId, heading_id: null },
+    });
+    await client3.close();
+  });
 });

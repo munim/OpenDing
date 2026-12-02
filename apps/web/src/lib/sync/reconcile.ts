@@ -20,6 +20,21 @@ function generateUuid(): string {
   });
 }
 
+function normalizeHeadingTrashLinks(raw: unknown): Record<string, string[]> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return {};
+  }
+  const normalized: Record<string, string[]> = {};
+  for (const [headingId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!headingId || !Array.isArray(value)) continue;
+    const taskIds = value.filter((tid): tid is string => typeof tid === 'string' && tid.length > 0);
+    if (taskIds.length > 0) {
+      normalized[headingId] = taskIds;
+    }
+  }
+  return normalized;
+}
+
 /**
  * Converts a server `GET /api/v1/sync/snapshot` response into the local engine `Snapshot`.
  */
@@ -38,6 +53,7 @@ export function serverSnapshotToCoreSnapshot(resp: SyncSnapshotResponse): Snapsh
     order_entries: resp.order_entries ?? base.order_entries,
     external_refs: resp.entities?.external_refs ?? base.external_refs,
     share_grants: resp.shares ?? base.share_grants,
+    heading_trash_links: normalizeHeadingTrashLinks(resp.heading_trash_links),
   };
 }
 
@@ -191,6 +207,19 @@ export function evictRevokedScope(
     share_grants: snapshot.share_grants.filter(
       (g) => !isShareGrantEvicted(g, revokedAreaId, evictedProjectSet),
     ),
+    heading_trash_links: (() => {
+      const nextLinks: Record<string, string[]> = {};
+      for (const [headingId, taskIds] of Object.entries(
+        normalizeHeadingTrashLinks(snapshot.heading_trash_links),
+      )) {
+        if (evictedHeadingSet.has(headingId)) continue;
+        const remaining = taskIds.filter((tid) => !evictedTaskSet.has(tid));
+        if (remaining.length > 0) {
+          nextLinks[headingId] = remaining;
+        }
+      }
+      return nextLinks;
+    })(),
   };
 
   return {
@@ -272,6 +301,9 @@ export function buildMergeEnvelopesFromSnapshot(
   }
 
   // 3. Headings
+  const normalizedHeadingTrashLinks = normalizeHeadingTrashLinks(snapshot.heading_trash_links);
+  const trashedHeadings: Array<{ id: string; trashedAt: number }> = [];
+  const trashedHeadingIds = new Set<string>();
   for (const rawHeading of snapshot.headings) {
     if (
       typeof rawHeading.id === 'string' &&
@@ -294,17 +326,49 @@ export function buildMergeEnvelopesFromSnapshot(
           title: rawHeading.title,
         },
       });
-      if (typeof rawHeading.archived_at === 'number') {
+      const isTrashed = typeof rawHeading.trashed_at === 'number';
+      if (typeof rawHeading.archived_at === 'number' || isTrashed) {
         ops.push({
           op_id: generateUuid(),
           actor_id: actorId,
           actor_type: actorType,
-          timestamp_ms: rawHeading.archived_at || nextTs(),
+          timestamp_ms:
+            (typeof rawHeading.archived_at === 'number' && rawHeading.archived_at) || nextTs(),
           action: {
             type: 'archive_heading',
             heading_id: rawHeading.id,
           },
         });
+      }
+      if (isTrashed) {
+        trashedHeadings.push({
+          id: rawHeading.id,
+          trashedAt: (rawHeading.trashed_at as number) || nextTs(),
+        });
+        trashedHeadingIds.add(rawHeading.id);
+      }
+    }
+  }
+
+  // Identify open unlogged tasks that belong to a trashed heading's cascade links so they are
+  // trashed via `trash_heading(..., trash_open_tasks: true)` rather than separate `trash_task`.
+  const cascadeLinkedTaskIds = new Set<string>();
+  const trashedHeadingWithCascadeLinks = new Set<string>();
+  for (const task of snapshot.tasks) {
+    if (
+      task.trashed_at !== null &&
+      task.logged_at === null &&
+      task.lifecycle.status === 'open' &&
+      task.parent &&
+      'project' in task.parent &&
+      task.parent.project.heading_id !== null &&
+      trashedHeadingIds.has(task.parent.project.heading_id)
+    ) {
+      const hid = task.parent.project.heading_id;
+      const linked = normalizedHeadingTrashLinks[hid];
+      if (linked && linked.includes(task.id)) {
+        cascadeLinkedTaskIds.add(task.id);
+        trashedHeadingWithCascadeLinks.add(hid);
       }
     }
   }
@@ -370,7 +434,7 @@ export function buildMergeEnvelopesFromSnapshot(
       });
     }
 
-    if (task.trashed_at !== null) {
+    if (task.trashed_at !== null && !cascadeLinkedTaskIds.has(task.id)) {
       ops.push({
         op_id: generateUuid(),
         actor_id: actorId,
@@ -382,6 +446,21 @@ export function buildMergeEnvelopesFromSnapshot(
         },
       });
     }
+  }
+
+  // 4b. Trashed headings (after tasks so child tasks exist before cascade or preservation)
+  for (const heading of trashedHeadings) {
+    ops.push({
+      op_id: generateUuid(),
+      actor_id: actorId,
+      actor_type: actorType,
+      timestamp_ms: heading.trashedAt,
+      action: {
+        type: 'trash_heading',
+        heading_id: heading.id,
+        trash_open_tasks: trashedHeadingWithCascadeLinks.has(heading.id),
+      },
+    });
   }
 
   // 5. Checklist items
