@@ -12,7 +12,11 @@ import TrashView from './TrashView.svelte';
 import UpcomingView from './UpcomingView.svelte';
 import {
   buildArchivedHeadingIdSet,
+  computeCarriedOverBadge,
   computeProjectProgress,
+  computeTaskOverdueState,
+  formatOverdueCompactAge,
+  formatOverdueRelativeAge,
   groupTasksByHierarchy,
   isTaskEvening,
   isTaskInAnytime,
@@ -488,6 +492,47 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
     expect(screen.getByTestId('views-row-overdue-age-ord-2')).toHaveTextContent('3d overdue');
     expect(screen.queryByTestId('views-row-overdue-age-ord-1')).not.toBeInTheDocument();
     anytimeView.unmount();
+  });
+
+  it('formats compact and relative overdue age labels while preserving legacy CarriedOverBadge fields', () => {
+    expect(formatOverdueCompactAge(1)).toBe('1d');
+    expect(formatOverdueCompactAge(2)).toBe('2d');
+    expect(formatOverdueCompactAge(5)).toBe('5d');
+    expect(formatOverdueCompactAge(0)).toBe('');
+    expect(formatOverdueCompactAge(-3)).toBe('');
+    expect(formatOverdueCompactAge(Number.NaN)).toBe('');
+
+    expect(formatOverdueRelativeAge(1)).toBe('Yesterday');
+    expect(formatOverdueRelativeAge(2)).toBe('2d ago');
+    expect(formatOverdueRelativeAge(5)).toBe('5d ago');
+    expect(formatOverdueRelativeAge(0)).toBe('');
+    expect(formatOverdueRelativeAge(-1)).toBe('');
+
+    const task = makeTask({ id: 'age-1', title: 'Overdue check' });
+    const yesterdayBadge = computeCarriedOverBadge(
+      task,
+      makePlan('age-1', { scheduled: '2026-11-26' }),
+      TODAY,
+    );
+    expect(yesterdayBadge).toMatchObject({
+      startDaysOverdue: 1,
+      label: 'Yesterday',
+      compactAgeLabel: '1d',
+      relativeAgeLabel: 'Yesterday',
+    });
+
+    const fiveDayState = computeTaskOverdueState(
+      task,
+      makePlan('age-1', { scheduled: '2026-11-22' }),
+      TODAY,
+    );
+    expect(fiveDayState.isOverdue).toBe(true);
+    expect(fiveDayState.carriedOver).toMatchObject({
+      startDaysOverdue: 5,
+      label: '5d overdue',
+      compactAgeLabel: '5d',
+      relativeAgeLabel: '5d ago',
+    });
   });
 });
 

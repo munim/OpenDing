@@ -2,6 +2,7 @@
   import type { EngineClient } from '../../lib/engine/client';
   import { localTodayIso } from '../../lib/engine/client';
   import { isTauriRuntime } from '../../lib/engine/factory';
+  import { overdueStyle, type OverdueStyle } from '../../lib/ui/overdueStyle.svelte';
   import { theme, type ThemeMode } from '../../lib/ui/theme.svelte';
   import {
     getSurfaceStackSize,
@@ -116,6 +117,52 @@
     { id: 'graphite', label: 'Graphite Dark', hint: 'Low-glare charcoal' },
     { id: 'system', label: 'System', hint: 'Follow OS appearance' },
   ];
+
+  const OVERDUE_STYLE_OPTIONS: ReadonlyArray<{
+    id: OverdueStyle;
+    label: string;
+    isDefault?: boolean;
+    hint: string;
+  }> = [
+    {
+      id: 'checkbox',
+      label: 'Checkbox & Age',
+      isDefault: true,
+      hint: 'Warm-amber checkbox outline with compact age',
+    },
+    {
+      id: 'subline',
+      label: 'Sub-line Context',
+      hint: 'Neutral checkbox with amber dot and relative age',
+    },
+  ];
+
+  function selectOverdueStyle(next: OverdueStyle): void {
+    overdueStyle.setStyle(next);
+    const matched = OVERDUE_STYLE_OPTIONS.find((opt) => opt.id === next);
+    toast.show(`Overdue style: ${matched?.label ?? next}`);
+  }
+
+  function handleOverdueRadioKeydown(event: KeyboardEvent, currentIndex: number): void {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (currentIndex + 1) % OVERDUE_STYLE_OPTIONS.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex = (currentIndex - 1 + OVERDUE_STYLE_OPTIONS.length) % OVERDUE_STYLE_OPTIONS.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = OVERDUE_STYLE_OPTIONS.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextOpt = OVERDUE_STYLE_OPTIONS[nextIndex];
+    if (!nextOpt) return;
+    selectOverdueStyle(nextOpt.id);
+    const group = (event.currentTarget as HTMLElement | null)?.closest('[role="radiogroup"]');
+    const radios = group?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+    radios?.[nextIndex]?.focus();
+  }
 
   const INTEGRATION_BY_KEY: Record<IntegrationKey, IntegrationMeta> = {
     calendar: INTEGRATION_ITEMS[0]!,
@@ -490,6 +537,69 @@
   </div>
 {/snippet}
 
+{#snippet overdueStyleRow()}
+  <div class="pref-row pref-row-stack" data-testid="pref-section-overdue-style">
+    <div class="pref-row-head">
+      <div class="pref-row-copy">
+        <h3 class="pref-row-title">Overdue Style</h3>
+        <p class="pref-row-desc">
+          Choose how carried-over tasks are indicated in lists: amber checkbox with compact age or
+          a quiet sub-line marker.
+        </p>
+      </div>
+      <span class="pref-badge" data-testid="pref-active-overdue-style">
+        {overdueStyle.style === 'checkbox' ? 'Checkbox & Age' : 'Sub-line Context'}
+      </span>
+    </div>
+    <div class="segmented segmented-2" role="radiogroup" aria-label="Overdue style">
+      {#each OVERDUE_STYLE_OPTIONS as opt, index (opt.id)}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={overdueStyle.style === opt.id}
+          class="seg-btn seg-btn-preview"
+          class:active={overdueStyle.style === opt.id}
+          data-testid={`pref-overdue-style-${opt.id}`}
+          onclick={() => selectOverdueStyle(opt.id)}
+          onkeydown={(event) => handleOverdueRadioKeydown(event, index)}
+        >
+          <span class="seg-label-row">
+            <span class="seg-label">{opt.label}</span>
+            {#if opt.isDefault}
+              <span class="seg-default-tag">Default</span>
+            {/if}
+          </span>
+          <span class="seg-hint">{opt.hint}</span>
+          <span
+            class="overdue-preview"
+            aria-hidden="true"
+            data-testid={`pref-overdue-preview-${opt.id}`}
+          >
+            {#if opt.id === 'checkbox'}
+              <span class="overdue-preview-row">
+                <span class="overdue-preview-check is-amber"></span>
+                <span class="overdue-preview-bar"></span>
+                <span class="overdue-preview-age">2d</span>
+              </span>
+            {:else}
+              <span class="overdue-preview-row is-subline">
+                <span class="overdue-preview-check"></span>
+                <span class="overdue-preview-body">
+                  <span class="overdue-preview-bar"></span>
+                  <span class="overdue-preview-sub">
+                    <span class="overdue-preview-dot"></span>
+                    <span class="overdue-preview-sub-age">2d ago</span>
+                  </span>
+                </span>
+              </span>
+            {/if}
+          </span>
+        </button>
+      {/each}
+    </div>
+  </div>
+{/snippet}
+
 {#snippet backupsGroup()}
   <div class="pref-group" data-testid="pref-section-backups">
     <div class="pref-row pref-row-stack">
@@ -661,6 +771,10 @@
   {:else if sectionId === 'logging'}
     <div class="pref-group">
       {@render loggingRow()}
+    </div>
+  {:else if sectionId === 'overdue-style'}
+    <div class="pref-group">
+      {@render overdueStyleRow()}
     </div>
   {:else if sectionId === 'account'}
     <div class="pref-group embedded-section">
@@ -911,6 +1025,7 @@
           <div class="pref-group">
             {@render appearanceRow()}
             {@render loggingRow()}
+            {@render overdueStyleRow()}
           </div>
         </div>
       {:else if activeCategory === 'account'}
@@ -1457,6 +1572,137 @@
     font-size: 11.5px;
     color: var(--muted);
     line-height: 1.3;
+  }
+
+  .seg-btn-preview {
+    gap: 5px;
+    padding: 10px 11px;
+  }
+
+  .seg-label-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .seg-default-tag {
+    font-size: 10px;
+    font-weight: 620;
+    line-height: 1.2;
+    padding: 1.5px 6px;
+    border-radius: 999px;
+    color: var(--muted);
+    background: var(--card);
+    border: 1px solid var(--line);
+  }
+
+  .overdue-preview {
+    --overdue-amber: #c27803;
+    --overdue-amber-muted: #9a5b13;
+    --overdue-amber-soft: rgba(194, 120, 3, 0.1);
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--card);
+  }
+
+  :global([data-theme='graphite']) .overdue-preview {
+    --overdue-amber: #f59e0b;
+    --overdue-amber-muted: #fbbf24;
+    --overdue-amber-soft: rgba(245, 158, 11, 0.14);
+  }
+
+  .seg-btn.active .overdue-preview {
+    border-color: var(--select-border);
+  }
+
+  .overdue-preview-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 22px;
+  }
+
+  .overdue-preview-row.is-subline {
+    align-items: flex-start;
+  }
+
+  .overdue-preview-check {
+    width: 13px;
+    height: 13px;
+    flex: none;
+    border-radius: 3.5px;
+    border: 1.5px solid var(--check);
+    background: transparent;
+  }
+
+  .overdue-preview-row.is-subline .overdue-preview-check {
+    margin-top: 1px;
+  }
+
+  .overdue-preview-check.is-amber {
+    border-color: var(--overdue-amber);
+    background: var(--overdue-amber-soft);
+  }
+
+  .overdue-preview-bar {
+    display: block;
+    height: 6px;
+    flex: 1;
+    max-width: 68%;
+    border-radius: 999px;
+    background: var(--ink-soft);
+    opacity: 0.24;
+  }
+
+  .overdue-preview-age {
+    margin-left: auto;
+    font-size: 10.5px;
+    font-weight: 620;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: var(--overdue-amber-muted);
+  }
+
+  .overdue-preview-body {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex: 1;
+    min-width: 0;
+    padding-top: 3px;
+  }
+
+  .overdue-preview-body .overdue-preview-bar {
+    flex: none;
+    width: 72%;
+    max-width: none;
+  }
+
+  .overdue-preview-sub {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .overdue-preview-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--overdue-amber);
+    flex: none;
+  }
+
+  .overdue-preview-sub-age {
+    font-size: 10px;
+    font-weight: 580;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: var(--overdue-amber-muted);
   }
 
   /* Data Actions & Import States */
