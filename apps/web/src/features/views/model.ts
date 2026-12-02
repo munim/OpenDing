@@ -51,6 +51,10 @@ export interface CarriedOverBadge {
   scheduledIso: string;
   /** Human-readable age label: "Yesterday" for 1 day, "Nd overdue" for >= 2 days. */
   label: string;
+  /** Compact overdue age label: "1d", "2d", "5d". */
+  compactAgeLabel: string;
+  /** Relative sub-line age label: "Yesterday" for 1 day, "2d ago" for >= 2 days. */
+  relativeAgeLabel: string;
   /** Accessible screen-reader description including the scheduled date. */
   ariaLabel: string;
 }
@@ -415,6 +419,18 @@ export function diffIsoDateDays(targetIso: string, baseIso: string): number | nu
   return targetDay - baseDay;
 }
 
+export function formatOverdueCompactAge(days: number): string {
+  const normalized = Math.floor(days);
+  if (!Number.isFinite(normalized) || normalized < 1) return '';
+  return `${normalized}d`;
+}
+
+export function formatOverdueRelativeAge(days: number): string {
+  const normalized = Math.floor(days);
+  if (!Number.isFinite(normalized) || normalized < 1) return '';
+  return normalized === 1 ? 'Yesterday' : `${normalized}d ago`;
+}
+
 export function computeCarriedOverBadge(
   task: Task,
   plan: UserTaskPlan | undefined,
@@ -426,6 +442,8 @@ export function computeCarriedOverBadge(
   const daysOverdue = diffIsoDateDays(todayIso, scheduledIso);
   if (daysOverdue === null || daysOverdue < 1) return null;
   const label = daysOverdue === 1 ? 'Yesterday' : `${daysOverdue}d overdue`;
+  const compactAgeLabel = formatOverdueCompactAge(daysOverdue);
+  const relativeAgeLabel = formatOverdueRelativeAge(daysOverdue);
   const ariaLabel =
     daysOverdue === 1
       ? `Carried over from yesterday (${scheduledIso})`
@@ -434,6 +452,8 @@ export function computeCarriedOverBadge(
     startDaysOverdue: daysOverdue,
     scheduledIso,
     label,
+    compactAgeLabel,
+    relativeAgeLabel,
     ariaLabel,
   };
 }

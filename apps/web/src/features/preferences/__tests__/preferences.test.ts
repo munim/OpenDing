@@ -12,6 +12,10 @@ import {
 } from '..';
 import { createEmptySnapshot, type EngineClient, type Snapshot, type Task } from '../../../lib/engine';
 import { IndexedDbStorage } from '../../../lib/storage/indexeddb';
+import {
+  OVERDUE_STYLE_STORAGE_KEY,
+  overdueStyle,
+} from '../../../lib/ui/overdueStyle.svelte';
 import { theme } from '../../../lib/ui/theme.svelte';
 import { viewport } from '../../../lib/ui/viewport.svelte';
 import { AuthStore } from '../../auth';
@@ -211,6 +215,7 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
   afterEach(() => {
     cleanup();
     theme.setMode('paper');
+    overdueStyle.setStyle('checkbox');
     viewport.setForTest(1360);
     delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });
@@ -850,6 +855,95 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
       expect(screen.getByTestId('pref-cat-account')).toHaveTextContent('Account');
       expect(screen.getByTestId('pref-cat-data')).toHaveTextContent('Data');
     });
+
+    it('renders Overdue Style radiogroup with live wireframe previews, persists selection, and responds to keyboard and search', async () => {
+      const originalLocalStorageDesc = Object.getOwnPropertyDescriptor(window, 'localStorage');
+      const memoryMap = new Map<string, string>();
+      Object.defineProperty(window, 'localStorage', {
+        configurable: true,
+        writable: true,
+        value: {
+          getItem: (key: string) => (memoryMap.has(key) ? memoryMap.get(key)! : null),
+          setItem: (key: string, value: string) => {
+            memoryMap.set(key, String(value));
+          },
+          removeItem: (key: string) => {
+            memoryMap.delete(key);
+          },
+          clear: () => {
+            memoryMap.clear();
+          },
+          key: (index: number) => Array.from(memoryMap.keys())[index] ?? null,
+          get length() {
+            return memoryMap.size;
+          },
+        } satisfies Storage,
+      });
+
+      try {
+        render(PreferencesView, {
+          props: {
+            engineClient: null,
+            logMode: 'manual',
+            taskCount: 2,
+            projectCount: 1,
+            areaCount: 0,
+            tagCount: 0,
+            onBack: vi.fn(),
+            onChangeLogMode: vi.fn(),
+            onImported: vi.fn(),
+          },
+        });
+
+        const section = screen.getByTestId('pref-section-overdue-style');
+        expect(section).toBeTruthy();
+        expect(EMOJI_PATTERN.test(section.textContent ?? '')).toBe(false);
+
+        const group = screen.getByRole('radiogroup', { name: 'Overdue style' });
+        expect(group).toHaveClass('segmented', 'segmented-2');
+
+        const checkboxOpt = screen.getByTestId('pref-overdue-style-checkbox');
+        const sublineOpt = screen.getByTestId('pref-overdue-style-subline');
+        expect(checkboxOpt).toHaveAttribute('role', 'radio');
+        expect(checkboxOpt).toHaveAttribute('aria-checked', 'true');
+        expect(checkboxOpt).toHaveTextContent('Checkbox & Age');
+        expect(checkboxOpt).toHaveTextContent('Default');
+        expect(screen.getByTestId('pref-overdue-preview-checkbox')).toHaveTextContent('2d');
+
+        expect(sublineOpt).toHaveAttribute('role', 'radio');
+        expect(sublineOpt).toHaveAttribute('aria-checked', 'false');
+        expect(sublineOpt).toHaveTextContent('Sub-line Context');
+        expect(screen.getByTestId('pref-overdue-preview-subline')).toHaveTextContent('2d ago');
+        expect(screen.getByTestId('pref-active-overdue-style')).toHaveTextContent('Checkbox & Age');
+
+        // Clicking Sub-line Context updates store and localStorage live
+        await fireEvent.click(sublineOpt);
+        expect(overdueStyle.style).toBe('subline');
+        expect(window.localStorage.getItem(OVERDUE_STYLE_STORAGE_KEY)).toBe('subline');
+        expect(sublineOpt).toHaveAttribute('aria-checked', 'true');
+        expect(checkboxOpt).toHaveAttribute('aria-checked', 'false');
+        expect(screen.getByTestId('pref-active-overdue-style')).toHaveTextContent(
+          'Sub-line Context',
+        );
+
+        // Keyboard navigation flips selection back to Checkbox & Age
+        sublineOpt.focus();
+        await fireEvent.keyDown(sublineOpt, { key: 'ArrowLeft' });
+        expect(overdueStyle.style).toBe('checkbox');
+        expect(checkboxOpt).toHaveAttribute('aria-checked', 'true');
+        expect(document.activeElement).toBe(checkboxOpt);
+
+        // Preferences search finds Overdue Style under General
+        const searchInput = screen.getByTestId('preferences-search') as HTMLInputElement;
+        await fireEvent.input(searchInput, { target: { value: 'overdue' } });
+        expect(screen.getByTestId('pref-search-group-general')).toBeTruthy();
+        expect(screen.getByTestId('pref-section-overdue-style')).toBeTruthy();
+      } finally {
+        if (originalLocalStorageDesc) {
+          Object.defineProperty(window, 'localStorage', originalLocalStorageDesc);
+        }
+      }
+    });
   });
 
   describe('settingsCatalog search & category helpers', () => {
@@ -875,6 +969,9 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
 
       expect(searchSettings('theme', false).some((e) => e.id === 'appearance')).toBe(true);
       expect(searchSettings('logging', false).some((e) => e.id === 'logging')).toBe(true);
+      for (const term of ['overdue', 'checkbox', 'age', 'sub-line', 'subline', 'amber', 'carried over']) {
+        expect(searchSettings(term, false).some((e) => e.id === 'overdue-style')).toBe(true);
+      }
       expect(searchSettings('2FA', false).some((e) => e.id === 'account')).toBe(true);
       expect(searchSettings('passkey', false).some((e) => e.id === 'account')).toBe(true);
       expect(searchSettings('webhook', false).some((e) => e.id === 'webhooks')).toBe(true);

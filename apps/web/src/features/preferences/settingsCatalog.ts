@@ -11,6 +11,7 @@ export type IntegrationKey = 'calendar' | 'mcp' | 'webhooks' | 'email';
 export type PreferenceSectionId =
   | 'appearance'
   | 'logging'
+  | 'overdue-style'
   | 'account'
   | 'pats'
   | 'push'
@@ -186,6 +187,26 @@ export const SETTINGS_CATALOG: readonly SettingSearchEntry[] = [
       'auto-log',
       'sweep',
       'behavior',
+    ],
+  },
+  {
+    id: 'overdue-style',
+    category: 'general',
+    title: 'Overdue Style',
+    description:
+      'Choose how carried-over tasks appear in lists: amber checkbox with compact age or a quiet sub-line indicator.',
+    keywords: [
+      'overdue',
+      'checkbox',
+      'age',
+      'sub-line',
+      'subline',
+      'amber',
+      'carried over',
+      'carried-over',
+      'past due',
+      'indicator',
+      'display',
     ],
   },
   {

@@ -13,6 +13,8 @@ import {
   computeCarriedOverBadge,
   computeTaskOverdueState,
   diffIsoDateDays,
+  formatOverdueCompactAge,
+  formatOverdueRelativeAge,
   formatShortDate,
   getTaskAreaId,
   getTaskHeadingId,
@@ -33,6 +35,8 @@ export {
   computeCarriedOverBadge,
   computeTaskOverdueState,
   diffIsoDateDays,
+  formatOverdueCompactAge,
+  formatOverdueRelativeAge,
   type CarriedOverBadge,
   type TaskOverdueState,
 };
