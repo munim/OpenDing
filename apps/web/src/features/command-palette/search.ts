@@ -1,5 +1,6 @@
 import type { Project, Task, UserTaskPlan } from '../../lib/engine/client';
 import type { IconName } from '../../lib/icons/icons';
+import { OVERDUE_STYLE_LABELS } from '../../lib/ui/overdueStyle.svelte';
 import { cleanTagName, groupChecklistByTask } from '../task-editor/model';
 import {
   buildPlanMap,
@@ -293,8 +294,7 @@ export function buildPaletteEntries(input: PaletteSearchInput): {
         ? 'Switch Theme to Calm Paper'
         : 'Switch Theme to Graphite Dark';
     const activeOverdueStyle = input.overdueStyle ?? 'checkbox';
-    const overdueStyleMeta =
-      activeOverdueStyle === 'checkbox' ? 'Checkbox & Age' : 'Sub-line Context';
+    const overdueStyleMeta = OVERDUE_STYLE_LABELS[activeOverdueStyle];
 
     const commands: PaletteEntry[] = [
       {
@@ -391,7 +391,7 @@ export function buildPaletteEntries(input: PaletteSearchInput): {
     for (const cmd of commands) {
       const searchable = `${cmd.title} ${cmd.meta} switch theme calm paper graphite dark`.toLowerCase();
       const overdueSearchable =
-        `${cmd.title} ${cmd.meta} overdue style checkbox age subline sub-line context amber`.toLowerCase();
+        `${cmd.title} ${cmd.meta} overdue style checkbox age subline sub-line context amber carried over carried-over section reschedule`.toLowerCase();
       if (
         !q ||
         cmd.title.toLowerCase().includes(q) ||

@@ -144,6 +144,7 @@ describe('MobileViewOptionsSheet', () => {
     const btn = screen.getByTestId('mopt-overdue-style');
     expect(btn).toHaveTextContent('Overdue: Checkbox');
     expect(btn).toHaveTextContent('Checkbox & Age');
+    expect(btn).toHaveAttribute('aria-label', 'Overdue: Checkbox (Checkbox & Age)');
 
     await fireEvent.click(btn);
     expect(onToggleOverdueStyle).toHaveBeenCalledTimes(1);
@@ -151,11 +152,21 @@ describe('MobileViewOptionsSheet', () => {
     expect(screen.getByTestId('options-surface')).toBeInTheDocument();
     expect(btn).toHaveTextContent('Overdue: Sub-line');
     expect(btn).toHaveTextContent('Sub-line Context');
+    expect(btn).toHaveAttribute('aria-label', 'Overdue: Sub-line (Sub-line Context)');
 
     await fireEvent.click(btn);
     expect(onToggleOverdueStyle).toHaveBeenCalledTimes(2);
+    expect(overdueStyle.style).toBe('section');
+    expect(screen.getByTestId('options-surface')).toBeInTheDocument();
+    expect(btn).toHaveTextContent('Overdue: Section');
+    expect(btn).toHaveTextContent('Carried Over Section');
+    expect(btn).toHaveAttribute('aria-label', 'Overdue: Section (Carried Over Section)');
+
+    await fireEvent.click(btn);
+    expect(onToggleOverdueStyle).toHaveBeenCalledTimes(3);
     expect(overdueStyle.style).toBe('checkbox');
     expect(btn).toHaveTextContent('Overdue: Checkbox');
+    expect(btn).toHaveTextContent('Checkbox & Age');
   });
 
   it('renders Project utilities when viewing a project and dispatches actions', async () => {

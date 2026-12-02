@@ -230,6 +230,32 @@ describe('command-palette search (Stage 1 & Stage 2 Deep Search)', () => {
       title: 'Toggle Overdue Style',
       meta: 'Sub-line Context',
     });
+
+    for (const term of ['carried over', 'section', 'reschedule']) {
+      const overdueSectionSearch = buildPaletteEntries({
+        query: term,
+        scope: 'all',
+        deepSearch: false,
+        tasks: SAMPLE_TASKS,
+        plans: SAMPLE_PLANS,
+        projects: SAMPLE_PROJECTS,
+        areas: SAMPLE_AREAS,
+        tags: SAMPLE_TAGS,
+        checklistItems: SAMPLE_CHECKLISTS,
+        todayIso: TODAY,
+        userId: 'user-1',
+        resolvedTheme: 'paper',
+        overdueStyle: 'section',
+        focusMode: false,
+        unloggedCompletedCount: 0,
+      });
+      expect(
+        overdueSectionSearch.entries.find((e) => e.command === 'toggle-overdue-style'),
+      ).toMatchObject({
+        title: 'Toggle Overdue Style',
+        meta: 'Carried Over Section',
+      });
+    }
   });
 
   it('Stage 1 matches open titles/tags only; Stage 2 Deep Search matches task notes, project notes, checklist text, and Logbook history', () => {
@@ -532,7 +558,7 @@ describe('CommandPalette & ShortcutsHub Svelte components', () => {
     });
 
     const input = screen.getByTestId('command-palette-input');
-    await fireEvent.input(input, { target: { value: 'overdue' } });
+    await fireEvent.input(input, { target: { value: 'carried over' } });
     const cmdRow = screen.getByTestId('pal-item-cmd:toggle-overdue-style');
     expect(cmdRow).toHaveTextContent('Toggle Overdue Style');
     expect(cmdRow).toHaveTextContent('Checkbox & Age');

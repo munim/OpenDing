@@ -2,7 +2,11 @@
   import type { Snippet } from 'svelte';
   import Icon from '../../lib/icons/Icon.svelte';
   import FloatingSurface from '../../lib/ui/FloatingSurface.svelte';
-  import { overdueStyle } from '../../lib/ui/overdueStyle.svelte';
+  import {
+    OVERDUE_STYLE_LABELS,
+    OVERDUE_STYLE_SHORT_LABELS,
+    overdueStyle,
+  } from '../../lib/ui/overdueStyle.svelte';
   import { theme } from '../../lib/ui/theme.svelte';
   import type {
     MobileProjectAction,
@@ -206,6 +210,7 @@
       type="button"
       class="surface-action-row"
       data-testid="mopt-overdue-style"
+      aria-label={`Overdue: ${OVERDUE_STYLE_SHORT_LABELS[overdueStyle.style]} (${OVERDUE_STYLE_LABELS[overdueStyle.style]})`}
       onclick={() => {
         if (onToggleOverdueStyle) {
           onToggleOverdueStyle();
@@ -216,10 +221,10 @@
     >
       <span class="surface-action-lead">
         <Icon name="clock" size={16} />
-        <span>Overdue: {overdueStyle.style === 'checkbox' ? 'Checkbox' : 'Sub-line'}</span>
+        <span>Overdue: {OVERDUE_STYLE_SHORT_LABELS[overdueStyle.style]}</span>
       </span>
       <small class="mopt-meta">
-        {overdueStyle.style === 'checkbox' ? 'Checkbox & Age' : 'Sub-line Context'}
+        {OVERDUE_STYLE_LABELS[overdueStyle.style]}
       </small>
     </button>
 

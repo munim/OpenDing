@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_OVERDUE_STYLE,
   isOverdueStyle,
+  OVERDUE_STYLE_LABELS,
+  OVERDUE_STYLE_SHORT_LABELS,
   OVERDUE_STYLE_STORAGE_KEY,
   overdueStyle,
   OverdueStyleStore,
@@ -56,11 +58,16 @@ describe('overdueStyle store', () => {
     expect(document.documentElement.dataset.overdueStyle).toBe('checkbox');
   });
 
-  it('hydrates stored checkbox and subline values synchronously on boot', () => {
+  it('hydrates stored checkbox, subline, and section values synchronously on boot', () => {
     window.localStorage.setItem(OVERDUE_STYLE_STORAGE_KEY, 'subline');
     const sublineStore = new OverdueStyleStore();
     expect(sublineStore.style).toBe('subline');
     expect(document.documentElement.dataset.overdueStyle).toBe('subline');
+
+    window.localStorage.setItem(OVERDUE_STYLE_STORAGE_KEY, 'section');
+    const sectionStore = new OverdueStyleStore();
+    expect(sectionStore.style).toBe('section');
+    expect(document.documentElement.dataset.overdueStyle).toBe('section');
 
     window.localStorage.setItem(OVERDUE_STYLE_STORAGE_KEY, 'checkbox');
     const checkboxStore = new OverdueStyleStore();
@@ -75,23 +82,32 @@ describe('overdueStyle store', () => {
     expect(document.documentElement.dataset.overdueStyle).toBe('checkbox');
   });
 
-  it('persists updates via setStyle and flips cleanly via toggle', () => {
+  it('persists updates via setStyle and cycles 3 ways via toggle', () => {
     const store = new OverdueStyleStore();
+    expect(store.style).toBe('checkbox');
 
-    store.setStyle('subline');
+    const toSubline = store.toggle();
+    expect(toSubline).toBe('subline');
     expect(store.style).toBe('subline');
     expect(window.localStorage.getItem(OVERDUE_STYLE_STORAGE_KEY)).toBe('subline');
     expect(document.documentElement.dataset.overdueStyle).toBe('subline');
 
-    const toggledBack = store.toggle();
-    expect(toggledBack).toBe('checkbox');
+    const toSection = store.toggle();
+    expect(toSection).toBe('section');
+    expect(store.style).toBe('section');
+    expect(window.localStorage.getItem(OVERDUE_STYLE_STORAGE_KEY)).toBe('section');
+    expect(document.documentElement.dataset.overdueStyle).toBe('section');
+
+    const backToCheckbox = store.toggle();
+    expect(backToCheckbox).toBe('checkbox');
     expect(store.style).toBe('checkbox');
     expect(window.localStorage.getItem(OVERDUE_STYLE_STORAGE_KEY)).toBe('checkbox');
+    expect(document.documentElement.dataset.overdueStyle).toBe('checkbox');
 
-    const toggledAgain = store.toggle();
-    expect(toggledAgain).toBe('subline');
-    expect(store.style).toBe('subline');
-    expect(window.localStorage.getItem(OVERDUE_STYLE_STORAGE_KEY)).toBe('subline');
+    store.setStyle('section');
+    expect(store.style).toBe('section');
+    expect(window.localStorage.getItem(OVERDUE_STYLE_STORAGE_KEY)).toBe('section');
+    expect(document.documentElement.dataset.overdueStyle).toBe('section');
   });
 
   it('handles unavailable or throwing localStorage without crashing', () => {
@@ -104,17 +120,29 @@ describe('overdueStyle store', () => {
 
     const store = new OverdueStyleStore();
     expect(store.style).toBe('checkbox');
-    expect(() => store.setStyle('subline')).not.toThrow();
-    expect(store.style).toBe('subline');
-    expect(document.documentElement.dataset.overdueStyle).toBe('subline');
+    expect(() => store.setStyle('section')).not.toThrow();
+    expect(store.style).toBe('section');
+    expect(document.documentElement.dataset.overdueStyle).toBe('section');
   });
 
-  it('validates OverdueStyle values with isOverdueStyle', () => {
+  it('validates OverdueStyle values and exposes consistent labels', () => {
     expect(isOverdueStyle('checkbox')).toBe(true);
     expect(isOverdueStyle('subline')).toBe(true);
+    expect(isOverdueStyle('section')).toBe(true);
     expect(isOverdueStyle('')).toBe(false);
     expect(isOverdueStyle('pill')).toBe(false);
     expect(isOverdueStyle(null)).toBe(false);
     expect(isOverdueStyle(undefined)).toBe(false);
+
+    expect(OVERDUE_STYLE_LABELS).toEqual({
+      checkbox: 'Checkbox & Age',
+      subline: 'Sub-line Context',
+      section: 'Carried Over Section',
+    });
+    expect(OVERDUE_STYLE_SHORT_LABELS).toEqual({
+      checkbox: 'Checkbox',
+      subline: 'Sub-line',
+      section: 'Section',
+    });
   });
 });

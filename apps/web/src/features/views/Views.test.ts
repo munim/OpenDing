@@ -16,8 +16,11 @@ import {
   computeCarriedOverBadge,
   computeProjectProgress,
   computeTaskOverdueState,
+  formatCarriedOverDate,
   formatOverdueCompactAge,
   formatOverdueRelativeAge,
+  formatShortDate,
+  getNextMondayIso,
   groupTasksByHierarchy,
   isTaskEvening,
   isTaskInAnytime,
@@ -718,7 +721,49 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
       label: '5d overdue',
       compactAgeLabel: '5d',
       relativeAgeLabel: '5d ago',
+      dateLabel: formatShortDate('2026-11-22'),
     });
+  });
+
+  it('formats carried-over dates and computes next Monday across weekdays and rollovers', () => {
+    // 1 day before today -> Yesterday; 2+ days -> short date matching formatShortDate
+    expect(formatCarriedOverDate('2026-12-01', '2026-12-02')).toBe('Yesterday');
+    expect(formatCarriedOverDate('2026-11-30', '2026-12-02')).toBe(formatShortDate('2026-11-30'));
+    expect(formatCarriedOverDate('2025-12-31', '2026-01-01')).toBe('Yesterday');
+    expect(formatCarriedOverDate('2025-12-29', '2026-01-02')).toBe(formatShortDate('2025-12-29'));
+    // Leap-year boundary
+    expect(formatCarriedOverDate('2024-02-29', '2024-03-01')).toBe('Yesterday');
+    expect(formatCarriedOverDate('2024-02-28', '2024-03-01')).toBe(formatShortDate('2024-02-28'));
+    // Today, future, or invalid -> empty
+    expect(formatCarriedOverDate('2026-12-02', '2026-12-02')).toBe('');
+    expect(formatCarriedOverDate('2026-12-05', '2026-12-02')).toBe('');
+    expect(formatCarriedOverDate('2026-02-30', '2026-12-02')).toBe('');
+
+    // Completed, canceled, logged, and trashed tasks never produce carried-over date labels
+    const pastPlan = makePlan('sup-1', { scheduled: '2026-11-20' });
+    for (const suppressed of [
+      makeTask({ id: 'sup-1', title: 'Done', lifecycle: { status: 'completed', at: 1 } }),
+      makeTask({ id: 'sup-1', title: 'Canceled', lifecycle: { status: 'canceled', at: 1 } }),
+      makeTask({ id: 'sup-1', title: 'Logged', logged_at: 1 }),
+      makeTask({ id: 'sup-1', title: 'Trashed', trashed_at: 1 }),
+    ]) {
+      expect(computeTaskOverdueState(suppressed, pastPlan, TODAY).carriedOver).toBeNull();
+    }
+
+    // All 7 weekdays (2026-11-29 is Sun .. 2026-12-05 is Sat)
+    expect(getNextMondayIso('2026-11-29')).toBe('2026-11-30'); // Sun -> +1d
+    expect(getNextMondayIso('2026-11-30')).toBe('2026-12-07'); // Mon -> +7d (month rollover)
+    expect(getNextMondayIso('2026-12-01')).toBe('2026-12-07'); // Tue -> +6d
+    expect(getNextMondayIso('2026-12-02')).toBe('2026-12-07'); // Wed -> +5d
+    expect(getNextMondayIso('2026-12-03')).toBe('2026-12-07'); // Thu -> +4d
+    expect(getNextMondayIso('2026-12-04')).toBe('2026-12-07'); // Fri -> +3d
+    expect(getNextMondayIso('2026-12-05')).toBe('2026-12-07'); // Sat -> +2d
+
+    // Year rollover & leap-year rollover
+    expect(getNextMondayIso('2026-12-28')).toBe('2027-01-04'); // Mon -> +7d across year
+    expect(getNextMondayIso('2026-12-31')).toBe('2027-01-04'); // Thu -> +4d across year
+    expect(getNextMondayIso('2024-02-26')).toBe('2024-03-04'); // Leap-year Mon -> +7d
+    expect(getNextMondayIso('2024-02-29')).toBe('2024-03-04'); // Leap day Thu -> +4d
   });
 });
 
