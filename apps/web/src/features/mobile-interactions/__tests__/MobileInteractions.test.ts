@@ -312,11 +312,19 @@ describe('M1-11 Mobile Interactions components', () => {
 
     // Zero desktop drag grips or hover icons
     expect(container.querySelector('.te-drag-grip')).toBeNull();
-    expect(screen.getByTestId('mob-notes-glyph')).toBeInTheDocument();
-    expect(screen.getByTestId('mob-checklist-peek-btn')).toHaveTextContent('1/2');
+    const titleLine = container.querySelector('.mob-title-line')!;
+    const metaLine = screen.getByTestId('mob-row-meta');
+    const notesGlyph = screen.getByTestId('mob-notes-glyph');
+    const chkBadge = screen.getByTestId('mob-checklist-peek-btn');
+    expect(titleLine).toContainElement(notesGlyph);
+    expect(titleLine).toContainElement(chkBadge);
+    expect(metaLine).not.toContainElement(notesGlyph);
+    expect(metaLine).not.toContainElement(chkBadge);
+    expect(chkBadge).toHaveTextContent('1/2');
+    expect(metaLine).toContainElement(screen.getByTestId('mob-effort-chip'));
     expect(screen.getByTestId('mob-effort-chip')).toHaveTextContent('25m');
     expect(screen.getByTestId('mob-dl-flag')).toBeInTheDocument();
-    expect(screen.getByText('#ux')).toBeInTheDocument();
+    expect(metaLine).toContainElement(screen.getByText('#ux'));
 
     // 1st tap selects/highlights row without opening editor; 2nd tap opens inline editor
     const rowItem = screen.getByTestId('engine-task-row');
@@ -387,6 +395,27 @@ describe('M1-11 Mobile Interactions components', () => {
     const afterDragMove = new Event('touchmove', { bubbles: true, cancelable: true });
     window.dispatchEvent(afterDragMove);
     expect(afterDragMove.defaultPrevented).toBe(false);
+  });
+
+  it('MobileTaskRow omits mob-meta-line when only notes and checklist indicators are present', () => {
+    const task = makeTask({
+      id: 't-inline-only',
+      title: 'A long mobile task title that wraps across multiple lines on phone viewports',
+      notes: 'Keep indicator inline at end of title',
+    });
+
+    const { container } = render(MobileTaskRow, {
+      props: {
+        context: makeContext(task),
+        todayIso: TODAY,
+        checklistItems: [{ id: 'c1', task_id: 't-inline-only', text: 'Step 1', completed: false }],
+      },
+    });
+
+    const titleLine = container.querySelector('.mob-title-line')!;
+    expect(titleLine).toContainElement(screen.getByTestId('mob-notes-glyph'));
+    expect(titleLine).toContainElement(screen.getByTestId('mob-checklist-peek-btn'));
+    expect(screen.queryByTestId('mob-row-meta')).toBeNull();
   });
 
   it('MobileTaskRow long-press highlights and drops onto an editable empty project heading', async () => {
