@@ -157,14 +157,18 @@
   const showSublineOverdue = $derived(
     activeOverdueStyle === 'subline' && Boolean(carriedOverBadge),
   );
+  const showSectionDate = $derived(
+    activeOverdueStyle === 'section' && Boolean(carriedOverBadge),
+  );
   const checkboxOverdueTone = $derived<'deadline' | 'amber' | null>(
-    activeOverdueStyle === 'checkbox' && isOpenTask
-      ? isDeadlineOverdue
+    !isOpenTask
+      ? null
+      : isDeadlineOverdue &&
+          (activeOverdueStyle === 'checkbox' || activeOverdueStyle === 'section')
         ? 'deadline'
-        : carriedOverBadge
+        : activeOverdueStyle === 'checkbox' && carriedOverBadge
           ? 'amber'
-          : null
-      : null,
+          : null,
   );
 
   const deadlineBadge = $derived(
@@ -647,6 +651,16 @@
               {carriedOverBadge.compactAgeLabel}
             </span>
           {/if}
+          {#if showSectionDate && carriedOverBadge}
+            <span
+              class="mob-overdue-date"
+              data-testid="mob-overdue-date"
+              title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
+              aria-label={carriedOverBadge.ariaLabel}
+            >
+              {carriedOverBadge.dateLabel}
+            </span>
+          {/if}
           {#if deadlineBadge}
             <span
               class="mob-dl-flag"
@@ -869,6 +883,16 @@
     flex: none;
     font-variant-numeric: tabular-nums;
     color: var(--overdue-amber-muted);
+  }
+
+  .mob-overdue-date {
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+    flex: none;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
   }
 
   .mob-sub-sep {

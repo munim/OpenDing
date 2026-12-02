@@ -465,7 +465,7 @@ test('carried-over age pill, distinct red past-deadline badge, and completion cl
   await expect(missedRow.locator('[data-testid^="row-overdue-subline-"]')).toHaveText('3d ago');
   await expect(pastDlBadge).toHaveClass(/is-overdue/);
 
-  // Switch back to Checkbox & Age via Command Palette (⌘K)
+  // Switch Sub-line -> Section -> Checkbox via Command Palette (⌘K)
   await page.keyboard.press('ControlOrMeta+k');
   await page.getByTestId('command-palette-input').fill('overdue');
   const paletteCmd = page.getByTestId('pal-item-cmd:toggle-overdue-style');
@@ -473,6 +473,24 @@ test('carried-over age pill, distinct red past-deadline badge, and completion cl
   await expect(paletteCmd).toContainText('Sub-line Context');
   await paletteCmd.click();
 
+  await expect(page.getByTestId('carried-over-section')).toBeVisible();
+  const sectionYestRow = page
+    .getByTestId('carried-over-list')
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Carry over yesterday task' });
+  await expect(sectionYestRow).toHaveAttribute('data-overdue-style', 'section');
+  await expect(sectionYestRow.locator('button.chk')).not.toHaveClass(
+    /is-overdue-amber|is-overdue-deadline/,
+  );
+  await expect(sectionYestRow.locator('[data-testid^="row-overdue-date-"]')).toHaveText('Yesterday');
+
+  // Cycle Section -> Checkbox via Command Palette (⌘K)
+  await page.keyboard.press('ControlOrMeta+k');
+  await page.getByTestId('command-palette-input').fill('overdue');
+  await expect(paletteCmd).toContainText('Carried Over Section');
+  await paletteCmd.click();
+
+  await expect(page.getByTestId('carried-over-section')).toHaveCount(0);
   await expect(yesterdayRow).toHaveAttribute('data-overdue-style', 'checkbox');
   await expect(yesterdayRow.locator('button.chk')).toHaveClass(/is-overdue-amber/);
   await expect(yesterdayRow.locator('[data-testid^="row-overdue-age-"]')).toHaveText('1d');
@@ -500,7 +518,271 @@ test('carried-over age pill, distinct red past-deadline badge, and completion cl
   );
   await expect(loggedMissedRow.locator('[data-testid^="row-overdue-age-"]')).toHaveCount(0);
   await expect(loggedMissedRow.locator('[data-testid^="row-overdue-subline-"]')).toHaveCount(0);
+  await expect(loggedMissedRow.locator('[data-testid^="row-overdue-date-"]')).toHaveCount(0);
   await expect(loggedMissedRow.locator('[data-testid^="row-deadline-"]')).toHaveCount(0);
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test('section overdue mode: collapsible Carried over, Reschedule bulk triage + Undo, cross-divider DnD, and outside-Today muted date', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Desktop 1360x880 check only');
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+  const dates = await page.evaluate(() => {
+    const offsetIso = (deltaDays: number): string => {
+      const d = new Date();
+      d.setHours(12, 0, 0, 0);
+      d.setDate(d.getDate() + deltaDays);
+      const y = String(d.getFullYear()).padStart(4, '0');
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    };
+    return {
+      yesterday: offsetIso(-1),
+      threeDaysAgo: offsetIso(-3),
+      twoDaysAgo: offsetIso(-2),
+    };
+  });
+
+  await page.getByTestId('nav-today').click();
+  await expect(page.getByTestId('today-view')).toBeVisible();
+
+  await captureTodayViaQuickEntry(page, 'Section carried yesterday');
+  await captureTodayViaQuickEntry(page, 'Section carried deadline');
+  await captureTodayViaQuickEntry(page, 'Section planned task');
+
+  const card = page.getByTestId('task-editor-card');
+
+  // Schedule Task 1 to yesterday
+  await page
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Section carried yesterday' })
+    .dblclick();
+  await expect(card).toBeVisible();
+  await card.getByTestId('pill-when').click();
+  await page.getByTestId('when-nl-input').fill(dates.yesterday);
+  await page.getByTestId('when-nl-input').press('Enter');
+  await page.getByTestId('today-status-strip').click();
+  await expect(card).toBeHidden();
+
+  // Schedule Task 2 to 3d ago + missed deadline 2d ago
+  await page
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Section carried deadline' })
+    .dblclick();
+  await expect(card).toBeVisible();
+  await card.getByTestId('pill-when').click();
+  await page.getByTestId('when-nl-input').fill(dates.threeDaysAgo);
+  await page.getByTestId('when-nl-input').press('Enter');
+  await card.getByTestId('pill-deadline').click();
+  await page.getByTestId('deadline-nl-input').fill(dates.twoDaysAgo);
+  await page.getByTestId('deadline-nl-input').press('Enter');
+  await page.getByTestId('today-status-strip').click();
+  await expect(card).toBeHidden();
+
+  // Switch to Section mode via Desktop Quick Options Menu (Checkbox -> Sub-line -> Section)
+  await page.getByTestId('surface-options-trigger').click();
+  const quickToggle = page.getByTestId('toggle-overdue-style');
+  await expect(quickToggle).toContainText('Overdue: Checkbox');
+  await quickToggle.click();
+  await expect(quickToggle).toContainText('Overdue: Sub-line');
+  await quickToggle.click();
+  await expect(quickToggle).toContainText('Overdue: Section');
+  await page.keyboard.press('Escape');
+
+  // Verify Carried over (2) + Today sub-header + row styling
+  const carriedSection = page.getByTestId('carried-over-section');
+  await expect(carriedSection).toBeVisible();
+  await expect(page.getByTestId('carried-over-toggle')).toContainText('Carried over (2)');
+  await expect(page.getByTestId('today-subhead')).toHaveText('Today');
+
+  const carriedList = page.getByTestId('carried-over-list');
+  const coYest = carriedList
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Section carried yesterday' });
+  const coDead = carriedList
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Section carried deadline' });
+  await expect(coYest.locator('button.chk')).not.toHaveClass(/is-overdue-amber|is-overdue-deadline/);
+  await expect(coYest.locator('[data-testid^="row-overdue-date-"]')).toHaveText('Yesterday');
+  await expect(coDead.locator('button.chk')).toHaveClass(/is-overdue-deadline/);
+  await expect(coDead.locator('[data-testid^="row-deadline-"]')).toHaveClass(/is-overdue/);
+  await expect(coDead.locator('[data-testid^="row-overdue-date-"]')).toHaveAttribute(
+    'title',
+    `Scheduled for ${dates.threeDaysAgo}`,
+  );
+
+  // Collapse & expand persists across reload via sessionStorage
+  await page.getByTestId('carried-over-toggle').click();
+  await expect(page.getByTestId('carried-over-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await expect(carriedList).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+  await page.getByTestId('nav-today').click();
+  await expect(page.getByTestId('carried-over-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await page.getByTestId('carried-over-toggle').click();
+  await expect(carriedList).toBeVisible();
+
+  // Cross-divider DnD: Today -> Carried over is DISALLOWED (no-op)
+  const todayRow = page
+    .getByTestId('today-flat-list')
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Section planned task' });
+  await todayRow.dragTo(coYest);
+  await expect(page.getByTestId('carried-over-toggle')).toContainText('Carried over (2)');
+  await expect(todayRow).toBeVisible();
+
+  // Cross-divider DnD: Carried over -> Today reschedules task to Today, and ⌘Z Undo restores it atomically
+  await coYest.dragTo(todayRow);
+  await expect(page.getByTestId('carried-over-toggle')).toContainText('Carried over (1)');
+  await expect(
+    page
+      .getByTestId('today-flat-list')
+      .getByTestId('engine-task-row')
+      .filter({ hasText: 'Section carried yesterday' }),
+  ).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(page.getByTestId('carried-over-toggle')).toContainText('Carried over (2)');
+
+  // Outside Today (Anytime): carried-over rows show neutral checkbox + muted right-aligned date
+  await page.getByTestId('nav-anytime').click();
+  await expect(page.getByTestId('anytime-view')).toBeVisible();
+  const anytimeYest = page
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Section carried yesterday' });
+  await expect(anytimeYest).toHaveAttribute('data-overdue-style', 'section');
+  await expect(anytimeYest.locator('button.chk')).not.toHaveClass(
+    /is-overdue-amber|is-overdue-deadline/,
+  );
+  await expect(anytimeYest.locator('[data-testid^="row-overdue-date-"]')).toHaveText('Yesterday');
+
+  // Back to Today: bulk Reschedule -> Tomorrow hides both headers, and ⌘Z Undo restores both tasks atomically
+  await page.getByTestId('nav-today').click();
+  await expect(page.getByTestId('carried-over-section')).toBeVisible();
+  await page.getByTestId('carried-over-reschedule-btn').click();
+  await expect(page.getByTestId('reschedule-carried-over-menu')).toBeVisible();
+  await expect(page.getByTestId('reschedule-carried-over-menu')).toHaveAttribute(
+    'data-surface-mode',
+    'popover',
+  );
+  await page.getByTestId('reschedule-opt-tomorrow').click();
+  await expect(page.getByTestId('toast')).toContainText('Rescheduled 2 tasks to Tomorrow');
+  await expect(page.getByTestId('carried-over-section')).toHaveCount(0);
+  await expect(page.getByTestId('today-subhead')).toHaveCount(0);
+
+  // Atomic Undo restores both carried-over tasks and the section header
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(page.getByTestId('carried-over-section')).toBeVisible();
+  await expect(page.getByTestId('carried-over-toggle')).toContainText('Carried over (2)');
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test('phone section overdue mode: 3-way options sheet toggle, Carried over section, and Reschedule bottom sheet', async ({
+  page,
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'phone', 'Phone 390x844 check only');
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+  const yesterdayIso = await page.evaluate(() => {
+    const d = new Date();
+    d.setHours(12, 0, 0, 0);
+    d.setDate(d.getDate() - 1);
+    const y = String(d.getFullYear()).padStart(4, '0');
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  });
+
+  await page.getByTestId('mtab-today').click();
+  await expect(page.getByTestId('today-view')).toBeVisible();
+
+  // Create a task via Mobile Quick Entry, then schedule it to yesterday via MobileTaskEditor When picker
+  await page.getByTestId('mtab-add').click();
+  await expect(page.getByTestId('mobile-quick-entry-sheet')).toBeVisible();
+  await page.getByTestId('mob-quick-entry-input').fill('Phone carryover task');
+  await page.getByTestId('mob-quick-entry-submit').click();
+  await expect(page.getByTestId('mobile-quick-entry-sheet')).toBeHidden();
+
+  const mobCreatedTitle = page
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Phone carryover task' })
+    .locator('.mob-title');
+  await mobCreatedTitle.click();
+  await mobCreatedTitle.click();
+  await expect(page.getByTestId('mob-pill-when')).toBeVisible();
+  await page.getByTestId('mob-pill-when').click();
+  await page.getByTestId('when-nl-input').fill(yesterdayIso);
+  await page.getByTestId('when-nl-input').press('Enter');
+  await expect(page.getByTestId('picker-when')).toBeHidden();
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(page.getByTestId('mob-pill-when')).toHaveCount(0);
+
+  // Cycle Checkbox -> Sub-line -> Section via Mobile View Options Sheet
+  await page.getByTestId('mob-more-btn').click();
+  await expect(page.getByTestId('options-surface')).toBeVisible();
+  const mobToggle = page.getByTestId('mopt-overdue-style');
+  await expect(mobToggle).toContainText('Overdue: Checkbox');
+  await mobToggle.click();
+  await expect(mobToggle).toContainText('Overdue: Sub-line');
+  await mobToggle.click();
+  await expect(mobToggle).toContainText('Overdue: Section');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('options-surface')).toBeHidden();
+
+  // Verify Carried over (1) section, quiet muted date, empty Today drop target, zero overflow
+  await expect(page.getByTestId('carried-over-section')).toBeVisible();
+  await expect(page.getByTestId('carried-over-toggle')).toContainText('Carried over (1)');
+  await expect(page.getByTestId('today-subhead')).toHaveText('Today');
+  await expect(page.getByTestId('today-drop-empty')).toBeVisible();
+  const mobRow = page
+    .getByTestId('carried-over-list')
+    .getByTestId('engine-task-row')
+    .filter({ hasText: 'Phone carryover task' });
+  await expect(mobRow.getByTestId('mob-overdue-date')).toHaveText('Yesterday');
+
+  const layout = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.innerWidth);
+
+  // Open Reschedule bottom sheet and move to Today -> both headers disappear
+  await page.getByTestId('carried-over-reschedule-btn').click();
+  const sheet = page.getByTestId('reschedule-carried-over-menu');
+  await expect(sheet).toBeVisible();
+  await expect(sheet).toHaveAttribute('data-surface-mode', 'sheet');
+  await page.getByTestId('reschedule-opt-today').click();
+  await expect(page.getByTestId('toast')).toContainText('Rescheduled 1 task to Today');
+  await expect(page.getByTestId('carried-over-section')).toHaveCount(0);
+  await expect(page.getByTestId('today-subhead')).toHaveCount(0);
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);

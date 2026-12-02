@@ -144,4 +144,48 @@ describe('mobile touch gesture state machine', () => {
     expect(reorderTaskIds(['a', 'b', 'c'], 'a', 'c', 'after')).toEqual(['b', 'c', 'a']);
     expect(reorderTaskIds(['a', 'b', 'c'], 'b', 'b', 'before')).toEqual(['a', 'b', 'c']);
   });
+
+  it('disallows touch dropping Today tasks into Carried over while allowing reorder within Carried over', () => {
+    const carriedSec = document.createElement('div');
+    carriedSec.dataset.dropCarriedOver = '1';
+    const co1 = document.createElement('li');
+    co1.dataset.taskId = 'co-1';
+    const co2 = document.createElement('li');
+    co2.dataset.taskId = 'co-2';
+    co2.getBoundingClientRect = () =>
+      ({ top: 100, bottom: 140, height: 40, left: 0, right: 390, width: 390 }) as DOMRect;
+    carriedSec.append(co1, co2);
+
+    const todaySec = document.createElement('div');
+    todaySec.dataset.dropDaytime = '1';
+    const td1 = document.createElement('li');
+    td1.dataset.taskId = 'td-1';
+    todaySec.append(td1);
+
+    document.body.append(carriedSec, todaySec);
+
+    const elemMock = vi.fn().mockReturnValue(co2);
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      writable: true,
+      value: elemMock,
+    });
+
+    // Today task over Carried over row -> disallowed (no target, no magic drop line)
+    const todaySession = startTouchDragDomSession('td-1', 'Today item', 120, 110, td1);
+    expect(todaySession.update(120, 110)).toBeNull();
+    expect(document.querySelector('.magic-drop-line')).toBeNull();
+    expect(carriedSec.classList.contains('drop-hover')).toBe(false);
+    todaySession.destroy();
+
+    // Carried over task over another Carried over row -> allowed row reorder
+    const coSession = startTouchDragDomSession('co-1', 'Carryover item', 120, 130, co1);
+    expect(coSession.update(120, 130)).toEqual({
+      kind: 'row',
+      taskId: 'co-2',
+      position: 'after',
+    });
+    expect(document.querySelector('.magic-drop-line')).not.toBeNull();
+    coSession.destroy();
+  });
 });

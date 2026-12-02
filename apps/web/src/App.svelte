@@ -87,6 +87,7 @@
     buildArchivedHeadingIdSet,
     buildPlanMap,
     computeProjectProgress,
+    computeTaskOverdueState,
     extractHeadings,
     extractRepeatTemplates,
     extractTags,
@@ -94,6 +95,7 @@
     getTaskProjectId,
     InboxView,
     isTaskClosed,
+    isTaskEvening,
     isTaskInArchivedHeading,
     isTaskInToday,
     isTaskOpen,
@@ -145,6 +147,7 @@
     sortTasksByOrderContext,
     type HeadingDropPayload,
     type RowReorderPayload,
+    type TodayDropZone,
   } from './features/dnd';
   import { AuthScreen, authStore, FirstRunWelcomeModal } from './features/auth';
   import {
@@ -188,7 +191,11 @@
   import FloatingSurface from './lib/ui/FloatingSurface.svelte';
   import { getSurfaceStackSize } from './lib/ui/surfaceStack';
   import Toast from './lib/ui/Toast.svelte';
-  import { overdueStyle } from './lib/ui/overdueStyle.svelte';
+  import {
+    OVERDUE_STYLE_LABELS,
+    OVERDUE_STYLE_SHORT_LABELS,
+    overdueStyle,
+  } from './lib/ui/overdueStyle.svelte';
   import { theme } from './lib/ui/theme.svelte';
   import { toast } from './lib/ui/toastStore.svelte';
   import { viewport } from './lib/ui/viewport.svelte';
@@ -809,7 +816,7 @@
     {
       id: 'toggle-overdue-style',
       label: 'Toggle Overdue Style',
-      meta: overdueStyle.style === 'checkbox' ? 'Checkbox & Age' : 'Sub-line Context',
+      meta: OVERDUE_STYLE_LABELS[overdueStyle.style],
       icon: 'clock',
       run: () => toggleOverdueStyle(),
     },
@@ -1075,7 +1082,7 @@
       return;
     }
     if (target.kind === 'daytime') {
-      await handleMoveToDaytime(taskId);
+      await handleDropDaytime([taskId]);
       return;
     }
     if (target.kind === 'date') {
@@ -1089,8 +1096,30 @@
     }
     if (target.kind === 'row') {
       if (target.taskId === taskId) return;
+      const targetPlan = planByTask.get(target.taskId);
+      const targetZone: TodayDropZone =
+        activeRoute.kind === 'today'
+          ? targetPlan?.evening_intent
+            ? 'evening'
+            : overdueStyle.style === 'section' && isDaytimeCarriedOverTask(target.taskId)
+              ? 'carried_over'
+              : 'daytime'
+          : null;
+
+      if (targetZone === 'carried_over' && !isDaytimeCarriedOverTask(taskId)) {
+        return;
+      }
+
+      const escapedTargetId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(target.taskId)
+          : target.taskId;
+      const targetRowEl = document.querySelector<HTMLElement>(
+        `[data-testid="engine-task-row"][data-task-id="${escapedTargetId}"]`,
+      );
+      const siblingScope = targetRowEl?.closest('ul.spine-list') ?? document;
       const renderedIds = Array.from(
-        document.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"][data-task-id]'),
+        siblingScope.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"][data-task-id]'),
       )
         .map((el) => el.dataset.taskId)
         .filter((id): id is string => Boolean(id));
@@ -1098,13 +1127,8 @@
         ? renderedIds
         : viewTasks.map((t) => t.id);
 
-      const targetPlan = planByTask.get(target.taskId);
-      const targetZone: 'daytime' | 'evening' | null =
-        activeRoute.kind === 'today'
-          ? targetPlan?.evening_intent
-            ? 'evening'
-            : 'daytime'
-          : null;
+      const wasCarriedOverToToday =
+        targetZone === 'daytime' && isDaytimeCarriedOverTask(taskId);
 
       await handleReorderRow({
         draggedIds: [taskId],
@@ -1113,7 +1137,9 @@
         orderedIds,
         targetZone,
       });
-      toast.show('Reordered task');
+      if (!wasCarriedOverToToday) {
+        toast.show('Reordered task');
+      }
     }
   }
 
@@ -1760,6 +1786,73 @@
 
   async function handleMoveToDaytime(taskId: string): Promise<void> {
     await moveTasksToTodaySlot([taskId], false);
+  }
+
+  function isDaytimeCarriedOverTask(taskId: string): boolean {
+    const task = allTasks.find((t) => t.id === taskId);
+    if (!task) return false;
+    const plan = planByTask.get(taskId);
+    if (isTaskEvening(task, plan, todayIso)) return false;
+    return computeTaskOverdueState(task, plan, todayIso).carriedOver !== null;
+  }
+
+  function canDropOnRow(payload: {
+    draggedIds: readonly string[];
+    targetTaskId: string;
+    targetZone: TodayDropZone;
+  }): boolean {
+    if (payload.targetZone === 'carried_over') {
+      if (payload.draggedIds.length === 0) return false;
+      return payload.draggedIds.every((id) => isDaytimeCarriedOverTask(id));
+    }
+    return true;
+  }
+
+  async function handleRescheduleCarriedOver(
+    taskIds: string[],
+    planning: PlanningBucket,
+    targetLabel: string,
+  ): Promise<void> {
+    const ctx = getBatchContext();
+    if (!ctx || taskIds.length === 0) return;
+    const editableIds = filterEditableTaskIds(taskIds);
+    if (editableIds.length === 0) return;
+    const noun = editableIds.length === 1 ? 'task' : 'tasks';
+    const verb = planning === 'active' || planning === 'someday' ? 'move' : 'reschedule';
+    try {
+      const result = await executeBatchWhen(
+        ctx,
+        editableIds,
+        planning,
+        false,
+        `${verb} ${editableIds.length} ${noun} to ${targetLabel}`,
+      );
+      if (result.affectedCount === 0) return;
+      bumpUndo();
+      await refreshSnapshot();
+      const count = result.affectedCount;
+      const countLabel = count === 1 ? '1 task' : `${count} tasks`;
+      if (planning === 'active') {
+        toast.show(`Moved ${countLabel} to Anytime`);
+      } else if (planning === 'someday') {
+        toast.show(`Moved ${countLabel} to Someday`);
+      } else {
+        toast.show(`Rescheduled ${countLabel} to ${targetLabel}`);
+      }
+    } catch (err) {
+      toast.show(`Reschedule failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleDropDaytime(taskIds: string[]): Promise<void> {
+    const resolvedIds = taskIds.length > 0 ? taskIds : [...getActiveDragIds()];
+    if (resolvedIds.length === 0) return;
+    const hasCarriedOver = resolvedIds.some((id) => isDaytimeCarriedOverTask(id));
+    if (hasCarriedOver) {
+      await handleRescheduleCarriedOver(resolvedIds, { scheduled: todayIso }, 'Today');
+      return;
+    }
+    await moveTasksToTodaySlot(resolvedIds, false);
   }
 
   async function handleCreateEveningTask(title: string): Promise<boolean> {
@@ -2976,17 +3069,39 @@
     const targetTask = allTasks.find((t) => t.id === payload.targetTaskId);
     if (!targetTask) return;
 
+    // Disallow dropping non-carried-over tasks (Today, This Evening, or mixed batches) into Carried over.
+    if (
+      payload.targetZone === 'carried_over' &&
+      !payload.draggedIds.every((id) => isDaytimeCarriedOverTask(id))
+    ) {
+      return;
+    }
+
+    let effectiveDraggedIds = payload.draggedIds;
+    if (payload.targetZone === 'daytime') {
+      const hasCarriedOver = payload.draggedIds.some((id) => isDaytimeCarriedOverTask(id));
+      if (hasCarriedOver) {
+        const editableIds = filterEditableTaskIds(payload.draggedIds);
+        if (editableIds.length === 0) return;
+        effectiveDraggedIds = editableIds;
+      }
+    }
+
     const inverseActions: ExtendedDomainAction[] = [];
+    let rescheduledToTodayCount = 0;
 
     try {
-      // Cross-zone move in Today (Daytime <-> This Evening) when dropping directly onto a row
-      if (payload.targetZone !== null) {
+      // Cross-zone move in Today (Carried over -> Today, Daytime <-> This Evening) when dropping onto a row.
+      // Within Carried over (`targetZone === 'carried_over'`), preserve scheduled dates and only update order.
+      if (payload.targetZone === 'daytime' || payload.targetZone === 'evening') {
         const wantEvening = payload.targetZone === 'evening';
-        for (const id of payload.draggedIds) {
+        for (const id of effectiveDraggedIds) {
           const task = allTasks.find((t) => t.id === id);
           if (!task) continue;
           const prevPlan = planByTask.get(id);
           const wasEvening = Boolean(prevPlan?.evening_intent);
+          const wasCarriedOver =
+            !wasEvening && computeTaskOverdueState(task, prevPlan, todayIso).carriedOver !== null;
           if (task.processing === 'inbox') {
             await engineClient.dispatch({
               type: 'move_task',
@@ -3001,7 +3116,7 @@
               processing: 'inbox',
             });
           }
-          if (wasEvening !== wantEvening) {
+          if (wasEvening !== wantEvening || (!wantEvening && wasCarriedOver)) {
             await engineClient.dispatch({
               type: 'assign_personal_plan',
               user_id: getCurrentActorId(),
@@ -3018,6 +3133,9 @@
               evening_intent: prevPlan?.evening_intent ?? false,
               today_order: 'unchanged',
             });
+            if (!wantEvening && wasCarriedOver) {
+              rescheduledToTodayCount += 1;
+            }
           }
         }
       }
@@ -3029,7 +3147,7 @@
         'project' in targetTask.parent
       ) {
         const targetHeadingId = targetTask.parent.project.heading_id;
-        for (const id of payload.draggedIds) {
+        for (const id of effectiveDraggedIds) {
           const task = allTasks.find((t) => t.id === id);
           if (!task) continue;
           const prevHeadingId =
@@ -3056,7 +3174,7 @@
         const existingPositions = buildOrderMapForContext(allOrderEntries, orderContext);
         const updates = computeReorderPositions({
           orderedIds: payload.orderedIds,
-          draggedIds: payload.draggedIds,
+          draggedIds: effectiveDraggedIds,
           targetTaskId: payload.targetTaskId,
           edge: payload.edge,
           existingPositions,
@@ -3084,13 +3202,24 @@
       }
 
       if (inverseActions.length > 0) {
+        const undoLabel =
+          rescheduledToTodayCount > 0
+            ? `reschedule ${rescheduledToTodayCount === 1 ? '1 task' : `${rescheduledToTodayCount} tasks`} to Today`
+            : effectiveDraggedIds.length > 1
+              ? `reorder ${effectiveDraggedIds.length} items`
+              : 'reorder task';
         undoStack.push({
-          label: payload.draggedIds.length > 1 ? `reorder ${payload.draggedIds.length} items` : 'reorder task',
+          label: undoLabel,
           inverseActions: inverseActions.reverse(),
         });
         bumpUndo();
       }
       await refreshSnapshot();
+      if (rescheduledToTodayCount > 0) {
+        toast.show(
+          `Rescheduled ${rescheduledToTodayCount === 1 ? '1 task' : `${rescheduledToTodayCount} tasks`} to Today`,
+        );
+      }
     } catch (err) {
       toast.show(`Reorder failed: ${formatError(err)}`);
     }
@@ -3237,11 +3366,7 @@
 
   function toggleOverdueStyle(): void {
     const next = overdueStyle.toggle();
-    toast.show(
-      next === 'checkbox'
-        ? 'Overdue style: Checkbox & Age'
-        : 'Overdue style: Sub-line Context',
-    );
+    toast.show(`Overdue style: ${OVERDUE_STYLE_LABELS[next]}`);
   }
 
   function handleScroll(event: Event): void {
@@ -4842,6 +4967,7 @@
         use:desktopDnd={{
           getSelectedIds: () => selectionStore.ids,
           getProjectHeadings: () => activeProjectHeadings,
+          canDropOnRow,
           onReorderRow: handleReorderRow,
           onDropHeading: handleDropHeading,
         }}
@@ -5011,6 +5137,7 @@
             tags={allTags}
             {todayIso}
             userId={activeUserId || undefined}
+            overdueStyle={overdueStyle.style}
             bind:groupByProject={groupTodayByProject}
             bind:logMode
             bind:calendarVisible
@@ -5020,7 +5147,8 @@
             onMoveToDaytime={handleMoveToDaytime}
             onCreateEveningTask={handleCreateEveningTask}
             onLogCompleted={handleLogCompleted}
-            onDropDaytime={(ids) => void moveTasksToTodaySlot(ids, false)}
+            onRescheduleCarriedOver={handleRescheduleCarriedOver}
+            onDropDaytime={(ids) => void handleDropDaytime(ids)}
             onDropEvening={(ids) => void moveTasksToTodaySlot(ids, true)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
@@ -5523,7 +5651,7 @@
       >
         <span class="surface-action-lead">
           <Icon name="clock" size={16} />
-          <span>Overdue: {overdueStyle.style === 'checkbox' ? 'Checkbox' : 'Sub-line'}</span>
+          <span>Overdue: {OVERDUE_STYLE_SHORT_LABELS[overdueStyle.style]}</span>
         </span>
       </button>
       <button

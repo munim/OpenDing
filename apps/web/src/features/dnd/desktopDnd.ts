@@ -84,7 +84,7 @@ export function isHeadingDragBlockedTarget(target: EventTarget | null): boolean 
 }
 
 export type DropEdge = 'above' | 'below';
-export type TodayDropZone = 'daytime' | 'evening' | null;
+export type TodayDropZone = 'carried_over' | 'daytime' | 'evening' | null;
 
 export interface ActiveHeadingDrag {
   headingId: string;
@@ -115,6 +115,11 @@ export interface HeadingDropPayload {
 export interface DesktopDndOptions {
   getSelectedIds: () => readonly string[];
   getProjectHeadings?: () => readonly HeadingEntity[];
+  canDropOnRow?: (payload: {
+    draggedIds: readonly string[];
+    targetTaskId: string;
+    targetZone: TodayDropZone;
+  }) => boolean;
   onReorderRow: (payload: RowReorderPayload) => void | Promise<void>;
   onDropHeading?: (payload: HeadingDropPayload) => void | Promise<void>;
 }
@@ -604,6 +609,33 @@ export function desktopDnd(
     }
   }
 
+  function resolveTodayDropZone(rowEl: HTMLElement): TodayDropZone {
+    if (rowEl.closest('[data-drop-evening="1"]')) return 'evening';
+    if (rowEl.closest('[data-drop-carried-over="1"]')) return 'carried_over';
+    if (rowEl.closest('[data-drop-daytime="1"]')) return 'daytime';
+    return null;
+  }
+
+  function isRowDropAllowed(
+    draggedIds: readonly string[],
+    targetTaskId: string,
+    targetZone: TodayDropZone,
+  ): boolean {
+    if (options.canDropOnRow) {
+      return options.canDropOnRow({ draggedIds, targetTaskId, targetZone });
+    }
+    if (targetZone !== 'carried_over') return true;
+    if (draggedIds.length === 0) return false;
+    return draggedIds.every((id) => {
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id;
+      const srcRow = node.querySelector<HTMLElement>(
+        `[data-testid="engine-task-row"][data-task-id="${escaped}"]`,
+      );
+      return Boolean(srcRow?.closest('[data-drop-carried-over="1"]'));
+    });
+  }
+
   function handleDragOver(event: DragEvent): void {
     if (!hasTaskDragPayload(event.dataTransfer)) {
       clearRowIndicator();
@@ -625,7 +657,15 @@ export function desktopDnd(
 
       clearHeadingIndicator();
       const targetId = rowEl.dataset.taskId;
-      if (activeDragIds.includes(targetId)) {
+      const draggedIds =
+        activeDragIds.length > 0 ? activeDragIds : parseTransferTaskIds(event.dataTransfer);
+      if (draggedIds.includes(targetId)) {
+        clearRowIndicator();
+        return;
+      }
+
+      const targetZone = resolveTodayDropZone(rowEl);
+      if (!isRowDropAllowed(draggedIds, targetId, targetZone)) {
         clearRowIndicator();
         return;
       }
@@ -696,15 +736,16 @@ export function desktopDnd(
           : computeDropEdge(event.clientY, rowEl.getBoundingClientRect());
 
       if (draggedIds.length > 0 && !draggedIds.includes(targetTaskId)) {
+        const targetZone = resolveTodayDropZone(rowEl);
         event.preventDefault();
         event.stopPropagation();
 
+        if (!isRowDropAllowed(draggedIds, targetTaskId, targetZone)) {
+          finishTaskDrag();
+          return;
+        }
+
         const orderedIds = collectSiblingTaskIds(rowEl);
-        const targetZone: TodayDropZone = rowEl.closest('[data-drop-evening="1"]')
-          ? 'evening'
-          : rowEl.closest('[data-drop-daytime="1"]')
-            ? 'daytime'
-            : null;
 
         finishTaskDrag();
         void options.onReorderRow({

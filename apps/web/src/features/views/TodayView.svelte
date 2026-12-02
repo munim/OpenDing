@@ -1,7 +1,12 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
+  import type { Area, PlanningBucket, Project, Task, UserTaskPlan } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
+  import FloatingSurface from '../../lib/ui/FloatingSurface.svelte';
+  import {
+    overdueStyle as overdueStyleStore,
+    type OverdueStyle,
+  } from '../../lib/ui/overdueStyle.svelte';
   import ProgressPie from '../../lib/ui/ProgressPie.svelte';
   import {
     finishTaskDrag,
@@ -12,10 +17,14 @@
   import {
     buildPlanMap,
     collectScopeTags,
+    computeTaskOverdueState,
     formatEffort,
     formatFullDate,
+    formatShortDate,
     formatTimestampDate,
+    formatWeekdayShort,
     getEffectiveTagIds,
+    getNextMondayIso,
     getTaskAreaId,
     getTaskProjectId,
     groupTasksByHierarchy,
@@ -25,6 +34,7 @@
     isTaskOverdue,
     isTaskUnloggedClosed,
     matchesAllTags,
+    offsetIsoDate,
     type CalendarEvent,
     type LogMode,
     type TagEntity,
@@ -34,6 +44,17 @@
   import TaskRow from './TaskRow.svelte';
   import ThisEveningSection from './ThisEveningSection.svelte';
 
+  const CARRIED_OVER_COLLAPSED_KEY = 'opending-today-carried-over-collapsed';
+
+  function readCarriedOverCollapsed(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.sessionStorage.getItem(CARRIED_OVER_COLLAPSED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
   interface Props {
     tasks: readonly Task[];
     plans: readonly UserTaskPlan[];
@@ -42,6 +63,7 @@
     tags: readonly TagEntity[];
     todayIso: string;
     userId?: string;
+    overdueStyle?: OverdueStyle;
     groupByProject?: boolean;
     logMode?: LogMode;
     calendarVisible?: boolean;
@@ -54,6 +76,11 @@
     onMoveToDaytime?: (taskId: string) => void | Promise<void>;
     onCreateEveningTask?: (title: string) => Promise<boolean | void> | boolean | void;
     onLogCompleted?: (taskIds: string[]) => void | Promise<void>;
+    onRescheduleCarriedOver?: (
+      taskIds: string[],
+      planning: PlanningBucket,
+      targetLabel: string,
+    ) => void | Promise<void>;
     onDropDaytime?: (taskIds: string[]) => void;
     onDropEvening?: (taskIds: string[]) => void;
     onSelectTag?: (tagName: string) => void;
@@ -71,6 +98,7 @@
     tags,
     todayIso,
     userId,
+    overdueStyle: overdueStyleProp,
     groupByProject = $bindable(false),
     logMode = $bindable<LogMode>('immediate'),
     calendarVisible = $bindable(true),
@@ -83,6 +111,7 @@
     onMoveToDaytime,
     onCreateEveningTask,
     onLogCompleted,
+    onRescheduleCarriedOver,
     onDropDaytime,
     onDropEvening,
     onSelectTag,
@@ -94,6 +123,11 @@
 
   let selectedTagIds = $state<string[]>([]);
   let daytimeDragHover = $state(false);
+  let carriedOverCollapsed = $state<boolean>(readCarriedOverCollapsed());
+  let rescheduleOpen = $state(false);
+  let rescheduleAnchor = $state<HTMLButtonElement | null>(null);
+  let pickDateOpen = $state(false);
+  let customDateIso = $state('');
 
   const planByTask = $derived(buildPlanMap(plans, userId));
   const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
@@ -128,6 +162,8 @@
     todayAll.filter((task) => matchesAllTags(task, selectedTagIds, projectById, areaById)),
   );
 
+  const activeOverdueStyle = $derived(overdueStyleProp ?? overdueStyleStore.style);
+
   const daytimeTasks = $derived(
     filteredToday.filter((task) => !isTaskEvening(task, planByTask.get(task.id), todayIso)),
   );
@@ -136,9 +172,34 @@
   );
   const openDaytimeTasks = $derived(daytimeTasks.filter((t) => !isTaskClosed(t)));
 
-  const groupedDaytime = $derived(
-    groupTasksByHierarchy(daytimeTasks, areas, projects, tasks),
+  const carriedOverTasks = $derived(
+    activeOverdueStyle === 'section'
+      ? daytimeTasks.filter(
+          (task) =>
+            computeTaskOverdueState(task, planByTask.get(task.id), todayIso).carriedOver !== null,
+        )
+      : [],
   );
+  const showCarriedOverSection = $derived(
+    activeOverdueStyle === 'section' && carriedOverTasks.length > 0,
+  );
+  const carriedOverIdSet = $derived(new Set(carriedOverTasks.map((t) => t.id)));
+  const todayOnlyTasks = $derived(
+    showCarriedOverSection
+      ? daytimeTasks.filter((task) => !carriedOverIdSet.has(task.id))
+      : daytimeTasks,
+  );
+
+  const groupedDaytime = $derived(
+    groupTasksByHierarchy(todayOnlyTasks, areas, projects, tasks),
+  );
+
+  const tomorrowIso = $derived(offsetIsoDate(todayIso, 1));
+  const nextMondayIso = $derived(getNextMondayIso(todayIso));
+  const nextWeekHint = $derived(
+    `${formatWeekdayShort(nextMondayIso)}, ${formatShortDate(nextMondayIso)}`,
+  );
+  const isCustomDateValid = $derived(/^\d{4}-\d{2}-\d{2}$/.test(customDateIso.trim()));
 
   const todayEvents = $derived(calendarEvents.filter((ev) => ev.dayOffset === 0));
 
@@ -202,6 +263,56 @@
       daytimeDragHover = false;
     }),
   );
+
+  $effect(() => {
+    if (!showCarriedOverSection && rescheduleOpen) {
+      rescheduleOpen = false;
+      pickDateOpen = false;
+    }
+  });
+
+  function toggleCarriedOverCollapsed(): void {
+    carriedOverCollapsed = !carriedOverCollapsed;
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.setItem(
+          CARRIED_OVER_COLLAPSED_KEY,
+          carriedOverCollapsed ? 'true' : 'false',
+        );
+      } catch {
+        // Ignore storage errors in restricted environments
+      }
+    }
+  }
+
+  function closeRescheduleMenu(): void {
+    rescheduleOpen = false;
+    pickDateOpen = false;
+  }
+
+  function toggleRescheduleMenu(): void {
+    if (rescheduleOpen) {
+      closeRescheduleMenu();
+      return;
+    }
+    customDateIso = tomorrowIso;
+    pickDateOpen = false;
+    rescheduleOpen = true;
+  }
+
+  function applyBulkReschedule(planning: PlanningBucket, targetLabel: string): void {
+    const ids = carriedOverTasks.map((task) => task.id);
+    closeRescheduleMenu();
+    if (ids.length === 0) return;
+    void onRescheduleCarriedOver?.(ids, planning, targetLabel);
+  }
+
+  function handleCustomDateSubmit(event: SubmitEvent): void {
+    event.preventDefault();
+    const trimmed = customDateIso.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return;
+    applyBulkReschedule({ scheduled: trimmed }, formatShortDate(trimmed));
+  }
 
   function handleDaytimeDragOver(event: DragEvent): void {
     if (!onDropDaytime || !hasTaskDragPayload(event.dataTransfer)) return;
@@ -332,9 +443,106 @@
     </div>
   {/if}
 
+  {#if showCarriedOverSection}
+    <div
+      class="carried-over-section"
+      data-testid="carried-over-section"
+      data-drop-carried-over="1"
+      role="region"
+      aria-label="Carried over tasks"
+    >
+      <div class="carried-over-head">
+        <button
+          type="button"
+          class="carried-over-toggle"
+          data-testid="carried-over-toggle"
+          aria-expanded={!carriedOverCollapsed}
+          onclick={toggleCarriedOverCollapsed}
+        >
+          <svg
+            class="disclosure-chevron"
+            class:is-open={!carriedOverCollapsed}
+            width="12"
+            height="12"
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m4.5 2.5 3.5 3.5-3.5 3.5" />
+          </svg>
+          <span>Carried over ({carriedOverTasks.length})</span>
+        </button>
+
+        <button
+          bind:this={rescheduleAnchor}
+          type="button"
+          class="reschedule-trigger"
+          data-testid="carried-over-reschedule-btn"
+          aria-haspopup="menu"
+          aria-expanded={rescheduleOpen}
+          onclick={toggleRescheduleMenu}
+        >
+          <span>Reschedule</span>
+          <svg
+            class="reschedule-chevron"
+            width="11"
+            height="11"
+            viewBox="0 0 12 12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m3 4.5 3 3 3-3" />
+          </svg>
+        </button>
+      </div>
+
+      {#if !carriedOverCollapsed}
+        <ul class="spine-list" data-testid="carried-over-list">
+          {#each carriedOverTasks as task (task.id)}
+            {@const ctx = buildContext(task, true)}
+            {#if taskRow}
+              {@render taskRow(ctx)}
+            {:else}
+              <TaskRow
+                context={ctx}
+                {onToggleComplete}
+                {onSelectTag}
+                {onOpenProject}
+                {onOpenArea}
+              >
+                {#snippet trailing()}
+                  {#if onMoveToEvening && !isTaskClosed(task)}
+                    <button
+                      type="button"
+                      class="quick-eve-btn"
+                      title="Move to This Evening"
+                      aria-label={`Move "${task.title}" to This Evening`}
+                      onclick={() => void onMoveToEvening?.(task.id)}
+                    >
+                      <Icon name="moon" size={13.5} />
+                    </button>
+                  {/if}
+                {/snippet}
+              </TaskRow>
+            {/if}
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+
   <div
     class="daytime-zone"
     class:drop-hover={daytimeDragHover}
+    class:has-carried-over={showCarriedOverSection}
     data-drop-daytime="1"
     data-testid="daytime-zone"
     ondragenter={handleDaytimeDragOver}
@@ -344,12 +552,24 @@
     role="region"
     aria-label="Daytime tasks"
   >
-    {#if daytimeTasks.length === 0}
-      <p class="daytime-empty" data-testid="daytime-empty">
-        {selectedTagIds.length > 0
-          ? 'No daytime tasks match the active tag filter.'
-          : 'Daytime list is clear.'}
-      </p>
+    {#if showCarriedOverSection}
+      <div class="today-subhead" data-testid="today-subhead">
+        <span>Today</span>
+      </div>
+    {/if}
+
+    {#if todayOnlyTasks.length === 0}
+      {#if showCarriedOverSection}
+        <p class="today-drop-empty" data-testid="today-drop-empty">
+          Drop tasks here to move to Today.
+        </p>
+      {:else}
+        <p class="daytime-empty" data-testid="daytime-empty">
+          {selectedTagIds.length > 0
+            ? 'No daytime tasks match the active tag filter.'
+            : 'Daytime list is clear.'}
+        </p>
+      {/if}
     {:else if groupByProject}
       <div class="grouped-today" data-testid="today-grouped-list">
         {#if groupedDaytime.loose.length > 0}
@@ -442,7 +662,7 @@
       </div>
     {:else}
       <ul class="spine-list" data-testid="today-flat-list">
-        {#each daytimeTasks as task (task.id)}
+        {#each todayOnlyTasks as task (task.id)}
           {@const ctx = buildContext(task, true)}
           {#if taskRow}
             {@render taskRow(ctx)}
@@ -473,6 +693,122 @@
       </ul>
     {/if}
   </div>
+
+  <FloatingSurface
+    bind:open={rescheduleOpen}
+    anchor={rescheduleAnchor}
+    align="end"
+    label="Reschedule carried over tasks"
+    mobileTitle={`Reschedule ${carriedOverTasks.length} ${carriedOverTasks.length === 1 ? 'task' : 'tasks'}`}
+    testId="reschedule-carried-over-menu"
+    onClose={closeRescheduleMenu}
+  >
+    <div class="reschedule-menu" role="menu">
+      <button
+        type="button"
+        class="reschedule-item"
+        role="menuitem"
+        data-testid="reschedule-opt-today"
+        onclick={() => applyBulkReschedule({ scheduled: todayIso }, 'Today')}
+      >
+        <span class="reschedule-item-lead">
+          <Icon name="star" size={15} />
+          <span>Today</span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="reschedule-item"
+        role="menuitem"
+        data-testid="reschedule-opt-tomorrow"
+        onclick={() => applyBulkReschedule({ scheduled: tomorrowIso }, 'Tomorrow')}
+      >
+        <span class="reschedule-item-lead">
+          <Icon name="calendar" size={15} />
+          <span>Tomorrow</span>
+        </span>
+        <span class="reschedule-item-hint">{formatShortDate(tomorrowIso)}</span>
+      </button>
+
+      <button
+        type="button"
+        class="reschedule-item"
+        role="menuitem"
+        data-testid="reschedule-opt-next-week"
+        onclick={() => applyBulkReschedule({ scheduled: nextMondayIso }, 'Next Week')}
+      >
+        <span class="reschedule-item-lead">
+          <Icon name="calendar" size={15} />
+          <span>Next Week</span>
+        </span>
+        <span class="reschedule-item-hint">{nextWeekHint}</span>
+      </button>
+
+      <button
+        type="button"
+        class="reschedule-item"
+        role="menuitem"
+        data-testid="reschedule-opt-anytime"
+        onclick={() => applyBulkReschedule('active', 'Anytime')}
+      >
+        <span class="reschedule-item-lead">
+          <Icon name="layers" size={15} />
+          <span>Anytime</span>
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="reschedule-item"
+        role="menuitem"
+        data-testid="reschedule-opt-someday"
+        onclick={() => applyBulkReschedule('someday', 'Someday')}
+      >
+        <span class="reschedule-item-lead">
+          <Icon name="archive-box" size={15} />
+          <span>Someday</span>
+        </span>
+      </button>
+
+      <div class="reschedule-sep" role="separator"></div>
+
+      <button
+        type="button"
+        class="reschedule-item"
+        role="menuitem"
+        aria-expanded={pickDateOpen}
+        data-testid="reschedule-opt-pick-date"
+        onclick={() => (pickDateOpen = !pickDateOpen)}
+      >
+        <span class="reschedule-item-lead">
+          <Icon name="calendar" size={15} />
+          <span>Pick Date…</span>
+        </span>
+      </button>
+
+      {#if pickDateOpen}
+        <form class="reschedule-date-form" onsubmit={handleCustomDateSubmit}>
+          <input
+            type="date"
+            class="reschedule-date-input"
+            data-testid="reschedule-date-input"
+            aria-label="Pick target date"
+            bind:value={customDateIso}
+            required
+          />
+          <button
+            type="submit"
+            class="reschedule-date-apply"
+            data-testid="reschedule-date-apply"
+            disabled={!isCustomDateValid}
+          >
+            Apply
+          </button>
+        </form>
+      {/if}
+    </div>
+  </FloatingSurface>
 
   <ThisEveningSection
     {eveningContexts}
@@ -639,9 +975,89 @@
     white-space: nowrap;
   }
 
+  .carried-over-section {
+    margin-bottom: 14px;
+  }
+
+  .carried-over-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 5px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .carried-over-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 6px;
+    margin-left: -6px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .carried-over-toggle:hover:not(:disabled) {
+    color: var(--ink);
+    background: var(--row-hover);
+  }
+
+  .disclosure-chevron {
+    flex: none;
+    transition: transform 0.14s ease;
+  }
+
+  .disclosure-chevron.is-open {
+    transform: rotate(90deg);
+  }
+
+  .reschedule-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 560;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .reschedule-trigger:hover:not(:disabled),
+  .reschedule-trigger[aria-expanded='true'] {
+    color: var(--ink);
+    background: var(--row-hover);
+  }
+
+  .reschedule-chevron {
+    flex: none;
+    opacity: 0.78;
+  }
+
+  .today-subhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 5px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--line);
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+
   .daytime-zone {
     border-radius: 10px;
     transition: background 0.14s ease, outline-color 0.14s ease;
+  }
+
+  .daytime-zone.has-carried-over {
+    min-height: 44px;
   }
 
   .daytime-zone.drop-hover {
@@ -650,7 +1066,8 @@
     outline-offset: 4px;
   }
 
-  .daytime-empty {
+  .daytime-empty,
+  .today-drop-empty {
     margin: 6px 0 0;
     padding: 18px 12px;
     font-size: 13px;
@@ -658,6 +1075,102 @@
     border-radius: 10px;
     border: 1px dashed var(--line);
     text-align: center;
+  }
+
+  .today-drop-empty {
+    padding: 14px 12px;
+    font-size: 12.5px;
+    color: var(--muted-faint);
+  }
+
+  .reschedule-menu {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 210px;
+  }
+
+  .reschedule-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 520;
+    color: var(--popover-text);
+    text-align: left;
+  }
+
+  .reschedule-item:hover:not(:disabled) {
+    background: var(--row-hover);
+    color: var(--popover-text);
+  }
+
+  .reschedule-item-lead {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .reschedule-item-hint {
+    font-size: 11.5px;
+    color: var(--popover-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .reschedule-sep {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--line);
+  }
+
+  .reschedule-date-form {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px 4px;
+  }
+
+  .reschedule-date-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--input);
+    color: var(--ink);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .reschedule-date-apply {
+    flex: none;
+    padding: 5px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--accent);
+    color: #ffffff;
+  }
+
+  .reschedule-date-apply:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 88%, #000000);
+    color: #ffffff;
+  }
+
+  :global([data-theme='graphite']) .reschedule-date-apply,
+  :global([data-theme='graphite']) .reschedule-date-apply:hover:not(:disabled) {
+    color: #0b1220;
+  }
+
+  .reschedule-date-apply:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .group-block {

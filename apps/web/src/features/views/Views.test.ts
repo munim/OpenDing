@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
@@ -663,7 +663,7 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
       expect(screen.queryByTestId('views-row-overdue-subline-ord-3')).not.toBeInTheDocument();
       todayView.unmount();
 
-      // AnytimeView renders the same compact age consistently in checkbox mode
+      // AnytimeView renders the same compact age in checkbox mode and quiet muted date in section mode
       overdueStyle.setStyle('checkbox');
       const anytimeView = render(AnytimeView, {
         props: {
@@ -677,8 +677,176 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
       });
       expect(screen.getByTestId('views-row-overdue-age-ord-2')).toHaveTextContent('3d');
       expect(screen.queryByTestId('views-row-overdue-age-ord-1')).not.toBeInTheDocument();
+      overdueStyle.setStyle('section');
+      await tick();
+      expect(screen.queryByTestId('views-row-overdue-age-ord-2')).not.toBeInTheDocument();
+      const anytimeDate = screen.getByTestId('views-row-overdue-date-ord-2');
+      expect(anytimeDate).toHaveAttribute('title', 'Scheduled for 2026-11-24');
+      expect(anytimeDate.textContent?.trim()).toMatch(/24/);
+      expect(screen.queryByTestId('views-row-overdue-date-ord-1')).not.toBeInTheDocument();
       anytimeView.unmount();
     } finally {
+      overdueStyle.setStyle('checkbox');
+    }
+  });
+
+  it('renders collapsible Carried over section, Group by Project, This Evening preservation, and Reschedule bulk triage in section mode', async () => {
+    window.sessionStorage.removeItem('opending-today-carried-over-collapsed');
+    overdueStyle.setStyle('section');
+    try {
+      const carriedA = makeTask({
+        id: 'co-1',
+        title: 'Yesterday carryover',
+        parent: { project: { project_id: 'p-web', heading_id: null } },
+        tag_ids: ['tag-design'],
+      });
+      const carriedB = makeTask({
+        id: 'co-2',
+        title: 'Older carryover with missed deadline',
+        deadline: '2026-11-25',
+      });
+      const todayTask = makeTask({
+        id: 'td-1',
+        title: 'Today task',
+        parent: { project: { project_id: 'p-web', heading_id: null } },
+        tag_ids: ['tag-focus'],
+      });
+      const eveningCarried = makeTask({
+        id: 'ev-co',
+        title: 'Evening carryover',
+      });
+      const completedCarried = makeTask({
+        id: 'done-co',
+        title: 'Completed carryover',
+        lifecycle: { status: 'completed', at: new Date('2026-11-27T08:00:00').getTime() },
+      });
+
+      const plans = [
+        makePlan('co-1', { scheduled: '2026-11-26' }, false),
+        makePlan('co-2', { scheduled: '2026-11-24' }, false),
+        makePlan('td-1', { scheduled: TODAY }, false),
+        makePlan('ev-co', { scheduled: '2026-11-25' }, true),
+        makePlan('done-co', { scheduled: '2026-11-24' }, false),
+      ];
+      const onRescheduleCarriedOver = vi.fn();
+
+      const view = render(TodayView, {
+        props: {
+          tasks: [carriedA, carriedB, todayTask, eveningCarried, completedCarried],
+          plans,
+          projects,
+          areas,
+          tags,
+          todayIso: TODAY,
+          overdueStyle: 'section',
+          onRescheduleCarriedOver,
+        },
+      });
+
+      // Carried over section at top with count 2 (excludes Evening and completed tasks)
+      const carriedSection = screen.getByTestId('carried-over-section');
+      expect(carriedSection).toBeVisible();
+      expect(screen.getByTestId('carried-over-toggle')).toHaveTextContent('Carried over (2)');
+      expect(screen.getByTestId('carried-over-toggle')).toHaveAttribute('aria-expanded', 'true');
+      const carriedRows = within(screen.getByTestId('carried-over-list')).getAllByTestId('engine-task-row');
+      expect(carriedRows.map((r) => r.getAttribute('data-task-id'))).toEqual(['co-1', 'co-2']);
+      // co-1 neutral checkbox + Yesterday muted date; co-2 missed deadline keeps red checkbox + short date
+      expect(carriedRows[0]!.querySelector('button.chk')).not.toHaveClass('is-overdue-amber');
+      expect(carriedRows[0]!.querySelector('button.chk')).not.toHaveClass('is-overdue-deadline');
+      expect(screen.getByTestId('views-row-overdue-date-co-1')).toHaveTextContent('Yesterday');
+      expect(carriedRows[1]!.querySelector('button.chk')).toHaveClass('is-overdue-deadline');
+      expect(screen.getByTestId('views-row-overdue-date-co-2')).toHaveAttribute('title', 'Scheduled for 2026-11-24');
+
+      // Today sub-header renders below Carried over with remaining daytime tasks
+      expect(screen.getByTestId('today-subhead')).toHaveTextContent('Today');
+      const todayRows = within(screen.getByTestId('today-flat-list')).getAllByTestId('engine-task-row');
+      expect(todayRows.map((r) => r.getAttribute('data-task-id'))).toEqual(['td-1', 'done-co']);
+
+      // Evening carried-over task stays in This Evening with muted right-aligned date
+      const eveningSection = screen.getByTestId('this-evening-section');
+      expect(within(eveningSection).getByText('Evening carryover')).toBeVisible();
+      expect(within(eveningSection).getByTestId('views-row-overdue-date-ev-co')).toHaveAttribute(
+        'title',
+        'Scheduled for 2026-11-25',
+      );
+
+      // Collapse state toggles and persists in sessionStorage
+      await fireEvent.click(screen.getByTestId('carried-over-toggle'));
+      expect(screen.getByTestId('carried-over-toggle')).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.queryByTestId('carried-over-list')).not.toBeInTheDocument();
+      expect(window.sessionStorage.getItem('opending-today-carried-over-collapsed')).toBe('true');
+      await fireEvent.click(screen.getByTestId('carried-over-toggle'));
+      expect(screen.getByTestId('carried-over-list')).toBeVisible();
+      expect(window.sessionStorage.getItem('opending-today-carried-over-collapsed')).toBe('false');
+
+      // Group by Project keeps Carried over flat at top with project breadcrumbs above Today groups
+      await fireEvent.click(screen.getByTestId('today-group-toggle'));
+      expect(screen.getByTestId('carried-over-list')).toBeVisible();
+      expect(within(screen.getByTestId('carried-over-list')).getByText('Web App')).toBeVisible();
+      expect(screen.getByTestId('today-subhead')).toBeVisible();
+      expect(screen.getByTestId('today-grouped-list')).toBeVisible();
+      await fireEvent.click(screen.getByTestId('today-group-toggle'));
+
+      // Reschedule menu: Tomorrow, Next Week (2026-11-27 Fri -> 2026-11-30 Mon), Anytime, Someday, Pick Date
+      await fireEvent.click(screen.getByTestId('carried-over-reschedule-btn'));
+      expect(screen.getByTestId('reschedule-carried-over-menu')).toBeVisible();
+      await fireEvent.click(screen.getByTestId('reschedule-opt-tomorrow'));
+      expect(onRescheduleCarriedOver).toHaveBeenLastCalledWith(
+        ['co-1', 'co-2'],
+        { scheduled: '2026-11-28' },
+        'Tomorrow',
+      );
+
+      await fireEvent.click(screen.getByTestId('carried-over-reschedule-btn'));
+      await fireEvent.click(screen.getByTestId('reschedule-opt-next-week'));
+      expect(onRescheduleCarriedOver).toHaveBeenLastCalledWith(
+        ['co-1', 'co-2'],
+        { scheduled: '2026-11-30' },
+        'Next Week',
+      );
+
+      await fireEvent.click(screen.getByTestId('carried-over-reschedule-btn'));
+      await fireEvent.click(screen.getByTestId('reschedule-opt-anytime'));
+      expect(onRescheduleCarriedOver).toHaveBeenLastCalledWith(['co-1', 'co-2'], 'active', 'Anytime');
+
+      await fireEvent.click(screen.getByTestId('carried-over-reschedule-btn'));
+      await fireEvent.click(screen.getByTestId('reschedule-opt-someday'));
+      expect(onRescheduleCarriedOver).toHaveBeenLastCalledWith(['co-1', 'co-2'], 'someday', 'Someday');
+
+      await fireEvent.click(screen.getByTestId('carried-over-reschedule-btn'));
+      await fireEvent.click(screen.getByTestId('reschedule-opt-pick-date'));
+      const dateInput = screen.getByTestId('reschedule-date-input') as HTMLInputElement;
+      await fireEvent.input(dateInput, { target: { value: '2026-12-10' } });
+      await fireEvent.click(screen.getByTestId('reschedule-date-apply'));
+      expect(onRescheduleCarriedOver).toHaveBeenLastCalledWith(
+        ['co-1', 'co-2'],
+        { scheduled: '2026-12-10' },
+        expect.stringMatching(/10/),
+      );
+
+      // Tag filter hiding all carried-over tasks hides BOTH Carried over and Today sub-header
+      await fireEvent.click(screen.getByTestId('tag-filter-toggle'));
+      await fireEvent.click(screen.getByTestId('tag-chip-tag-focus'));
+      expect(screen.queryByTestId('carried-over-section')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('today-subhead')).not.toBeInTheDocument();
+      await fireEvent.click(screen.getByTestId('tag-chip-tag-focus'));
+
+      // Tag filter narrowing carried-over tasks passes only visible IDs to Reschedule
+      await fireEvent.click(screen.getByTestId('tag-chip-tag-design'));
+      expect(screen.getByTestId('carried-over-toggle')).toHaveTextContent('Carried over (1)');
+      expect(screen.getByTestId('today-subhead')).toBeVisible();
+      expect(screen.getByTestId('today-drop-empty')).toBeVisible();
+      await fireEvent.click(screen.getByTestId('carried-over-reschedule-btn'));
+      await fireEvent.click(screen.getByTestId('reschedule-opt-today'));
+      expect(onRescheduleCarriedOver).toHaveBeenLastCalledWith(
+        ['co-1'],
+        { scheduled: TODAY },
+        'Today',
+      );
+
+      view.unmount();
+    } finally {
+      window.sessionStorage.removeItem('opending-today-carried-over-collapsed');
       overdueStyle.setStyle('checkbox');
     }
   });
