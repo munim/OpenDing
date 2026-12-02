@@ -598,10 +598,13 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
   await expect(page.getByTestId('share-member-count')).toHaveCount(0);
 
   if (isPhone) {
-    await page.getByTestId('quick-capture-input').fill('Draft launch spec');
-    await page.getByTestId('quick-capture-submit').click();
+    await page.getByTestId('mtab-add').click();
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await page.getByTestId('mob-quick-entry-input').fill('Draft launch spec');
+    await page.getByTestId('mob-quick-entry-submit').click();
+    await expect(page.getByTestId('qe-card')).toBeHidden();
   } else {
-    await page.getByTestId('quick-entry-trigger').click();
+    await page.getByTestId('dock-new-task').click();
     await expect(page.getByTestId('qe-card')).toBeVisible();
     await page.getByTestId('qe-title').fill('Draft launch spec');
     await page.getByTestId('qe-save').click();
@@ -705,7 +708,7 @@ test('User A invites User B to a Project, assigns task, enforces Viewer read-onl
   if (isPhone) {
     await page.getByTestId('mtab-add').click();
   } else {
-    await page.getByTestId('quick-entry-trigger').click();
+    await page.getByTestId('dock-new-task').click();
   }
   await expect(page.getByTestId('qe-card')).toBeVisible();
   await expect(page.getByTestId('qe-dest-pill')).toContainText('Inbox');

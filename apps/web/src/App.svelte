@@ -293,7 +293,6 @@
   let hasBootstrapSyncOverride = $state(false);
   let wiredAuthSyncKey: string | null = null;
 
-  let captureTitle = $state('');
   let captureBusy = $state(false);
   let capturePreset = $state<'inbox' | 'today' | 'evening' | 'someday'>('inbox');
 
@@ -342,23 +341,6 @@
 
   const todayIso = $derived(localTodayIso());
   const activeRoute = $derived(viewRouter.current);
-  let inlineCreateOpen = $state(false);
-  const activeRouteKey = $derived(
-    activeRoute.kind === 'project' || activeRoute.kind === 'area'
-      ? `${activeRoute.kind}:${activeRoute.id}`
-      : activeRoute.kind === 'global-tag'
-        ? `global-tag:${activeRoute.tag}`
-        : activeRoute.kind,
-  );
-  let trackedInlineRouteKey = '';
-
-  $effect(() => {
-    const key = activeRouteKey;
-    if (key !== trackedInlineRouteKey) {
-      trackedInlineRouteKey = key;
-      inlineCreateOpen = false;
-    }
-  });
 
   const projectById = $derived(
     Object.fromEntries(allProjects.map((p) => [p.id, p])) as Record<string, Project>,
@@ -430,12 +412,6 @@
       return sharingStore.getUserRole('area', r.id, activeUserId) === 'viewer';
     }
     return false;
-  });
-
-  $effect(() => {
-    if (activeRouteReadOnly) {
-      inlineCreateOpen = false;
-    }
   });
 
   function getCurrentActorId(): string {
@@ -736,6 +712,32 @@
     allTags.map((t) => ({ id: t.id, name: cleanTagName(t.name) })),
   );
 
+  const primarySelectedTask = $derived.by(() => {
+    const id = selectionStore.ids[selectionStore.ids.length - 1];
+    return id ? allTasks.find((t) => t.id === id) ?? null : null;
+  });
+
+  const activeSelectedTaskForQuickEntry = $derived.by(() => {
+    if (viewport.isMobile) {
+      const mobileId = mobileSelectedIds[mobileSelectedIds.length - 1] ?? mobileFocusedTaskId;
+      return mobileId ? allTasks.find((t) => t.id === mobileId) ?? null : null;
+    }
+    return primarySelectedTask;
+  });
+
+  const selectedProjectHeadingId = $derived.by<string | undefined>(() => {
+    if (activeRoute.kind !== 'project' || activeRouteReadOnly) return undefined;
+    const task = activeSelectedTaskForQuickEntry;
+    if (!task?.parent || !('project' in task.parent)) return undefined;
+    if (task.parent.project.project_id !== activeRoute.id) return undefined;
+    const headingId = task.parent.project.heading_id;
+    if (!headingId || archivedHeadingIds.has(headingId)) return undefined;
+    if (!quickEntryHeadings.some((h) => h.id === headingId && h.project_id === activeRoute.id)) {
+      return undefined;
+    }
+    return headingId;
+  });
+
   const quickEntryInitialContext = $derived.by<QuickEntryInitialContext>(() => {
     if (quickEntryContextOverride) {
       return quickEntryContextOverride;
@@ -744,7 +746,21 @@
     return buildQuickEntryContextForRoute(route, {
       todayIso,
       knownTags: quickEntryTags,
+      ...(selectedProjectHeadingId ? { headingId: selectedProjectHeadingId } : {}),
     });
+  });
+
+  const mobileQuickEntryInitialContext = $derived.by<QuickEntryInitialContext>(() => {
+    const base = quickEntryInitialContext;
+    if (quickEntryContextOverride || capturePreset === 'inbox') {
+      return base;
+    }
+    return {
+      ...base,
+      when: capturePreset,
+      inToday: capturePreset === 'today' || capturePreset === 'evening',
+      evening: capturePreset === 'evening',
+    };
   });
 
   const mobileSearchCommands = $derived<MobileSearchCommand[]>([
@@ -754,7 +770,7 @@
       meta: 'Quick Entry',
       icon: 'plus',
       run: () => {
-        mobileShell.quickEntryOpen = true;
+        openQuickEntryModal(null);
       },
     },
     {
@@ -813,11 +829,6 @@
       .length,
   );
 
-  const primarySelectedTask = $derived.by(() => {
-    const id = selectionStore.ids[selectionStore.ids.length - 1];
-    return id ? allTasks.find((t) => t.id === id) ?? null : null;
-  });
-
   const primarySelectedPlan = $derived(
     primarySelectedTask ? planByTask.get(primarySelectedTask.id) : undefined,
   );
@@ -855,15 +866,6 @@
     calendarVisible,
   });
 
-  const showQuickCapture = $derived(
-    !inviteToken &&
-      !tagManagerOpen &&
-      !shortcutsHubOpen &&
-      !activeRouteReadOnly &&
-      viewRouter.current.kind !== 'logbook' &&
-      viewRouter.current.kind !== 'trash',
-  );
-
   const checklistByTask = $derived.by(() => {
     const grouped: Record<string, ChecklistItemEntity[]> = {};
     const seenIds: Record<string, true> = {};
@@ -886,20 +888,6 @@
     const id = task.repeat_occurrence?.template_id ?? taskRepeatTemplateMap[task.id];
     return id ? repeatTemplateById.get(id) : undefined;
   }
-
-  const capturePlaceholder = $derived.by(() => {
-    const r = viewRouter.current;
-    if (r.kind === 'inbox') return 'Add a task to Inbox…';
-    if (r.kind === 'project') {
-      const p = projectById[r.id];
-      return p ? `Add a task to ${p.title}…` : 'Add a task to Project…';
-    }
-    if (r.kind === 'area') {
-      const a = areaById[r.id];
-      return a ? `Add a task to ${a.name}…` : 'Add a task to Area…';
-    }
-    return 'Add a task to Inbox…';
-  });
 
   function cancelEditingTask(): void {
     editingTaskId = null;
@@ -1280,7 +1268,6 @@
   }
 
   function navigateTo(route: AppRoute): void {
-    inlineCreateOpen = false;
     tagManagerOpen = false;
     shortcutsHubOpen = false;
     preferencesOpen = false;
@@ -1417,21 +1404,6 @@
     }
   }
 
-  const INLINE_CREATE_ROUTE_KINDS = new Set<AppRoute['kind']>([
-    'inbox',
-    'today',
-    'anytime',
-    'project',
-    'area',
-  ]);
-
-  type InlineCreateContext =
-    | { kind: 'inbox' }
-    | { kind: 'today' }
-    | { kind: 'anytime' }
-    | { kind: 'project'; projectId: string; headingId: string | null }
-    | { kind: 'area'; areaId: string };
-
   function openQuickEntryModal(contextOverride: QuickEntryInitialContext | null = null): void {
     cancelEditingTask();
     quickFindOpen = false;
@@ -1454,171 +1426,6 @@
 
   async function focusQuickCapture(): Promise<void> {
     openQuickEntryModal(null);
-  }
-
-  async function openNewInlineTask(): Promise<void> {
-    if (viewport.isMobile) {
-      mobileShell.quickEntryOpen = true;
-      return;
-    }
-    const route = viewRouter.current;
-    if ((route.kind === 'project' || route.kind === 'area') && blockReadOnlyRoute()) {
-      return;
-    }
-    if (
-      !inviteToken &&
-      !tagManagerOpen &&
-      !shortcutsHubOpen &&
-      INLINE_CREATE_ROUTE_KINDS.has(route.kind)
-    ) {
-      cancelEditingTask();
-      if (inlineCreateOpen) {
-        await tick();
-        document
-          .querySelector<HTMLInputElement>('[data-testid$="-inline-composer-input"]')
-          ?.focus();
-      } else {
-        inlineCreateOpen = true;
-      }
-      return;
-    }
-    await focusQuickCapture();
-  }
-
-  async function handleCreateInlineTask(
-    title: string,
-    context: InlineCreateContext,
-  ): Promise<boolean> {
-    const clean = title.trim();
-    if (!clean || !engineClient || !engineReady) return false;
-    if ((context.kind === 'project' || context.kind === 'area') && blockReadOnlyRoute()) {
-      return false;
-    }
-    const taskId = crypto.randomUUID();
-    const processing = context.kind === 'inbox' ? 'inbox' : 'processed';
-    const parent: TaskParent | null =
-      context.kind === 'project'
-        ? { project: { project_id: context.projectId, heading_id: context.headingId } }
-        : context.kind === 'area'
-          ? { area: context.areaId }
-          : null;
-
-    try {
-      await engineClient.dispatch({
-        type: 'create_task',
-        task_id: taskId,
-        title: clean,
-        notes: '',
-        processing,
-        parent,
-        deadline: null,
-        effort_minutes: null,
-        assignee_id: null,
-        source_url: null,
-        tag_ids: [],
-      });
-
-      if (context.kind === 'today') {
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: getCurrentActorId(),
-          task_id: taskId,
-          planning: { scheduled: todayIso },
-          evening_intent: false,
-          today_order: 'unchanged',
-        });
-      }
-
-      await refreshSnapshot();
-      return true;
-    } catch (err) {
-      toast.show(`Save failed: ${formatError(err)}`);
-      return false;
-    }
-  }
-
-  async function submitQuickEntry(rawInput: string): Promise<void> {
-    const raw = rawInput.trim();
-    if (!raw || !engineClient || !engineReady || captureBusy) return;
-
-    captureBusy = true;
-    try {
-      const parsed = await engineClient.parseQuickEntry(raw, todayIso);
-      const taskId = crypto.randomUUID();
-      const title = parsed.title.trim() || raw;
-
-      let planning: PlanningBucket | null = parsed.planning;
-      let eveningIntent = parsed.evening_intent;
-
-      if (planning === null && capturePreset !== 'inbox') {
-        if (capturePreset === 'today') {
-          planning = { scheduled: todayIso };
-        } else if (capturePreset === 'evening') {
-          planning = { scheduled: todayIso };
-          eveningIntent = true;
-        } else if (capturePreset === 'someday') {
-          planning = 'someday';
-        }
-      }
-
-      const route = viewRouter.current;
-      if ((route.kind === 'project' || route.kind === 'area') && blockReadOnlyRoute()) {
-        return;
-      }
-      const parent =
-        route.kind === 'project'
-          ? { project: { project_id: route.id, heading_id: null } }
-          : route.kind === 'area'
-            ? { area: route.id }
-            : null;
-      const processing = parent !== null || planning !== null ? 'processed' : 'inbox';
-
-      await engineClient.dispatch({
-        type: 'create_task',
-        task_id: taskId,
-        title,
-        notes: '',
-        processing,
-        parent,
-        deadline: parsed.deadline,
-        effort_minutes: parsed.effort_minutes,
-        assignee_id: null,
-        source_url: null,
-        tag_ids: [],
-      });
-
-      if (planning !== null) {
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: getCurrentActorId(),
-          task_id: taskId,
-          planning,
-          evening_intent: eveningIntent,
-          today_order: 'unchanged',
-        });
-      }
-
-      capturePreset = 'inbox';
-      if (processing === 'inbox' && viewRouter.current.kind !== 'inbox') {
-        viewRouter.navigate('inbox');
-      }
-      await refreshSnapshot();
-      toast.show(`Captured "${title}"`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      engineError = msg;
-      toast.show(`Save failed: ${msg}`);
-    } finally {
-      captureBusy = false;
-    }
-  }
-
-  async function handleQuickCapture(event: SubmitEvent): Promise<void> {
-    event.preventDefault();
-    const raw = captureTitle.trim();
-    if (!raw || !engineClient || !engineReady || captureBusy) return;
-    captureTitle = '';
-    await submitQuickEntry(raw);
   }
 
   async function handleToggleComplete(taskId: string): Promise<void> {
@@ -3958,7 +3765,11 @@
     const desktopRuntime = isDesktopRuntime();
     const keyboard = createKeyboardRouter(createDesktopKeyAdapter({ isDesktop: desktopRuntime }));
     const noOverlayOpen = (): boolean =>
-      !quickFindOpen && !preferencesOpen && !quickEntryOpen && getSurfaceStackSize() === 0;
+      !quickFindOpen &&
+      !preferencesOpen &&
+      !quickEntryOpen &&
+      !mobileShell.quickEntryOpen &&
+      getSurfaceStackSize() === 0;
 
     keyboard.register({
       id: 'quick-entry',
@@ -4050,11 +3861,9 @@
         !preferencesOpen &&
         !quickEntryOpen &&
         getSurfaceStackSize() === 0 &&
-        (inlineCreateOpen || selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen),
+        (selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen),
       handler: () => {
-        if (inlineCreateOpen) {
-          inlineCreateOpen = false;
-        } else if (selectionStore.hasSelection) {
+        if (selectionStore.hasSelection) {
           selectionStore.clear();
         } else if (shortcutsHubOpen) {
           shortcutsHubOpen = false;
@@ -4109,32 +3918,79 @@
       });
     });
 
-    if (desktopRuntime) {
-      keyboard.register({
-        id: 'new-task',
-        keys: 'Mod+n',
-        when: noOverlayOpen,
-        handler: () => void openNewInlineTask(),
-      });
+    keyboard.register({
+      id: 'new-task',
+      keys: 'Mod+n',
+      when: () => (!viewport.isMobile || desktopRuntime) && noOverlayOpen(),
+      handler: () => openQuickEntryModal(null),
+    });
 
-      keyboard.register({
-        id: 'new-below-selection',
-        keys: 'Space',
-        when: () => {
-          if (!noOverlayOpen() || Boolean(editingTaskId)) return false;
-          const activeEl = document.activeElement;
-          const rowTaskId = activeEl?.getAttribute('data-task-id') ?? null;
-          const rowTask = rowTaskId ? allTasks.find((t) => t.id === rowTaskId) : undefined;
-          return canTriggerNewBelowSelection(activeEl, {
-            isReadOnly: activeRouteReadOnly || (rowTaskId ? isTaskReadOnly(rowTaskId) : false),
-            isTrashed:
-              activeRoute.kind === 'trash' ||
-              activeRoute.kind === 'logbook' ||
-              Boolean(rowTask?.trashed_at),
-          });
-        },
-        handler: () => void openNewInlineTask(),
-      });
+    keyboard.register({
+      id: 'new-below-selection',
+      keys: 'Space',
+      when: (event) => {
+        if ((!desktopRuntime && viewport.isMobile) || !noOverlayOpen() || Boolean(editingTaskId)) {
+          return false;
+        }
+        if (
+          event.target instanceof Element &&
+          !event.target.matches('[data-testid="engine-task-row"]')
+        ) {
+          return false;
+        }
+        const activeEl = document.activeElement;
+        const rowTaskId = activeEl?.getAttribute('data-task-id') ?? null;
+        const rowTask = rowTaskId ? allTasks.find((t) => t.id === rowTaskId) : undefined;
+        return canTriggerNewBelowSelection(activeEl, {
+          isReadOnly: activeRouteReadOnly || (rowTaskId ? isTaskReadOnly(rowTaskId) : false),
+          isTrashed:
+            activeRoute.kind === 'trash' ||
+            activeRoute.kind === 'logbook' ||
+            Boolean(rowTask?.trashed_at),
+        });
+      },
+      handler: () => {
+        const focusedTaskId = document.activeElement?.getAttribute('data-task-id') ?? null;
+        const focusedTask = focusedTaskId
+          ? allTasks.find((t) => t.id === focusedTaskId)
+          : undefined;
+        if (
+          activeRoute.kind === 'project' &&
+          !activeRouteReadOnly &&
+          focusedTask?.parent &&
+          'project' in focusedTask.parent &&
+          focusedTask.parent.project.project_id === activeRoute.id
+        ) {
+          const focusedHeadingId = focusedTask.parent.project.heading_id;
+          if (
+            focusedHeadingId &&
+            !archivedHeadingIds.has(focusedHeadingId) &&
+            quickEntryHeadings.some(
+              (h) => h.id === focusedHeadingId && h.project_id === activeRoute.id,
+            )
+          ) {
+            openQuickEntryModal(
+              buildQuickEntryContextForRoute(activeRoute, {
+                todayIso,
+                knownTags: quickEntryTags,
+                headingId: focusedHeadingId,
+              }),
+            );
+            return;
+          }
+          openQuickEntryModal(
+            buildQuickEntryContextForRoute(activeRoute, {
+              todayIso,
+              knownTags: quickEntryTags,
+            }),
+          );
+          return;
+        }
+        openQuickEntryModal(null);
+      },
+    });
+
+    if (desktopRuntime) {
 
       keyboard.register({
         id: 'new-project',
@@ -4862,17 +4718,6 @@
           <span>Focus</span>
         </button>
 
-        <button
-          type="button"
-          class="focus-pill"
-          data-testid="quick-entry-trigger"
-          title="Quick Entry (⌃Space)"
-          onclick={focusQuickCapture}
-        >
-          <Icon name="bolt" size={16} />
-          <span>Quick Entry</span>
-        </button>
-
         <span class="top-spacer"></span>
         <OfflineStatusBadge offline={pwaStore.isOffline} />
       </header>
@@ -5041,10 +4886,6 @@
             {todayIso}
             userId={activeUserId || undefined}
             processedItems={processedInboxItems}
-            {inlineCreateOpen}
-            onOpenInlineCreate={() => (inlineCreateOpen = true)}
-            onCloseInlineCreate={() => (inlineCreateOpen = false)}
-            onCreateInlineTask={(title) => handleCreateInlineTask(title, { kind: 'inbox' })}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onScheduleTask={handleInboxSchedule}
             onDismissProcessed={() => (processedInboxItems = [])}
@@ -5066,10 +4907,6 @@
             bind:logMode
             bind:calendarVisible
             calendarEvents={effectiveCalendarEvents}
-            {inlineCreateOpen}
-            onOpenInlineCreate={() => (inlineCreateOpen = true)}
-            onCloseInlineCreate={() => (inlineCreateOpen = false)}
-            onCreateInlineTask={(title) => handleCreateInlineTask(title, { kind: 'today' })}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onMoveToEvening={handleMoveToEvening}
             onMoveToDaytime={handleMoveToDaytime}
@@ -5112,10 +4949,6 @@
             tags={allTags}
             {todayIso}
             userId={activeUserId || undefined}
-            {inlineCreateOpen}
-            onOpenInlineCreate={() => (inlineCreateOpen = true)}
-            onCloseInlineCreate={() => (inlineCreateOpen = false)}
-            onCreateInlineTask={(title) => handleCreateInlineTask(title, { kind: 'anytime' })}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
@@ -5189,17 +5022,6 @@
             onBeginEditing={(id, field) => syncRuntime.presence.beginEditing('project', id, field)}
             onEndEditing={(id) => syncRuntime.presence.endEditing('project', id)}
             {engineClient}
-            {inlineCreateOpen}
-            onOpenInlineCreate={() => (inlineCreateOpen = true)}
-            onCloseInlineCreate={() => (inlineCreateOpen = false)}
-            onCreateInlineTask={activeProj
-              ? (title, headingId) =>
-                  handleCreateInlineTask(title, {
-                    kind: 'project',
-                    projectId: activeProj.id,
-                    headingId: headingId ?? null,
-                  })
-              : undefined}
             onMutated={refreshSnapshot}
             onPushUndo={handlePushUndo}
             onUndoEntry={handleUndoEntry}
@@ -5239,16 +5061,6 @@
             {todayIso}
             userId={activeUserId || undefined}
             {engineClient}
-            {inlineCreateOpen}
-            onOpenInlineCreate={() => (inlineCreateOpen = true)}
-            onCloseInlineCreate={() => (inlineCreateOpen = false)}
-            onCreateInlineTask={activeAreaObj
-              ? (title) =>
-                  handleCreateInlineTask(title, {
-                    kind: 'area',
-                    areaId: activeAreaObj.id,
-                  })
-              : undefined}
             onMutated={refreshSnapshot}
             onToggleComplete={(id) => void handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
@@ -5288,33 +5100,6 @@
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
         {/if}
-
-        {#if viewport.isMobile && showQuickCapture}
-          <form
-            class="quick-capture mob-footer-capture"
-            onsubmit={handleQuickCapture}
-            aria-label="Quick capture"
-          >
-            <input
-              type="text"
-              class="quick-capture-input"
-              data-testid="quick-capture-input"
-              placeholder={capturePlaceholder}
-              bind:value={captureTitle}
-              disabled={!engineReady || captureBusy}
-              aria-label="New task title"
-            />
-            <button
-              type="submit"
-              class="meta-pill quick-capture-submit"
-              data-testid="quick-capture-submit"
-              disabled={!engineReady || captureBusy || !captureTitle.trim()}
-            >
-              <Icon name="plus" size={14} />
-              <span>Add</span>
-            </button>
-          </form>
-        {/if}
       </div>
     </div>
 
@@ -5322,7 +5107,6 @@
       <BatchDock
         selectedCount={selectionStore.count}
         {canUndo}
-        inProjectView={activeRoute.kind === 'project'}
         {todayIso}
         areas={allAreas}
         projects={allProjects}
@@ -5331,8 +5115,7 @@
         currentPlanning={primarySelectedPlan?.planning}
         currentEvening={primarySelectedPlan?.evening_intent ?? false}
         currentParent={primarySelectedTask?.parent ?? null}
-        onNewTask={openNewInlineTask}
-        onCreateHeading={handleCreateHeading}
+        onNewTask={() => openQuickEntryModal(null)}
         onBatchWhen={handleBatchWhen}
         onBatchClearWhen={handleBatchClearWhen}
         onBatchEvening={handleBatchEvening}
@@ -5342,7 +5125,6 @@
         onBatchDuplicate={handleBatchDuplicate}
         onBatchTrash={handleBatchTrash}
         onUndo={handleUndo}
-        onClearSelection={() => selectionStore.clear()}
       />
     {/if}
 
@@ -5381,7 +5163,7 @@
           drawerOpen={mobileShell.drawerOpen}
           isEditingTask={mobileShell.isEditingTask}
           onSelectView={(view) => selectBuiltIn(view)}
-          onQuickEntry={() => (mobileShell.quickEntryOpen = true)}
+          onQuickEntry={() => openQuickEntryModal(null)}
           onOpenLists={() => mobileShell.toggleDrawer()}
         />
       {/if}
@@ -5549,12 +5331,13 @@
     {todayIso}
     headings={quickEntryHeadings}
     tags={quickEntryTags}
-    initialContext={quickEntryInitialContext}
+    initialContext={mobileQuickEntryInitialContext}
     onClose={() => {
       mobileShell.quickEntryOpen = false;
       quickEntryContextOverride = null;
     }}
     onCommitted={(count) => {
+      capturePreset = 'inbox';
       void refreshSnapshot();
       toast.show(count === 1 ? 'Captured to-do' : `Captured ${count} to-dos`);
     }}
@@ -5865,37 +5648,6 @@
     color: var(--muted);
   }
 
-  .quick-capture {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    width: 100%;
-    min-width: 0;
-    margin-bottom: 16px;
-  }
-
-  .quick-capture-input {
-    flex: 1 1 auto;
-    min-width: 0;
-    height: 36px;
-    padding: 0 12px;
-    border-radius: 10px;
-    border: 1px solid var(--line);
-    background: var(--input);
-    color: var(--ink);
-    font: inherit;
-    font-size: 14px;
-  }
-
-  .quick-capture-input::placeholder {
-    color: var(--muted-faint);
-  }
-
-  .quick-capture-submit {
-    flex: 0 0 auto;
-    white-space: nowrap;
-  }
-
   .engine-error {
     margin: 0 0 12px;
     font-size: 13px;
@@ -5945,11 +5697,6 @@
     font-weight: 620;
     font-variant-numeric: tabular-nums;
     color: var(--muted);
-  }
-
-  .mob-footer-capture {
-    margin-top: 16px;
-    margin-bottom: 0;
   }
 
   .tag-create-form {

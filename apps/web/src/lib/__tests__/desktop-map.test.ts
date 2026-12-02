@@ -262,4 +262,60 @@ describe('keyboard/desktop-map', () => {
     detach();
     row.remove();
   });
+
+  it('supports Mod+N and Space (focused row only) in Web runtime router without hijacking child controls', () => {
+    const row = document.createElement('li');
+    row.setAttribute('data-testid', 'engine-task-row');
+    row.tabIndex = 0;
+
+    const checkboxBtn = document.createElement('button');
+    checkboxBtn.type = 'button';
+    row.appendChild(checkboxBtn);
+
+    const input = document.createElement('input');
+    document.body.appendChild(row);
+    document.body.appendChild(input);
+
+    const router = createKeyboardRouter(createDesktopKeyAdapter({ isDesktop: false, isMac: true }));
+    const onNewTask = vi.fn();
+    const onNewBelow = vi.fn();
+
+    router.register({ id: 'new-task', keys: 'Mod+n', handler: onNewTask });
+    router.register({
+      id: 'new-below-selection',
+      keys: 'Space',
+      when: (event) => {
+        if (
+          event.target instanceof Element &&
+          !event.target.matches('[data-testid="engine-task-row"]')
+        ) {
+          return false;
+        }
+        return canTriggerNewBelowSelection(document.activeElement);
+      },
+      handler: onNewBelow,
+    });
+    const detach = router.attach(window);
+
+    // Mod+N fires outside editable inputs, ignored inside inputs
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', metaKey: true, bubbles: true }));
+    expect(onNewTask).toHaveBeenCalledTimes(1);
+
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', metaKey: true, bubbles: true }));
+    expect(onNewTask).toHaveBeenCalledTimes(1);
+
+    // Space on child button does NOT fire; Space on focused row DOES fire
+    checkboxBtn.focus();
+    checkboxBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    expect(onNewBelow).not.toHaveBeenCalled();
+
+    row.focus();
+    row.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    expect(onNewBelow).toHaveBeenCalledTimes(1);
+
+    detach();
+    row.remove();
+    input.remove();
+  });
 });

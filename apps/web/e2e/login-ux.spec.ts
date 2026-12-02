@@ -507,7 +507,7 @@ test.describe('Issue #56 Login UX, First-Run Welcome & In-Place Auth Recovery', 
 
     // Create a task in Inbox and sync it
     await page.getByTestId('nav-inbox').click();
-    await page.getByTestId('quick-entry-trigger').click();
+    await page.getByTestId('dock-new-task').click();
     await expect(page.getByTestId('qe-card')).toBeVisible();
     await page.getByTestId('qe-title').fill('Draft launch brief');
     await page.getByTestId('qe-title').press('Enter');

@@ -410,10 +410,16 @@ describe('TaskRow (v54 spine-aligned)', () => {
 
     onExpand.mockClear();
 
-    // Keyboard: ArrowDown, Space, Enter
+    // Keyboard: ArrowDown, Space (bubbles to Quick Entry router), Enter
     await fireEvent.keyDown(row, { key: 'ArrowDown' });
     expect(onNavigateRow).toHaveBeenCalledWith('down', 't-row');
-    await fireEvent.keyDown(row, { key: ' ' });
+    const spaceEvent = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    row.dispatchEvent(spaceEvent);
+    expect(spaceEvent.defaultPrevented).toBe(false);
+    expect(onToggleComplete).not.toHaveBeenCalled();
+    // Checkbox button still toggles completion
+    const checkbox = screen.getByRole('button', { name: /^Complete "/i });
+    await fireEvent.click(checkbox);
     expect(onToggleComplete).toHaveBeenCalledWith('t-row');
     await fireEvent.keyDown(row, { key: 'Enter' });
     expect(onExpand).toHaveBeenCalledWith('t-row');

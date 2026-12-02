@@ -639,9 +639,7 @@ describe('Rapid consecutive inline task creation across views', () => {
     expect(screen.queryByTestId('upcoming-plan-form-2')).not.toBeInTheDocument();
   });
 
-  it('exposes optional InlineTaskComposer seam across InboxView, TodayView, AnytimeView, and AreaView', async () => {
-    // 1. InboxView (uncontrolled trigger -> consecutive Enter -> Escape)
-    const onCreateInbox = vi.fn(async () => {});
+  it('omits inline + New To-Do triggers across InboxView, TodayView, AnytimeView, and AreaView', () => {
     const inbox = render(InboxView, {
       props: {
         tasks: [],
@@ -650,28 +648,12 @@ describe('Rapid consecutive inline task creation across views', () => {
         areas,
         tags,
         todayIso: TODAY,
-        onCreateInlineTask: onCreateInbox,
       },
     });
-
-    await fireEvent.click(screen.getByTestId('inbox-inline-create-btn'));
-    const inboxInput = screen.getByTestId('inbox-inline-composer-input') as HTMLInputElement;
-    await waitFor(() => expect(document.activeElement).toBe(inboxInput));
-    await fireEvent.input(inboxInput, { target: { value: 'Inbox one' } });
-    await fireEvent.keyDown(inboxInput, { key: 'Enter' });
-    await waitFor(() => expect(onCreateInbox).toHaveBeenCalledWith('Inbox one'));
-    await tick();
-    expect(document.activeElement).toBe(inboxInput);
-    await fireEvent.input(inboxInput, { target: { value: 'Inbox two' } });
-    await fireEvent.keyDown(inboxInput, { key: 'Enter' });
-    await waitFor(() => expect(onCreateInbox).toHaveBeenCalledWith('Inbox two'));
-    await fireEvent.keyDown(inboxInput, { key: 'Escape' });
+    expect(screen.queryByTestId('inbox-inline-create-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('inbox-inline-composer')).not.toBeInTheDocument();
     inbox.unmount();
 
-    // 2. TodayView (controlled inlineCreateOpen + onCloseInlineCreate)
-    const onCreateToday = vi.fn(async () => {});
-    const onCloseToday = vi.fn();
     const today = render(TodayView, {
       props: {
         tasks: [],
@@ -680,25 +662,12 @@ describe('Rapid consecutive inline task creation across views', () => {
         areas,
         tags,
         todayIso: TODAY,
-        inlineCreateOpen: true,
-        onCreateInlineTask: onCreateToday,
-        onCloseInlineCreate: onCloseToday,
       },
     });
-
-    const todayInput = screen.getByTestId('today-inline-composer-input') as HTMLInputElement;
-    await waitFor(() => expect(document.activeElement).toBe(todayInput));
-    await fireEvent.input(todayInput, { target: { value: 'Today sprint' } });
-    await fireEvent.keyDown(todayInput, { key: 'Enter' });
-    await waitFor(() => expect(onCreateToday).toHaveBeenCalledWith('Today sprint'));
-    await tick();
-    expect(document.activeElement).toBe(todayInput);
-    await fireEvent.keyDown(todayInput, { key: 'Enter' });
-    expect(onCloseToday).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('today-inline-create-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('today-inline-composer')).not.toBeInTheDocument();
     today.unmount();
 
-    // 3. AnytimeView (uncontrolled)
-    const onCreateAnytime = vi.fn(async () => {});
     const anytime = render(AnytimeView, {
       props: {
         tasks: [],
@@ -707,23 +676,13 @@ describe('Rapid consecutive inline task creation across views', () => {
         areas,
         tags,
         todayIso: TODAY,
-        onCreateInlineTask: onCreateAnytime,
       },
     });
-
-    await fireEvent.click(screen.getByTestId('anytime-inline-create-btn'));
-    const anytimeInput = screen.getByTestId('anytime-inline-composer-input') as HTMLInputElement;
-    await waitFor(() => expect(document.activeElement).toBe(anytimeInput));
-    await fireEvent.input(anytimeInput, { target: { value: 'Refactor build' } });
-    await fireEvent.keyDown(anytimeInput, { key: 'Enter' });
-    await waitFor(() => expect(onCreateAnytime).toHaveBeenCalledWith('Refactor build'));
-    await tick();
-    expect(document.activeElement).toBe(anytimeInput);
+    expect(screen.queryByTestId('anytime-inline-create-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('anytime-inline-composer')).not.toBeInTheDocument();
     anytime.unmount();
 
-    // 4. AreaView (uncontrolled + respects viewer read-only)
-    const onCreateArea = vi.fn(async () => {});
-    const areaEditable = render(AreaView, {
+    const areaView = render(AreaView, {
       props: {
         area: areas[0],
         tasks: [],
@@ -732,36 +691,11 @@ describe('Rapid consecutive inline task creation across views', () => {
         areas,
         tags,
         todayIso: TODAY,
-        onCreateInlineTask: onCreateArea,
-      },
-    });
-
-    await fireEvent.click(screen.getByTestId('area-inline-create-btn'));
-    const areaInput = screen.getByTestId('area-inline-composer-input') as HTMLInputElement;
-    await waitFor(() => expect(document.activeElement).toBe(areaInput));
-    await fireEvent.input(areaInput, { target: { value: 'Area loose task' } });
-    await fireEvent.keyDown(areaInput, { key: 'Enter' });
-    await waitFor(() => expect(onCreateArea).toHaveBeenCalledWith('Area loose task'));
-    await tick();
-    expect(document.activeElement).toBe(areaInput);
-    areaEditable.unmount();
-
-    const areaViewer = render(AreaView, {
-      props: {
-        area: areas[0],
-        tasks: [],
-        plans: [],
-        projects,
-        areas,
-        tags,
-        todayIso: TODAY,
-        shareRole: 'viewer',
-        onCreateInlineTask: onCreateArea,
       },
     });
     expect(screen.queryByTestId('area-inline-create-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('area-inline-composer')).not.toBeInTheDocument();
-    areaViewer.unmount();
+    areaView.unmount();
   });
 });
 

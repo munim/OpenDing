@@ -7,7 +7,7 @@ async function captureInActiveView(
   rawTitle: string,
   options?: { when?: 'someday' },
 ): Promise<void> {
-  await page.getByTestId('quick-entry-trigger').click();
+  await page.getByTestId('dock-new-task').click();
   await expect(page.getByTestId('qe-card')).toBeVisible();
   if (options?.when === 'someday') {
     await page.getByTestId('qe-when-pill').click();

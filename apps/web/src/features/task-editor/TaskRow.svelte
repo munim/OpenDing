@@ -282,10 +282,6 @@
       onExpand?.(task.id);
       return;
     }
-    if (event.key === ' ' && !isTrashed && !readOnly) {
-      event.preventDefault();
-      onToggleComplete?.(task.id);
-    }
   }
 
   function handlePointerOriginDown(event: PointerEvent | MouseEvent): void {
@@ -368,6 +364,8 @@
   data-testid="engine-task-row"
   data-task-id={task.id}
   data-selected={isSelected ? 'true' : 'false'}
+  data-readonly={readOnly ? 'true' : undefined}
+  data-trashed={isTrashed ? 'true' : undefined}
   data-overdue={overdueState.isOverdue ? 'true' : undefined}
   data-carried-over={carriedOverBadge ? 'true' : undefined}
   draggable={!isTrashed && !readOnly}

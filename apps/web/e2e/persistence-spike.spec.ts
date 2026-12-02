@@ -39,16 +39,19 @@ test('persists WASM + IndexedDB tasks across full browser reload with zero exter
   if (testInfo.project.name === 'desktop') {
     await page.getByTestId('nav-inbox').click();
     await expect(page.getByTestId('inbox-view')).toBeVisible();
-    await page.getByTestId('quick-entry-trigger').click();
+    await page.getByTestId('dock-new-task').click();
     await expect(page.getByTestId('qe-card')).toBeVisible();
     await page.getByTestId('qe-title').fill(`${taskTitle} ~20m !2026-12-15`);
     await page.getByTestId('qe-save').click();
     await expect(page.getByTestId('qe-card')).toBeHidden();
   } else {
-    const input = page.getByTestId('quick-capture-input');
-    await expect(input).toBeEnabled();
-    await input.fill(`${taskTitle} ~20m !2026-12-15`);
-    await page.getByTestId('quick-capture-submit').click();
+    await page.getByTestId('mtab-inbox').click();
+    await expect(page.getByTestId('inbox-view')).toBeVisible();
+    await page.getByTestId('mtab-add').click();
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await page.getByTestId('mob-quick-entry-input').fill(`${taskTitle} ~20m !2026-12-15`);
+    await page.getByTestId('mob-quick-entry-submit').click();
+    await expect(page.getByTestId('qe-card')).toBeHidden();
   }
 
   // Task created via opending-wasm + committed durably to IndexedDB appears in Inbox.

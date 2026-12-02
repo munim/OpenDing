@@ -376,10 +376,13 @@ test.describe('Live multi-user sync E2E against real opending-server', () => {
 
       const captureInProject = async (targetPage: typeof alicePage, title: string): Promise<void> => {
         if (isPhone) {
-          await targetPage.getByTestId('quick-capture-input').fill(title);
-          await targetPage.getByTestId('quick-capture-submit').click();
+          await targetPage.getByTestId('mtab-add').click();
+          await expect(targetPage.getByTestId('qe-card')).toBeVisible();
+          await targetPage.getByTestId('mob-quick-entry-input').fill(title);
+          await targetPage.getByTestId('mob-quick-entry-submit').click();
+          await expect(targetPage.getByTestId('qe-card')).toBeHidden();
         } else {
-          await targetPage.getByTestId('quick-entry-trigger').click();
+          await targetPage.getByTestId('dock-new-task').click();
           await expect(targetPage.getByTestId('qe-card')).toBeVisible();
           await targetPage.getByTestId('qe-title').fill(title);
           await targetPage.getByTestId('qe-save').click();

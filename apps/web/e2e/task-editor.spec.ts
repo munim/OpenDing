@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 async function captureTodayViaQuickEntry(page: Page, rawInput: string): Promise<void> {
-  await page.getByTestId('quick-entry-trigger').click();
+  await page.getByTestId('dock-new-task').click();
   await expect(page.getByTestId('qe-card')).toBeVisible();
   await expect(page.getByTestId('qe-when-pill')).toContainText('Today');
   await page.getByTestId('qe-title').fill(rawInput);

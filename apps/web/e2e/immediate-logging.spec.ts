@@ -46,7 +46,7 @@ test('desktop immediate logging default across views, triggers, clean Undo, and 
   await page.getByTestId('preferences-close').click();
 
   const captureInActiveView = async (rawInput: string): Promise<void> => {
-    await page.getByTestId('quick-entry-trigger').click();
+    await page.getByTestId('dock-new-task').click();
     await expect(page.getByTestId('qe-card')).toBeVisible();
     await page.getByTestId('qe-title').fill(rawInput);
     await page.getByTestId('qe-save').click();
@@ -144,7 +144,10 @@ test('desktop immediate logging default across views, triggers, clean Undo, and 
 
   await batchRowOne.click({ modifiers: [modKey] });
   await batchRowTwo.click({ modifiers: ['Shift'] });
-  await expect(page.getByTestId('selection-count')).toContainText('2 selected');
+  await expect(page.getByTestId('selection-count')).toHaveCount(0);
+  await expect(batchRowOne).toHaveAttribute('data-selected', 'true');
+  await expect(batchRowTwo).toHaveAttribute('data-selected', 'true');
+  await expect(page.getByTestId('dock-done')).not.toBeDisabled();
 
   await page.getByTestId('dock-done').click();
   await expect(batchRowOne).toHaveCount(0);
@@ -277,8 +280,11 @@ test('phone immediate logging default, mobile batch complete + Undo, and Setting
   await page.getByTestId('preferences-close').click();
 
   const captureTodayMobile = async (title: string): Promise<void> => {
-    await page.getByTestId('quick-capture-input').fill(`${title} today`);
-    await page.getByTestId('quick-capture-submit').click();
+    await page.getByTestId('mtab-add').click();
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await page.getByTestId('mob-quick-entry-input').fill(title);
+    await page.getByTestId('mob-quick-entry-submit').click();
+    await expect(page.getByTestId('qe-card')).toBeHidden();
   };
 
   // 2. Single row checkbox immediately logs to Logbook + toast Undo restores

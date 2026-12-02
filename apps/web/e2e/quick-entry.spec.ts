@@ -250,12 +250,13 @@ for (const themeId of THEMES) {
     await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
     await expect(page.getByTestId('today-view')).toBeVisible();
 
-    // Desktop top quick-capture bar must NOT be rendered on Today
+    // Desktop top quick-capture bar & header Quick Entry button must NOT be rendered
     await expect(page.locator('form.quick-capture')).toHaveCount(0);
     await expect(page.getByTestId('quick-capture-input')).toHaveCount(0);
+    await expect(page.getByTestId('quick-entry-trigger')).toHaveCount(0);
 
-    // Click top-bar Quick Entry trigger -> opens floating modal over Today without navigating away
-    const trigger = page.getByTestId('quick-entry-trigger');
+    // Click bottom-dock New button -> opens floating modal over Today without navigating away
+    const trigger = page.getByTestId('dock-new-task');
     await trigger.click();
 
     const card = page.getByTestId('qe-card');

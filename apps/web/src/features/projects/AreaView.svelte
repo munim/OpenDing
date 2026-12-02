@@ -28,7 +28,6 @@
     type TagEntity,
     type TaskRowContext,
   } from '../views/model';
-  import InlineTaskComposer from '../views/InlineTaskComposer.svelte';
   import type { ShareRole } from '../sharing';
   import {
     dispatchSetItemTags,
@@ -49,10 +48,6 @@
     todayIso: string;
     userId?: string;
     engineClient?: EngineClient | null;
-    inlineCreateOpen?: boolean;
-    onCreateInlineTask?: (title: string) => Promise<boolean | void> | boolean | void;
-    onOpenInlineCreate?: () => void;
-    onCloseInlineCreate?: () => void;
     onMutated?: () => void | Promise<void>;
     onToggleComplete?: (taskId: string) => void;
     onSelectTag?: (tagName: string) => void;
@@ -77,10 +72,6 @@
     todayIso,
     userId,
     engineClient = null,
-    inlineCreateOpen,
-    onCreateInlineTask,
-    onOpenInlineCreate,
-    onCloseInlineCreate,
     onMutated,
     onToggleComplete,
     onSelectTag,
@@ -101,32 +92,11 @@
   let tagsAnchor = $state<HTMLElement | null>(null);
   let newTagDraft = $state('');
   let localAreaOverride = $state<Area | null>(null);
-  let localInlineOpen = $state(false);
-
-  const isInlineCreateOpen = $derived(
-    !isReadOnly && (inlineCreateOpen !== undefined ? inlineCreateOpen : localInlineOpen),
-  );
-
-  function openInlineCreate(): void {
-    if (isReadOnly) return;
-    if (inlineCreateOpen === undefined) {
-      localInlineOpen = true;
-    }
-    onOpenInlineCreate?.();
-  }
-
-  function closeInlineCreate(): void {
-    if (inlineCreateOpen === undefined) {
-      localInlineOpen = false;
-    }
-    onCloseInlineCreate?.();
-  }
 
   $effect(() => {
     void area?.id;
     editingName = false;
     localAreaOverride = null;
-    localInlineOpen = false;
   });
 
   const activeArea = $derived(localAreaOverride ?? area);
@@ -398,32 +368,6 @@
     </ul>
   {/if}
 
-  {#if onCreateInlineTask && !isReadOnly}
-    <div class="inline-create-slot">
-      {#if isInlineCreateOpen}
-        <InlineTaskComposer
-          open={true}
-          placeholder={activeArea ? `New to-do in ${activeArea.name}…` : 'New area to-do…'}
-          ariaLabel={activeArea ? `New to-do in ${activeArea.name}` : 'New area to-do'}
-          testId="area-inline-composer"
-          disabled={isReadOnly}
-          onCreate={onCreateInlineTask}
-          onClose={closeInlineCreate}
-        />
-      {:else}
-        <button
-          type="button"
-          class="inline-create-trigger"
-          data-testid="area-inline-create-btn"
-          onclick={openInlineCreate}
-        >
-          <Icon name="plus" size={14} />
-          <span>New To-Do</span>
-        </button>
-      {/if}
-    </div>
-  {/if}
-
   {#if areaSomedayProjects.length > 0}
     <div class="sec-head">
       <h2>Someday Projects ({areaSomedayProjects.length})</h2>
@@ -666,26 +610,5 @@
     color: var(--accent);
     font-weight: 700;
     font-size: 12px;
-  }
-
-  .inline-create-slot {
-    margin-top: 8px;
-  }
-
-  .inline-create-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 5px 8px 5px 2px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--muted);
-    transition: background 0.12s ease, color 0.12s ease;
-  }
-
-  .inline-create-trigger:hover {
-    background: var(--row-hover);
-    color: var(--ink);
   }
 </style>
