@@ -31,21 +31,14 @@ test.describe('Mobile overlay stacking', () => {
     await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
   });
 
-  test('welcome stays above Lists, and sign-in layers above Preferences', async ({ page }) => {
+  test('Lists stays above Welcome, and sign-in stays above Preferences', async ({ page }) => {
     await expect(page.getByTestId('first-run-welcome-modal')).toBeVisible();
-    await page.getByTestId('mtab-lists').click();
+    await page.getByTestId('mtab-lists').tap();
     await expectAbove(page, 'mobile-drawer-backdrop', 'mobile-tabbar');
     await expectAbove(page, 'mobile-lists-drawer', 'mobile-drawer-backdrop');
-    await expectAbove(page, 'first-run-welcome-modal', 'mobile-lists-drawer');
-    // Do not rely on the welcome card appearing after the drawer in the DOM.
-    const [welcomeZ, drawerZ] = await Promise.all(
-      ['first-run-welcome-modal', 'mobile-lists-drawer'].map(id =>
-        page.getByTestId(id).evaluate(el => Number(getComputedStyle(el).zIndex)),
-      ),
-    );
-    expect(welcomeZ).toBeGreaterThan(drawerZ);
+    await expectAbove(page, 'mobile-lists-drawer', 'first-run-welcome-modal');
 
-    await page.getByTestId('drawer-prefs-btn').click();
+    await page.getByTestId('drawer-prefs-btn').tap();
     await page.getByTestId('pref-cat-account').click();
     await page.getByTestId('account-signin-btn').click();
     await expectAbove(page, 'auth-sheet-surface-scrim', 'preferences-backdrop');
@@ -56,13 +49,17 @@ test.describe('Mobile overlay stacking', () => {
     await expect(page.getByTestId('preferences-view')).toBeVisible();
   });
 
-  test('capture feedback stays above the Quick Entry When picker', async ({ page }) => {
-    await page.getByTestId('mtab-add').click();
+  test('Quick Entry works over Welcome, and the toast stays above its When picker', async ({ page }) => {
+    await page.getByTestId('mtab-add').tap();
+    await expect(page.getByTestId('first-run-welcome-modal')).toBeVisible();
     await page.getByTestId('mob-quick-entry-input').fill('Review overlay stacking');
-    await page.getByTestId('qe-save-next').click();
+    const whenPill = page.getByTestId('qe-when-pill');
+    await whenPill.tap();
+    await page.getByTestId('qe-when-today').tap();
+    await page.getByTestId('qe-save-next').tap();
     await expect(page.getByTestId('toast')).toHaveText('Captured to-do');
-    // The feedback can cover the trigger; open the picker with the keyboard while it is visible.
-    await page.getByTestId('qe-when-pill').press('Enter');
+    // The toast can cover the trigger; open the picker with the keyboard while it is visible.
+    await whenPill.press('Enter');
     await expectAbove(page, 'toast', 'qe-pop-when');
   });
 });
