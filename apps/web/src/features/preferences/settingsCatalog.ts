@@ -194,7 +194,7 @@ export const SETTINGS_CATALOG: readonly SettingSearchEntry[] = [
     category: 'general',
     title: 'Overdue Style',
     description:
-      'Choose how carried-over tasks appear in lists: amber checkbox with compact age or a quiet sub-line indicator.',
+      'Choose how carried-over tasks appear in lists: amber checkbox with compact age, a quiet sub-line indicator, or a collapsible Carried Over section.',
     keywords: [
       'overdue',
       'checkbox',
@@ -204,6 +204,10 @@ export const SETTINGS_CATALOG: readonly SettingSearchEntry[] = [
       'amber',
       'carried over',
       'carried-over',
+      'carried over section',
+      'section',
+      'reschedule',
+      'collapsible',
       'past due',
       'indicator',
       'display',

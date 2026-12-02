@@ -1,10 +1,28 @@
-export type OverdueStyle = 'checkbox' | 'subline';
+export type OverdueStyle = 'checkbox' | 'subline' | 'section';
 
 export const OVERDUE_STYLE_STORAGE_KEY = 'opending-overdue-style';
 export const DEFAULT_OVERDUE_STYLE: OverdueStyle = 'checkbox';
 
+export const OVERDUE_STYLE_ORDER: readonly OverdueStyle[] = [
+  'checkbox',
+  'subline',
+  'section',
+] as const;
+
+export const OVERDUE_STYLE_LABELS: Readonly<Record<OverdueStyle, string>> = {
+  checkbox: 'Checkbox & Age',
+  subline: 'Sub-line Context',
+  section: 'Carried Over Section',
+};
+
+export const OVERDUE_STYLE_SHORT_LABELS: Readonly<Record<OverdueStyle, string>> = {
+  checkbox: 'Checkbox',
+  subline: 'Sub-line',
+  section: 'Section',
+};
+
 export function isOverdueStyle(value: unknown): value is OverdueStyle {
-  return value === 'checkbox' || value === 'subline';
+  return value === 'checkbox' || value === 'subline' || value === 'section';
 }
 
 function readStoredOverdueStyle(): OverdueStyle {
@@ -47,7 +65,9 @@ export class OverdueStyleStore {
   }
 
   toggle(): OverdueStyle {
-    const next: OverdueStyle = this.style === 'checkbox' ? 'subline' : 'checkbox';
+    const currentIndex = OVERDUE_STYLE_ORDER.indexOf(this.style);
+    const next: OverdueStyle =
+      OVERDUE_STYLE_ORDER[(currentIndex + 1) % OVERDUE_STYLE_ORDER.length] ?? DEFAULT_OVERDUE_STYLE;
     this.setStyle(next);
     return next;
   }

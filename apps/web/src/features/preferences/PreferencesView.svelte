@@ -2,7 +2,11 @@
   import type { EngineClient } from '../../lib/engine/client';
   import { localTodayIso } from '../../lib/engine/client';
   import { isTauriRuntime } from '../../lib/engine/factory';
-  import { overdueStyle, type OverdueStyle } from '../../lib/ui/overdueStyle.svelte';
+  import {
+    OVERDUE_STYLE_LABELS,
+    overdueStyle,
+    type OverdueStyle,
+  } from '../../lib/ui/overdueStyle.svelte';
   import { theme, type ThemeMode } from '../../lib/ui/theme.svelte';
   import {
     getSurfaceStackSize,
@@ -126,14 +130,19 @@
   }> = [
     {
       id: 'checkbox',
-      label: 'Checkbox & Age',
+      label: OVERDUE_STYLE_LABELS.checkbox,
       isDefault: true,
       hint: 'Warm-amber checkbox outline with compact age',
     },
     {
       id: 'subline',
-      label: 'Sub-line Context',
+      label: OVERDUE_STYLE_LABELS.subline,
       hint: 'Neutral checkbox with amber dot and relative age',
+    },
+    {
+      id: 'section',
+      label: OVERDUE_STYLE_LABELS.section,
+      hint: 'Collapsible carried-over group with reschedule',
     },
   ];
 
@@ -543,15 +552,15 @@
       <div class="pref-row-copy">
         <h3 class="pref-row-title">Overdue Style</h3>
         <p class="pref-row-desc">
-          Choose how carried-over tasks are indicated in lists: amber checkbox with compact age or
-          a quiet sub-line marker.
+          Choose how carried-over tasks are indicated in lists: amber checkbox with compact age, a
+          quiet sub-line marker, or a collapsible Carried Over section.
         </p>
       </div>
       <span class="pref-badge" data-testid="pref-active-overdue-style">
-        {overdueStyle.style === 'checkbox' ? 'Checkbox & Age' : 'Sub-line Context'}
+        {OVERDUE_STYLE_LABELS[overdueStyle.style]}
       </span>
     </div>
-    <div class="segmented segmented-2" role="radiogroup" aria-label="Overdue style">
+    <div class="segmented" role="radiogroup" aria-label="Overdue style">
       {#each OVERDUE_STYLE_OPTIONS as opt, index (opt.id)}
         <button
           type="button"
@@ -581,7 +590,7 @@
                 <span class="overdue-preview-bar"></span>
                 <span class="overdue-preview-age">2d</span>
               </span>
-            {:else}
+            {:else if opt.id === 'subline'}
               <span class="overdue-preview-row is-subline">
                 <span class="overdue-preview-check"></span>
                 <span class="overdue-preview-body">
@@ -590,6 +599,34 @@
                     <span class="overdue-preview-dot"></span>
                     <span class="overdue-preview-sub-age">2d ago</span>
                   </span>
+                </span>
+              </span>
+            {:else}
+              <span class="overdue-preview-section">
+                <span class="overdue-preview-sec-head">
+                  <span class="overdue-preview-sec-title">
+                    <svg
+                      class="overdue-preview-chevron"
+                      width="8"
+                      height="8"
+                      viewBox="0 0 12 12"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M2.5 4.25L6 7.75L9.5 4.25" />
+                    </svg>
+                    <span>Carried over</span>
+                  </span>
+                  <span class="overdue-preview-sec-action">Reschedule</span>
+                </span>
+                <span class="overdue-preview-row is-section">
+                  <span class="overdue-preview-check"></span>
+                  <span class="overdue-preview-bar"></span>
+                  <span class="overdue-preview-date">Nov 30</span>
                 </span>
               </span>
             {/if}
@@ -1603,7 +1640,7 @@
     --overdue-amber-soft: rgba(194, 120, 3, 0.1);
     display: block;
     width: 100%;
-    margin-top: 4px;
+    margin-top: auto;
     padding: 8px 10px;
     border-radius: 7px;
     border: 1px solid var(--line);
@@ -1703,6 +1740,60 @@
     line-height: 1;
     font-variant-numeric: tabular-nums;
     color: var(--overdue-amber-muted);
+  }
+
+  .overdue-preview-section {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .overdue-preview-sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .overdue-preview-sec-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 9.5px;
+    font-weight: 620;
+    line-height: 1;
+    color: var(--ink-soft);
+    white-space: nowrap;
+  }
+
+  .overdue-preview-chevron {
+    flex: none;
+    color: var(--muted);
+  }
+
+  .overdue-preview-sec-action {
+    font-size: 9px;
+    font-weight: 560;
+    line-height: 1;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .overdue-preview-row.is-section {
+    min-height: 16px;
+    gap: 6px;
+  }
+
+  .overdue-preview-date {
+    margin-left: auto;
+    font-size: 9.5px;
+    font-weight: 540;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+    white-space: nowrap;
   }
 
   /* Data Actions & Import States */

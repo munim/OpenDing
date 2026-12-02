@@ -900,10 +900,12 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
         expect(EMOJI_PATTERN.test(section.textContent ?? '')).toBe(false);
 
         const group = screen.getByRole('radiogroup', { name: 'Overdue style' });
-        expect(group).toHaveClass('segmented', 'segmented-2');
+        expect(group).toHaveClass('segmented');
+        expect(group).not.toHaveClass('segmented-2');
 
         const checkboxOpt = screen.getByTestId('pref-overdue-style-checkbox');
         const sublineOpt = screen.getByTestId('pref-overdue-style-subline');
+        const sectionOpt = screen.getByTestId('pref-overdue-style-section');
         expect(checkboxOpt).toHaveAttribute('role', 'radio');
         expect(checkboxOpt).toHaveAttribute('aria-checked', 'true');
         expect(checkboxOpt).toHaveTextContent('Checkbox & Age');
@@ -914,28 +916,53 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
         expect(sublineOpt).toHaveAttribute('aria-checked', 'false');
         expect(sublineOpt).toHaveTextContent('Sub-line Context');
         expect(screen.getByTestId('pref-overdue-preview-subline')).toHaveTextContent('2d ago');
+
+        expect(sectionOpt).toHaveAttribute('role', 'radio');
+        expect(sectionOpt).toHaveAttribute('aria-checked', 'false');
+        expect(sectionOpt).toHaveTextContent('Carried Over Section');
+        const sectionPreview = screen.getByTestId('pref-overdue-preview-section');
+        expect(sectionPreview).toHaveTextContent('Carried over');
+        expect(sectionPreview).toHaveTextContent('Reschedule');
+        expect(sectionPreview).toHaveTextContent('Nov 30');
+        expect(sectionPreview.querySelector('svg')).not.toBeNull();
         expect(screen.getByTestId('pref-active-overdue-style')).toHaveTextContent('Checkbox & Age');
 
-        // Clicking Sub-line Context updates store and localStorage live
-        await fireEvent.click(sublineOpt);
-        expect(overdueStyle.style).toBe('subline');
-        expect(window.localStorage.getItem(OVERDUE_STYLE_STORAGE_KEY)).toBe('subline');
-        expect(sublineOpt).toHaveAttribute('aria-checked', 'true');
+        // Clicking Carried Over Section updates store and localStorage live
+        await fireEvent.click(sectionOpt);
+        expect(overdueStyle.style).toBe('section');
+        expect(window.localStorage.getItem(OVERDUE_STYLE_STORAGE_KEY)).toBe('section');
+        expect(sectionOpt).toHaveAttribute('aria-checked', 'true');
         expect(checkboxOpt).toHaveAttribute('aria-checked', 'false');
+        expect(sublineOpt).toHaveAttribute('aria-checked', 'false');
         expect(screen.getByTestId('pref-active-overdue-style')).toHaveTextContent(
-          'Sub-line Context',
+          'Carried Over Section',
         );
 
-        // Keyboard navigation flips selection back to Checkbox & Age
-        sublineOpt.focus();
-        await fireEvent.keyDown(sublineOpt, { key: 'ArrowLeft' });
+        // Keyboard arrow navigation cycles cleanly across all 3 cards
+        sectionOpt.focus();
+        await fireEvent.keyDown(sectionOpt, { key: 'ArrowRight' });
         expect(overdueStyle.style).toBe('checkbox');
         expect(checkboxOpt).toHaveAttribute('aria-checked', 'true');
         expect(document.activeElement).toBe(checkboxOpt);
 
+        await fireEvent.keyDown(checkboxOpt, { key: 'ArrowRight' });
+        expect(overdueStyle.style).toBe('subline');
+        expect(sublineOpt).toHaveAttribute('aria-checked', 'true');
+        expect(document.activeElement).toBe(sublineOpt);
+
+        await fireEvent.keyDown(sublineOpt, { key: 'ArrowRight' });
+        expect(overdueStyle.style).toBe('section');
+        expect(sectionOpt).toHaveAttribute('aria-checked', 'true');
+        expect(document.activeElement).toBe(sectionOpt);
+
+        await fireEvent.keyDown(sectionOpt, { key: 'ArrowLeft' });
+        expect(overdueStyle.style).toBe('subline');
+        expect(sublineOpt).toHaveAttribute('aria-checked', 'true');
+        expect(document.activeElement).toBe(sublineOpt);
+
         // Preferences search finds Overdue Style under General
         const searchInput = screen.getByTestId('preferences-search') as HTMLInputElement;
-        await fireEvent.input(searchInput, { target: { value: 'overdue' } });
+        await fireEvent.input(searchInput, { target: { value: 'reschedule' } });
         expect(screen.getByTestId('pref-search-group-general')).toBeTruthy();
         expect(screen.getByTestId('pref-section-overdue-style')).toBeTruthy();
       } finally {
@@ -969,7 +996,17 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
 
       expect(searchSettings('theme', false).some((e) => e.id === 'appearance')).toBe(true);
       expect(searchSettings('logging', false).some((e) => e.id === 'logging')).toBe(true);
-      for (const term of ['overdue', 'checkbox', 'age', 'sub-line', 'subline', 'amber', 'carried over']) {
+      for (const term of [
+        'overdue',
+        'checkbox',
+        'age',
+        'sub-line',
+        'subline',
+        'amber',
+        'carried over',
+        'section',
+        'reschedule',
+      ]) {
         expect(searchSettings(term, false).some((e) => e.id === 'overdue-style')).toBe(true);
       }
       expect(searchSettings('2FA', false).some((e) => e.id === 'account')).toBe(true);

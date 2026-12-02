@@ -56,6 +56,8 @@ export interface CarriedOverBadge {
   compactAgeLabel: string;
   /** Relative sub-line age label: "Yesterday" for 1 day, "2d ago" for >= 2 days. */
   relativeAgeLabel: string;
+  /** Carried-over date label: "Yesterday" for 1 day, short date (e.g. "Nov 30") for >= 2 days. */
+  dateLabel: string;
   /** Accessible screen-reader description including the scheduled date. */
   ariaLabel: string;
 }
@@ -121,6 +123,16 @@ export function offsetIsoDate(baseIso: string, deltaDays: number): string {
   const d = parseIsoDate(baseIso);
   d.setDate(d.getDate() + deltaDays);
   return toIsoDate(d);
+}
+
+/**
+ * Returns the ISO date (`YYYY-MM-DD`) of the upcoming Monday strictly after `todayIso`.
+ * Monday -> +7d, Tuesday -> +6d, ..., Sunday -> +1d.
+ */
+export function getNextMondayIso(todayIso: string): string {
+  const currentDay = parseIsoDate(todayIso).getDay();
+  const delta = (8 - currentDay) % 7 || 7;
+  return offsetIsoDate(todayIso, delta);
 }
 
 export function formatFullDate(iso: string): string {
@@ -432,6 +444,19 @@ export function formatOverdueRelativeAge(days: number): string {
   return normalized === 1 ? 'Yesterday' : `${normalized}d ago`;
 }
 
+/**
+ * Formats a carried-over start date relative to `todayIso`:
+ * - Returns `"Yesterday"` when exactly 1 calendar day before `todayIso`.
+ * - Returns short month + day (matching `formatShortDate`, e.g. `"Nov 30"`) for 2+ days overdue.
+ * - Returns `""` when not overdue or either date is invalid.
+ */
+export function formatCarriedOverDate(scheduledIso: string, todayIso: string): string {
+  const daysOverdue = diffIsoDateDays(todayIso, scheduledIso);
+  if (daysOverdue === null || daysOverdue < 1) return '';
+  if (daysOverdue === 1) return 'Yesterday';
+  return formatShortDate(scheduledIso);
+}
+
 export function computeCarriedOverBadge(
   task: Task,
   plan: UserTaskPlan | undefined,
@@ -445,6 +470,7 @@ export function computeCarriedOverBadge(
   const label = daysOverdue === 1 ? 'Yesterday' : `${daysOverdue}d overdue`;
   const compactAgeLabel = formatOverdueCompactAge(daysOverdue);
   const relativeAgeLabel = formatOverdueRelativeAge(daysOverdue);
+  const dateLabel = formatCarriedOverDate(scheduledIso, todayIso);
   const ariaLabel =
     daysOverdue === 1
       ? `Carried over from yesterday (${scheduledIso})`
@@ -455,6 +481,7 @@ export function computeCarriedOverBadge(
     label,
     compactAgeLabel,
     relativeAgeLabel,
+    dateLabel,
     ariaLabel,
   };
 }
