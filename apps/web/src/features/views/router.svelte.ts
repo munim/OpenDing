@@ -39,6 +39,83 @@ export type RouteShorthand =
 
 const MAX_HISTORY = 50;
 
+type ViewRouterOptions = { syncUrl?: boolean };
+
+type BrowserEntry = {
+  scope: string;
+  hash: string;
+  session: string;
+  position: number;
+  previous: string[];
+};
+
+type BrowserState = { opendingView?: BrowserEntry };
+
+function isWorkspacePath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, '') !== '/quick-entry' && !pathname.startsWith('/invite/');
+}
+
+function browserScope({ pathname, search }: Location): string {
+  return pathname + search;
+}
+
+function readBrowserEntry(browser: Window): BrowserEntry | undefined {
+  const entry = (browser.history.state as BrowserState | null)?.opendingView;
+  if (entry?.scope === browserScope(browser.location) && entry.hash === browser.location.hash
+    && typeof entry.session === 'string' && Number.isInteger(entry.position)
+    && Array.isArray(entry.previous) && entry.previous.every((hash) => typeof hash === 'string')) {
+    return entry;
+  }
+}
+
+function routeOrToday(hash: string): AppRoute {
+  return parseRouteFromHash(hash) ?? { kind: 'today' };
+}
+
+export function routeToHash(route: AppRoute): string {
+  switch (route.kind) {
+    case 'area':
+    case 'project':
+      return `#/${route.kind}/${encodeURIComponent(route.id)}`;
+    case 'global-tag':
+      return `#/tag/${encodeURIComponent(route.tag)}`;
+    default:
+      return `#/${route.kind}`;
+  }
+}
+
+export function parseRouteFromHash(hash: string): AppRoute | null {
+  if (!hash.startsWith('#/')) return null;
+  const [kind, value, ...extra] = hash.slice(2).split('/');
+  switch (kind) {
+    case 'inbox':
+    case 'today':
+    case 'upcoming':
+    case 'anytime':
+    case 'someday':
+    case 'logbook':
+    case 'trash':
+    case 'tomorrow':
+    case 'deadlines':
+    case 'repeating':
+    case 'all-projects':
+    case 'logged-projects':
+      return value === undefined ? { kind } : null;
+    case 'area':
+    case 'project':
+    case 'tag':
+      if (!value || extra.length || !/^[\w.!~*'()%-]+$/.test(value)) return null;
+      try {
+        const decoded = decodeURIComponent(value);
+        return kind === 'tag' ? { kind: 'global-tag', tag: decoded } : { kind, id: decoded };
+      } catch {
+        return null;
+      }
+    default:
+      return null;
+  }
+}
+
 export function normalizeRoute(input: RouteShorthand): AppRoute {
   if (typeof input === 'string') {
     return { kind: input };
@@ -111,20 +188,99 @@ export class ViewRouter {
   );
   currentKey = $derived(routeKey(this.current));
 
-  constructor(initial: AppRoute = { kind: 'today' }) {
+  #syncUrl: boolean;
+  #browser: Window | null = null;
+  #entry: BrowserEntry | undefined;
+  #session = '';
+
+  constructor(initial: AppRoute = { kind: 'today' }, { syncUrl = false }: ViewRouterOptions = {}) {
     this.current = initial;
+    this.#syncUrl = syncUrl;
+    this.#startBrowserSync();
   }
 
+  #startBrowserSync(): void {
+    if (this.#browser || !this.#syncUrl || typeof window === 'undefined'
+      || !isWorkspacePath(window.location.pathname)
+      || typeof window.history?.pushState !== 'function'
+      || typeof window.history.replaceState !== 'function') return;
+
+    this.#browser = window;
+    this.#session = readBrowserEntry(window)?.session ?? Math.random().toString(36);
+    this.#syncFromBrowser();
+    window.addEventListener('popstate', this.#syncFromBrowser);
+    window.addEventListener('hashchange', this.#syncFromBrowser);
+  }
+
+  #activeBrowser(): Window | null {
+    return this.#browser && isWorkspacePath(this.#browser.location.pathname) ? this.#browser : null;
+  }
+
+  #applyBrowserEntry(entry: BrowserEntry): void {
+    this.#entry = entry;
+    this.history = entry.previous.map(routeOrToday);
+    this.current = routeOrToday(entry.hash);
+  }
+
+  #replaceBrowserEntry(browser: Window, entry: BrowserEntry, hash?: string): void {
+    const state = { ...(browser.history.state as BrowserState | null), opendingView: entry };
+    browser.history.replaceState(state, '', hash);
+    this.#applyBrowserEntry(readBrowserEntry(browser) ?? entry);
+  }
+
+  #syncFromBrowser = (): void => {
+    const browser = this.#activeBrowser();
+    if (!browser) return;
+    const saved = readBrowserEntry(browser);
+    if (saved?.session === this.#session) {
+      if (saved !== this.#entry) this.#applyBrowserEntry(saved);
+      return;
+    }
+    const scope = browserScope(browser.location);
+    const position = browser.history.length;
+    const last = this.#entry;
+    // A raw fragment link can add an entry (and truncate Forward) without our state.
+    // Anchor unknown traversals rather than assuming a previous view exists.
+    let previous: string[] = [];
+    if (!saved && last?.scope === scope) {
+      if (position === last.position + 1) previous = [...last.previous, last.hash].slice(-MAX_HISTORY);
+      if (position === last.position) previous = last.previous;
+    }
+    this.#replaceBrowserEntry(browser, {
+      scope, hash: browser.location.hash, session: this.#session,
+      position: saved?.position ?? position, previous,
+    });
+  };
+
   navigate(target: RouteShorthand): void {
+    // Invitation handling can return to the workspace before the first navigation.
+    this.#startBrowserSync();
+    const browser = this.#activeBrowser();
+    if (browser) this.#syncFromBrowser();
     const next = normalizeRoute(target);
     if (routeKey(next) === routeKey(this.current)) {
       return;
     }
-    const nextHistory = [...this.history, this.current];
-    if (nextHistory.length > MAX_HISTORY) {
-      nextHistory.splice(0, nextHistory.length - MAX_HISTORY);
+    if (browser && this.#entry) {
+      const last = this.#entry;
+      const entry = {
+        ...last,
+        hash: routeToHash(next),
+        position: last.position + 1,
+        previous: [...last.previous, last.hash].slice(-MAX_HISTORY),
+      };
+      const state = { opendingView: entry };
+      browser.history.pushState(state, '', entry.hash);
+      // An untracked traversal may have left Forward entries, so correct the
+      // position using the new history length once that branch is truncated.
+      if (entry.position !== browser.history.length) {
+        entry.position = browser.history.length;
+        browser.history.replaceState(state, '');
+      }
+      this.#applyBrowserEntry(readBrowserEntry(browser) ?? entry);
+      return;
     }
-    this.history = nextHistory;
+    this.history = [...this.history, this.current].slice(-MAX_HISTORY);
     this.current = next;
   }
 
@@ -143,8 +299,14 @@ export class ViewRouter {
   }
 
   back(): boolean {
+    const browser = this.#activeBrowser();
+    if (browser) this.#syncFromBrowser();
     if (this.history.length === 0) {
       return false;
+    }
+    if (browser) {
+      browser.history.back();
+      return true;
     }
     const prev = this.history[this.history.length - 1];
     if (!prev) {
@@ -169,14 +331,39 @@ export class ViewRouter {
   }
 
   reset(initial: AppRoute = { kind: 'today' }): void {
-    this.current = initial;
-    this.history = [];
+    const browser = this.#activeBrowser();
+    if (browser) {
+      // Older entries remain reachable through native history, but no longer
+      // contribute to the view's Back stack after a reset.
+      this.#session = Math.random().toString(36);
+      const entry = {
+        scope: browserScope(browser.location),
+        hash: routeToHash(initial),
+        session: this.#session,
+        position: readBrowserEntry(browser)?.position ?? browser.history.length,
+        previous: [],
+      };
+      this.#replaceBrowserEntry(browser, entry, entry.hash);
+    } else {
+      this.current = initial;
+      this.history = [];
+    }
     this.focusMode = false;
+  }
+
+  destroy(): void {
+    this.#browser?.removeEventListener('popstate', this.#syncFromBrowser);
+    this.#browser?.removeEventListener('hashchange', this.#syncFromBrowser);
+    this.#browser = null;
+    this.#entry = undefined;
+    this.#syncUrl = false;
   }
 }
 
-export function createViewRouter(initial: AppRoute = { kind: 'today' }): ViewRouter {
-  return new ViewRouter(initial);
+export function createViewRouter(
+  initial: AppRoute = { kind: 'today' }, options?: ViewRouterOptions,
+): ViewRouter {
+  return new ViewRouter(initial, options);
 }
 
-export const viewRouter = createViewRouter();
+export const viewRouter = createViewRouter(undefined, { syncUrl: true });
