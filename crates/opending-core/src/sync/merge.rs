@@ -1721,6 +1721,13 @@ fn apply_action_field_merge(
                         tombstone_hlc: stamp.hlc(),
                     },
                 );
+                for links in state.workspace.heading_trash_links.values_mut() {
+                    links.retain(|&id| id != *task_id);
+                }
+                state
+                    .workspace
+                    .heading_trash_links
+                    .retain(|_, ids| !ids.is_empty());
             }
             state.apply_task_updated_meta(&mut task, stamp, actor);
             state.workspace.tasks.insert(*task_id, task);
@@ -2645,28 +2652,41 @@ fn apply_action_field_merge(
                     },
                 );
 
-                let open_task_ids: Vec<TaskId> = state
+                let mut child_task_ids: Vec<TaskId> = state
                     .workspace
                     .tasks
                     .values()
                     .filter(|t| {
-                        !t.is_trashed()
-                            && !t.is_logged()
-                            && t.lifecycle.is_open()
-                            && matches!(
-                                t.parent,
-                                Some(TaskParent::Project {
-                                    heading_id: Some(h),
-                                    ..
-                                }) if h == *heading_id
-                            )
+                        let tu = Uuid::from(t.id);
+                        let under_heading = matches!(
+                            t.parent,
+                            Some(TaskParent::Project {
+                                heading_id: Some(h),
+                                ..
+                            }) if h == *heading_id
+                        );
+                        if !under_heading {
+                            return false;
+                        }
+                        let parent_newer = state
+                            .current_stamp(EntityKind::Task, tu, FieldKey::Parent)
+                            .is_some_and(|s| s > stamp);
+                        if parent_newer {
+                            return false;
+                        }
+                        let logged_before_or_at_stamp = t.is_logged()
+                            && !state
+                                .current_stamp(EntityKind::Task, tu, FieldKey::LoggedAt)
+                                .is_some_and(|s| s > stamp);
+                        !logged_before_or_at_stamp
                     })
                     .map(|t| t.id)
                     .collect();
+                child_task_ids.sort();
 
                 if *trash_open_tasks {
                     let mut cascaded = Vec::new();
-                    for tid in open_task_ids {
+                    for tid in child_task_ids {
                         let tu = Uuid::from(tid);
                         if state.lww_wins(EntityKind::Task, tu, FieldKey::TrashedAt, stamp)
                             && let Some(mut task) = state.workspace.tasks.get(&tid).cloned()
@@ -2685,20 +2705,17 @@ fn apply_action_field_merge(
                             cascaded.push(tid);
                         }
                     }
-                    if !cascaded.is_empty() {
-                        let entry = state
+                    if cascaded.is_empty() {
+                        state.workspace.heading_trash_links.remove(heading_id);
+                    } else {
+                        state
                             .workspace
                             .heading_trash_links
-                            .entry(*heading_id)
-                            .or_default();
-                        for tid in cascaded {
-                            if !entry.contains(&tid) {
-                                entry.push(tid);
-                            }
-                        }
+                            .insert(*heading_id, cascaded);
                     }
                 } else {
-                    for tid in open_task_ids {
+                    state.workspace.heading_trash_links.remove(heading_id);
+                    for tid in child_task_ids {
                         let tu = Uuid::from(tid);
                         if state.lww_wins(EntityKind::Task, tu, FieldKey::Parent, stamp)
                             && let Some(mut task) = state.workspace.tasks.get(&tid).cloned()
