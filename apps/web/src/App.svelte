@@ -1,3 +1,27 @@
+<script module lang="ts">
+  import { wrapEngineWithQuotaMonitor } from './features/pwa';
+  import { createEngineClient, type Snapshot } from './lib/engine';
+  import { readBootstrapRemoteSyncConfig, syncRuntime } from './lib/sync';
+
+  type EnginePreview = { snapshot: Snapshot; userId: string };
+
+  export function startEngineBoot() {
+    const client = syncRuntime.wrapEngine(wrapEngineWithQuotaMonitor(createEngineClient()));
+    const bootstrapSync = readBootstrapRemoteSyncConfig();
+    let resolvePreview!: (value: EnginePreview | null) => void;
+    const preview = new Promise<EnginePreview | null>((resolve) => {
+      resolvePreview = resolve;
+    });
+    const ready = client.init({
+      userId: bootstrapSync?.userId || undefined,
+      onHydratedSnapshot: (snapshot, userId) => resolvePreview({ snapshot, userId }),
+    });
+    // Tauri has no IDB preview. Also observe failures before the app mounts.
+    void ready.then(() => resolvePreview(null), () => resolvePreview(null));
+    return { client, bootstrapSync, preview, ready };
+  }
+</script>
+
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from 'svelte';
   import { clearAllFieldDrafts, createScopedSaveQueue, setDraftScope } from './lib/drafts';
@@ -57,7 +81,6 @@
     registerServiceWorker,
     StorageQuotaBanner,
     unregisterServiceWorkers,
-    wrapEngineWithQuotaMonitor,
     type SwController,
   } from './features/pwa';
   import { Sidebar, type SidebarAuthAccount, type SidebarDropTarget } from './features/sidebar';
@@ -163,7 +186,6 @@
   } from './features/sharing';
   import {
     createEmptySnapshot,
-    createEngineClient,
     localTodayIso,
     type Area,
     type DomainAction,
@@ -172,7 +194,6 @@
     type PlanningBucket,
     type ProcessingState,
     type Project,
-    type Snapshot,
     type Task,
     type TaskParent,
     type UserTaskPlan,
@@ -181,7 +202,7 @@
   } from './lib/engine';
   import Icon from './lib/icons/Icon.svelte';
   import type { IconName } from './lib/icons/icons';
-  import { readBootstrapRemoteSyncConfig, syncRuntime, type SyncState } from './lib/sync';
+  import type { SyncState } from './lib/sync';
   import {
     canTriggerNewBelowSelection,
     createDesktopKeyAdapter,
@@ -218,6 +239,7 @@
   }
 
   interface Props {
+    takeBrowserBoot?: () => ReturnType<typeof startEngineBoot> | undefined;
     /** Extension slot for M1-6 interactive task row / inline editor */
     taskRow?: Snippet<[TaskRowContext]>;
     /** Extension slot for M1-7 inline checklist peek underneath TaskRow */
@@ -237,6 +259,7 @@
   }
 
   let {
+    takeBrowserBoot,
     taskRow,
     checklistPeek,
     checklistSlot,
@@ -299,6 +322,10 @@
 
   let engineClient = $state<EngineClient | null>(null);
   let engineReady = $state(false);
+  let initialHydrated = $state(false);
+  let showBootSkeleton = $state(false);
+  let snapshotUserId = '';
+  let snapshotRequest = 0;
   let engineError = $state<string | null>(null);
   let engineUserId = $state('');
   let hasBootstrapSyncOverride = $state(false);
@@ -493,13 +520,8 @@
 
   $effect(() => {
     const uid = activeUserId;
-    const ready = engineReady;
-    if (ready && uid) {
-      untrack(() => {
-        if (engineClient) {
-          void refreshSnapshot();
-        }
-      });
+    if (engineReady && uid !== snapshotUserId) {
+      untrack(() => void refreshSnapshot());
     }
   });
 
@@ -1342,17 +1364,7 @@
     navigateTo({ kind: view as BuiltInViewKind });
   }
 
-  async function refreshSnapshot(): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const [viewSnap, exportedJson] = await Promise.all([
-      engineClient.queryView({
-        view: 'all',
-        today: todayIso,
-        user_id: activeUserId || undefined,
-      }),
-      engineClient.exportJson(),
-    ]);
-    const full = JSON.parse(exportedJson) as Snapshot;
+  function applySnapshot(full: Snapshot): void {
     allTasks = [...full.tasks].sort(
       (a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
@@ -1365,8 +1377,24 @@
     allOrderEntries = full.order_entries ?? [];
     allReminders = extractReminders(full.reminders);
     allRepeatTemplates = extractRepeatTemplates(full.repeat_templates);
+  }
+
+  async function updateSnapshot(client: EngineClient, countsOnly = false): Promise<void> {
+    const request = ++snapshotRequest;
+    const uid = activeUserId;
+    const [viewSnap, exportedJson] = await Promise.all([
+      client.queryView({ view: 'all', today: todayIso, user_id: uid || undefined }),
+      countsOnly ? null : client.exportJson(),
+    ]);
+    if (request !== snapshotRequest) return;
+    if (exportedJson !== null) applySnapshot(JSON.parse(exportedJson) as Snapshot);
     engineCounts = viewSnap.counts;
+    snapshotUserId = uid;
     bumpUndo();
+  }
+
+  async function refreshSnapshot(): Promise<void> {
+    if (engineClient && engineReady) await updateSnapshot(engineClient);
   }
 
   function openShareForProject(project: Project, anchor: HTMLElement | null): void {
@@ -4561,25 +4589,49 @@
         }
       },
     );
-    const client = syncRuntime.wrapEngine(wrapEngineWithQuotaMonitor(createEngineClient()));
-    engineClient = client;
+    const { client, bootstrapSync, preview, ready } = takeBrowserBoot?.() ?? startEngineBoot();
+    hasBootstrapSyncOverride = bootstrapSync !== null;
+    const skeletonTimer = window.setTimeout(() => {
+      showBootSkeleton = !initialHydrated && !engineError;
+    }, 120);
 
     void (async () => {
       try {
-        const bootstrapSync = readBootstrapRemoteSyncConfig();
-        hasBootstrapSyncOverride = bootstrapSync !== null;
-        await client.init(bootstrapSync?.userId ? { userId: bootstrapSync.userId } : undefined);
+        const [, previewApplied] = await Promise.all([
+          ready,
+          preview.then((value) => {
+            if (disposed || !value) return false;
+            engineUserId = value.userId;
+            applySnapshot(value.snapshot);
+            initialHydrated = true;
+            window.clearTimeout(skeletonTimer);
+            return true;
+          }),
+        ]);
         if (disposed) {
+          // The sync wrapper may have opened its outbox after the initial close.
           await client.close();
           return;
         }
         engineUserId = client.getUserId();
-        engineReady = true;
-        engineError = null;
+        let changedDuringBoot = false;
         unsubscribeEngine = client.subscribe(() => {
-          void refreshSnapshot();
+          if (engineReady) void refreshSnapshot();
+          else changedDuringBoot = true;
         });
-        await refreshSnapshot();
+        // Use the IDB snapshot unless an engine event invalidates it during boot.
+        let countsOnly = previewApplied;
+        do {
+          if (changedDuringBoot) countsOnly = false;
+          changedDuringBoot = false;
+          await updateSnapshot(client, countsOnly);
+          if (disposed) return;
+        } while (changedDuringBoot || snapshotUserId !== activeUserId);
+
+        initialHydrated = true;
+        engineError = null;
+        engineClient = client;
+        engineReady = true;
         if (desktopRuntime && !disposed) {
           await tauriDeepLinkListenReady;
           while (!disposed) {
@@ -4603,11 +4655,15 @@
         if (!disposed) {
           engineError = err instanceof Error ? err.message : String(err);
         }
+      } finally {
+        window.clearTimeout(skeletonTimer);
       }
     })();
 
     return () => {
       disposed = true;
+      snapshotRequest += 1;
+      window.clearTimeout(skeletonTimer);
       window.removeEventListener('opending:deeplink', handleDeepLinkDomEvent);
       unlistenTauriDeepLink?.();
       window.removeEventListener('popstate', handlePopState);
@@ -5073,7 +5129,7 @@
             />
           {/if}
 
-          {#if activeRoute.kind === 'upcoming'}
+          {#if initialHydrated && activeRoute.kind === 'upcoming'}
             <MobileUpcomingStrip
               {todayIso}
               tasks={activeViewTasks}
@@ -5097,6 +5153,12 @@
             backLabel={`Back to ${activeTitle}`}
             onBack={() => (shortcutsHubOpen = false)}
           />
+        {:else if !initialHydrated}
+          {#if showBootSkeleton && !engineError}
+            <div class="boot-skeleton" role="status">
+              <span>Loading workspace…</span>
+            </div>
+          {/if}
         {:else if tagManagerOpen}
           <TagManagerView
             tags={allTags}
@@ -5906,6 +5968,36 @@
   .surface-meta {
     font-size: 11.5px;
     color: var(--muted);
+  }
+
+  .boot-skeleton {
+    display: grid;
+    gap: 16px;
+    padding: 12px 0;
+    position: relative;
+  }
+
+  .boot-skeleton::before,
+  .boot-skeleton::after {
+    content: '';
+    display: block;
+    border-radius: 4px;
+    background: var(--line);
+  }
+
+  .boot-skeleton::before {
+    width: 7rem;
+    height: 14px;
+  }
+
+  .boot-skeleton::after {
+    width: min(60%, 14rem);
+    height: 8px;
+  }
+
+  .boot-skeleton span {
+    position: absolute;
+    clip-path: inset(50%);
   }
 
   .engine-error {

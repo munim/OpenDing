@@ -511,6 +511,8 @@ export interface EngineInitConfig {
   userId?: string;
   /** Optional actor type (defaults to `'human'`). */
   actorType?: ActorType;
+  /** Optional read-only IndexedDB preview, delivered before the browser engine is ready. */
+  onHydratedSnapshot?: (snapshot: Snapshot, userId: string) => void;
 }
 
 export interface DispatchOptions {
