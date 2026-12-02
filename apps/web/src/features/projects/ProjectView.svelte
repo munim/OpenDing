@@ -68,7 +68,6 @@
     type TagEntity,
     type TaskRowContext,
   } from '../views/model';
-  import InlineTaskComposer from '../views/InlineTaskComposer.svelte';
   import type { ShareRole } from '../sharing';
   import {
     computeProjectHealth,
@@ -101,13 +100,8 @@
     userId?: string;
     draftScope?: string;
     engineClient?: EngineClient | null;
-    inlineCreateOpen?: boolean;
-    onCreateInlineTask?: (
-      title: string,
-      headingId?: string | null,
-    ) => Promise<boolean | void> | boolean | void;
-    onOpenInlineCreate?: () => void;
-    onCloseInlineCreate?: () => void;
+    addHeadingSignal?: number;
+    onAddHeadingHandled?: () => void;
     onMutated?: () => void | Promise<void>;
     canEditProject?: (projectId: string) => boolean;
     onSaveProjectTitle?: (
@@ -152,10 +146,8 @@
     userId,
     draftScope,
     engineClient = null,
-    inlineCreateOpen,
-    onCreateInlineTask,
-    onOpenInlineCreate,
-    onCloseInlineCreate,
+    addHeadingSignal = 0,
+    onAddHeadingHandled,
     onMutated,
     canEditProject,
     onSaveProjectTitle,
@@ -249,8 +241,7 @@
   let addingHeading = $state(false);
   let newHeadingTitle = $state('');
   let headingInputEl = $state<HTMLInputElement | null>(null);
-  let localInlineOpen = $state(false);
-  let inlineHeadingId = $state<string | null>(null);
+  let lastAddHeadingSignal = untrack(() => addHeadingSignal);
 
   let renamingHeadingId = $state<string | null>(null);
   let renameHeadingDraft = $state('');
@@ -349,8 +340,6 @@
       hasLiveTitleEdit = false;
       hasLiveNotesEdit = false;
       addingHeading = false;
-      localInlineOpen = false;
-      inlineHeadingId = null;
       renamingHeadingId = null;
       renameHeadingDraft = '';
       renameHeadingBaseline = '';
@@ -391,8 +380,6 @@
       hasLiveNotesEdit = false;
       emitEndEditing();
       addingHeading = false;
-      localInlineOpen = false;
-      inlineHeadingId = null;
       renamingHeadingId = null;
       renameHeadingDraft = '';
       renameHeadingBaseline = '';
@@ -575,87 +562,19 @@
     Boolean(activeProject?.deadline && activeProject.deadline < todayIso),
   );
   const isReadOnly = $derived(shareRole === 'viewer');
-  const canCreateInline = $derived(
-    !isReadOnly && Boolean(activeProject) && Boolean(onCreateInlineTask || engineClient),
-  );
-  const isInlineCreateOpen = $derived(
-    canCreateInline && (inlineCreateOpen !== undefined ? inlineCreateOpen : localInlineOpen),
-  );
 
   $effect(() => {
-    if (inlineCreateOpen) {
-      inlineHeadingId = null;
+    const sig = addHeadingSignal;
+    if (sig <= 0) {
+      lastAddHeadingSignal = 0;
+      return;
+    }
+    if (sig !== lastAddHeadingSignal) {
+      lastAddHeadingSignal = sig;
+      void openInlineHeadingCreator();
+      onAddHeadingHandled?.();
     }
   });
-
-  function openInlineCreate(): void {
-    if (!canCreateInline) return;
-    inlineHeadingId = null;
-    if (inlineCreateOpen === undefined) {
-      localInlineOpen = true;
-    }
-    onOpenInlineCreate?.();
-  }
-
-  function closeInlineCreate(): void {
-    if (inlineCreateOpen === undefined) {
-      localInlineOpen = false;
-    }
-    onCloseInlineCreate?.();
-  }
-
-  function openHeadingInlineCreate(headingId: string): void {
-    if (!canCreateInline) return;
-    if (inlineCreateOpen === undefined) {
-      localInlineOpen = false;
-    } else if (inlineCreateOpen) {
-      onCloseInlineCreate?.();
-    }
-    inlineHeadingId = headingId;
-  }
-
-  function closeHeadingInlineCreate(headingId: string): void {
-    if (inlineHeadingId === headingId) {
-      inlineHeadingId = null;
-    }
-  }
-
-  async function handleCreateInlineTask(
-    title: string,
-    headingId: string | null = null,
-  ): Promise<boolean> {
-    if (isReadOnly || !activeProject) return false;
-    if (onCreateInlineTask) {
-      const result = await onCreateInlineTask(title, headingId);
-      return result !== false;
-    }
-    if (!engineClient) return false;
-    try {
-      await engineClient.dispatch({
-        type: 'create_task',
-        task_id: generateUuid(),
-        title,
-        notes: '',
-        processing: 'processed',
-        parent: {
-          project: {
-            project_id: activeProject.id,
-            heading_id: headingId,
-          },
-        },
-        deadline: null,
-        effort_minutes: null,
-        assignee_id: null,
-        source_url: null,
-        tag_ids: [],
-      });
-      await onMutated?.();
-      return true;
-    } catch (err) {
-      toast.show(`Create task failed: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
-    }
-  }
   let taskDragActive = $state(isTaskDragActive());
   const showHeadingDropPrompt = $derived(!isReadOnly && taskDragActive);
   const hasUncommittedLocalEdit = $derived.by(() => {
@@ -1280,6 +1199,7 @@
     addingHeading = true;
     newHeadingTitle = '';
     await tick();
+    headingInputEl?.scrollIntoView?.({ block: 'nearest' });
     headingInputEl?.focus();
   }
 
@@ -1352,9 +1272,6 @@
     if (isReadOnly) return;
     if (renamingHeadingId === heading.id) {
       renamingHeadingId = null;
-    }
-    if (inlineHeadingId === heading.id) {
-      inlineHeadingId = null;
     }
     try {
       const dispatched = await dispatchArchiveHeading(engineClient, heading.id);
@@ -1898,17 +1815,6 @@
         <div class="proj-more-wrap">
           <button
             type="button"
-            class="proj-pill proj-add-heading-pill"
-            data-testid="proj-add-heading-inline"
-            title="Insert section heading inline"
-            onclick={() => void openInlineHeadingCreator()}
-          >
-            <Icon name="plus" size={12.5} />
-            <span>Heading</span>
-          </button>
-
-          <button
-            type="button"
             class="proj-more-btn"
             class:is-open={moreMenuOpen}
             data-testid="proj-more-btn"
@@ -2074,32 +1980,6 @@
     </div>
   {/if}
 
-  {#if canCreateInline}
-    <div class="inline-create-slot">
-      {#if isInlineCreateOpen}
-        <InlineTaskComposer
-          open={true}
-          placeholder={activeProject ? `New to-do in ${activeProject.title}…` : 'New project to-do…'}
-          ariaLabel={activeProject ? `New to-do in ${activeProject.title}` : 'New project to-do'}
-          testId="project-inline-composer"
-          disabled={isReadOnly}
-          onCreate={(title) => handleCreateInlineTask(title, null)}
-          onClose={closeInlineCreate}
-        />
-      {:else}
-        <button
-          type="button"
-          class="inline-create-trigger"
-          data-testid="project-inline-create-btn"
-          onclick={openInlineCreate}
-        >
-          <Icon name="plus" size={14} />
-          <span>New To-Do</span>
-        </button>
-      {/if}
-    </div>
-  {/if}
-
   {#each projectHeadings as heading (heading.id)}
     {@const hTasks = projectActiveNow.filter((t) => getTaskHeadingId(t) === heading.id)}
     {@const headingCanDrag = !isReadOnly && renamingHeadingId !== heading.id}
@@ -2188,34 +2068,23 @@
 
         {#if !isReadOnly}
           <div class="proj-sec-actions">
-            {#if canCreateInline}
-              <button
-                type="button"
-                class="heading-add-task-btn"
-                class:active={inlineHeadingId === heading.id}
-                data-no-drag="true"
-                data-testid={`heading-add-task-${heading.id}`}
-                title={`New to-do under ${heading.title}`}
-                aria-label={`New to-do under ${heading.title}`}
-                onclick={() => openHeadingInlineCreate(heading.id)}
-              >
-                <Icon name="plus" size={13.5} />
-              </button>
-            {/if}
             <button
               type="button"
               class="archive-heading-btn"
               data-archive-heading={heading.id}
+              data-no-drag="true"
               data-testid={`archive-heading-${heading.id}`}
+              title="Archive heading"
+              aria-label={`Archive heading ${heading.title}`}
               onclick={() => void handleArchiveHeading(heading)}
             >
-              Archive heading
+              <Icon name="archive-box" size={14} />
             </button>
           </div>
         {/if}
       </div>
 
-      {#if hTasks.length === 0 && (inlineHeadingId !== heading.id || showHeadingDropPrompt)}
+      {#if hTasks.length === 0}
         <p
           class="quiet-hint"
           class:heading-drop-ready={showHeadingDropPrompt}
@@ -2223,7 +2092,7 @@
         >
           {showHeadingDropPrompt ? 'Drop here' : 'No active tasks under this heading.'}
         </p>
-      {:else if hTasks.length > 0}
+      {:else}
         <ul class="spine-list">
           {#each hTasks as task (task.id)}
             {@const ctx = buildContext(task)}
@@ -2244,20 +2113,6 @@
             {/if}
           {/each}
         </ul>
-      {/if}
-
-      {#if canCreateInline && inlineHeadingId === heading.id}
-        <div class="inline-create-slot heading-inline-slot">
-          <InlineTaskComposer
-            open={true}
-            placeholder={`New to-do under ${heading.title}…`}
-            ariaLabel={`New to-do under ${heading.title}`}
-            testId={`heading-inline-composer-${heading.id}`}
-            disabled={isReadOnly}
-            onCreate={(title) => handleCreateInlineTask(title, heading.id)}
-            onClose={() => closeHeadingInlineCreate(heading.id)}
-          />
-        </div>
       {/if}
     </div>
   {/each}
@@ -2304,14 +2159,28 @@
     <div class="disclosure-wrap" data-testid="project-logged-section">
       <button
         type="button"
-        class="disclosure-btn"
+        class="disclosure-btn icon-disclosure-btn"
         data-testid="toggle-logged"
         aria-expanded={showLogged}
         onclick={() => (showLogged = !showLogged)}
       >
-        {showLogged
-          ? `▾ Hide logged (${projectLoggedTasks.length})`
-          : `▸ Show ${projectLoggedTasks.length} logged`}
+        <svg
+          class="disclosure-chevron"
+          class:is-open={showLogged}
+          width="12"
+          height="12"
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m4.5 2.5 3.5 3.5-3.5 3.5" />
+        </svg>
+        <Icon name="check-circle" size={14} />
+        <span>Logged items ({projectLoggedTasks.length})</span>
       </button>
       {#if showLogged}
         <ul class="spine-list" data-testid="project-logged-list">
@@ -2342,13 +2211,13 @@
     <div class="disclosure-wrap archived-headings-wrap" data-testid="project-archived-headings-section">
       <button
         type="button"
-        class="disclosure-btn archived-disclosure-btn"
+        class="disclosure-btn icon-disclosure-btn"
         data-testid="toggle-archived-headings"
         aria-expanded={showArchivedHeadings}
         onclick={() => (showArchivedHeadings = !showArchivedHeadings)}
       >
         <svg
-          class="archived-chevron"
+          class="disclosure-chevron"
           class:is-open={showArchivedHeadings}
           width="12"
           height="12"
@@ -3096,41 +2965,14 @@
     flex: none;
   }
 
-  button.heading-add-task-btn {
+  .archive-heading-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 24px;
-    height: 24px;
+    width: 26px;
+    height: 26px;
     padding: 0;
-    border-radius: 6px;
     color: var(--muted);
-    opacity: 0.55;
-    transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
-  }
-
-  .proj-sec-head:hover button.heading-add-task-btn,
-  .proj-sec-head:focus-within button.heading-add-task-btn,
-  button.heading-add-task-btn:focus-visible,
-  button.heading-add-task-btn.active {
-    opacity: 1;
-  }
-
-  button.heading-add-task-btn:hover:not(:disabled) {
-    color: var(--ink);
-    background: var(--row-hover);
-  }
-
-  button.heading-add-task-btn.active {
-    color: var(--accent);
-    background: var(--accent-soft);
-  }
-
-  .archive-heading-btn {
-    font-size: 12px;
-    font-weight: 540;
-    color: var(--muted);
-    padding: 2px 7px;
     border-radius: 6px;
     opacity: 0;
     transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
@@ -3147,29 +2989,9 @@
     background: var(--danger-soft);
   }
 
-  .inline-create-slot {
-    margin-top: 8px;
-  }
-
-  .heading-inline-slot {
-    margin-top: 4px;
-  }
-
-  button.inline-create-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 5px 8px 5px 2px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--muted);
-    transition: background 0.12s ease, color 0.12s ease;
-  }
-
-  button.inline-create-trigger:hover:not(:disabled) {
-    background: var(--row-hover);
-    color: var(--ink);
+  button.archive-heading-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .disclosure-wrap {
@@ -3181,29 +3003,37 @@
     font-weight: 560;
     color: var(--muted);
     padding: 4px 8px;
+    border-radius: 7px;
+    transition: background 0.12s ease, color 0.12s ease;
   }
 
   .disclosure-btn:hover {
     color: var(--ink);
   }
 
-  button.archived-disclosure-btn {
+  button.icon-disclosure-btn {
     display: inline-flex;
     align-items: center;
     gap: 6px;
   }
 
-  button.archived-disclosure-btn:hover:not(:disabled) {
+  button.icon-disclosure-btn:hover:not(:disabled) {
     color: var(--ink);
     background: var(--row-hover);
   }
 
-  .archived-chevron {
+  button.icon-disclosure-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    color: var(--ink);
+  }
+
+  .disclosure-chevron {
     flex: none;
     transition: transform 0.14s ease;
   }
 
-  .archived-chevron.is-open {
+  .disclosure-chevron.is-open {
     transform: rotate(90deg);
   }
 
@@ -3455,7 +3285,9 @@
     }
 
     .archive-heading-btn {
-      display: none;
+      width: 32px;
+      height: 32px;
+      opacity: 1;
     }
   }
 </style>

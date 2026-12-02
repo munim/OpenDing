@@ -195,8 +195,14 @@ describe('ProjectView (v57)', () => {
     await fireEvent.click(screen.getByTestId('toggle-later'));
     expect(screen.getByTestId('project-later-list')).toHaveTextContent('Explore dark icons');
 
-    // Inline + Heading creator (zero <dialog>)
-    await fireEvent.click(screen.getByTestId('proj-add-heading-inline'));
+    // Duplicate inline + Heading pill and inline task creation triggers are removed
+    expect(screen.queryByTestId('proj-add-heading-inline')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('project-inline-create-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('heading-add-task-h1')).not.toBeInTheDocument();
+
+    // Add Heading via project overflow menu opens inline heading creator (zero <dialog>)
+    await fireEvent.click(screen.getByTestId('proj-more-btn'));
+    await fireEvent.click(screen.getByTestId('proj-menu-add-heading'));
     const headingInput = screen.getByTestId('inline-heading-input');
     await fireEvent.input(headingInput, { target: { value: 'Engineering' } });
     await fireEvent.submit(screen.getByTestId('inline-heading-form'));
@@ -1396,8 +1402,12 @@ describe('ProjectView (v57)', () => {
     expect(archivedTasksEl).not.toHaveTextContent('Trashed archived task');
     expect(archivedTasksEl).not.toHaveTextContent('Logged archived task');
 
-    // Logged task under archived heading stays in project Logged disclosure
-    await fireEvent.click(screen.getByTestId('toggle-logged'));
+    // Logged task under archived heading stays in project Logged disclosure with shared icon/chevron parity
+    const loggedToggle = screen.getByTestId('toggle-logged');
+    expect(loggedToggle).toHaveTextContent('Logged items (1)');
+    expect(loggedToggle.textContent).not.toMatch(/[▸▾]/);
+    await fireEvent.click(loggedToggle);
+    expect(loggedToggle).toHaveTextContent('Logged items (1)');
     const loggedList = screen.getByTestId('project-logged-list');
     expect(loggedList).toHaveTextContent('Logged archived task');
     expect(loggedList).not.toHaveTextContent('Trashed archived task');
@@ -1442,18 +1452,102 @@ describe('ProjectView (v57)', () => {
     toast.dismiss();
   });
 
-  it('supports consecutive Enter inline creation at project root and per-heading, retains focus, exits on Escape/empty, and blocks heading drag from + button', async () => {
-    const project = makeProject({ id: 'p-inline', title: 'Inline Launch' });
+  it('omits duplicate creation controls and opens inline heading creator via addHeadingSignal repeatedly without getting stuck', async () => {
+    const project = makeProject({ id: 'p-polish', title: 'Polished Launch' });
     const headings: HeadingEntity[] = [
-      { id: 'h-design', project_id: 'p-inline', title: 'Design', archived_at: null },
+      { id: 'h-design', project_id: 'p-polish', title: 'Design', archived_at: null },
     ];
     const { client, dispatched } = makeMockEngine();
-    const onMutated = vi.fn();
+    const onAddHeadingHandled = vi.fn();
+
+    const baseProps = {
+      project,
+      tasks: [] as Task[],
+      plans: [] as UserTaskPlan[],
+      projects: [project],
+      areas: [] as Area[],
+      tags: [] as TagEntity[],
+      headings,
+      todayIso: TODAY,
+      userId: 'u1',
+      engineClient: client,
+      onAddHeadingHandled,
+    };
+
+    const { rerender } = render(ProjectView, {
+      props: {
+        ...baseProps,
+        addHeadingSignal: 0,
+      },
+    });
+
+    // No duplicate header + Heading pill, inline + New To-Do, or per-heading + button
+    expect(screen.queryByTestId('proj-add-heading-inline')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('project-inline-create-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('project-inline-composer')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('heading-add-task-h-design')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('inline-heading-form')).not.toBeInTheDocument();
+
+    // Triggering addHeadingSignal (mobile MobileViewOptionsSheet / Shift+Cmd+N) opens & focuses inline heading creator
+    await rerender({ ...baseProps, addHeadingSignal: 1 });
+    const input1 = screen.getByTestId('inline-heading-input') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(input1));
+    expect(onAddHeadingHandled).toHaveBeenCalledTimes(1);
+
+    // Caller resets signal to 0; user cancels; re-triggering signal to 1 reopens cleanly
+    await rerender({ ...baseProps, addHeadingSignal: 0 });
+    await fireEvent.click(screen.getByTestId('inline-heading-cancel'));
+    expect(screen.queryByTestId('inline-heading-form')).not.toBeInTheDocument();
+
+    await rerender({ ...baseProps, addHeadingSignal: 1 });
+    const input2 = screen.getByTestId('inline-heading-input') as HTMLInputElement;
+    await waitFor(() => expect(document.activeElement).toBe(input2));
+    expect(onAddHeadingHandled).toHaveBeenCalledTimes(2);
+
+    await fireEvent.input(input2, { target: { value: 'Mobile Section' } });
+    await fireEvent.submit(screen.getByTestId('inline-heading-form'));
+    expect(
+      dispatched.some(
+        (a) =>
+          (a as unknown as { type: string; title?: string }).type === 'create_heading' &&
+          (a as unknown as { title?: string }).title === 'Mobile Section',
+      ),
+    ).toBe(true);
+
+    // Viewer read-only mode ignores addHeadingSignal
+    await rerender({ ...baseProps, addHeadingSignal: 0, shareRole: 'viewer' });
+    await rerender({ ...baseProps, addHeadingSignal: 1, shareRole: 'viewer' });
+    expect(screen.queryByTestId('inline-heading-form')).not.toBeInTheDocument();
+  });
+
+  it('gives Logged items (N) and Archived headings (N) matching chevron/icon disclosures and renders compact archive-box icon button on active headings', async () => {
+    const project = makeProject({ id: 'p-parity', title: 'Parity Check' });
+    const headings: HeadingEntity[] = [
+      { id: 'h-open', project_id: 'p-parity', title: 'Execution', archived_at: null },
+      { id: 'h-done', project_id: 'p-parity', title: 'Legacy', archived_at: 1000 },
+    ];
+    const tasks: Task[] = [
+      makeTask({
+        id: 't-logged-1',
+        title: 'Shipped feature',
+        parent: { project: { project_id: 'p-parity', heading_id: null } },
+        lifecycle: { status: 'completed', at: 500 },
+        logged_at: 600,
+      }),
+      makeTask({
+        id: 't-logged-2',
+        title: 'Retired flag',
+        parent: { project: { project_id: 'p-parity', heading_id: null } },
+        lifecycle: { status: 'canceled', at: 700 },
+        logged_at: 800,
+      }),
+    ];
+    const { client } = makeMockEngine();
 
     render(ProjectView, {
       props: {
         project,
-        tasks: [],
+        tasks,
         plans: [],
         projects: [project],
         areas: [],
@@ -1462,167 +1556,41 @@ describe('ProjectView (v57)', () => {
         todayIso: TODAY,
         userId: 'u1',
         engineClient: client,
-        onMutated,
       },
     });
 
-    // 1. Project-level unheaded consecutive Enter creation via engineClient fallback
-    await fireEvent.click(screen.getByTestId('project-inline-create-btn'));
-    const rootInput = screen.getByTestId('project-inline-composer-input') as HTMLInputElement;
-    await waitFor(() => expect(document.activeElement).toBe(rootInput));
+    // Logged items (2) and Archived headings (1) share icon-disclosure-btn + rotating SVG chevron + monochrome Icon SVG
+    const loggedBtn = screen.getByTestId('toggle-logged');
+    const archivedBtn = screen.getByTestId('toggle-archived-headings');
 
-    await fireEvent.input(rootInput, { target: { value: 'Root task 1' } });
-    await fireEvent.keyDown(rootInput, { key: 'Enter' });
-    await waitFor(() => expect(dispatched).toHaveLength(1));
-    expect(dispatched[0]).toMatchObject({
-      type: 'create_task',
-      title: 'Root task 1',
-      processing: 'processed',
-      parent: { project: { project_id: 'p-inline', heading_id: null } },
-    });
-    await tick();
-    expect(rootInput.value).toBe('');
-    expect(document.activeElement).toBe(rootInput);
+    expect(loggedBtn).toHaveClass('disclosure-btn', 'icon-disclosure-btn');
+    expect(archivedBtn).toHaveClass('disclosure-btn', 'icon-disclosure-btn');
+    expect(loggedBtn).toHaveTextContent('Logged items (2)');
+    expect(loggedBtn.textContent).not.toMatch(/[▸▾]/);
+    expect(archivedBtn).toHaveTextContent('Archived headings (1)');
 
-    await fireEvent.input(rootInput, { target: { value: 'Root task 2' } });
-    await fireEvent.keyDown(rootInput, { key: 'Enter' });
-    await waitFor(() => expect(dispatched).toHaveLength(2));
-    expect(dispatched[1]).toMatchObject({
-      type: 'create_task',
-      title: 'Root task 2',
-      processing: 'processed',
-      parent: { project: { project_id: 'p-inline', heading_id: null } },
-    });
-    await tick();
-    expect(document.activeElement).toBe(rootInput);
+    const loggedChevron = loggedBtn.querySelector('svg.disclosure-chevron');
+    const archivedChevron = archivedBtn.querySelector('svg.disclosure-chevron');
+    expect(loggedChevron).not.toBeNull();
+    expect(archivedChevron).not.toBeNull();
+    expect(loggedChevron).not.toHaveClass('is-open');
+    expect(loggedBtn.querySelectorAll('svg')).toHaveLength(2);
+    expect(archivedBtn.querySelectorAll('svg')).toHaveLength(2);
 
-    // Empty Enter exits project-level composer cleanly
-    await fireEvent.keyDown(rootInput, { key: 'Enter' });
-    expect(screen.queryByTestId('project-inline-composer')).not.toBeInTheDocument();
+    await fireEvent.click(loggedBtn);
+    expect(loggedBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(loggedBtn).toHaveTextContent('Logged items (2)');
+    expect(loggedChevron).toHaveClass('is-open');
+    expect(screen.getByTestId('project-logged-list')).toHaveTextContent('Shipped feature');
 
-    // 2. Per-heading + button must never start a heading reorder drag
-    const headingHeader = screen.getByTestId('project-heading-header-h-design');
-    const headingAddBtn = screen.getByTestId('heading-add-task-h-design');
-    const dt = {
-      effectAllowed: 'none',
-      setData: vi.fn(),
-      getData: vi.fn(() => ''),
-      types: [] as string[],
-    };
-
-    await fireEvent.pointerDown(headingAddBtn);
-    const blockedByPointer = new Event('dragstart', { bubbles: true, cancelable: true });
-    Object.defineProperty(blockedByPointer, 'dataTransfer', { value: dt });
-    headingHeader.dispatchEvent(blockedByPointer);
-    expect(blockedByPointer.defaultPrevented).toBe(true);
-    expect(dt.setData).not.toHaveBeenCalled();
-
-    await fireEvent.mouseDown(headingAddBtn);
-    const blockedByMouse = new Event('dragstart', { bubbles: true, cancelable: true });
-    Object.defineProperty(blockedByMouse, 'dataTransfer', { value: dt });
-    headingHeader.dispatchEvent(blockedByMouse);
-    expect(blockedByMouse.defaultPrevented).toBe(true);
-    expect(dt.setData).not.toHaveBeenCalled();
-
-    // 3. Per-heading consecutive Enter inline creation -> focus retention -> Escape dismissal
-    await fireEvent.click(headingAddBtn);
-    const headingInput = screen.getByTestId(
-      'heading-inline-composer-h-design-input',
-    ) as HTMLInputElement;
-    await waitFor(() => expect(document.activeElement).toBe(headingInput));
-
-    await fireEvent.input(headingInput, { target: { value: 'Heading step A' } });
-    await fireEvent.keyDown(headingInput, { key: 'Enter' });
-    await waitFor(() => expect(dispatched).toHaveLength(3));
-    expect(dispatched[2]).toMatchObject({
-      type: 'create_task',
-      title: 'Heading step A',
-      processing: 'processed',
-      parent: { project: { project_id: 'p-inline', heading_id: 'h-design' } },
-    });
-    await tick();
-    expect(headingInput.value).toBe('');
-    expect(document.activeElement).toBe(headingInput);
-
-    await fireEvent.input(headingInput, { target: { value: 'Heading step B' } });
-    await fireEvent.keyDown(headingInput, { key: 'Enter' });
-    await waitFor(() => expect(dispatched).toHaveLength(4));
-    expect(dispatched[3]).toMatchObject({
-      type: 'create_task',
-      title: 'Heading step B',
-      processing: 'processed',
-      parent: { project: { project_id: 'p-inline', heading_id: 'h-design' } },
-    });
-    await tick();
-    expect(document.activeElement).toBe(headingInput);
-
-    await fireEvent.keyDown(headingInput, { key: 'Escape' });
-    expect(screen.queryByTestId('heading-inline-composer-h-design')).not.toBeInTheDocument();
-    expect(onMutated).toHaveBeenCalledTimes(4);
-  });
-
-  it('forwards onCreateInlineTask with headingId and hides inline creation controls in Viewer read-only mode', async () => {
-    const project = makeProject({ id: 'p-cb', title: 'Shared Spec' });
-    const headings: HeadingEntity[] = [
-      { id: 'h-sec', project_id: 'p-cb', title: 'Security', archived_at: null },
-    ];
-    const onCreateInlineTask = vi.fn(async () => true);
-    const onCloseInlineCreate = vi.fn();
-
-    const { rerender } = render(ProjectView, {
-      props: {
-        project,
-        tasks: [],
-        plans: [],
-        projects: [project],
-        areas: [],
-        tags: [],
-        headings,
-        todayIso: TODAY,
-        userId: 'u1',
-        inlineCreateOpen: true,
-        onCreateInlineTask,
-        onCloseInlineCreate,
-      },
-    });
-
-    const rootInput = screen.getByTestId('project-inline-composer-input') as HTMLInputElement;
-    await waitFor(() => expect(document.activeElement).toBe(rootInput));
-    await fireEvent.input(rootInput, { target: { value: 'Root via callback' } });
-    await fireEvent.keyDown(rootInput, { key: 'Enter' });
-    await waitFor(() => expect(onCreateInlineTask).toHaveBeenCalledWith('Root via callback', null));
-
-    // Clicking heading + closes controlled root composer and opens heading composer
-    await fireEvent.click(screen.getByTestId('heading-add-task-h-sec'));
-    expect(onCloseInlineCreate).toHaveBeenCalledTimes(1);
-    const headingInput = screen.getByTestId(
-      'heading-inline-composer-h-sec-input',
-    ) as HTMLInputElement;
-    await waitFor(() => expect(document.activeElement).toBe(headingInput));
-    await fireEvent.input(headingInput, { target: { value: 'Audit ACL' } });
-    await fireEvent.keyDown(headingInput, { key: 'Enter' });
-    await waitFor(() => expect(onCreateInlineTask).toHaveBeenCalledWith('Audit ACL', 'h-sec'));
-
-    // Switching to Viewer read-only hides all inline creation triggers and composers
-    await rerender({
-      project,
-      tasks: [],
-      plans: [],
-      projects: [project],
-      areas: [],
-      tags: [],
-      headings,
-      todayIso: TODAY,
-      userId: 'u1',
-      shareRole: 'viewer',
-      inlineCreateOpen: true,
-      onCreateInlineTask,
-      onCloseInlineCreate,
-    });
-    expect(screen.queryByTestId('project-inline-create-btn')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('project-inline-composer')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('heading-add-task-h-sec')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('heading-inline-composer-h-sec')).not.toBeInTheDocument();
+    // Compact monochrome archive-box icon button on active heading
+    const archiveBtn = screen.getByTestId('archive-heading-h-open');
+    expect(archiveBtn).toHaveAttribute('title', 'Archive heading');
+    expect(archiveBtn).toHaveAttribute('aria-label', 'Archive heading Execution');
+    expect(archiveBtn).toHaveAttribute('data-archive-heading', 'h-open');
+    expect(archiveBtn).toHaveAttribute('data-no-drag', 'true');
+    expect(archiveBtn.textContent?.trim()).toBe('');
+    expect(archiveBtn.querySelector('svg')).not.toBeNull();
   });
 });
 

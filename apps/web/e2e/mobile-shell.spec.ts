@@ -165,7 +165,7 @@ test.describe('M1-10 Mobile Shell', () => {
     });
     await expect(drawer).toBeHidden();
 
-    // 4. Project view: create a real Project, verify 32px status strip, notes preview expand/collapse (auto-hides tabbar while editing), hidden Archive heading
+    // 4. Project view: create a real Project, verify 32px status strip, mobile Add Heading & visible compact Archive icon, notes preview expand/collapse (auto-hides tabbar while editing)
     await page.getByTestId('mobile-menu').click();
     await page.getByTestId('drawer-new-list-trigger').click();
     await page.getByTestId('rc-name').fill('Web Foundation');
@@ -175,7 +175,17 @@ test.describe('M1-10 Mobile Shell', () => {
     const stripBox = await page.getByTestId('mob-proj-status-strip').boundingBox();
     expect(stripBox).not.toBeNull();
     expect(stripBox!.height).toBeLessThanOrEqual(34);
-    await expect(page.locator('[data-archive-heading]:visible')).toHaveCount(0);
+
+    // Mobile Add Heading via MobileViewOptionsSheet opens inline heading composer -> compact Archive icon is visible and tappable
+    await page.getByTestId('mob-more-btn').click();
+    await page.getByTestId('mopt-proj-heading').click();
+    await expect(page.getByTestId('inline-heading-form')).toBeVisible();
+    await page.getByTestId('inline-heading-input').fill('Mobile Phase');
+    await page.getByTestId('inline-heading-submit').click();
+    const mobileArchiveBtn = page.locator('[data-archive-heading]').first();
+    await expect(mobileArchiveBtn).toBeVisible();
+    await mobileArchiveBtn.click();
+    await expect(page.getByTestId('toast')).toContainText('Archived heading "Mobile Phase"');
 
     await expect(page.getByTestId('mob-desc-toggle')).toContainText('Expand & edit notes');
     await page.getByTestId('mob-desc-toggle').click();

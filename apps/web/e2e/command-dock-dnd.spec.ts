@@ -354,7 +354,8 @@ test('desktop project heading DnD: empty heading Drop here, zero layout shift, h
   await captureViaQuickEntry(page, 'Second heading task');
   await expect(page.getByTestId('project-unheaded-list')).toContainText('Second heading task');
 
-  await page.getByTestId('proj-add-heading-inline').click();
+  await page.getByTestId('proj-more-btn').click();
+  await page.getByTestId('proj-menu-add-heading').click();
   await expect(page.getByTestId('inline-heading-form')).toBeVisible();
   await page.getByTestId('inline-heading-input').fill('Launch Gate');
   await page.getByTestId('inline-heading-submit').click();
@@ -487,7 +488,8 @@ test('desktop project heading reorder DnD: moves heading with grouped tasks, pre
 
   // 2. Create 3 headings: Discovery, Build, Launch (Launch remains empty to verify no "Drop here" on heading drag)
   for (const title of ['Discovery', 'Build', 'Launch']) {
-    await page.getByTestId('proj-add-heading-inline').click();
+    await page.getByTestId('proj-more-btn').click();
+    await page.getByTestId('proj-menu-add-heading').click();
     await expect(page.getByTestId('inline-heading-form')).toBeVisible();
     await page.getByTestId('inline-heading-input').fill(title);
     await page.getByTestId('inline-heading-submit').click();
