@@ -1,5 +1,40 @@
 /* OpenDing Pruned v62 Design Tokens: Calm Paper & Graphite Dark */
 
+:root {
+  /* The workspace fade covers scrolling rows but sits below the shell controls. */
+  --z-scroll-fade: 12;
+
+  /* Shell stacking order: controls < drawer < modals < surfaces < pickers < toast. */
+  --z-sticky: 20;
+  --z-dock: 25;
+  --z-drawer-scrim: 30;
+  --z-drawer: 35;
+  --z-modal: 40;
+  --z-surface: 50;
+  --z-mobile-picker: 60;
+  --z-toast: 80;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 14px;
+  --text-lg: 18px;
+  --text-xl: 24px;
+}
+
 :root,
 [data-theme='paper'] {
   color-scheme: light;
@@ -37,6 +72,7 @@
   --line-soft: #f0f3f8;
   --track: #d3dbe7;
   --accent: #1d5bd6;
+  --accent-ink: #ffffff;
   --accent-soft: rgba(29, 91, 214, 0.1);
   --select: #e8f0fe;
   --select-border: #b7d0fc;
@@ -52,6 +88,7 @@
   --twilight-border: rgba(91, 103, 202, 0.22);
   --twilight-glow: rgba(91, 103, 202, 0.14);
   --danger: #e11d48;
+  --danger-ink: #ffffff;
   --danger-soft: rgba(225, 29, 72, 0.11);
   --overdue-amber: #c27803;
   --overdue-amber-muted: #9a5b13;
@@ -111,6 +148,7 @@
   --twilight-border: rgba(141, 174, 255, 0.24);
   --twilight-glow: rgba(141, 174, 255, 0.16);
   --accent: #5b9aff;
+  --accent-ink: #0b1220;
   --accent-soft: rgba(91, 154, 255, 0.15);
   --select: #23385c;
   --select-border: #3b5d94;
@@ -118,8 +156,10 @@
   --row-hover: rgba(255, 255, 255, 0.04);
   --sun: #facc15;
   --moon: #8daeff;
-  --danger: #fb4b70;
-  --danger-soft: rgba(251, 75, 112, 0.16);
+  /* The 88% danger / 12% black hover fill still clears 4.5:1 with this ink. */
+  --danger: #fb4d70;
+  --danger-ink: #0b1220;
+  --danger-soft: rgba(251, 77, 112, 0.16);
   --overdue-amber: #f59e0b;
   --overdue-amber-muted: #fbbf24;
   --overdue-amber-soft: rgba(245, 158, 11, 0.14);
