@@ -5,11 +5,14 @@
     <meta name="theme-color" content="#fbfbfc" />
     <script>
       (() => {
-        let mode;
-        try {
-          mode = window.localStorage.getItem('opending-theme');
-        } catch {
-          // Storage may be blocked; use the system preference instead.
+        const quickEntry = window.location.pathname.replace(/\/+$/, '') === '/quick-entry';
+        let mode = quickEntry ? new URLSearchParams(window.location.search).get('theme') : null;
+        if (mode !== 'paper' && mode !== 'graphite') {
+          try {
+            mode = window.localStorage.getItem('opending-theme');
+          } catch {
+            // Storage may be blocked; use the system preference instead.
+          }
         }
         let dark = mode === 'graphite';
         if (mode !== 'paper' && mode !== 'graphite') {
@@ -22,6 +25,7 @@
         const root = document.documentElement;
         root.dataset.theme = dark ? 'graphite' : 'paper';
         root.dataset.themeBoot = '';
+        if (quickEntry) root.dataset.quickEntry = '';
         root.style.colorScheme = dark ? 'dark' : 'light';
         document.querySelector('meta[name="theme-color"]').content = dark ? '#181a1e' : '#fbfbfc';
       })();
@@ -30,6 +34,8 @@
       html { background: #fbfbfc; color-scheme: light; }
       html[data-theme='graphite'] { background: #181a1e; color-scheme: dark; }
       body { margin: 0; background: inherit; }
+      html[data-quick-entry],
+      html[data-quick-entry] body { background: transparent; }
     </style>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="OpenDing — local-first calm task and project workspace" />

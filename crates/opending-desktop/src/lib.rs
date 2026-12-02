@@ -339,33 +339,82 @@ impl DesktopState {
 enum MainWindowStartup {
     Waiting { show_on_ready: bool },
     Ready,
+    Opened,
 }
 
-// Tray, Dock, and other explicit opens can request the window before the webview is ready.
-fn defer_main_window_open(app: &tauri::AppHandle) -> bool {
-    let Some(state) = app.try_state::<Mutex<MainWindowStartup>>() else {
-        return false;
-    };
-    let mut startup = state.lock().expect("main window startup state poisoned");
-    if let MainWindowStartup::Waiting { show_on_ready } = &mut *startup {
-        *show_on_ready = true;
-        return true;
+#[derive(Debug, PartialEq, Eq)]
+enum MainWindowOpen {
+    Deferred,
+    Show { restore_maximized: bool },
+}
+
+impl MainWindowStartup {
+    fn finish_loading(&mut self) -> bool {
+        // Both page load and the watchdog reach here. Only the first can reveal the window.
+        let Self::Waiting { show_on_ready } = *self else {
+            return false;
+        };
+        *self = Self::Ready;
+        show_on_ready
     }
-    false
+
+    fn request_open(&mut self, saved_maximized: bool) -> MainWindowOpen {
+        match self {
+            Self::Waiting { show_on_ready } => {
+                *show_on_ready = true;
+                MainWindowOpen::Deferred
+            }
+            Self::Ready => {
+                *self = Self::Opened;
+                MainWindowOpen::Show {
+                    restore_maximized: saved_maximized,
+                }
+            }
+            Self::Opened => MainWindowOpen::Show {
+                restore_maximized: false,
+            },
+        }
+    }
+
+    fn has_opened(&self) -> bool {
+        matches!(self, Self::Opened)
+    }
+}
+
+fn request_main_window_open(app: &tauri::AppHandle) -> MainWindowOpen {
+    let Some(startup) = app.try_state::<Mutex<MainWindowStartup>>() else {
+        return MainWindowOpen::Show {
+            restore_maximized: false,
+        };
+    };
+    let saved_maximized = app
+        .try_state::<DesktopState>()
+        .is_some_and(|state| state.cached_window_state().maximized);
+    startup
+        .lock()
+        .expect("main window startup state poisoned")
+        .request_open(saved_maximized)
+}
+
+fn main_window_has_opened(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Mutex<MainWindowStartup>>()
+        .is_none_or(|startup| {
+            startup
+                .lock()
+                .expect("main window startup state poisoned")
+                .has_opened()
+        })
 }
 
 fn finish_main_window_startup(app: &tauri::AppHandle) {
     let handle = app.clone();
     if let Err(err) = app.run_on_main_thread(move || {
         let state = handle.state::<Mutex<MainWindowStartup>>();
-        let startup = std::mem::replace(
-            &mut *state.lock().expect("main window startup state poisoned"),
-            MainWindowStartup::Ready,
-        );
-        // Both page load and the watchdog reach here. Only the first can reveal the window.
-        if let MainWindowStartup::Waiting { show_on_ready } = startup
-            && show_on_ready
-        {
+        let should_open = state
+            .lock()
+            .expect("main window startup state poisoned")
+            .finish_loading();
+        if should_open {
             tray::show_main_window(&handle);
         }
     }) {
@@ -525,11 +574,69 @@ pub fn run() {
         .run(|app, event| match event {
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {
-                has_visible_windows: false,
+                has_visible_windows,
                 ..
-            } => tray::show_main_window(app),
+            } => {
+                // The floating Quick Entry HUD can be visible while the main window is hidden.
+                let main_is_hidden = app
+                    .get_webview_window("main")
+                    .is_some_and(|window| matches!(window.is_visible(), Ok(false)));
+                if !has_visible_windows || main_is_hidden {
+                    tray::show_main_window(app);
+                }
+            }
             _ => {
                 let _ = app;
             }
         });
+}
+
+#[cfg(test)]
+mod main_window_startup_tests {
+    use super::{MainWindowOpen, MainWindowStartup};
+
+    #[test]
+    fn background_boot_defers_maximize_until_first_open_only() {
+        let mut startup = MainWindowStartup::Waiting {
+            show_on_ready: false,
+        };
+        assert!(!startup.has_opened());
+        assert!(!startup.finish_loading());
+        assert!(!startup.finish_loading()); // watchdog or page load finished second
+        assert!(!startup.has_opened()); // hidden size/move events must not persist
+
+        assert_eq!(
+            startup.request_open(true),
+            MainWindowOpen::Show {
+                restore_maximized: true,
+            }
+        );
+        assert!(startup.has_opened());
+        assert!(!startup.finish_loading());
+        assert_eq!(
+            startup.request_open(true),
+            MainWindowOpen::Show {
+                restore_maximized: false,
+            }, // Reopening from the tray must not reapply the boot maximization.
+        );
+    }
+
+    #[test]
+    fn foreground_or_early_explicit_open_reveals_once_after_loading() {
+        for show_on_ready in [true, false] {
+            let mut startup = MainWindowStartup::Waiting { show_on_ready };
+            if !show_on_ready {
+                assert_eq!(startup.request_open(true), MainWindowOpen::Deferred);
+            }
+            assert!(!startup.has_opened());
+            assert!(startup.finish_loading());
+            assert!(!startup.finish_loading());
+            assert_eq!(
+                startup.request_open(true),
+                MainWindowOpen::Show {
+                    restore_maximized: true,
+                }
+            );
+        }
+    }
 }

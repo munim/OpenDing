@@ -9,6 +9,7 @@ const head = new DOMParser().parseFromString(html, 'text/html').head.innerHTML;
 const originalMatchMedia = window.matchMedia;
 const originalStorage = Object.getOwnPropertyDescriptor(window, 'localStorage');
 const originalHead = document.head.innerHTML;
+const originalUrl = window.location.href;
 
 function mockSystemTheme(dark: boolean) {
   const query = Object.assign(new EventTarget(), {
@@ -66,6 +67,8 @@ afterEach(() => {
   if (originalStorage) Object.defineProperty(window, 'localStorage', originalStorage);
   delete root.dataset.theme;
   delete root.dataset.themeBoot;
+  delete root.dataset.quickEntry;
+  window.history.replaceState(null, '', originalUrl);
   root.style.removeProperty('color-scheme');
   document.head.innerHTML = originalHead;
 });
@@ -89,6 +92,53 @@ describe('theme bootstrap and store', () => {
     expect(theme.mode).toBe(mode);
     expect(theme.resolved).toBe(resolved);
     expectTheme(resolved);
+  });
+
+  it.each([
+    ['graphite', false],
+    ['paper', true],
+  ] as const)('boots a transparent Quick Entry and pins %s across OS changes', async (override, dark) => {
+    window.history.replaceState(null, '', `/quick-entry/?theme=${override}`);
+    const setSystemTheme = mockSystemTheme(dark);
+    bootTheme();
+    expectTheme(override);
+    expect(root.style.colorScheme).toBe(override === 'graphite' ? 'dark' : 'light');
+    expect(getComputedStyle(root).backgroundColor).toBe('rgba(0, 0, 0, 0)');
+    expect(getComputedStyle(document.body).backgroundColor).toBe('rgba(0, 0, 0, 0)');
+
+    const { theme } = await import('../theme.svelte');
+    expect(theme.mode).toBe('system');
+    expect(theme.resolved).toBe(override);
+    expectTheme(override);
+    setSystemTheme(!dark);
+    setSystemTheme(dark);
+    expectTheme(override);
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();
+  });
+
+  it('keeps Quick Entry transparent and follows stored mode without a valid override', async () => {
+    window.history.replaceState(null, '', '/quick-entry?theme=invalid');
+    window.localStorage.setItem(STORAGE_KEY, 'graphite');
+    mockSystemTheme(false);
+    bootTheme();
+    expectTheme('graphite');
+    expect(getComputedStyle(root).backgroundColor).toBe('rgba(0, 0, 0, 0)');
+    expect(getComputedStyle(document.body).backgroundColor).toBe('rgba(0, 0, 0, 0)');
+
+    const { theme } = await import('../theme.svelte');
+    expect(theme.mode).toBe('graphite');
+    expectTheme('graphite');
+  });
+
+  it('ignores a Quick Entry theme query on the main route', async () => {
+    window.history.replaceState(null, '', '/?theme=graphite');
+    mockSystemTheme(false);
+    bootTheme();
+    expectFirstPaint('paper');
+
+    const { theme } = await import('../theme.svelte');
+    expect(theme.resolved).toBe('paper');
+    expectTheme('paper');
   });
 
   it('uses the OS preference when storage throws and still allows manual changes', async () => {

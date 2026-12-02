@@ -23,6 +23,14 @@ function readStoredMode(): ThemeMode {
   return 'system';
 }
 
+function readQuickEntryTheme(): ResolvedTheme | undefined {
+  if (typeof window === 'undefined' || window.location.pathname.replace(/\/+$/, '') !== '/quick-entry') {
+    return undefined;
+  }
+  const param = new URLSearchParams(window.location.search).get('theme');
+  return param === 'paper' || param === 'graphite' ? param : undefined;
+}
+
 function applyTheme(theme: ResolvedTheme): void {
   if (typeof document === 'undefined') return;
   document.documentElement.dataset.theme = theme;
@@ -32,9 +40,10 @@ function applyTheme(theme: ResolvedTheme): void {
 
 class ThemeStore {
   mode = $state<ThemeMode>(readStoredMode());
+  private readonly quickEntryTheme = readQuickEntryTheme();
   private systemDark = $state(false);
   resolved = $derived<ResolvedTheme>(
-    this.mode === 'system' ? (this.systemDark ? 'graphite' : 'paper') : this.mode,
+    this.quickEntryTheme ?? (this.mode === 'system' ? (this.systemDark ? 'graphite' : 'paper') : this.mode),
   );
 
   constructor() {
@@ -54,7 +63,7 @@ class ThemeStore {
       // System appearance is unavailable in some environments.
     }
     applyTheme(this.resolved);
-    // Let CSS follow data-theme from now on, including Quick Entry's own override.
+    // Let CSS follow data-theme after the bootstrap.
     if (typeof document !== 'undefined' && document.documentElement.hasAttribute('data-theme-boot')) {
       document.documentElement.style.removeProperty('color-scheme');
     }

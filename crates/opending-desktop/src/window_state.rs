@@ -313,7 +313,8 @@ pub fn set_window_focus_mode(enabled: bool, state: State<'_, DesktopState>) -> R
     save_window_state(state.window_state_path(), &updated).map_err(|err| err.to_string())
 }
 
-/// Restores the `main` Tauri window bounds from disk, clamped to currently connected OS monitors.
+/// Restores the hidden `main` window's normal bounds, clamped to connected monitors.
+/// The saved maximized flag is applied only when the window is first shown.
 pub fn restore_main_window_state(app: &App) -> WindowState {
     let state_path = app
         .try_state::<DesktopState>()
@@ -364,10 +365,6 @@ pub fn restore_main_window_state(app: &App) -> WindowState {
     let _ = window.set_position(Position::Physical(PhysicalPosition::new(
         clamped.x, clamped.y,
     )));
-    if clamped.maximized {
-        let _ = window.maximize();
-    }
-
     clamped
 }
 
@@ -387,7 +384,8 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             | WindowEvent::CloseRequested { .. }
             | WindowEvent::Destroyed
     );
-    if !should_persist {
+    // Hidden startup moves/resizes must not overwrite the saved restore bounds or maximized flag.
+    if !should_persist || !crate::main_window_has_opened(window.app_handle()) {
         return;
     }
 
