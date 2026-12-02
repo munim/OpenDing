@@ -22,5 +22,9 @@ opending-core = { workspace = true, features = ["wasm"] }
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals"]
 
+# wasm-pack reads `custom` for named Cargo profiles such as `--profile wasm-release`.
+[package.metadata.wasm-pack.profile.custom]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals"]
+
 [lints]
 workspace = true
