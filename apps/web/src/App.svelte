@@ -750,6 +750,19 @@
     });
   });
 
+  const mobileQuickEntryInitialContext = $derived.by<QuickEntryInitialContext>(() => {
+    const base = quickEntryInitialContext;
+    if (quickEntryContextOverride || capturePreset === 'inbox') {
+      return base;
+    }
+    return {
+      ...base,
+      when: capturePreset,
+      inToday: capturePreset === 'today' || capturePreset === 'evening',
+      evening: capturePreset === 'evening',
+    };
+  });
+
   const mobileSearchCommands = $derived<MobileSearchCommand[]>([
     {
       id: 'new-todo',
@@ -3752,7 +3765,11 @@
     const desktopRuntime = isDesktopRuntime();
     const keyboard = createKeyboardRouter(createDesktopKeyAdapter({ isDesktop: desktopRuntime }));
     const noOverlayOpen = (): boolean =>
-      !quickFindOpen && !preferencesOpen && !quickEntryOpen && getSurfaceStackSize() === 0;
+      !quickFindOpen &&
+      !preferencesOpen &&
+      !quickEntryOpen &&
+      !mobileShell.quickEntryOpen &&
+      getSurfaceStackSize() === 0;
 
     keyboard.register({
       id: 'quick-entry',
@@ -3901,45 +3918,51 @@
       });
     });
 
-    if (desktopRuntime) {
-      keyboard.register({
-        id: 'new-task',
-        keys: 'Mod+n',
-        when: noOverlayOpen,
-        handler: () => openQuickEntryModal(null),
-      });
+    keyboard.register({
+      id: 'new-task',
+      keys: 'Mod+n',
+      when: () => (!viewport.isMobile || desktopRuntime) && noOverlayOpen(),
+      handler: () => openQuickEntryModal(null),
+    });
 
-      keyboard.register({
-        id: 'new-below-selection',
-        keys: 'Space',
-        when: () => {
-          if (!noOverlayOpen() || Boolean(editingTaskId)) return false;
-          const activeEl = document.activeElement;
-          const rowTaskId = activeEl?.getAttribute('data-task-id') ?? null;
-          const rowTask = rowTaskId ? allTasks.find((t) => t.id === rowTaskId) : undefined;
-          return canTriggerNewBelowSelection(activeEl, {
-            isReadOnly: activeRouteReadOnly || (rowTaskId ? isTaskReadOnly(rowTaskId) : false),
-            isTrashed:
-              activeRoute.kind === 'trash' ||
-              activeRoute.kind === 'logbook' ||
-              Boolean(rowTask?.trashed_at),
-          });
-        },
-        handler: () => {
-          const focusedTaskId = document.activeElement?.getAttribute('data-task-id') ?? null;
-          const focusedTask = focusedTaskId
-            ? allTasks.find((t) => t.id === focusedTaskId)
-            : undefined;
-          const focusedHeadingId =
-            activeRoute.kind === 'project' &&
-            !activeRouteReadOnly &&
-            focusedTask?.parent &&
-            'project' in focusedTask.parent &&
-            focusedTask.parent.project.project_id === activeRoute.id
-              ? focusedTask.parent.project.heading_id
-              : null;
+    keyboard.register({
+      id: 'new-below-selection',
+      keys: 'Space',
+      when: (event) => {
+        if ((!desktopRuntime && viewport.isMobile) || !noOverlayOpen() || Boolean(editingTaskId)) {
+          return false;
+        }
+        if (
+          event.target instanceof Element &&
+          !event.target.matches('[data-testid="engine-task-row"]')
+        ) {
+          return false;
+        }
+        const activeEl = document.activeElement;
+        const rowTaskId = activeEl?.getAttribute('data-task-id') ?? null;
+        const rowTask = rowTaskId ? allTasks.find((t) => t.id === rowTaskId) : undefined;
+        return canTriggerNewBelowSelection(activeEl, {
+          isReadOnly: activeRouteReadOnly || (rowTaskId ? isTaskReadOnly(rowTaskId) : false),
+          isTrashed:
+            activeRoute.kind === 'trash' ||
+            activeRoute.kind === 'logbook' ||
+            Boolean(rowTask?.trashed_at),
+        });
+      },
+      handler: () => {
+        const focusedTaskId = document.activeElement?.getAttribute('data-task-id') ?? null;
+        const focusedTask = focusedTaskId
+          ? allTasks.find((t) => t.id === focusedTaskId)
+          : undefined;
+        if (
+          activeRoute.kind === 'project' &&
+          !activeRouteReadOnly &&
+          focusedTask?.parent &&
+          'project' in focusedTask.parent &&
+          focusedTask.parent.project.project_id === activeRoute.id
+        ) {
+          const focusedHeadingId = focusedTask.parent.project.heading_id;
           if (
-            activeRoute.kind === 'project' &&
             focusedHeadingId &&
             !archivedHeadingIds.has(focusedHeadingId) &&
             quickEntryHeadings.some(
@@ -3955,9 +3978,19 @@
             );
             return;
           }
-          openQuickEntryModal(null);
-        },
-      });
+          openQuickEntryModal(
+            buildQuickEntryContextForRoute(activeRoute, {
+              todayIso,
+              knownTags: quickEntryTags,
+            }),
+          );
+          return;
+        }
+        openQuickEntryModal(null);
+      },
+    });
+
+    if (desktopRuntime) {
 
       keyboard.register({
         id: 'new-project',
@@ -5298,12 +5331,13 @@
     {todayIso}
     headings={quickEntryHeadings}
     tags={quickEntryTags}
-    initialContext={quickEntryInitialContext}
+    initialContext={mobileQuickEntryInitialContext}
     onClose={() => {
       mobileShell.quickEntryOpen = false;
       quickEntryContextOverride = null;
     }}
     onCommitted={(count) => {
+      capturePreset = 'inbox';
       void refreshSnapshot();
       toast.show(count === 1 ? 'Captured to-do' : `Captured ${count} to-dos`);
     }}

@@ -87,11 +87,18 @@ for (const themeId of THEMES) {
     await page.getByTestId('dock-new-task').click();
     await expect(page.getByTestId('qe-when-pill')).toContainText('Today');
     await createConsecutiveQuickEntryTasks(page, modKey, page.getByTestId('today-flat-list'), [
-      'Today alpha',
-      'Today beta',
-      'Today gamma',
+      'Alpha focus',
+      'Beta focus',
+      'Gamma focus',
     ]);
     await expect(page.getByTestId('nav-count-today')).toHaveText('3');
+
+    // Mod+N opens context-aware Quick Entry on desktop web
+    await page.keyboard.press(`${modKey}+n`);
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await expect(page.getByTestId('qe-when-pill')).toContainText('Today');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('qe-card')).toBeHidden();
 
     // 2. This Evening consecutive inline creation remains intact
     const eveningInput = page.getByTestId('evening-inline-input');
@@ -127,8 +134,8 @@ for (const themeId of THEMES) {
     await page.getByTestId('dock-new-task').click();
     await expect(page.getByTestId('qe-when-pill')).toContainText('Anytime');
     await createConsecutiveQuickEntryTasks(page, modKey, page.getByTestId('anytime-loose-list'), [
-      'Anytime one',
-      'Anytime two',
+      'Backlog one',
+      'Backlog two',
     ]);
 
     // 5. Project: no dock-new-heading; BatchDock New pre-fills project & selected heading context
@@ -185,6 +192,29 @@ for (const themeId of THEMES) {
     await page.getByTestId('qe-title').press('Enter');
     await expect(page.getByTestId('qe-card')).toBeHidden();
     await expect(headingSection).toContainText('Heading task 2');
+
+    // Space on a focused heading row opens Quick Entry with that heading context
+    await headingTaskRow.focus();
+    await expect(headingTaskRow).toBeFocused();
+    await page.keyboard.press('Space');
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await expect(page.getByTestId('qe-dest-pill')).toContainText('Inline Roadmap › Phase One');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('qe-card')).toBeHidden();
+
+    // Space on a focused unheaded project row uses project root (not stale heading selection)
+    const rootTaskRow = page
+      .getByTestId('project-unheaded-list')
+      .getByTestId('engine-task-row')
+      .filter({ hasText: 'Project root A' });
+    await rootTaskRow.focus();
+    await expect(rootTaskRow).toBeFocused();
+    await page.keyboard.press('Space');
+    await expect(page.getByTestId('qe-card')).toBeVisible();
+    await expect(page.getByTestId('qe-dest-pill')).toContainText('Inline Roadmap');
+    await expect(page.getByTestId('qe-dest-pill')).not.toContainText('Phase One');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('qe-card')).toBeHidden();
 
     // 6. Area: inline trigger removed; BatchDock New opens Quick Entry pre-filled for Area
     await page.getByTestId('new-list-trigger').click();
