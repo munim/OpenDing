@@ -74,9 +74,9 @@ test('desktop immediate logging default across views, triggers, clean Undo, and 
   await expect(todayCheckboxRow).toBeVisible();
   await expect(todayCheckboxRow).not.toHaveClass(/completed/);
 
-  // Complete again via Space keyboard shortcut -> immediately logs -> Cmd/Ctrl+Z restores
+  // Complete again via Space on checkbox -> immediately logs -> Cmd/Ctrl+Z restores
   const modKey = await getModKey(page);
-  await todayCheckboxRow.focus();
+  await todayCheckboxRow.locator('button.chk').focus();
   await page.keyboard.press('Space');
   await expect(todayCheckboxRow).toHaveCount(0);
 
