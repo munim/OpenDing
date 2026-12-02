@@ -426,7 +426,7 @@ describe('TaskRow (v54 spine-aligned)', () => {
     expect(onExpand).toHaveBeenCalledWith('t-row');
   });
 
-  it('renders switchable checkbox and subline overdue cues with deadline priority, and suppresses closed/logged/trashed tasks', async () => {
+  it('renders switchable checkbox, subline, and section overdue cues with deadline priority, and suppresses closed/logged/trashed tasks', async () => {
     overdueStyle.setStyle('checkbox');
     try {
       // 1. Default checkbox mode: warm-amber checkbox outline + compact right-aligned age (no row red tint or pill)
@@ -458,6 +458,7 @@ describe('TaskRow (v54 spine-aligned)', () => {
       expect(yestAge).toHaveAttribute('title', 'Scheduled for 2026-11-26');
       expect(yestAge).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
       expect(screen.queryByTestId('row-overdue-subline-t-yest')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('row-overdue-date-t-yest')).not.toBeInTheDocument();
 
       // Switch live to subline mode -> neutral checkbox, no trailing age, standalone line 2 subline when unparented
       overdueStyle.setStyle('subline');
@@ -466,16 +467,32 @@ describe('TaskRow (v54 spine-aligned)', () => {
       expect(yestChk).not.toHaveClass('is-overdue-amber');
       expect(yestChk).not.toHaveAttribute('data-overdue-tone');
       expect(screen.queryByTestId('row-overdue-age-t-yest')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('row-overdue-date-t-yest')).not.toBeInTheDocument();
       const yestSubline = screen.getByTestId('row-overdue-subline-t-yest');
       expect(yestSubline).toHaveTextContent('Yesterday');
       expect(yestSubline).toHaveAttribute('title', 'Scheduled for 2026-11-26');
       expect(yestSubline).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
       expect(yestSubline.querySelector('.te-overdue-dot')).not.toBeNull();
+
+      // Switch live to section mode -> neutral checkbox, no age/subline, quiet right-aligned muted date label
+      overdueStyle.setStyle('section');
+      await tick();
+      expect(yestRow).toHaveAttribute('data-overdue-style', 'section');
+      expect(yestChk).not.toHaveClass('is-overdue-amber');
+      expect(yestChk).not.toHaveClass('is-overdue-deadline');
+      expect(yestChk).not.toHaveAttribute('data-overdue-tone');
+      expect(screen.queryByTestId('row-overdue-age-t-yest')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('row-overdue-subline-t-yest')).not.toBeInTheDocument();
+      const yestDate = screen.getByTestId('row-overdue-date-t-yest');
+      expect(yestDate).toHaveTextContent('Yesterday');
+      expect(yestDate).toHaveAttribute('title', 'Scheduled for 2026-11-26');
+      expect(yestDate).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
       yestView.unmount();
 
       // 2. Both past start date and past deadline:
       // checkbox mode -> red checkbox (deadline priority) + compact amber age + distinct red deadline flag
       // subline mode -> neutral checkbox + subline dot beside project breadcrumb + distinct red deadline flag on right
+      // section mode -> red checkbox (reserved for missed deadlines) + muted short date + distinct red deadline flag
       overdueStyle.setStyle('checkbox');
       const project: Project = {
         id: 'p-tax',
@@ -534,9 +551,21 @@ describe('TaskRow (v54 spine-aligned)', () => {
       expect(screen.getByTestId('row-breadcrumb-t-both')).toHaveTextContent('MOE');
       expect(screen.getByTestId('row-overdue-subline-t-both')).toHaveTextContent('5d ago');
       expect(screen.getByTestId('row-deadline-t-both')).toHaveClass('is-overdue');
+
+      overdueStyle.setStyle('section');
+      await tick();
+      expect(bothChk).toHaveClass('is-overdue-deadline');
+      expect(bothChk).not.toHaveClass('is-overdue-amber');
+      expect(bothChk).toHaveAttribute('data-overdue-tone', 'deadline');
+      expect(screen.queryByTestId('row-overdue-age-t-both')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('row-overdue-subline-t-both')).not.toBeInTheDocument();
+      const bothDate = screen.getByTestId('row-overdue-date-t-both');
+      expect(bothDate).toHaveAttribute('title', 'Scheduled for 2026-11-22');
+      expect(bothDate.textContent?.trim()).toMatch(/22/);
+      expect(screen.getByTestId('row-deadline-t-both')).toHaveClass('is-overdue');
       bothView.unmount();
 
-      // 3. Scheduled today -> neutral checkbox, no age or subline cue
+      // 3. Scheduled today -> neutral checkbox, no age, subline, or section date cue
       overdueStyle.setStyle('checkbox');
       const todayTask = makeTask({ id: 't-today', title: 'Ship patch' });
       const todayView = render(TaskRowSlotHarness, {
@@ -558,10 +587,11 @@ describe('TaskRow (v54 spine-aligned)', () => {
       expect(todayRow.querySelector('button.chk')).not.toHaveAttribute('data-overdue-tone');
       expect(screen.queryByTestId('row-overdue-age-t-today')).not.toBeInTheDocument();
       expect(screen.queryByTestId('row-overdue-subline-t-today')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('row-overdue-date-t-today')).not.toBeInTheDocument();
       todayView.unmount();
 
-      // 4. Completed, canceled, logged, and trashed tasks NEVER render overdue cues in either mode
-      for (const mode of ['checkbox', 'subline'] as const) {
+      // 4. Completed, canceled, logged, and trashed tasks NEVER render overdue cues in any mode
+      for (const mode of ['checkbox', 'subline', 'section'] as const) {
         overdueStyle.setStyle(mode);
         for (const [idx, task] of [
           makeTask({ id: 't-sup-1', deadline: '2026-11-24', lifecycle: { status: 'completed', at: 100 } }),
@@ -591,6 +621,7 @@ describe('TaskRow (v54 spine-aligned)', () => {
           expect(chk, `suppressed chk ${idx} (${mode})`).not.toHaveClass('is-overdue-deadline');
           expect(screen.queryByTestId(`row-overdue-age-${task.id}`)).not.toBeInTheDocument();
           expect(screen.queryByTestId(`row-overdue-subline-${task.id}`)).not.toBeInTheDocument();
+          expect(screen.queryByTestId(`row-overdue-date-${task.id}`)).not.toBeInTheDocument();
           expect(screen.queryByTestId(`row-deadline-${task.id}`)).not.toBeInTheDocument();
           view.unmount();
         }

@@ -247,8 +247,39 @@ export function resolveDropTargetAtPoint(
 
   const rowEl = under.closest<HTMLElement>('[data-task-id]');
   const sectionEl = under.closest<HTMLElement>(
-    '[data-drop-evening], [data-drop-daytime], [data-drop-date], [data-date]',
+    '[data-drop-evening], [data-drop-carried-over], [data-drop-daytime], [data-drop-date], [data-date]',
   );
+
+  const inCarriedOver = Boolean(
+    rowEl?.closest('[data-drop-carried-over="1"]') ??
+      sectionEl?.closest('[data-drop-carried-over="1"]'),
+  );
+  if (inCarriedOver) {
+    const escapedId =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(draggedTaskId)
+        : draggedTaskId;
+    const draggedRowEl = doc.querySelector<HTMLElement>(`[data-task-id="${escapedId}"]`);
+    const draggedIsCarriedOver = Boolean(draggedRowEl?.closest('[data-drop-carried-over="1"]'));
+    if (!draggedIsCarriedOver) {
+      return { target: null, rowEl: null, sectionEl: null };
+    }
+    if (rowEl && rowEl.dataset.taskId && rowEl.dataset.taskId !== draggedTaskId) {
+      const rect = rowEl.getBoundingClientRect();
+      const position: 'before' | 'after' =
+        clientY - rect.top < rect.height / 2 ? 'before' : 'after';
+      return {
+        target: {
+          kind: 'row',
+          taskId: rowEl.dataset.taskId,
+          position,
+        },
+        rowEl,
+        sectionEl: null,
+      };
+    }
+    return { target: null, rowEl: null, sectionEl: null };
+  }
 
   if (rowEl && rowEl.dataset.taskId && rowEl.dataset.taskId !== draggedTaskId) {
     const rect = rowEl.getBoundingClientRect();

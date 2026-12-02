@@ -709,6 +709,166 @@ describe('desktopDnd helpers & DOM action', () => {
     container.remove();
   });
 
+  it('enforces cross-divider TodayDropZone rules for Carried over and Today sections', () => {
+    const container = document.createElement('div');
+    container.innerHTML = `
+      <div data-drop-carried-over="1">
+        <ul class="spine-list">
+          <li data-testid="engine-task-row" data-task-id="co1" draggable="true">Carried 1</li>
+          <li data-testid="engine-task-row" data-task-id="co2" draggable="true">Carried 2</li>
+        </ul>
+      </div>
+      <div data-drop-daytime="1">
+        <ul class="spine-list">
+          <li data-testid="engine-task-row" data-task-id="td1" draggable="true">Today 1</li>
+        </ul>
+      </div>
+    `;
+    document.body.appendChild(container);
+
+    const co1 = container.querySelector<HTMLElement>('[data-task-id="co1"]')!;
+    const co2 = container.querySelector<HTMLElement>('[data-task-id="co2"]')!;
+    const td1 = container.querySelector<HTMLElement>('[data-task-id="td1"]')!;
+
+    const mockRect = (top: number) =>
+      ({
+        top,
+        bottom: top + 40,
+        height: 40,
+        left: 0,
+        right: 300,
+        width: 300,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    co2.getBoundingClientRect = () => mockRect(100);
+    td1.getBoundingClientRect = () => mockRect(200);
+
+    const onReorderRow = vi.fn();
+    let selected: string[] = [];
+    const action = desktopDnd(container, {
+      getSelectedIds: () => selected,
+      onReorderRow,
+    });
+
+    const makeDt = () => {
+      const store: Record<string, string> = {};
+      return {
+        setData: (type: string, val: string) => {
+          store[type] = val;
+        },
+        getData: (type: string) => store[type] ?? '',
+        effectAllowed: 'move',
+        dropEffect: 'move',
+      };
+    };
+
+    try {
+      // 1. Within Carried over -> allowed with targetZone: 'carried_over'
+      const dt1 = makeDt();
+      const startCo = new Event('dragstart', { bubbles: true, cancelable: true });
+      Object.defineProperty(startCo, 'dataTransfer', { value: dt1 });
+      co1.dispatchEvent(startCo);
+
+      const overCo2 = new MouseEvent('dragover', { bubbles: true, cancelable: true, clientY: 132 });
+      Object.defineProperty(overCo2, 'dataTransfer', { value: dt1 });
+      co2.dispatchEvent(overCo2);
+      expect(overCo2.defaultPrevented).toBe(true);
+      expect(co2.classList.contains('drop-below')).toBe(true);
+
+      const dropCo2 = new MouseEvent('drop', { bubbles: true, cancelable: true, clientY: 132 });
+      Object.defineProperty(dropCo2, 'dataTransfer', { value: dt1 });
+      co2.dispatchEvent(dropCo2);
+      expect(onReorderRow).toHaveBeenCalledWith({
+        draggedIds: ['co1'],
+        targetTaskId: 'co2',
+        edge: 'below',
+        orderedIds: ['co1', 'co2'],
+        targetZone: 'carried_over',
+      });
+
+      // 2. Carried over -> Today row -> allowed with targetZone: 'daytime'
+      const dt2 = makeDt();
+      const startCoToToday = new Event('dragstart', { bubbles: true, cancelable: true });
+      Object.defineProperty(startCoToToday, 'dataTransfer', { value: dt2 });
+      co1.dispatchEvent(startCoToToday);
+
+      const overTd1 = new MouseEvent('dragover', { bubbles: true, cancelable: true, clientY: 206 });
+      Object.defineProperty(overTd1, 'dataTransfer', { value: dt2 });
+      td1.dispatchEvent(overTd1);
+      expect(overTd1.defaultPrevented).toBe(true);
+      expect(td1.classList.contains('drop-above')).toBe(true);
+
+      const dropTd1 = new MouseEvent('drop', { bubbles: true, cancelable: true, clientY: 206 });
+      Object.defineProperty(dropTd1, 'dataTransfer', { value: dt2 });
+      td1.dispatchEvent(dropTd1);
+      expect(onReorderRow).toHaveBeenCalledWith({
+        draggedIds: ['co1'],
+        targetTaskId: 'td1',
+        edge: 'above',
+        orderedIds: ['td1'],
+        targetZone: 'daytime',
+      });
+
+      // 3. Today -> Carried over -> DISALLOWED (no indicator, drop ignored)
+      onReorderRow.mockClear();
+      const dt3 = makeDt();
+      const startTd = new Event('dragstart', { bubbles: true, cancelable: true });
+      Object.defineProperty(startTd, 'dataTransfer', { value: dt3 });
+      td1.dispatchEvent(startTd);
+
+      const overCoDisallowed = new MouseEvent('dragover', {
+        bubbles: true,
+        cancelable: true,
+        clientY: 110,
+      });
+      Object.defineProperty(overCoDisallowed, 'dataTransfer', { value: dt3 });
+      co2.dispatchEvent(overCoDisallowed);
+      expect(overCoDisallowed.defaultPrevented).toBe(false);
+      expect(co2.classList.contains('drop-above')).toBe(false);
+      expect(co2.classList.contains('drop-below')).toBe(false);
+
+      const dropCoDisallowed = new MouseEvent('drop', {
+        bubbles: true,
+        cancelable: true,
+        clientY: 110,
+      });
+      Object.defineProperty(dropCoDisallowed, 'dataTransfer', { value: dt3 });
+      co2.dispatchEvent(dropCoDisallowed);
+      expect(onReorderRow).not.toHaveBeenCalled();
+
+      // 4. Mixed multi-select (carried-over + Today) -> Carried over -> DISALLOWED
+      selected = ['co1', 'td1'];
+      const dt4 = makeDt();
+      const startMixed = new Event('dragstart', { bubbles: true, cancelable: true });
+      Object.defineProperty(startMixed, 'dataTransfer', { value: dt4 });
+      co1.dispatchEvent(startMixed);
+
+      const overCoMixed = new MouseEvent('dragover', {
+        bubbles: true,
+        cancelable: true,
+        clientY: 132,
+      });
+      Object.defineProperty(overCoMixed, 'dataTransfer', { value: dt4 });
+      co2.dispatchEvent(overCoMixed);
+      expect(overCoMixed.defaultPrevented).toBe(false);
+      expect(co2.classList.contains('drop-below')).toBe(false);
+
+      const dropCoMixed = new MouseEvent('drop', {
+        bubbles: true,
+        cancelable: true,
+        clientY: 132,
+      });
+      Object.defineProperty(dropCoMixed, 'dataTransfer', { value: dt4 });
+      co2.dispatchEvent(dropCoMixed);
+      expect(onReorderRow).not.toHaveBeenCalled();
+    } finally {
+      action.destroy();
+      container.remove();
+    }
+  });
+
   it('sorts headings in OrderContext::Project parity with opending-core and computes generic item reorder keys', () => {
     const headings = [
       { id: 'h-c', project_id: 'p1', title: 'Third', archived_at: null, created_at: 300 },

@@ -888,7 +888,7 @@ describe('M1-11 Mobile Interactions components', () => {
     clearFieldDraft(makeDraftKey('task', taskB.id, 'title'));
   });
 
-  it('MobileTaskRow renders switchable checkbox and subline overdue cues matching desktop, with deadline priority and suppression for closed/logged/trashed tasks', async () => {
+  it('MobileTaskRow renders switchable checkbox, subline, and section overdue cues matching desktop, with deadline priority and suppression for closed/logged/trashed tasks', async () => {
     overdueStyle.setStyle('checkbox');
     try {
       // 1. Carried over from yesterday in checkbox mode -> amber checkbox + compact trailing '1d' (no row tint or pill)
@@ -913,22 +913,38 @@ describe('M1-11 Mobile Interactions components', () => {
       expect(yestAge).toHaveAttribute('title', 'Scheduled for 2026-11-26');
       expect(yestAge).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
       expect(screen.queryByTestId('mob-overdue-subline')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('mob-overdue-date')).not.toBeInTheDocument();
 
       // Switch live to subline mode -> neutral checkbox, no trailing age, standalone subline on line 2
       overdueStyle.setStyle('subline');
       await tick();
       expect(yestChk).not.toHaveClass('is-overdue-amber');
       expect(screen.queryByTestId('mob-overdue-age')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('mob-overdue-date')).not.toBeInTheDocument();
       const yestSubline = screen.getByTestId('mob-overdue-subline');
       expect(yestSubline).toHaveTextContent('Yesterday');
       expect(yestSubline).toHaveAttribute('title', 'Scheduled for 2026-11-26');
       expect(yestSubline).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
       expect(yestSubline.querySelector('.mob-overdue-dot')).not.toBeNull();
+
+      // Switch live to section mode -> neutral checkbox + quiet right-aligned muted date
+      overdueStyle.setStyle('section');
+      await tick();
+      expect(yestRow).toHaveAttribute('data-overdue-style', 'section');
+      expect(yestChk).not.toHaveClass('is-overdue-amber');
+      expect(yestChk).not.toHaveClass('is-overdue-deadline');
+      expect(screen.queryByTestId('mob-overdue-age')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('mob-overdue-subline')).not.toBeInTheDocument();
+      const yestDate = screen.getByTestId('mob-overdue-date');
+      expect(yestDate).toHaveTextContent('Yesterday');
+      expect(yestDate).toHaveAttribute('title', 'Scheduled for 2026-11-26');
+      expect(yestDate).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
       yestView.unmount();
 
       // 2. Both past start date (3d) and past deadline (1d):
       // checkbox mode -> red checkbox (deadline priority) + trailing '3d' beside distinct '1d overdue' deadline flag
       // subline mode -> neutral checkbox + '3d ago' in meta line + '1d overdue' flag on right
+      // section mode -> red checkbox (deadline priority) + muted short date + '1d overdue' flag on right
       overdueStyle.setStyle('checkbox');
       const bothTask = makeTask({
         id: 'mob-ov-2',
@@ -956,9 +972,20 @@ describe('M1-11 Mobile Interactions components', () => {
       expect(screen.queryByTestId('mob-overdue-age')).not.toBeInTheDocument();
       expect(screen.getByTestId('mob-overdue-subline')).toHaveTextContent('3d ago');
       expect(screen.getByTestId('mob-dl-flag')).toHaveClass('urgent');
+
+      overdueStyle.setStyle('section');
+      await tick();
+      expect(bothChk).toHaveClass('is-overdue-deadline');
+      expect(bothChk).not.toHaveClass('is-overdue-amber');
+      expect(screen.queryByTestId('mob-overdue-age')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('mob-overdue-subline')).not.toBeInTheDocument();
+      const bothDate = screen.getByTestId('mob-overdue-date');
+      expect(bothDate).toHaveAttribute('title', 'Scheduled for 2026-11-24');
+      expect(bothDate.textContent?.trim()).toMatch(/24/);
+      expect(screen.getByTestId('mob-dl-flag')).toHaveClass('urgent');
       bothView.unmount();
 
-      // 3. Scheduled today -> neutral checkbox, no age or subline
+      // 3. Scheduled today -> neutral checkbox, no age, subline, or section date
       overdueStyle.setStyle('checkbox');
       const todayTask = makeTask({ id: 'mob-ov-3', title: 'Plan sprint' });
       const todayPlan = makePlan('mob-ov-3', { planning: { scheduled: TODAY } });
@@ -973,10 +1000,11 @@ describe('M1-11 Mobile Interactions components', () => {
       expect(todayRow.querySelector('button.mob-chk')).not.toHaveAttribute('data-overdue-tone');
       expect(screen.queryByTestId('mob-overdue-age')).not.toBeInTheDocument();
       expect(screen.queryByTestId('mob-overdue-subline')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('mob-overdue-date')).not.toBeInTheDocument();
       todayView.unmount();
 
-      // 4. Completed, canceled, logged, and trashed tasks NEVER show overdue cues in either mode
-      for (const mode of ['checkbox', 'subline'] as const) {
+      // 4. Completed, canceled, logged, and trashed tasks NEVER show overdue cues in any mode
+      for (const mode of ['checkbox', 'subline', 'section'] as const) {
         overdueStyle.setStyle(mode);
         for (const suppressed of [
           makeTask({ id: 'mob-sup-1', deadline: '2026-11-24', lifecycle: { status: 'completed', at: 5 } }),
@@ -1001,6 +1029,7 @@ describe('M1-11 Mobile Interactions components', () => {
           }
           expect(screen.queryByTestId('mob-overdue-age')).not.toBeInTheDocument();
           expect(screen.queryByTestId('mob-overdue-subline')).not.toBeInTheDocument();
+          expect(screen.queryByTestId('mob-overdue-date')).not.toBeInTheDocument();
           expect(screen.queryByTestId('mob-dl-flag')).not.toBeInTheDocument();
           view.unmount();
         }
