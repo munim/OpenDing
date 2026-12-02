@@ -53,8 +53,8 @@
     forceMode === 'sheet' || (forceMode === 'auto' && viewport.isMobile),
   );
 
-  const scrimZIndex = $derived(44 + layerDepth * 2);
-  const surfaceZIndex = $derived(45 + layerDepth * 2);
+  // Reserve two slots per depth so the next Modal sits above both the scrim and panel.
+  const scrimZIndex = $derived(`calc(var(--z-surface) + ${layerDepth} * 2)`);
 
   function closeSurface(): void {
     if (!open) return;
@@ -251,7 +251,7 @@
   {#if isSheet}
     <div
       class="surface-scrim"
-      style={`z-index: ${scrimZIndex};`}
+      style:z-index={scrimZIndex}
       data-testid={testId ? `${testId}-scrim` : 'floating-surface-scrim'}
       aria-hidden="true"
     ></div>
@@ -260,9 +260,10 @@
   <div
     bind:this={surfaceEl}
     class={isSheet ? 'float-sheet' : 'float-popover'}
+    style:z-index={`calc(${scrimZIndex} + 1)`}
     style={isSheet
-      ? `z-index: ${surfaceZIndex}; transform: translateY(${dragOffsetY}px);${dragging ? ' transition: none;' : ''}`
-      : `z-index: ${surfaceZIndex}; top: ${posTop}px; left: ${posLeft}px;`}
+      ? `transform: translateY(${dragOffsetY}px);${dragging ? ' transition: none;' : ''}`
+      : `top: ${posTop}px; left: ${posLeft}px;`}
     role="dialog"
     aria-modal={isSheet ? 'true' : undefined}
     aria-label={label}

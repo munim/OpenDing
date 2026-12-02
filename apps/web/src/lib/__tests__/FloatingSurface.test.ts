@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte';
 import { createRawSnippet, tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import FloatingSurface from '../ui/FloatingSurface.svelte';
+import Modal from '../ui/Modal.svelte';
 import { getSurfaceStackSize } from '../ui/surfaceStack';
 import { viewport } from '../ui/viewport.svelte';
 import FloatingSurfaceHarness from './FloatingSurfaceHarness.svelte';
@@ -76,6 +77,29 @@ describe('FloatingSurface', () => {
     await fireEvent.pointerMove(grab, { pointerId: 2, clientY: 180 });
     await fireEvent.pointerUp(grab, { pointerId: 2, clientY: 180 });
     expect(screen.queryByTestId('outer-surface')).not.toBeInTheDocument();
+  });
+
+  it('reserves a scrim and panel slot per sheet before a later modal', async () => {
+    viewport.setForTest(390);
+    render(FloatingSurfaceHarness);
+    await fireEvent.click(screen.getByTestId('open-outer'));
+    await fireEvent.click(screen.getByTestId('open-inner'));
+
+    for (const [id, depth] of [['outer-surface', 0], ['inner-surface', 1]] as const) {
+      const scrimZ = `calc(var(--z-surface) + ${depth} * 2)`;
+      expect(screen.getByTestId(`${id}-scrim`)).toHaveStyle({ zIndex: scrimZ });
+      expect(screen.getByTestId(id)).toHaveStyle({ zIndex: `calc(${scrimZ} + 1)` });
+    }
+
+    render(Modal, {
+      props: {
+        open: true,
+        label: 'Confirm',
+        children: createRawSnippet(() => ({ render: () => '<button type="button">Confirm</button>' })),
+      },
+    });
+    expect(screen.getByRole('dialog', { name: 'Confirm' }).parentElement)
+      .toHaveStyle({ zIndex: 'calc(var(--z-surface, 50) + 4)' });
   });
 
   function renderWithScopedAnchor(edge: 'left' | 'right') {

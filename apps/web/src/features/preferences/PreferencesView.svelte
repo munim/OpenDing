@@ -232,7 +232,6 @@
   );
 
   const isModal = $derived(presentation === 'modal');
-  const modalZIndex = $derived(44 + layerDepth * 2);
 
   function handleClose(): void {
     if (onClose) {
@@ -1117,7 +1116,7 @@
 {#if isModal}
   <div
     class="prefs-backdrop"
-    style:z-index={modalZIndex}
+    style:z-index={layerDepth > 0 ? `calc(var(--z-surface) + ${layerDepth} * 2)` : undefined}
     data-testid="preferences-backdrop"
     role="presentation"
     onclick={handleBackdropClick}
@@ -1150,7 +1149,7 @@
   .prefs-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 44;
+    z-index: var(--z-modal);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1811,13 +1810,9 @@
     padding: 8px 13px;
     border-radius: 9px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     font-size: 13px;
     font-weight: 620;
-  }
-
-  :global([data-theme='graphite']) .pref-primary-btn {
-    color: #0b1220;
   }
 
   .pref-primary-btn:hover:not(:disabled) {
@@ -1842,9 +1837,7 @@
     filter: brightness(0.95);
   }
 
-  :global([data-theme='graphite'])
-    .prefs-shell
-    :global(
+  .prefs-shell :global(
       :is(
         .acct-primary-btn,
         .pat-primary-btn,
@@ -1853,11 +1846,10 @@
         .email-primary-btn,
         .wh-primary-btn,
         .mcp-primary-btn,
-        .wizard-primary-btn,
-        .pref-primary-btn
+        .wizard-primary-btn
       )
     ) {
-    color: #0b1220;
+    color: var(--accent-ink);
   }
 
   .pref-secondary-btn {

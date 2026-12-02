@@ -131,7 +131,7 @@
     position: fixed;
     right: 20px;
     bottom: 20px;
-    z-index: 35;
+    z-index: var(--z-modal);
     width: 344px;
     max-width: calc(100vw - 32px);
     padding: 18px 18px 16px;
@@ -242,11 +242,7 @@
   .welcome-btn.is-primary {
     border: 1px solid transparent;
     background: var(--accent);
-    color: #fff;
-  }
-
-  :global([data-theme='graphite']) .welcome-btn.is-primary {
-    color: #0b1220;
+    color: var(--accent-ink);
   }
 
   .welcome-btn.is-primary:hover:not(:disabled) {
@@ -276,12 +272,11 @@
 
   .welcome-btn.is-primary .welcome-btn-ico {
     background: rgba(255, 255, 255, 0.16);
-    color: #fff;
+    color: var(--accent-ink);
   }
 
   :global([data-theme='graphite']) .welcome-btn.is-primary .welcome-btn-ico {
     background: rgba(11, 18, 32, 0.14);
-    color: #0b1220;
   }
 
   .welcome-btn.is-secondary .welcome-btn-ico {
