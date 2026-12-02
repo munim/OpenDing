@@ -3,15 +3,8 @@ export type ResolvedTheme = 'paper' | 'graphite';
 
 const STORAGE_KEY = 'opending-theme';
 
-function readSystemDark(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-    return false;
-  }
-  return window.matchMedia('(prefers-color-scheme: dark)').matches;
-}
-
 function readStoredMode(): ThemeMode {
-  if (typeof window === 'undefined') return 'paper';
+  if (typeof window === 'undefined') return 'system';
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved === 'paper' || saved === 'graphite' || saved === 'system') {
@@ -20,37 +13,59 @@ function readStoredMode(): ThemeMode {
   } catch {
     // Ignore storage errors in restricted environments
   }
-  const attr = typeof document !== 'undefined' ? document.documentElement.dataset.theme : undefined;
-  if (attr === 'paper' || attr === 'graphite') {
-    return attr;
+  const root = typeof document !== 'undefined' ? document.documentElement : undefined;
+  // Without the HTML bootstrap, a fixture can provide its own initial theme.
+  // The bootstrap sets a resolved theme, not a stored user preference.
+  if (root && !root.hasAttribute('data-theme-boot')) {
+    const attr = root.dataset.theme;
+    if (attr === 'paper' || attr === 'graphite') return attr;
   }
-  return 'paper';
+  return 'system';
 }
 
-function applyThemeAttribute(theme: ResolvedTheme): void {
-  if (typeof document !== 'undefined') {
-    document.documentElement.dataset.theme = theme;
+function readQuickEntryTheme(): ResolvedTheme | undefined {
+  if (typeof window === 'undefined' || window.location.pathname.replace(/\/+$/, '') !== '/quick-entry') {
+    return undefined;
   }
+  const param = new URLSearchParams(window.location.search).get('theme');
+  return param === 'paper' || param === 'graphite' ? param : undefined;
+}
+
+function applyTheme(theme: ResolvedTheme): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.theme = theme;
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (meta) meta.content = theme === 'graphite' ? '#181a1e' : '#fbfbfc';
 }
 
 class ThemeStore {
   mode = $state<ThemeMode>(readStoredMode());
-  private systemDark = $state<boolean>(readSystemDark());
+  private readonly quickEntryTheme = readQuickEntryTheme();
+  private systemDark = $state(false);
   resolved = $derived<ResolvedTheme>(
-    this.mode === 'system' ? (this.systemDark ? 'graphite' : 'paper') : this.mode,
+    this.quickEntryTheme ?? (this.mode === 'system' ? (this.systemDark ? 'graphite' : 'paper') : this.mode),
   );
 
   constructor() {
-    applyThemeAttribute(this.resolved);
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      const mq = window.matchMedia('(prefers-color-scheme: dark)');
-      const onChange = (event: MediaQueryListEvent) => {
-        this.systemDark = event.matches;
-        if (this.mode === 'system') {
-          applyThemeAttribute(this.systemDark ? 'graphite' : 'paper');
-        }
-      };
-      mq.addEventListener?.('change', onChange);
+    try {
+      const mq =
+        typeof window !== 'undefined' ? window.matchMedia?.('(prefers-color-scheme: dark)') : undefined;
+      if (mq) {
+        this.systemDark = mq.matches;
+        const onChange = (event: MediaQueryListEvent) => {
+          this.systemDark = event.matches;
+          if (this.mode === 'system') applyTheme(this.resolved);
+        };
+        if (mq.addEventListener) mq.addEventListener('change', onChange);
+        else mq.addListener?.(onChange);
+      }
+    } catch {
+      // System appearance is unavailable in some environments.
+    }
+    applyTheme(this.resolved);
+    // Let CSS follow data-theme after the bootstrap.
+    if (typeof document !== 'undefined' && document.documentElement.hasAttribute('data-theme-boot')) {
+      document.documentElement.style.removeProperty('color-scheme');
     }
   }
 
@@ -61,9 +76,7 @@ class ThemeStore {
     } catch {
       // Ignore storage errors
     }
-    const nextResolved: ResolvedTheme =
-      next === 'system' ? (this.systemDark ? 'graphite' : 'paper') : next;
-    applyThemeAttribute(nextResolved);
+    applyTheme(this.resolved);
   }
 
   toggle(): ResolvedTheme {

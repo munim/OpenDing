@@ -723,13 +723,26 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
-/// Restores, shows, and focuses the `main` application window.
+/// Restores, shows, and focuses the `main` application window once startup permits it.
 pub fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window("main") else {
+            return;
+        };
+        let crate::MainWindowOpen::Show { restore_maximized } =
+            crate::request_main_window_open(&handle)
+        else {
+            return;
+        };
         let _ = window.unminimize();
+        // Apply maximization as part of the intentional reveal so Windows can show it maximized.
+        if restore_maximized {
+            let _ = window.maximize();
+        }
         let _ = window.show();
         let _ = window.set_focus();
-    }
+    });
 }
 
 /// Compatibility shim forwarding to [`hud::show_quick_entry`].

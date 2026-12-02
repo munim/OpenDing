@@ -23,6 +23,8 @@ OPENDING_TRUST_PROXY_HEADERS=true
   > **Security warning**: Enable `OPENDING_TRUST_PROXY_HEADERS=true` **only** when OpenDing is strictly unreachable from the public internet except through your trusted reverse proxy (bind host port to `127.0.0.1` or omit host port mapping and route over a private Docker network). If untrusted clients can connect directly, they could spoof `X-Forwarded-For`.
 - **`OPENDING_CORS_ORIGINS`** is optional and only needed if an additional trusted web origin (such as a separate frontend domain) must access the API.
 
+If you add a custom Content Security Policy (CSP), allow the inline startup script and style in the deployed `index.html` using CSP hashes. A policy that blocks these blocks can cause a brief theme flash or an opaque Quick Entry background before the app loads. Refresh the hashes when the startup blocks change. OpenDing and the proxy examples below do not set a CSP.
+
 ## Real-Time Transport Requirements
 
 OpenDing uses two real-time channels that reverse proxies must handle cleanly:

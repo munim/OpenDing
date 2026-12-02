@@ -6,7 +6,7 @@
     type EngineClient,
     type ViewSnapshot,
   } from '../../lib/engine';
-  import { theme } from '../../lib/ui/theme.svelte';
+  import '../../lib/ui/theme.svelte';
   import QuickEntry from './QuickEntry.svelte';
   import type {
     QuickEntryHeadingOption,
@@ -168,16 +168,7 @@
   }
 
   onMount(async () => {
-    // Support explicit ?theme=paper|graphite override while keeping stored theme intact
-    const params = new URLSearchParams(window.location.search);
-    const paramTheme = params.get('theme');
-    if (paramTheme === 'paper' || paramTheme === 'graphite') {
-      document.documentElement.dataset.theme = paramTheme;
-    } else {
-      document.documentElement.dataset.theme = theme.resolved;
-    }
-
-    // Transparent document background for native borderless HUD window
+    // Keep the native HUD transparent even when the inline bootstrap could not run.
     document.documentElement.style.background = 'transparent';
     document.body.style.background = 'transparent';
 

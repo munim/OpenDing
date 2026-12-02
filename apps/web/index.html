@@ -1,11 +1,44 @@
 <!doctype html>
-<html lang="en" data-theme="paper">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="theme-color" content="#fbfbfc" />
+    <script>
+      (() => {
+        const quickEntry = window.location.pathname.replace(/\/+$/, '') === '/quick-entry';
+        let mode = quickEntry ? new URLSearchParams(window.location.search).get('theme') : null;
+        if (mode !== 'paper' && mode !== 'graphite') {
+          try {
+            mode = window.localStorage.getItem('opending-theme');
+          } catch {
+            // Storage may be blocked; use the system preference instead.
+          }
+        }
+        let dark = mode === 'graphite';
+        if (mode !== 'paper' && mode !== 'graphite') {
+          try {
+            dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+          } catch {
+            // Without a system preference, use paper.
+          }
+        }
+        const root = document.documentElement;
+        root.dataset.theme = dark ? 'graphite' : 'paper';
+        root.dataset.themeBoot = '';
+        if (quickEntry) root.dataset.quickEntry = '';
+        root.style.colorScheme = dark ? 'dark' : 'light';
+        document.querySelector('meta[name="theme-color"]').content = dark ? '#181a1e' : '#fbfbfc';
+      })();
+    </script>
+    <style>
+      html { background: #fbfbfc; color-scheme: light; }
+      html[data-theme='graphite'] { background: #181a1e; color-scheme: dark; }
+      body { margin: 0; background: inherit; }
+      html[data-quick-entry],
+      html[data-quick-entry] body { background: transparent; }
+    </style>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="description" content="OpenDing — local-first calm task and project workspace" />
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#181a1e" media="(prefers-color-scheme: dark)" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
     <link rel="apple-touch-icon" href="/icons/icon-192.png" />
