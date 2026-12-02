@@ -5,7 +5,7 @@ const THEMES = ['paper', 'graphite'] as const;
 for (const themeId of THEMES) {
   test(`standalone /quick-entry HUD renders cleanly in ${themeId} theme with zero clipping and full workflows`, async ({
     page,
-  }) => {
+  }, testInfo) => {
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
 
@@ -56,6 +56,34 @@ for (const themeId of THEMES) {
     await expect(title).toBeFocused();
     await expect(page.getByTestId('qe-dest-pill')).toContainText('Inbox');
     await expect(page.getByTestId('qe-dest-pill')).not.toHaveClass(/\bfilled\b/);
+
+    // Footer shortcut strip removed; toolbar shortcut tooltips intact; keycaps visible on desktop, hidden <=780px
+    await expect(page.locator('.qe-kbd-hint')).toHaveCount(0);
+    await expect(page.getByTestId('qe-when-pill')).toHaveAttribute('title', /⌘S/);
+    await expect(page.getByTestId('qe-dest-pill')).toHaveAttribute('title', /⇧⌘M/);
+    await expect(page.getByTestId('qe-btn-dl')).toHaveAttribute('title', /⇧⌘D/);
+    await expect(page.getByTestId('qe-btn-checklist')).toHaveAttribute('title', /⇧⌘C/);
+    await expect(page.getByTestId('qe-btn-tags')).toHaveAttribute('title', /⇧⌘T/);
+    await expect(page.getByTestId('qe-btn-effort')).toHaveAttribute('title', /⇧⌘E/);
+    await expect(page.getByTestId('qe-btn-link')).toHaveAttribute('title', /⇧⌘L/);
+
+    const nextKeycap = page.getByTestId('qe-save-next').locator('.qe-btn-kbd');
+    const saveKeycap = page.getByTestId('qe-save').locator('.qe-btn-kbd');
+    await expect(nextKeycap).toHaveText('⌘↵');
+    await expect(saveKeycap).toHaveText('↵');
+    await expect(nextKeycap).toHaveAttribute('aria-hidden', 'true');
+    await expect(saveKeycap).toHaveAttribute('aria-hidden', 'true');
+    if (testInfo.project.name === 'desktop') {
+      await expect(nextKeycap).toBeVisible();
+      await expect(saveKeycap).toBeVisible();
+      await expect(nextKeycap).not.toHaveCSS('display', 'none');
+      await expect(saveKeycap).not.toHaveCSS('display', 'none');
+    } else {
+      await expect(nextKeycap).toBeHidden();
+      await expect(saveKeycap).toBeHidden();
+      await expect(nextKeycap).toHaveCSS('display', 'none');
+      await expect(saveKeycap).toHaveCSS('display', 'none');
+    }
 
     // Sub-picker wrapped in FloatingSurface must NOT stretch Quick Entry card width or clip viewport
     await page.getByTestId('qe-when-pill').click();
@@ -244,8 +272,46 @@ for (const themeId of THEMES) {
     await title.fill('Short');
     const singleLineHeight = await title.evaluate((el) => el.scrollHeight);
 
-    // Check primary Save button hover contrast against base.css:57 in both themes
+    // Check primary Save button hover contrast and inline keycap alignment/visibility in both themes
+    await expect(page.locator('.qe-kbd-hint')).toHaveCount(0);
+    const nextBtn = page.getByTestId('qe-save-next');
     const saveBtn = page.getByTestId('qe-save');
+    const nextKbd = nextBtn.locator('.qe-btn-kbd');
+    const saveKbd = saveBtn.locator('.qe-btn-kbd');
+    await expect(nextKbd).toBeVisible();
+    await expect(saveKbd).toBeVisible();
+    await expect(nextKbd).not.toHaveCSS('display', 'none');
+    await expect(saveKbd).not.toHaveCSS('display', 'none');
+    const [nextBtnBox, nextKbdBox, saveBtnBox, saveKbdBox] = await Promise.all([
+      nextBtn.boundingBox(),
+      nextKbd.boundingBox(),
+      saveBtn.boundingBox(),
+      saveKbd.boundingBox(),
+    ]);
+    expect(nextBtnBox && nextKbdBox && saveBtnBox && saveKbdBox).toBeTruthy();
+    expect(nextKbdBox!.width).toBeGreaterThan(8);
+    expect(saveKbdBox!.width).toBeGreaterThan(8);
+    expect(
+      Math.abs(nextBtnBox!.y + nextBtnBox!.height / 2 - (nextKbdBox!.y + nextKbdBox!.height / 2)),
+    ).toBeLessThanOrEqual(2);
+    expect(
+      Math.abs(saveBtnBox!.y + saveBtnBox!.height / 2 - (saveKbdBox!.y + saveKbdBox!.height / 2)),
+    ).toBeLessThanOrEqual(2);
+    // Keycaps render crisp non-transparent subtle badges in both Calm Paper and Graphite Dark
+    const kbdColors = await Promise.all(
+      [nextKbd, saveKbd].map((loc) =>
+        loc.evaluate((el) => {
+          const cs = getComputedStyle(el);
+          return { color: cs.color, bg: cs.backgroundColor, border: cs.borderColor };
+        }),
+      ),
+    );
+    for (const styles of kbdColors) {
+      expect(styles.color).not.toBe('rgba(0, 0, 0, 0)');
+      expect(styles.bg).not.toBe('rgba(0, 0, 0, 0)');
+      expect(styles.border).not.toBe('rgba(0, 0, 0, 0)');
+    }
+
     await saveBtn.hover();
     const saveHoverColors = await saveBtn.evaluate((el) => {
       const cs = getComputedStyle(el);
@@ -375,6 +441,13 @@ for (const themeId of THEMES) {
     await expect(card).toBeVisible();
     await expect(card).toHaveAttribute('data-qe-mode', 'mobile-sheet');
     await expect(page.getByTestId('qe-when-pill')).toContainText('Today');
+    await expect(page.locator('.qe-kbd-hint')).toHaveCount(0);
+    const mobileKeycaps = card.locator('.qe-btn-kbd');
+    await expect(mobileKeycaps).toHaveCount(2);
+    await expect(mobileKeycaps.nth(0)).toBeHidden();
+    await expect(mobileKeycaps.nth(1)).toBeHidden();
+    await expect(mobileKeycaps.nth(0)).toHaveCSS('display', 'none');
+    await expect(mobileKeycaps.nth(1)).toHaveCSS('display', 'none');
 
     const input = page.getByTestId('mob-quick-entry-input');
     await input.fill('Hi');
