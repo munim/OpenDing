@@ -82,7 +82,7 @@ pub fn is_project_visible_in_active_sidebar(project: &Project, local_today: Cale
     is_project_active(project, local_today)
 }
 
-/// Returns `true` if `task` belongs to a project heading that has been archived.
+/// Returns `true` if `task` belongs to a project heading that has been archived or trashed.
 #[must_use]
 pub fn is_in_archived_heading(state: &WorkspaceState, task: &Task) -> bool {
     match task.parent {
@@ -92,7 +92,7 @@ pub fn is_in_archived_heading(state: &WorkspaceState, task: &Task) -> bool {
         }) => state
             .headings
             .get(&heading_id)
-            .is_some_and(|heading| heading.archived_at.is_some()),
+            .is_some_and(|heading| heading.archived_at.is_some() || heading.is_trashed()),
         _ => false,
     }
 }
@@ -567,12 +567,12 @@ pub(crate) fn build_project_active_map(
         .collect()
 }
 
-/// Pre-computed set of archived heading identifiers for O(1) lookups during single-pass queries.
+/// Pre-computed set of archived or trashed heading identifiers for O(1) lookups during single-pass queries.
 pub(crate) fn build_archived_heading_set(state: &WorkspaceState) -> HashSet<HeadingId> {
     state
         .headings
         .values()
-        .filter(|h| h.archived_at.is_some())
+        .filter(|h| h.archived_at.is_some() || h.is_trashed())
         .map(|h| h.id)
         .collect()
 }

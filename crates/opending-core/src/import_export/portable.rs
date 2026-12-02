@@ -632,6 +632,7 @@ impl PortableBackupV1 {
                     .unwrap_or(h.project_id),
                 title: h.title.clone(),
                 archived_at: h.archived_at,
+                trashed_at: h.trashed_at,
                 created_at: h.created_at,
                 updated_at: h.updated_at,
             })
@@ -924,7 +925,28 @@ impl PortableBackupV1 {
             }
         }
 
+        // 3b. Restore existing trashed tasks being replaced before restoring headings so
+        // `RestoreHeading` cascade-restoring linked tasks cannot cause a duplicate `RestoreTask`.
+        let mut pre_restored_tasks = HashSet::new();
+        for task in &resolved.tasks {
+            if let Some(prev_task) = existing_tasks.get(&task.id) {
+                if let Some(prev) = existing
+                    && !is_personal_task_owned_by(prev_task, ctx.user_id, prev)
+                {
+                    return Err(ImportError::Validation(format!(
+                        "cannot overwrite task {} owned by another user",
+                        task.id
+                    )));
+                }
+                if prev_task.is_trashed() {
+                    actions.push(DomainAction::RestoreTask { task_id: task.id });
+                    pre_restored_tasks.insert(task.id);
+                }
+            }
+        }
+
         // 4. Headings.
+        let mut restored_heading_ids = HashSet::new();
         for heading in &resolved.headings {
             if let Some(prev_heading) = existing_headings.get(&heading.id) {
                 if let Some(prev) = existing
@@ -934,6 +956,20 @@ impl PortableBackupV1 {
                         "cannot overwrite heading {} in a project owned by another user",
                         heading.id
                     )));
+                }
+                if prev_heading.is_trashed() {
+                    actions.push(DomainAction::RestoreHeading {
+                        heading_id: heading.id,
+                    });
+                    restored_heading_ids.insert(heading.id);
+                }
+                if prev_heading.archived_at.is_some()
+                    && heading.archived_at.is_none()
+                    && !heading.is_trashed()
+                {
+                    actions.push(DomainAction::UnarchiveHeading {
+                        heading_id: heading.id,
+                    });
                 }
                 actions.push(DomainAction::RenameHeading {
                     heading_id: heading.id,
@@ -963,7 +999,7 @@ impl PortableBackupV1 {
                         task.id
                     )));
                 }
-                if prev_task.is_trashed() {
+                if prev_task.is_trashed() && !pre_restored_tasks.contains(&task.id) {
                     actions.push(DomainAction::RestoreTask { task_id: task.id });
                 }
                 if !prev_task.lifecycle.is_open() {
@@ -1189,13 +1225,37 @@ impl PortableBackupV1 {
             }
         }
 
-        // 17. In Replace mode with existing workspace state, soft-trash ONLY personal
-        // open tasks owned by `ctx.user_id` outside shared containers owned by others.
+        // 17. Trashed headings (after tasks so trashed/logged tasks keep their backup state).
+        for heading in &resolved.headings {
+            if heading.is_trashed() {
+                if heading.archived_at.is_none() {
+                    actions.push(DomainAction::ArchiveHeading {
+                        heading_id: heading.id,
+                    });
+                }
+                actions.push(DomainAction::TrashHeading {
+                    heading_id: heading.id,
+                    trash_open_tasks: false,
+                });
+            }
+        }
+
+        // 18. In Replace mode with existing workspace state, soft-trash ONLY personal
+        // open tasks owned by `ctx.user_id` outside shared containers owned by others
+        // (plus any unimported trashed task that was cascade-restored by step 4).
         if ctx.mode == ImportMode::Replace
             && let Some(prev) = existing
         {
             for old_task in &prev.tasks {
-                if !old_task.is_trashed()
+                let restored_by_heading = old_task.is_trashed()
+                    && matches!(
+                        old_task.parent,
+                        Some(TaskParent::Project {
+                            heading_id: Some(hid),
+                            ..
+                        }) if restored_heading_ids.contains(&hid)
+                    );
+                if (!old_task.is_trashed() || restored_by_heading)
                     && !imported_task_ids.contains(&old_task.id)
                     && is_personal_task_owned_by(old_task, ctx.user_id, prev)
                 {

@@ -97,6 +97,7 @@ fn rich_snapshot(user_id: UserId) -> Snapshot {
             project_id,
             title: "Importers".to_string(),
             archived_at: None,
+            trashed_at: None,
             created_at: now,
             updated_at: now,
         }],
@@ -867,4 +868,188 @@ fn replace_mode_never_trashes_shared_tasks_and_reconciles_markdown_and_todoist()
     assert!(backup_trashed.contains(&personal_task_id));
     assert!(!backup_trashed.contains(&shared_task_by_other));
     assert!(!backup_trashed.contains(&user_task_in_shared_project));
+}
+
+#[test]
+fn portable_backup_roundtrip_and_replace_preserves_trashed_headings() {
+    let ctx = test_ctx(ImportMode::Replace);
+    let actor_id = ActorId::from_uuid(ctx.user_id.as_uuid());
+    let action_ctx = ActionContext {
+        capabilities: ActorCapabilities {
+            allow_permanent_purge: true,
+        },
+        today: None,
+    };
+
+    let project_id = ProjectId::new();
+    let trashed_heading_id = HeadingId::new();
+    let active_heading_id = HeadingId::new();
+    let linked_task_id = TaskId::new();
+
+    // Build a live workspace where `trashed_heading_id` was archived and trashed with a
+    // cascade-linked task (`heading_trash_links` populated on live `WorkspaceState`).
+    let setup = vec![
+        DomainAction::CreateProject {
+            project_id,
+            title: "Roadmap".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            tag_ids: vec![],
+        },
+        DomainAction::CreateHeading {
+            heading_id: trashed_heading_id,
+            project_id,
+            title: "Deprecated Phase".to_string(),
+        },
+        DomainAction::CreateHeading {
+            heading_id: active_heading_id,
+            project_id,
+            title: "Active Phase".to_string(),
+        },
+        DomainAction::CreateTask {
+            task_id: linked_task_id,
+            title: "Linked task".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: Some(TaskParent::Project {
+                project_id,
+                heading_id: Some(trashed_heading_id),
+            }),
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+        DomainAction::ArchiveHeading {
+            heading_id: trashed_heading_id,
+        },
+        DomainAction::TrashHeading {
+            heading_id: trashed_heading_id,
+            trash_open_tasks: true,
+        },
+    ];
+    let mut live_state = replay_actions(&setup, &ctx);
+    assert!(live_state.headings[&trashed_heading_id].is_trashed());
+    assert!(live_state.tasks[&linked_task_id].is_trashed());
+    assert_eq!(
+        live_state.heading_trash_links[&trashed_heading_id],
+        vec![linked_task_id]
+    );
+
+    // 1. Fresh backup export + import round-trip preserves trashed heading in Trash.
+    let existing_snap = live_state.to_snapshot();
+    let backup = PortableBackupV1::from_snapshot(&existing_snap, ctx.now);
+    let json = backup.to_json_pretty().unwrap();
+
+    let fresh_plan = plan_import(ImportFormat::OpendingJson, &json, &ctx).unwrap();
+    let fresh_state = replay_actions(&fresh_plan.actions, &ctx);
+    assert!(fresh_state.headings[&trashed_heading_id].is_trashed());
+    assert!(
+        fresh_state.headings[&trashed_heading_id]
+            .archived_at
+            .is_some()
+    );
+    assert!(fresh_state.tasks[&linked_task_id].is_trashed());
+    assert_eq!(
+        fresh_state.tasks[&linked_task_id].parent,
+        Some(TaskParent::Project {
+            project_id,
+            heading_id: Some(trashed_heading_id),
+        })
+    );
+    assert!(!fresh_state.headings[&active_heading_id].is_trashed());
+
+    // Merge mode also preserves trashed headings (with remapped IDs).
+    let merge_ctx = test_ctx(ImportMode::Merge);
+    let merge_plan = plan_import(ImportFormat::OpendingJson, &json, &merge_ctx).unwrap();
+    let merge_state = replay_actions(&merge_plan.actions, &merge_ctx);
+    assert_eq!(
+        merge_state
+            .headings
+            .values()
+            .filter(|h| h.is_trashed())
+            .count(),
+        1
+    );
+
+    // 2. Replace mode over existing live state with trashed heading + linked trashed task
+    //    succeeds cleanly (restores before RenameHeading, re-trashes at end) and handles a
+    //    synthetic backup heading with `archived_at: None, trashed_at: Some(...)`.
+    let mut updated_backup = backup.clone();
+    for h in &mut updated_backup.headings {
+        if h.id == trashed_heading_id {
+            h.title = "Deprecated Phase Renamed".to_string();
+        } else if h.id == active_heading_id {
+            h.archived_at = None;
+            h.trashed_at = Some(ctx.now);
+        }
+    }
+    let updated_json = updated_backup.to_json_pretty().unwrap();
+    let replace_plan = plan_import_with_existing(
+        ImportFormat::OpendingJson,
+        &updated_json,
+        &ctx,
+        Some(&existing_snap),
+    )
+    .unwrap();
+    for (idx, action) in replace_plan.actions.iter().enumerate() {
+        let meta = ActionMetadata {
+            op_id: OpId::new(),
+            actor_id,
+            actor_type: ActorType::Human,
+            timestamp_ms: Timestamp::from_millis(ctx.now.as_millis() + 1_000 + idx as i64),
+        };
+        apply_action_with_context(&mut live_state, action.clone(), meta, action_ctx)
+            .unwrap_or_else(|err| panic!("replace action #{idx} ({action:?}) failed: {err}"));
+    }
+    assert_eq!(
+        live_state.headings[&trashed_heading_id].title,
+        "Deprecated Phase Renamed"
+    );
+    assert!(live_state.headings[&trashed_heading_id].is_trashed());
+    assert!(live_state.tasks[&linked_task_id].is_trashed());
+    assert!(live_state.headings[&active_heading_id].is_trashed());
+    assert!(
+        live_state.headings[&active_heading_id]
+            .archived_at
+            .is_some()
+    );
+
+    // 3. Replace mode restoring a previously trashed heading back to active unarchives cleanly.
+    let snap_after_trash = live_state.to_snapshot();
+    let mut unarchive_backup = updated_backup;
+    for h in &mut unarchive_backup.headings {
+        if h.id == trashed_heading_id {
+            h.title = "Revived Phase".to_string();
+            h.archived_at = None;
+            h.trashed_at = None;
+        }
+    }
+    let revive_json = unarchive_backup.to_json_pretty().unwrap();
+    let revive_plan = plan_import_with_existing(
+        ImportFormat::OpendingJson,
+        &revive_json,
+        &ctx,
+        Some(&snap_after_trash),
+    )
+    .unwrap();
+    for (idx, action) in revive_plan.actions.iter().enumerate() {
+        let meta = ActionMetadata {
+            op_id: OpId::new(),
+            actor_id,
+            actor_type: ActorType::Human,
+            timestamp_ms: Timestamp::from_millis(ctx.now.as_millis() + 2_000 + idx as i64),
+        };
+        apply_action_with_context(&mut live_state, action.clone(), meta, action_ctx)
+            .unwrap_or_else(|err| panic!("revive action #{idx} ({action:?}) failed: {err}"));
+    }
+    assert_eq!(
+        live_state.headings[&trashed_heading_id].title,
+        "Revived Phase"
+    );
+    assert!(!live_state.headings[&trashed_heading_id].is_trashed());
+    assert_eq!(live_state.headings[&trashed_heading_id].archived_at, None);
 }

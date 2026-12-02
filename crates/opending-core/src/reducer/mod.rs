@@ -83,6 +83,9 @@ pub struct WorkspaceState {
     /// Cascading recovery links recording which child tasks were trashed alongside a project.
     #[serde(default)]
     pub project_trash_links: BTreeMap<ProjectId, Vec<TaskId>>,
+    /// Cascading recovery links recording which child tasks were trashed alongside a heading.
+    #[serde(default)]
+    pub heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
 }
 
 impl WorkspaceState {
@@ -134,6 +137,7 @@ impl WorkspaceState {
                 .collect(),
             logging_policy: LoggingPolicy::Manual,
             project_trash_links: BTreeMap::new(),
+            heading_trash_links: BTreeMap::new(),
         }
     }
 
@@ -227,6 +231,18 @@ pub enum StateMutation {
         /// Project identifier.
         project_id: ProjectId,
     },
+    /// Record cascading heading-trash recovery links.
+    SetHeadingTrashLinks {
+        /// Trashed heading identifier.
+        heading_id: HeadingId,
+        /// Child task identifiers cascaded into Trash with the heading.
+        task_ids: Vec<TaskId>,
+    },
+    /// Remove cascading heading-trash recovery links for a heading.
+    ClearHeadingTrashLinks {
+        /// Heading identifier.
+        heading_id: HeadingId,
+    },
 }
 
 impl StateMutation {
@@ -311,6 +327,17 @@ impl StateMutation {
             }
             Self::ClearProjectTrashLinks { project_id } => {
                 state.project_trash_links.remove(project_id);
+            }
+            Self::SetHeadingTrashLinks {
+                heading_id,
+                task_ids,
+            } => {
+                state
+                    .heading_trash_links
+                    .insert(*heading_id, task_ids.clone());
+            }
+            Self::ClearHeadingTrashLinks { heading_id } => {
+                state.heading_trash_links.remove(heading_id);
             }
         }
     }
@@ -637,6 +664,45 @@ impl PatchBuilder {
             });
         }
     }
+
+    pub(crate) fn set_heading_trash_links(
+        &mut self,
+        state: &mut WorkspaceState,
+        heading_id: HeadingId,
+        task_ids: Vec<TaskId>,
+    ) {
+        let prev = state
+            .heading_trash_links
+            .insert(heading_id, task_ids.clone());
+        self.forward.push(StateMutation::SetHeadingTrashLinks {
+            heading_id,
+            task_ids,
+        });
+        match prev {
+            Some(old) => self.inverse.push(StateMutation::SetHeadingTrashLinks {
+                heading_id,
+                task_ids: old,
+            }),
+            None => self
+                .inverse
+                .push(StateMutation::ClearHeadingTrashLinks { heading_id }),
+        }
+    }
+
+    pub(crate) fn clear_heading_trash_links(
+        &mut self,
+        state: &mut WorkspaceState,
+        heading_id: HeadingId,
+    ) {
+        if let Some(old) = state.heading_trash_links.remove(&heading_id) {
+            self.forward
+                .push(StateMutation::ClearHeadingTrashLinks { heading_id });
+            self.inverse.push(StateMutation::SetHeadingTrashLinks {
+                heading_id,
+                task_ids: old,
+            });
+        }
+    }
 }
 
 pub(crate) fn run_atomic<F>(
@@ -723,6 +789,11 @@ pub(crate) fn validate_parent(
                     return Err(DomainError::InvalidTransition(format!(
                         "heading {hid} belongs to project {}, not {project_id}",
                         heading.project_id
+                    )));
+                }
+                if heading.is_trashed() {
+                    return Err(DomainError::InvalidTransition(format!(
+                        "cannot assign task to trashed heading: {hid}"
                     )));
                 }
             }
@@ -929,6 +1000,13 @@ pub fn apply_action_with_context(
         }
         DomainAction::UnarchiveHeading { heading_id } => {
             heading::reduce_unarchive_heading(state, patch, meta, heading_id)
+        }
+        DomainAction::TrashHeading {
+            heading_id,
+            trash_open_tasks,
+        } => heading::reduce_trash_heading(state, patch, meta, heading_id, trash_open_tasks),
+        DomainAction::RestoreHeading { heading_id } => {
+            heading::reduce_restore_heading(state, patch, meta, heading_id)
         }
         DomainAction::UpsertChecklistItem {
             item_id,

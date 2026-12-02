@@ -1440,6 +1440,19 @@ impl SyncService {
                         )));
                     }
                 }
+                PurgeTarget::Heading(hid) => {
+                    if self.repo.get_heading(*hid).await?.is_some()
+                        && !self
+                            .acl
+                            .can_write_shared(user_id, EntityRef::Heading(*hid))
+                            .await?
+                    {
+                        return Ok(Err(ApiError::new(
+                            "permission_denied",
+                            "not authorized to purge heading in shared project",
+                        )));
+                    }
+                }
             },
 
             DomainAction::ConvertTaskToProject {
@@ -1634,7 +1647,9 @@ impl SyncService {
 
             DomainAction::RenameHeading { heading_id, .. }
             | DomainAction::ArchiveHeading { heading_id }
-            | DomainAction::UnarchiveHeading { heading_id } => {
+            | DomainAction::UnarchiveHeading { heading_id }
+            | DomainAction::TrashHeading { heading_id, .. }
+            | DomainAction::RestoreHeading { heading_id } => {
                 if self.repo.get_heading(*heading_id).await?.is_some()
                     && !self
                         .acl
@@ -2175,6 +2190,15 @@ impl SyncService {
                             .await?;
                     }
                 }
+                PurgeTarget::Heading(hid) => {
+                    clock_targets.insert((EntityKind::Heading, hid.as_uuid()));
+                    if let Some(heading) = self.repo.get_heading(*hid).await? {
+                        let pid = heading.project_id;
+                        ws.headings.insert(heading.id, heading);
+                        self.load_project_with_area(&mut ws, &mut clock_targets, pid)
+                            .await?;
+                    }
+                }
             },
             DomainAction::ConvertTaskToProject {
                 task_id,
@@ -2242,7 +2266,9 @@ impl SyncService {
             }
             DomainAction::RenameHeading { heading_id, .. }
             | DomainAction::ArchiveHeading { heading_id }
-            | DomainAction::UnarchiveHeading { heading_id } => {
+            | DomainAction::UnarchiveHeading { heading_id }
+            | DomainAction::TrashHeading { heading_id, .. }
+            | DomainAction::RestoreHeading { heading_id } => {
                 clock_targets.insert((EntityKind::Heading, heading_id.as_uuid()));
                 if let Some(heading) = self.repo.get_heading(*heading_id).await? {
                     let pid = heading.project_id;
@@ -2963,6 +2989,12 @@ impl SyncService {
                         fanout_scopes: vec![pscope, user_scope],
                     })
                 }
+                PurgeTarget::Heading(hid) => Ok(OpRouting {
+                    scope_key: user_scope.clone(),
+                    entity_type: EntityKind::Heading.as_str().to_string(),
+                    entity_id: hid.to_string(),
+                    fanout_scopes: vec![user_scope],
+                }),
             },
             DomainAction::ConvertTaskToProject { new_project_id, .. } => {
                 let pscope = project_scope_key(*new_project_id);
@@ -3023,7 +3055,9 @@ impl SyncService {
             }
             DomainAction::RenameHeading { heading_id, .. }
             | DomainAction::ArchiveHeading { heading_id }
-            | DomainAction::UnarchiveHeading { heading_id } => {
+            | DomainAction::UnarchiveHeading { heading_id }
+            | DomainAction::TrashHeading { heading_id, .. }
+            | DomainAction::RestoreHeading { heading_id } => {
                 let pid = after.headings.get(heading_id).map(|h| h.project_id);
                 let (scope_key, fanout) = match pid {
                     Some(p) => {

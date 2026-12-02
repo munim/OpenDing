@@ -581,6 +581,23 @@ pub struct LogbookView {
     pub projects: Vec<ProjectSummary>,
 }
 
+/// Summary row for a trashed [`crate::model::Heading`] in [`TrashView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashedHeadingSummary {
+    /// Heading identifier.
+    pub heading_id: HeadingId,
+    /// Owning project identifier.
+    pub project_id: ProjectId,
+    /// Owning project title, if the project still exists.
+    pub project_title: Option<String>,
+    /// Heading title.
+    pub title: String,
+    /// Optional archive timestamp (UTC epoch ms).
+    pub archived_at: Option<Timestamp>,
+    /// Trash timestamp (UTC epoch ms).
+    pub trashed_at: Timestamp,
+}
+
 /// Trash view payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrashView {
@@ -588,6 +605,9 @@ pub struct TrashView {
     pub tasks: Vec<TaskViewItem>,
     /// Trashed projects ordered by `trashed_at` descending.
     pub projects: Vec<ProjectSummary>,
+    /// Trashed headings ordered by `trashed_at` descending.
+    #[serde(default)]
+    pub headings: Vec<TrashedHeadingSummary>,
 }
 
 /// Area detail view payload.
@@ -1909,9 +1929,37 @@ fn build_trash(
             .then_with(|| a.1.project_id.cmp(&b.1.project_id))
     });
 
+    let mut heading_rows = Vec::new();
+    for heading in state.headings.values() {
+        let Some(trashed_at) = heading.trashed_at else {
+            continue;
+        };
+        let project = state.projects.get(&heading.project_id);
+        if !tag_filter.is_empty() && !project.is_some_and(|p| tag_filter.matches_project(state, p))
+        {
+            continue;
+        }
+        heading_rows.push((
+            trashed_at,
+            TrashedHeadingSummary {
+                heading_id: heading.id,
+                project_id: heading.project_id,
+                project_title: project.map(|p| p.title.clone()),
+                title: heading.title.clone(),
+                archived_at: heading.archived_at,
+                trashed_at,
+            },
+        ));
+    }
+    heading_rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.heading_id.cmp(&b.1.heading_id))
+    });
+
     TrashView {
         tasks: task_rows.into_iter().map(|(_, t)| t).collect(),
         projects: proj_rows.into_iter().map(|(_, p)| p).collect(),
+        headings: heading_rows.into_iter().map(|(_, h)| h).collect(),
     }
 }
 
@@ -2066,7 +2114,7 @@ fn build_project(
     for heading in state
         .headings
         .values()
-        .filter(|h| h.project_id == project_id)
+        .filter(|h| h.project_id == project_id && !h.is_trashed())
     {
         if heading.archived_at.is_some() {
             archived_heading_list.push(heading);

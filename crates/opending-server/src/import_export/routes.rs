@@ -725,7 +725,9 @@ async fn preflight_authorize_actions(
             }
             DomainAction::RenameHeading { heading_id, .. }
             | DomainAction::ArchiveHeading { heading_id }
-            | DomainAction::UnarchiveHeading { heading_id } => {
+            | DomainAction::UnarchiveHeading { heading_id }
+            | DomainAction::TrashHeading { heading_id, .. }
+            | DomainAction::RestoreHeading { heading_id } => {
                 if repo.get_heading(*heading_id).await?.is_some()
                     && !acl
                         .can_write_shared(user_id, EntityRef::Heading(*heading_id))

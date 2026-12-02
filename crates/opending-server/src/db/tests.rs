@@ -368,6 +368,7 @@ async fn contract_workspace_crud_and_dates(repo: &dyn Repository) {
         project_id: project.id,
         title: "Storage Layer".to_string(),
         archived_at: None,
+        trashed_at: None,
         created_at: ts(350),
         updated_at: ts(350),
     };
@@ -604,6 +605,7 @@ async fn contract_delete_cleanup_and_repeat_template_detachment(repo: &dyn Repos
         project_id: project.id,
         title: "Cleanup Section".to_string(),
         archived_at: None,
+        trashed_at: None,
         created_at: ts(102),
         updated_at: ts(102),
     };
@@ -2049,6 +2051,7 @@ async fn sqlite_parent_delete_keeps_child_tasks_readable_and_user_delete_cleans_
         project_id: project.id,
         title: "Heading to delete".to_string(),
         archived_at: None,
+        trashed_at: None,
         created_at: ts(12),
         updated_at: ts(12),
     };

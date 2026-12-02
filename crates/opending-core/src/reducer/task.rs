@@ -8,8 +8,8 @@ use crate::calendar::CalendarDate;
 use crate::error::DomainError;
 use crate::model::{
     AreaId, ChecklistItem, ChecklistItemId, ExternalRefId, HeadingId, LifecycleState, OrderContext,
-    OrderEntry, OrderKey, PlanningBucket, ProcessingState, Project, ProjectId, ReminderId, TagId,
-    Task, TaskId, TaskParent, UserId, UserTaskPlan,
+    OrderEntry, OrderKey, PlanningBucket, ProcessingState, Project, ProjectId, ReminderId,
+    RepeatTemplateId, TagId, Task, TaskId, TaskParent, UserId, UserTaskPlan,
 };
 use crate::order::rebalance_keys;
 use crate::reducer::{
@@ -294,6 +294,11 @@ fn resolve_move_parent(
             }
 
             // Moving to a Heading ALWAYS sets the parent project to `heading.project_id`.
+            if heading.is_trashed() {
+                return Err(DomainError::InvalidTransition(format!(
+                    "cannot assign task to trashed heading: {hid}"
+                )));
+            }
             let target_project_id = heading.project_id;
             validate_active_project(state, target_project_id)?;
             Ok(Some(TaskParent::Project {
@@ -550,7 +555,7 @@ pub(crate) fn reduce_restore_task(
                     state
                         .headings
                         .get(hid)
-                        .is_some_and(|h| h.project_id == project_id)
+                        .is_some_and(|h| h.project_id == project_id && !h.is_trashed())
                 });
                 Some(TaskParent::Project {
                     project_id,
@@ -581,6 +586,26 @@ pub(crate) fn reduce_restore_task(
             patch.clear_project_trash_links(state, pid);
         } else {
             patch.set_project_trash_links(state, pid, remaining);
+        }
+    }
+
+    // If this task was linked to a trashed heading, detach it from the cascading recovery link.
+    let linked_headings: Vec<(HeadingId, Vec<TaskId>)> = state
+        .heading_trash_links
+        .iter()
+        .filter(|(_, ids)| ids.contains(&task_id))
+        .map(|(&hid, ids)| {
+            (
+                hid,
+                ids.iter().copied().filter(|&id| id != task_id).collect(),
+            )
+        })
+        .collect();
+    for (hid, remaining) in linked_headings {
+        if remaining.is_empty() {
+            patch.clear_heading_trash_links(state, hid);
+        } else {
+            patch.set_heading_trash_links(state, hid, remaining);
         }
     }
 
@@ -663,6 +688,7 @@ pub(crate) fn reduce_purge_trashed(
                 for (ctx, id) in heading_orders {
                     patch.delete_order_entry(state, ctx, id);
                 }
+                patch.clear_heading_trash_links(state, hid);
                 patch.delete_heading(state, hid);
             }
 
@@ -680,6 +706,88 @@ pub(crate) fn reduce_purge_trashed(
 
             patch.clear_project_trash_links(state, project_id);
             patch.delete_project(state, project_id);
+            Ok(())
+        }
+        PurgeTarget::Heading(heading_id) => {
+            let heading = state
+                .headings
+                .get(&heading_id)
+                .ok_or_else(|| DomainError::NotFound {
+                    entity: "heading",
+                    id: heading_id.to_string(),
+                })?;
+            DomainAction::validate_purge_trashed(&meta, capabilities, heading.trashed_at)?;
+
+            let actor = actor_user_id(&meta);
+            let child_task_ids: Vec<TaskId> = state
+                .tasks
+                .values()
+                .filter(|t| {
+                    matches!(
+                        t.parent,
+                        Some(TaskParent::Project {
+                            heading_id: Some(hid),
+                            ..
+                        }) if hid == heading_id
+                    )
+                })
+                .map(|t| t.id)
+                .collect();
+            for tid in child_task_ids {
+                if let Some(mut task) = state.tasks.get(&tid).cloned()
+                    && let Some(TaskParent::Project { project_id, .. }) = task.parent
+                {
+                    task.parent = Some(TaskParent::Project {
+                        project_id,
+                        heading_id: None,
+                    });
+                    task.updated_by = actor;
+                    task.updated_at = meta.timestamp_ms;
+                    patch.upsert_task(state, task);
+                }
+            }
+
+            let template_ids: Vec<RepeatTemplateId> = state
+                .repeat_templates
+                .values()
+                .filter(|tpl| {
+                    matches!(
+                        tpl.parent,
+                        Some(TaskParent::Project {
+                            heading_id: Some(hid),
+                            ..
+                        }) if hid == heading_id
+                    )
+                })
+                .map(|tpl| tpl.id)
+                .collect();
+            for tpl_id in template_ids {
+                if let Some(mut tpl) = state.repeat_templates.get(&tpl_id).cloned()
+                    && let Some(TaskParent::Project { project_id, .. }) = tpl.parent
+                {
+                    tpl.parent = Some(TaskParent::Project {
+                        project_id,
+                        heading_id: None,
+                    });
+                    tpl.updated_at = meta.timestamp_ms;
+                    patch.upsert_repeat_template(state, tpl);
+                }
+            }
+
+            let heading_orders: Vec<(OrderContext, Uuid)> = state
+                .order_entries
+                .keys()
+                .copied()
+                .filter(|(ctx, id)| {
+                    *ctx == OrderContext::Heading(heading_id) || *id == Uuid::from(heading_id)
+                })
+                .collect();
+            for (ctx, id) in heading_orders {
+                patch.delete_order_entry(state, ctx, id);
+            }
+
+            patch.clear_heading_trash_links(state, heading_id);
+            patch.delete_heading(state, heading_id);
             Ok(())
         }
     }
@@ -752,6 +860,25 @@ fn purge_task_cascade(state: &mut WorkspaceState, patch: &mut PatchBuilder, task
             patch.clear_project_trash_links(state, pid);
         } else {
             patch.set_project_trash_links(state, pid, remaining);
+        }
+    }
+
+    let linked_headings: Vec<(HeadingId, Vec<TaskId>)> = state
+        .heading_trash_links
+        .iter()
+        .filter(|(_, ids)| ids.contains(&task_id))
+        .map(|(&hid, ids)| {
+            (
+                hid,
+                ids.iter().copied().filter(|&id| id != task_id).collect(),
+            )
+        })
+        .collect();
+    for (hid, remaining) in linked_headings {
+        if remaining.is_empty() {
+            patch.clear_heading_trash_links(state, hid);
+        } else {
+            patch.set_heading_trash_links(state, hid, remaining);
         }
     }
 

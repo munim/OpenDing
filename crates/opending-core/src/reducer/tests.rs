@@ -2785,3 +2785,630 @@ fn heading_move_cleanup_checklist_guards_today_clear_and_misc_undo_roundtrips() 
         assert_undo_and_replay(&before_step, &state, &eff);
     }
 }
+
+#[test]
+fn trash_heading_validation_and_detach_open_tasks_with_undo() {
+    let user = UserId::new();
+    let pid = ProjectId::new();
+    let hid = HeadingId::new();
+    let t_open = TaskId::new();
+    let t_logged = TaskId::new();
+    let t_already_trashed = TaskId::new();
+
+    let mut state = WorkspaceState::new();
+    apply_action(
+        &mut state,
+        DomainAction::CreateProject {
+            project_id: pid,
+            title: "Roadmap".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            tag_ids: vec![],
+        },
+        meta(user, 10),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CreateHeading {
+            heading_id: hid,
+            project_id: pid,
+            title: "Phase 1".to_string(),
+        },
+        meta(user, 20),
+    )
+    .unwrap();
+
+    // Active (non-archived) heading cannot be trashed.
+    let err = apply_action(
+        &mut state,
+        DomainAction::TrashHeading {
+            heading_id: hid,
+            trash_open_tasks: false,
+        },
+        meta(user, 25),
+    );
+    assert!(matches!(err, Err(DomainError::InvalidTransition(_))));
+
+    let heading_parent = Some(TaskParent::Project {
+        project_id: pid,
+        heading_id: Some(hid),
+    });
+    for (tid, title, ts_ms) in [
+        (t_open, "Open task", 30),
+        (t_logged, "Logged task", 31),
+        (t_already_trashed, "Already trashed task", 32),
+    ] {
+        apply_action(
+            &mut state,
+            DomainAction::CreateTask {
+                task_id: tid,
+                title: title.to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: heading_parent,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+            meta(user, ts_ms),
+        )
+        .unwrap();
+    }
+    apply_action(
+        &mut state,
+        DomainAction::CompleteTask {
+            task_id: t_logged,
+            completed_by: user,
+        },
+        meta(user, 40),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::LogCompleted {
+            task_ids: vec![t_logged],
+            project_ids: vec![],
+        },
+        meta(user, 45),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::TrashTask {
+            task_id: t_already_trashed,
+        },
+        meta(user, 50),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::ArchiveHeading { heading_id: hid },
+        meta(user, 60),
+    )
+    .unwrap();
+
+    let before_trash = state.clone();
+    let eff = apply_action(
+        &mut state,
+        DomainAction::TrashHeading {
+            heading_id: hid,
+            trash_open_tasks: false,
+        },
+        meta(user, 70),
+    )
+    .unwrap();
+
+    assert!(state.headings[&hid].is_trashed());
+    assert_eq!(
+        state.headings[&hid].trashed_at,
+        Some(Timestamp::from_millis(70))
+    );
+    assert_eq!(
+        state.headings[&hid].archived_at,
+        Some(Timestamp::from_millis(60))
+    );
+    // Open task is detached to project root.
+    assert_eq!(
+        state.tasks[&t_open].parent,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: None,
+        })
+    );
+    assert!(!state.tasks[&t_open].is_trashed());
+    assert_eq!(state.tasks[&t_open].updated_at, Timestamp::from_millis(70));
+    // Logged task remains untouched in Logbook.
+    assert_eq!(state.tasks[&t_logged].parent, heading_parent);
+    assert!(!state.tasks[&t_logged].is_trashed());
+    assert!(state.tasks[&t_logged].is_logged());
+    assert_eq!(
+        state.tasks[&t_logged].updated_at,
+        Timestamp::from_millis(45)
+    );
+    // Already-trashed task stays trashed with original timestamp and no link recorded.
+    assert_eq!(
+        state.tasks[&t_already_trashed].trashed_at,
+        Some(Timestamp::from_millis(50))
+    );
+    assert!(!state.heading_trash_links.contains_key(&hid));
+
+    // Already-trashed heading rejects duplicate TrashHeading and active mutations.
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::TrashHeading {
+                heading_id: hid,
+                trash_open_tasks: true,
+            },
+            meta(user, 75),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::RenameHeading {
+                heading_id: hid,
+                title: "Renamed".to_string(),
+            },
+            meta(user, 76),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::UnarchiveHeading { heading_id: hid },
+            meta(user, 77),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::MoveTask {
+                task_id: t_open,
+                parent: heading_parent,
+                processing: ProcessingState::Processed,
+            },
+            meta(user, 78),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+
+    // Undo restores heading and reattaches detached open task atomically.
+    assert_undo_and_replay(&before_trash, &state, &eff);
+}
+
+#[test]
+fn trash_heading_cascade_tasks_restore_and_undo() {
+    let user = UserId::new();
+    let pid = ProjectId::new();
+    let hid = HeadingId::new();
+    let t_open_a = TaskId::new();
+    let t_open_b = TaskId::new();
+    let t_logged = TaskId::new();
+    let t_pre_trashed = TaskId::new();
+
+    let mut state = WorkspaceState::new();
+    apply_action(
+        &mut state,
+        DomainAction::CreateProject {
+            project_id: pid,
+            title: "Launch".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            tag_ids: vec![],
+        },
+        meta(user, 10),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CreateHeading {
+            heading_id: hid,
+            project_id: pid,
+            title: "Beta".to_string(),
+        },
+        meta(user, 20),
+    )
+    .unwrap();
+
+    let heading_parent = Some(TaskParent::Project {
+        project_id: pid,
+        heading_id: Some(hid),
+    });
+    for (tid, title, ts_ms) in [
+        (t_open_a, "Open A", 30),
+        (t_open_b, "Open B", 31),
+        (t_logged, "Logged", 32),
+        (t_pre_trashed, "Pre-trashed", 33),
+    ] {
+        apply_action(
+            &mut state,
+            DomainAction::CreateTask {
+                task_id: tid,
+                title: title.to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: heading_parent,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+            meta(user, ts_ms),
+        )
+        .unwrap();
+    }
+    apply_action(
+        &mut state,
+        DomainAction::CompleteTask {
+            task_id: t_logged,
+            completed_by: user,
+        },
+        meta(user, 40),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::LogCompleted {
+            task_ids: vec![t_logged],
+            project_ids: vec![],
+        },
+        meta(user, 45),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::TrashTask {
+            task_id: t_pre_trashed,
+        },
+        meta(user, 50),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::ArchiveHeading { heading_id: hid },
+        meta(user, 60),
+    )
+    .unwrap();
+
+    // Restoring a non-trashed heading fails.
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::RestoreHeading { heading_id: hid },
+            meta(user, 65),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+
+    // Trash heading cascading to open tasks.
+    let before_trash = state.clone();
+    let trash_eff = apply_action(
+        &mut state,
+        DomainAction::TrashHeading {
+            heading_id: hid,
+            trash_open_tasks: true,
+        },
+        meta(user, 70),
+    )
+    .unwrap();
+
+    assert_eq!(
+        state.headings[&hid].trashed_at,
+        Some(Timestamp::from_millis(70))
+    );
+    assert_eq!(
+        state.tasks[&t_open_a].trashed_at,
+        Some(Timestamp::from_millis(70))
+    );
+    assert_eq!(
+        state.tasks[&t_open_b].trashed_at,
+        Some(Timestamp::from_millis(70))
+    );
+    assert!(!state.tasks[&t_logged].is_trashed());
+    assert_eq!(
+        state.tasks[&t_pre_trashed].trashed_at,
+        Some(Timestamp::from_millis(50))
+    );
+    let links = &state.heading_trash_links[&hid];
+    assert_eq!(links.len(), 2);
+    assert!(links.contains(&t_open_a));
+    assert!(links.contains(&t_open_b));
+    assert_undo_and_replay(&before_trash, &state, &trash_eff);
+
+    // Individually restoring t_open_b detaches it to project root and removes it from heading_trash_links.
+    let before_restore_b = state.clone();
+    let restore_b_eff = apply_action(
+        &mut state,
+        DomainAction::RestoreTask { task_id: t_open_b },
+        meta(user, 80),
+    )
+    .unwrap();
+    assert!(!state.tasks[&t_open_b].is_trashed());
+    assert_eq!(
+        state.tasks[&t_open_b].parent,
+        Some(TaskParent::Project {
+            project_id: pid,
+            heading_id: None,
+        })
+    );
+    assert_eq!(state.heading_trash_links[&hid], vec![t_open_a]);
+    assert_undo_and_replay(&before_restore_b, &state, &restore_b_eff);
+
+    // Cannot restore heading while parent project is trashed.
+    let before_trash_proj = state.clone();
+    let trash_proj_eff = trash_project(&mut state, pid, meta(user, 85)).unwrap();
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::RestoreHeading { heading_id: hid },
+            meta(user, 86),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+    apply_undo(&mut state, &trash_proj_eff.undo_patch).unwrap();
+    assert_eq!(state, before_trash_proj);
+
+    // Restore heading returns it to Archived state (preserving archived_at) and cascades restore to t_open_a only.
+    let before_restore_h = state.clone();
+    let restore_h_eff = apply_action(
+        &mut state,
+        DomainAction::RestoreHeading { heading_id: hid },
+        meta(user, 90),
+    )
+    .unwrap();
+
+    assert!(!state.headings[&hid].is_trashed());
+    assert_eq!(
+        state.headings[&hid].archived_at,
+        Some(Timestamp::from_millis(60))
+    );
+    assert!(!state.tasks[&t_open_a].is_trashed());
+    assert_eq!(state.tasks[&t_open_a].parent, heading_parent);
+    assert_eq!(
+        state.tasks[&t_pre_trashed].trashed_at,
+        Some(Timestamp::from_millis(50))
+    );
+    assert!(!state.heading_trash_links.contains_key(&hid));
+    assert_undo_and_replay(&before_restore_h, &state, &restore_h_eff);
+}
+
+#[test]
+fn purge_trashed_heading_detaches_tasks_and_repeat_templates_and_cleans_orders() {
+    let user = UserId::new();
+    let pid = ProjectId::new();
+    let hid = HeadingId::new();
+    let t_open = TaskId::new();
+    let t_logged = TaskId::new();
+    let tpl_id = RepeatTemplateId::new();
+
+    let mut state = WorkspaceState::new();
+    apply_action(
+        &mut state,
+        DomainAction::CreateProject {
+            project_id: pid,
+            title: "Ops".to_string(),
+            notes: String::new(),
+            area_id: None,
+            planning: PlanningBucket::Active,
+            deadline: None,
+            tag_ids: vec![],
+        },
+        meta(user, 10),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CreateHeading {
+            heading_id: hid,
+            project_id: pid,
+            title: "Q1".to_string(),
+        },
+        meta(user, 20),
+    )
+    .unwrap();
+    let heading_parent = Some(TaskParent::Project {
+        project_id: pid,
+        heading_id: Some(hid),
+    });
+    apply_action(
+        &mut state,
+        DomainAction::CreateTask {
+            task_id: t_open,
+            title: "Cascaded open".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: heading_parent,
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+        meta(user, 30),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CreateTask {
+            task_id: t_logged,
+            title: "Logged child".to_string(),
+            notes: String::new(),
+            processing: ProcessingState::Processed,
+            parent: heading_parent,
+            deadline: None,
+            effort_minutes: None,
+            assignee_id: None,
+            source_url: None,
+            tag_ids: vec![],
+        },
+        meta(user, 31),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::CompleteTask {
+            task_id: t_logged,
+            completed_by: user,
+        },
+        meta(user, 35),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::LogCompleted {
+            task_ids: vec![t_logged],
+            project_ids: vec![],
+        },
+        meta(user, 36),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::UpsertRepeatTemplate {
+            template_id: tpl_id,
+            target_kind: RepeatTargetKind::Task,
+            title: "Recurring check".to_string(),
+            notes: String::new(),
+            parent: heading_parent,
+            mode: RepeatMode::FixedSchedule,
+            cadence: RepeatCadence::Daily { interval: 1 },
+            deadline_offset_days: None,
+            reminder_time: None,
+            end_date: None,
+        },
+        meta(user, 40),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::ReorderItem {
+            context: OrderContext::Project(pid),
+            item_id: Uuid::from(hid),
+            position: OrderKey::new("a0").unwrap(),
+        },
+        meta(user, 42),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::ReorderItem {
+            context: OrderContext::Heading(hid),
+            item_id: Uuid::from(t_open),
+            position: OrderKey::new("b0").unwrap(),
+        },
+        meta(user, 43),
+    )
+    .unwrap();
+    apply_action(
+        &mut state,
+        DomainAction::ArchiveHeading { heading_id: hid },
+        meta(user, 50),
+    )
+    .unwrap();
+
+    // Cannot purge non-trashed heading.
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::PurgeTrashed {
+                target: PurgeTarget::Heading(hid),
+            },
+            meta(user, 55),
+        ),
+        Err(DomainError::InvalidTransition(_))
+    ));
+
+    apply_action(
+        &mut state,
+        DomainAction::TrashHeading {
+            heading_id: hid,
+            trash_open_tasks: true,
+        },
+        meta(user, 60),
+    )
+    .unwrap();
+
+    // Agent without allow_permanent_purge cannot purge heading.
+    assert!(matches!(
+        apply_action(
+            &mut state,
+            DomainAction::PurgeTrashed {
+                target: PurgeTarget::Heading(hid),
+            },
+            agent_meta(user, 65),
+        ),
+        Err(DomainError::PermissionDenied(_))
+    ));
+
+    let before_purge = state.clone();
+    let purge_eff = apply_action(
+        &mut state,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Heading(hid),
+        },
+        meta(user, 70),
+    )
+    .unwrap();
+
+    assert!(!state.headings.contains_key(&hid));
+    assert!(!state.heading_trash_links.contains_key(&hid));
+    let expected_root = Some(TaskParent::Project {
+        project_id: pid,
+        heading_id: None,
+    });
+    assert_eq!(state.tasks[&t_open].parent, expected_root);
+    assert_eq!(state.tasks[&t_logged].parent, expected_root);
+    assert_eq!(state.repeat_templates[&tpl_id].parent, expected_root);
+    assert!(
+        !state
+            .order_entries
+            .contains_key(&(OrderContext::Project(pid), Uuid::from(hid)))
+    );
+    assert!(
+        !state
+            .order_entries
+            .contains_key(&(OrderContext::Heading(hid), Uuid::from(t_open)))
+    );
+    assert_undo_and_replay(&before_purge, &state, &purge_eff);
+}
+
+#[test]
+fn heading_and_workspace_state_serde_backwards_compat() {
+    let hid = HeadingId::new();
+    let pid = ProjectId::new();
+    let legacy_heading_json = format!(
+        r#"{{"id":"{hid}","project_id":"{pid}","title":"Legacy","archived_at":null,"created_at":1000,"updated_at":1000}}"#
+    );
+    let decoded: Heading = serde_json::from_str(&legacy_heading_json).unwrap();
+    assert_eq!(decoded.trashed_at, None);
+    assert!(!decoded.is_trashed());
+
+    let legacy_ws_json = r#"{
+        "tasks": {},
+        "user_task_plans": {},
+        "projects": {},
+        "areas": {},
+        "headings": {},
+        "checklist_items": {},
+        "tags": {},
+        "reminders": {},
+        "repeat_templates": {},
+        "order_entries": {},
+        "external_refs": {},
+        "share_grants": {}
+    }"#;
+    let decoded_ws: WorkspaceState = serde_json::from_str(legacy_ws_json).unwrap();
+    assert!(decoded_ws.heading_trash_links.is_empty());
+}

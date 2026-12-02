@@ -2526,6 +2526,7 @@ fn qa_purged_project_detaches_child_tasks_despite_newer_parent_stamp() {
             project_id,
             title: "Phase 1".to_string(),
             archived_at: None,
+            trashed_at: None,
             created_at: ts,
             updated_at: ts,
         },
@@ -3291,4 +3292,1196 @@ fn concurrent_create_after_creator_update_converges_independently_of_order() {
             .notes
             .contains("Initial draft A")
     );
+}
+
+#[test]
+fn heading_trash_restore_and_purge_merge_lww_and_tombstone_enforcement() {
+    let owner = ActorId::from_uuid(Uuid::from_u128(99910));
+    let viewer = ActorId::from_uuid(Uuid::from_u128(99911));
+    let owner_uid = UserId::from_uuid(owner.as_uuid());
+    let viewer_uid = UserId::from_uuid(viewer.as_uuid());
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(99920));
+    let heading_id = HeadingId::from_uuid(Uuid::from_u128(99921));
+    let open_task_id = TaskId::from_uuid(Uuid::from_u128(99922));
+    let logged_task_id = TaskId::from_uuid(Uuid::from_u128(99923));
+    let tpl_id = crate::model::RepeatTemplateId::from_uuid(Uuid::from_u128(99924));
+    let ctx = SyncApplyContext::default();
+
+    let mut base = SyncState::new();
+    let setup_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99930)),
+            owner,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateProject {
+                project_id,
+                title: "Shared Project".to_string(),
+                notes: String::new(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99931)),
+            owner,
+            ActorType::Human,
+            1_100,
+            2,
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                title: "Phase 1".to_string(),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99932)),
+            owner,
+            ActorType::Human,
+            1_200,
+            3,
+            DomainAction::CreateTask {
+                task_id: open_task_id,
+                title: "Open child".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(heading_id),
+                }),
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99933)),
+            owner,
+            ActorType::Human,
+            1_210,
+            4,
+            DomainAction::CreateTask {
+                task_id: logged_task_id,
+                title: "Logged child".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(heading_id),
+                }),
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99934)),
+            owner,
+            ActorType::Human,
+            1_220,
+            5,
+            DomainAction::CompleteTask {
+                task_id: logged_task_id,
+                completed_by: owner_uid,
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99935)),
+            owner,
+            ActorType::Human,
+            1_230,
+            6,
+            DomainAction::LogCompleted {
+                task_ids: vec![logged_task_id],
+                project_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99936)),
+            owner,
+            ActorType::Human,
+            1_240,
+            7,
+            DomainAction::UpsertRepeatTemplate {
+                template_id: tpl_id,
+                target_kind: crate::model::RepeatTargetKind::Task,
+                title: "Heading recurring".to_string(),
+                notes: String::new(),
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(heading_id),
+                }),
+                mode: crate::model::RepeatMode::FixedSchedule,
+                cadence: crate::model::RepeatCadence::Daily { interval: 1 },
+                deadline_offset_days: None,
+                reminder_time: None,
+                end_date: None,
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99937)),
+            owner,
+            ActorType::Human,
+            1_250,
+            8,
+            DomainAction::ReorderItem {
+                context: OrderContext::Heading(heading_id),
+                item_id: Uuid::from(open_task_id),
+                position: OrderKey::new("a0").unwrap(),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99938)),
+            owner,
+            ActorType::Human,
+            1_300,
+            9,
+            DomainAction::ArchiveHeading { heading_id },
+        ),
+    ];
+    let setup_res = apply_remote_ops(&mut base, &setup_ops, ctx);
+    assert!(setup_res.iter().all(|r| r.status == PushOpStatus::Applied));
+
+    base.workspace.share_grants.insert(
+        (ShareScope::Project(project_id), owner_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: owner_uid,
+            role: ShareRole::Owner,
+            granted_by: owner_uid,
+            created_at: Timestamp::from_millis(1_000),
+            updated_at: Timestamp::from_millis(1_000),
+        },
+    );
+    base.workspace.share_grants.insert(
+        (ShareScope::Project(project_id), viewer_uid),
+        ShareGrant {
+            scope: ShareScope::Project(project_id),
+            user_id: viewer_uid,
+            role: ShareRole::Viewer,
+            granted_by: owner_uid,
+            created_at: Timestamp::from_millis(1_000),
+            updated_at: Timestamp::from_millis(1_000),
+        },
+    );
+
+    // 1. Out-of-order LWW: newer RestoreHeading(t=3000) beats older TrashHeading(t=2000) in any order.
+    let trash_t2000 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99940)),
+        owner,
+        ActorType::Human,
+        2_000,
+        10,
+        DomainAction::TrashHeading {
+            heading_id,
+            trash_open_tasks: true,
+        },
+    );
+    let restore_t3000 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99941)),
+        owner,
+        ActorType::Human,
+        3_000,
+        11,
+        DomainAction::RestoreHeading { heading_id },
+    );
+
+    let mut fwd = base.clone();
+    let r_fwd = apply_remote_ops(&mut fwd, &[trash_t2000.clone(), restore_t3000.clone()], ctx);
+    assert!(r_fwd.iter().all(|r| r.status == PushOpStatus::Applied));
+    let mut rev = base.clone();
+    let r_rev = apply_remote_ops(&mut rev, &[restore_t3000, trash_t2000], ctx);
+    assert!(r_rev.iter().all(|r| r.status == PushOpStatus::Applied));
+    assert_eq!(fwd.workspace.headings[&heading_id].trashed_at, None);
+    assert_eq!(
+        fwd.workspace.headings[&heading_id].archived_at,
+        Some(Timestamp::from_millis(1_300))
+    );
+    assert!(!fwd.workspace.tasks[&open_task_id].is_trashed());
+    assert!(fwd.workspace.heading_trash_links.is_empty());
+    assert_eq!(fwd.workspace.headings, rev.workspace.headings);
+    assert_eq!(
+        fwd.workspace.heading_trash_links,
+        rev.workspace.heading_trash_links
+    );
+    assert_eq!(
+        fwd.workspace.tasks[&open_task_id].trashed_at,
+        rev.workspace.tasks[&open_task_id].trashed_at
+    );
+    assert_eq!(
+        fwd.workspace.tasks[&open_task_id].parent,
+        rev.workspace.tasks[&open_task_id].parent
+    );
+    assert_eq!(
+        fwd.workspace.tasks[&logged_task_id],
+        rev.workspace.tasks[&logged_task_id]
+    );
+
+    // 2. Newer TrashHeading(t=3500) beats older RestoreHeading(t=2500) in any order.
+    let restore_t2500 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99942)),
+        owner,
+        ActorType::Human,
+        2_500,
+        12,
+        DomainAction::RestoreHeading { heading_id },
+    );
+    let trash_t3500 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99943)),
+        owner,
+        ActorType::Human,
+        3_500,
+        13,
+        DomainAction::TrashHeading {
+            heading_id,
+            trash_open_tasks: true,
+        },
+    );
+    let mut s1 = base.clone();
+    assert!(
+        apply_remote_ops(&mut s1, &[restore_t2500.clone(), trash_t3500.clone()], ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+    let mut s2 = base.clone();
+    assert!(
+        apply_remote_ops(&mut s2, &[trash_t3500, restore_t2500], ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+    assert_eq!(
+        s1.workspace.headings[&heading_id].trashed_at,
+        Some(Timestamp::from_millis(3_500))
+    );
+    assert_eq!(
+        s1.workspace.tasks[&open_task_id].trashed_at,
+        Some(Timestamp::from_millis(3_500))
+    );
+    assert!(!s1.workspace.tasks[&logged_task_id].is_trashed());
+    assert_eq!(
+        s1.workspace.heading_trash_links[&heading_id],
+        vec![open_task_id]
+    );
+    assert_eq!(s1.workspace, s2.workspace);
+
+    // 3. TrashHeading(trash_open_tasks: false) detaches open task and commutes with RenameHeading.
+    let detach_t2000 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99944)),
+        owner,
+        ActorType::Human,
+        2_000,
+        14,
+        DomainAction::TrashHeading {
+            heading_id,
+            trash_open_tasks: false,
+        },
+    );
+    let rename_t2500 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99945)),
+        owner,
+        ActorType::Human,
+        2_500,
+        15,
+        DomainAction::RenameHeading {
+            heading_id,
+            title: "Phase 1 Renamed".to_string(),
+        },
+    );
+    let mut d1 = base.clone();
+    assert!(
+        apply_remote_ops(&mut d1, &[detach_t2000.clone(), rename_t2500.clone()], ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+    let mut d2 = base.clone();
+    assert!(
+        apply_remote_ops(&mut d2, &[rename_t2500, detach_t2000], ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+    assert_eq!(
+        d1.workspace.tasks[&open_task_id].parent,
+        Some(TaskParent::Project {
+            project_id,
+            heading_id: None,
+        })
+    );
+    assert_eq!(d1.workspace.headings[&heading_id].title, "Phase 1 Renamed");
+    assert_eq!(d1.workspace, d2.workspace);
+
+    // 4. Viewer cannot trash or purge a shared heading.
+    let viewer_trash = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99946)),
+        viewer,
+        ActorType::Human,
+        4_000,
+        1,
+        DomainAction::TrashHeading {
+            heading_id,
+            trash_open_tasks: false,
+        },
+    );
+    let v_res = apply_remote_op(&mut base.clone(), &viewer_trash, ctx);
+    assert_eq!(v_res.status, PushOpStatus::Rejected);
+    assert_eq!(v_res.error.unwrap().code, "permission_denied");
+
+    // 5. PurgeTarget::Heading rejects non-trashed heading, purges trashed heading, detaches tasks + repeat templates, and enforces tombstone.
+    let purge_active = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99947)),
+        owner,
+        ActorType::Human,
+        4_000,
+        16,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Heading(heading_id),
+        },
+    );
+    let pa_res = apply_remote_op(&mut base.clone(), &purge_active, ctx);
+    assert_eq!(pa_res.status, PushOpStatus::Rejected);
+    assert_eq!(pa_res.error.unwrap().code, "invalid_transition");
+
+    let purge_trashed = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99948)),
+        owner,
+        ActorType::Human,
+        4_500,
+        17,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Heading(heading_id),
+        },
+    );
+    let pt_res = apply_remote_op(&mut s1, &purge_trashed, ctx);
+    assert_eq!(pt_res.status, PushOpStatus::Applied);
+    assert!(!s1.workspace.headings.contains_key(&heading_id));
+    assert!(!s1.workspace.heading_trash_links.contains_key(&heading_id));
+    let root_parent = Some(TaskParent::Project {
+        project_id,
+        heading_id: None,
+    });
+    assert_eq!(s1.workspace.tasks[&open_task_id].parent, root_parent);
+    assert_eq!(s1.workspace.tasks[&logged_task_id].parent, root_parent);
+    assert_eq!(s1.workspace.repeat_templates[&tpl_id].parent, root_parent);
+    assert!(
+        !s1.workspace
+            .order_entries
+            .contains_key(&(OrderContext::Heading(heading_id), Uuid::from(open_task_id)))
+    );
+    assert!(s1.is_purged(EntityKind::Heading, Uuid::from(heading_id)));
+
+    // Concurrent duplicate purge is idempotent.
+    let dup_purge = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(99949)),
+        owner,
+        ActorType::Human,
+        4_600,
+        18,
+        DomainAction::PurgeTrashed {
+            target: PurgeTarget::Heading(heading_id),
+        },
+    );
+    assert_eq!(
+        apply_remote_op(&mut s1, &dup_purge, ctx).status,
+        PushOpStatus::Applied
+    );
+
+    // Tombstone prevents zombie resurrection via Create/Rename/Archive/Unarchive/Trash/Restore/Reorder.
+    let zombie_ops = vec![
+        DomainAction::CreateHeading {
+            heading_id,
+            project_id,
+            title: "Zombie".to_string(),
+        },
+        DomainAction::RenameHeading {
+            heading_id,
+            title: "Zombie Rename".to_string(),
+        },
+        DomainAction::ArchiveHeading { heading_id },
+        DomainAction::UnarchiveHeading { heading_id },
+        DomainAction::TrashHeading {
+            heading_id,
+            trash_open_tasks: false,
+        },
+        DomainAction::RestoreHeading { heading_id },
+        DomainAction::ReorderItem {
+            context: OrderContext::Heading(heading_id),
+            item_id: Uuid::from(open_task_id),
+            position: OrderKey::new("a1").unwrap(),
+        },
+    ];
+    for (idx, action) in zombie_ops.into_iter().enumerate() {
+        let env = make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99960 + idx as u128)),
+            owner,
+            ActorType::Human,
+            5_000 + (idx as i64) * 10,
+            20 + idx as u64,
+            action,
+        );
+        let res = apply_remote_op(&mut s1, &env, ctx);
+        assert_eq!(res.status, PushOpStatus::Rejected);
+        assert_eq!(res.error.unwrap().code, "tombstone_conflict");
+    }
+    assert!(!s1.workspace.headings.contains_key(&heading_id));
+}
+
+fn envelope_meta(env: &OpEnvelope) -> crate::action::ActionMetadata {
+    crate::action::ActionMetadata {
+        op_id: env.op_id,
+        actor_id: env.actor_id,
+        actor_type: env.actor_type,
+        timestamp_ms: env.timestamp_ms,
+    }
+}
+
+#[test]
+fn heading_trash_commutes_with_concurrent_task_trash_and_complete() {
+    let owner = ActorId::from_uuid(Uuid::from_u128(99970));
+    let owner_uid = UserId::from_uuid(owner.as_uuid());
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(99971));
+    let heading_id = HeadingId::from_uuid(Uuid::from_u128(99972));
+    let open_task_id = TaskId::from_uuid(Uuid::from_u128(99973));
+    let logged_task_id = TaskId::from_uuid(Uuid::from_u128(99974));
+    let ctx = SyncApplyContext::default();
+
+    let mut base = SyncState::new();
+    let setup_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99980)),
+            owner,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateProject {
+                project_id,
+                title: "Project".to_string(),
+                notes: String::new(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99981)),
+            owner,
+            ActorType::Human,
+            1_100,
+            2,
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                title: "Phase".to_string(),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99982)),
+            owner,
+            ActorType::Human,
+            1_200,
+            3,
+            DomainAction::CreateTask {
+                task_id: open_task_id,
+                title: "Open child".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(heading_id),
+                }),
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99983)),
+            owner,
+            ActorType::Human,
+            1_210,
+            4,
+            DomainAction::CreateTask {
+                task_id: logged_task_id,
+                title: "Logged child".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: Some(TaskParent::Project {
+                    project_id,
+                    heading_id: Some(heading_id),
+                }),
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99984)),
+            owner,
+            ActorType::Human,
+            1_220,
+            5,
+            DomainAction::CompleteTask {
+                task_id: logged_task_id,
+                completed_by: owner_uid,
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99985)),
+            owner,
+            ActorType::Human,
+            1_230,
+            6,
+            DomainAction::LogCompleted {
+                task_ids: vec![logged_task_id],
+                project_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99986)),
+            owner,
+            ActorType::Human,
+            1_300,
+            7,
+            DomainAction::ArchiveHeading { heading_id },
+        ),
+    ];
+    assert!(
+        apply_remote_ops(&mut base, &setup_ops, ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+
+    let heading_parent = Some(TaskParent::Project {
+        project_id,
+        heading_id: Some(heading_id),
+    });
+    let root_parent = Some(TaskParent::Project {
+        project_id,
+        heading_id: None,
+    });
+
+    for trash_open_tasks in [true, false] {
+        let trash_heading_2000 = make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99990 + u128::from(trash_open_tasks))),
+            owner,
+            ActorType::Human,
+            2_000,
+            10,
+            DomainAction::TrashHeading {
+                heading_id,
+                trash_open_tasks,
+            },
+        );
+
+        // 1. Pre-trashed task: (TrashTask(1500), TrashHeading(2000)) == (TrashHeading(2000), TrashTask(1500))
+        // Matches `reduce_trash_heading`: already-trashed task is skipped (keeps trashed_at=1500,
+        // stays unlinked, keeps heading parent even when detach mode, and stays trashed on RestoreHeading).
+        let trash_task_1500 = make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99992)),
+            owner,
+            ActorType::Human,
+            1_500,
+            8,
+            DomainAction::TrashTask {
+                task_id: open_task_id,
+            },
+        );
+        let mut s_ab = base.clone();
+        assert!(
+            apply_remote_ops(
+                &mut s_ab,
+                &[trash_task_1500.clone(), trash_heading_2000.clone()],
+                ctx,
+            )
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+        );
+        let mut s_ba = base.clone();
+        assert!(
+            apply_remote_ops(
+                &mut s_ba,
+                &[trash_heading_2000.clone(), trash_task_1500.clone()],
+                ctx,
+            )
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+        );
+        assert_eq!(s_ab.workspace, s_ba.workspace);
+        assert_eq!(s_ab.field_clocks, s_ba.field_clocks);
+        assert_eq!(s_ab.tombstones, s_ba.tombstones);
+        assert!(!s_ab.workspace.tasks[&logged_task_id].is_trashed());
+        assert_eq!(
+            s_ab.workspace.tasks[&open_task_id].trashed_at,
+            Some(Timestamp::from_millis(1_500))
+        );
+        assert_eq!(s_ab.workspace.tasks[&open_task_id].parent, heading_parent);
+        assert!(s_ab.workspace.heading_trash_links.is_empty());
+
+        // Local reducer parity for (TrashTask(1500), TrashHeading(2000)).
+        let mut local_ws = base.workspace.clone();
+        for env in [&trash_task_1500, &trash_heading_2000] {
+            let m = envelope_meta(env);
+            crate::reducer::apply_action(&mut local_ws, env.action.clone(), m).unwrap();
+        }
+        assert_eq!(s_ab.workspace, local_ws);
+
+        if trash_open_tasks {
+            // Subsequent RestoreHeading(3000) must NOT restore pre-trashed `open_task_id`.
+            let restore_3000 = make_envelope(
+                OpId::from_uuid(Uuid::from_u128(99993)),
+                owner,
+                ActorType::Human,
+                3_000,
+                12,
+                DomainAction::RestoreHeading { heading_id },
+            );
+            assert_eq!(
+                apply_remote_op(&mut s_ab, &restore_3000, ctx).status,
+                PushOpStatus::Applied
+            );
+            assert_eq!(
+                apply_remote_op(&mut s_ba, &restore_3000, ctx).status,
+                PushOpStatus::Applied
+            );
+            assert_eq!(
+                s_ab.workspace.tasks[&open_task_id].trashed_at,
+                Some(Timestamp::from_millis(1_500))
+            );
+            assert_eq!(s_ab.workspace, s_ba.workspace);
+            assert_eq!(s_ab.field_clocks, s_ba.field_clocks);
+            assert_eq!(s_ab.tombstones, s_ba.tombstones);
+        }
+
+        // 2. (TrashTask(2500), TrashHeading(2000)) == (TrashHeading(2000), TrashTask(2500))
+        let trash_task_2500 = make_envelope(
+            OpId::from_uuid(Uuid::from_u128(99994)),
+            owner,
+            ActorType::Human,
+            2_500,
+            11,
+            DomainAction::TrashTask {
+                task_id: open_task_id,
+            },
+        );
+        let mut t_ab = base.clone();
+        assert!(
+            apply_remote_ops(
+                &mut t_ab,
+                &[trash_task_2500.clone(), trash_heading_2000.clone()],
+                ctx,
+            )
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+        );
+        let mut t_ba = base.clone();
+        assert!(
+            apply_remote_ops(
+                &mut t_ba,
+                &[trash_heading_2000.clone(), trash_task_2500.clone()],
+                ctx,
+            )
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+        );
+        assert_eq!(t_ab.workspace, t_ba.workspace);
+        assert_eq!(t_ab.field_clocks, t_ba.field_clocks);
+        assert_eq!(t_ab.tombstones, t_ba.tombstones);
+        if trash_open_tasks {
+            assert_eq!(
+                t_ab.workspace.tasks[&open_task_id].trashed_at,
+                Some(Timestamp::from_millis(2_000))
+            );
+            assert_eq!(
+                t_ab.workspace.heading_trash_links[&heading_id],
+                vec![open_task_id]
+            );
+        } else {
+            assert_eq!(
+                t_ab.workspace.tasks[&open_task_id].trashed_at,
+                Some(Timestamp::from_millis(2_500))
+            );
+            assert_eq!(t_ab.workspace.tasks[&open_task_id].parent, root_parent);
+            assert!(t_ab.workspace.heading_trash_links.is_empty());
+        }
+        // Local reducer parity for (TrashHeading(2000), TrashTask(2500)).
+        let mut local_ws2 = base.workspace.clone();
+        for env in [&trash_heading_2000, &trash_task_2500] {
+            let m = envelope_meta(env);
+            crate::reducer::apply_action(&mut local_ws2, env.action.clone(), m).unwrap();
+        }
+        assert_eq!(t_ab.workspace, local_ws2);
+
+        // 3. Unlogged completed/canceled tasks: (CompleteTask/CancelTask(1500), TrashHeading(2000)) commutes
+        // and matches `reduce_trash_heading` (non-open tasks are skipped: not trashed, unlinked, attached).
+        for term_op in [
+            make_envelope(
+                OpId::from_uuid(Uuid::from_u128(99995)),
+                owner,
+                ActorType::Human,
+                1_500,
+                9,
+                DomainAction::CompleteTask {
+                    task_id: open_task_id,
+                    completed_by: owner_uid,
+                },
+            ),
+            make_envelope(
+                OpId::from_uuid(Uuid::from_u128(99996)),
+                owner,
+                ActorType::Human,
+                1_500,
+                9,
+                DomainAction::CancelTask {
+                    task_id: open_task_id,
+                },
+            ),
+        ] {
+            let mut c_ab = base.clone();
+            assert!(
+                apply_remote_ops(
+                    &mut c_ab,
+                    &[term_op.clone(), trash_heading_2000.clone()],
+                    ctx,
+                )
+                .iter()
+                .all(|r| r.status == PushOpStatus::Applied)
+            );
+            let mut c_ba = base.clone();
+            assert!(
+                apply_remote_ops(
+                    &mut c_ba,
+                    &[trash_heading_2000.clone(), term_op.clone()],
+                    ctx,
+                )
+                .iter()
+                .all(|r| r.status == PushOpStatus::Applied)
+            );
+            assert_eq!(c_ab.workspace, c_ba.workspace);
+            assert_eq!(c_ab.field_clocks, c_ba.field_clocks);
+            assert_eq!(c_ab.tombstones, c_ba.tombstones);
+            assert!(!c_ab.workspace.tasks[&logged_task_id].is_trashed());
+            assert!(c_ab.workspace.tasks[&open_task_id].lifecycle.is_terminal());
+            assert!(!c_ab.workspace.tasks[&open_task_id].is_trashed());
+            assert_eq!(c_ab.workspace.tasks[&open_task_id].parent, heading_parent);
+            assert!(c_ab.workspace.heading_trash_links.is_empty());
+
+            // Local reducer parity for (CompleteTask/CancelTask(1500), TrashHeading(2000)).
+            let mut local_ws3 = base.workspace.clone();
+            for env in [&term_op, &trash_heading_2000] {
+                let m = envelope_meta(env);
+                crate::reducer::apply_action(&mut local_ws3, env.action.clone(), m).unwrap();
+            }
+            assert_eq!(c_ab.workspace, local_ws3);
+        }
+    }
+}
+
+#[test]
+fn heading_trash_commutes_with_log_completed_and_immediate_logging() {
+    let owner = ActorId::from_uuid(Uuid::from_u128(100_010));
+    let owner_uid = UserId::from_uuid(owner.as_uuid());
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(100_011));
+    let heading_id = HeadingId::from_uuid(Uuid::from_u128(100_012));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(100_013));
+    let ctx = SyncApplyContext::default();
+    let heading_parent = Some(TaskParent::Project {
+        project_id,
+        heading_id: Some(heading_id),
+    });
+
+    let setup_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_020)),
+            owner,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateProject {
+                project_id,
+                title: "Project".to_string(),
+                notes: String::new(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_021)),
+            owner,
+            ActorType::Human,
+            1_100,
+            2,
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                title: "Phase".to_string(),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_022)),
+            owner,
+            ActorType::Human,
+            1_200,
+            3,
+            DomainAction::CreateTask {
+                task_id,
+                title: "Target".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: heading_parent,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_023)),
+            owner,
+            ActorType::Human,
+            1_300,
+            4,
+            DomainAction::ArchiveHeading { heading_id },
+        ),
+    ];
+
+    let mut base_manual = SyncState::new();
+    assert!(
+        apply_remote_ops(&mut base_manual, &setup_ops, ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+
+    let mut base_immediate = base_manual.clone();
+    base_immediate.workspace.logging_policy = crate::reducer::LoggingPolicy::Immediate;
+
+    for trash_open_tasks in [true, false] {
+        let trash_heading_2000 = make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_030 + u128::from(trash_open_tasks))),
+            owner,
+            ActorType::Human,
+            2_000,
+            10,
+            DomainAction::TrashHeading {
+                heading_id,
+                trash_open_tasks,
+            },
+        );
+
+        // 1. Manual logging: CompleteTask(1400) + LogCompleted(1500) + TrashHeading(2000) in all valid orders.
+        let complete_1400 = make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_032)),
+            owner,
+            ActorType::Human,
+            1_400,
+            5,
+            DomainAction::CompleteTask {
+                task_id,
+                completed_by: owner_uid,
+            },
+        );
+        let log_1500 = make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_033)),
+            owner,
+            ActorType::Human,
+            1_500,
+            6,
+            DomainAction::LogCompleted {
+                task_ids: vec![task_id],
+                project_ids: vec![],
+            },
+        );
+
+        let mut local_manual = base_manual.workspace.clone();
+        for env in [&complete_1400, &log_1500, &trash_heading_2000] {
+            let m = envelope_meta(env);
+            crate::reducer::apply_action(&mut local_manual, env.action.clone(), m).unwrap();
+        }
+
+        let manual_orders = [
+            vec![
+                complete_1400.clone(),
+                log_1500.clone(),
+                trash_heading_2000.clone(),
+            ],
+            vec![
+                complete_1400.clone(),
+                trash_heading_2000.clone(),
+                log_1500.clone(),
+            ],
+            vec![trash_heading_2000.clone(), complete_1400, log_1500],
+        ];
+        let mut expected: Option<SyncState> = None;
+        for ops in manual_orders {
+            let mut st = base_manual.clone();
+            assert!(
+                apply_remote_ops(&mut st, &ops, ctx)
+                    .iter()
+                    .all(|r| r.status == PushOpStatus::Applied)
+            );
+            assert_eq!(st.workspace, local_manual);
+            assert!(!st.workspace.tasks[&task_id].is_trashed());
+            assert_eq!(
+                st.workspace.tasks[&task_id].logged_at,
+                Some(Timestamp::from_millis(1_500))
+            );
+            assert_eq!(st.workspace.tasks[&task_id].parent, heading_parent);
+            assert!(st.workspace.heading_trash_links.is_empty());
+            if let Some(ref prev) = expected {
+                assert_eq!(st.workspace, prev.workspace);
+                assert_eq!(st.field_clocks, prev.field_clocks);
+                assert_eq!(st.tombstones, prev.tombstones);
+            } else {
+                expected = Some(st);
+            }
+        }
+
+        // 2. Immediate logging: CompleteTask(1500) and CancelTask(1500) commute with TrashHeading(2000).
+        let immediate_cases = [
+            make_envelope(
+                OpId::from_uuid(Uuid::from_u128(100_034)),
+                owner,
+                ActorType::Human,
+                1_500,
+                7,
+                DomainAction::CompleteTask {
+                    task_id,
+                    completed_by: owner_uid,
+                },
+            ),
+            make_envelope(
+                OpId::from_uuid(Uuid::from_u128(100_035)),
+                owner,
+                ActorType::Human,
+                1_500,
+                8,
+                DomainAction::CancelTask { task_id },
+            ),
+        ];
+
+        for term_op in immediate_cases {
+            let mut local_imm = base_immediate.workspace.clone();
+            for env in [&term_op, &trash_heading_2000] {
+                let m = envelope_meta(env);
+                crate::reducer::apply_action(&mut local_imm, env.action.clone(), m).unwrap();
+            }
+
+            let mut ab = base_immediate.clone();
+            assert!(
+                apply_remote_ops(&mut ab, &[term_op.clone(), trash_heading_2000.clone()], ctx)
+                    .iter()
+                    .all(|r| r.status == PushOpStatus::Applied)
+            );
+            let mut ba = base_immediate.clone();
+            assert!(
+                apply_remote_ops(&mut ba, &[trash_heading_2000.clone(), term_op], ctx)
+                    .iter()
+                    .all(|r| r.status == PushOpStatus::Applied)
+            );
+            assert_eq!(ab.workspace, local_imm);
+            assert_eq!(ab.workspace, ba.workspace);
+            assert_eq!(ab.field_clocks, ba.field_clocks);
+            assert_eq!(ab.tombstones, ba.tombstones);
+            assert!(!ab.workspace.tasks[&task_id].is_trashed());
+            assert_eq!(
+                ab.workspace.tasks[&task_id].logged_at,
+                Some(Timestamp::from_millis(1_500))
+            );
+            assert_eq!(ab.workspace.tasks[&task_id].parent, heading_parent);
+            assert!(ab.workspace.heading_trash_links.is_empty());
+        }
+    }
+}
+
+#[test]
+fn heading_trash_task_trash_restore_heading_commutes_in_all_six_permutations() {
+    let owner = ActorId::from_uuid(Uuid::from_u128(100_110));
+    let project_id = ProjectId::from_uuid(Uuid::from_u128(100_111));
+    let heading_id = HeadingId::from_uuid(Uuid::from_u128(100_112));
+    let task_id = TaskId::from_uuid(Uuid::from_u128(100_113));
+    let ctx = SyncApplyContext::default();
+    let heading_parent = Some(TaskParent::Project {
+        project_id,
+        heading_id: Some(heading_id),
+    });
+
+    let mut base = SyncState::new();
+    let setup_ops = vec![
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_120)),
+            owner,
+            ActorType::Human,
+            1_000,
+            1,
+            DomainAction::CreateProject {
+                project_id,
+                title: "Project".to_string(),
+                notes: String::new(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_121)),
+            owner,
+            ActorType::Human,
+            1_100,
+            2,
+            DomainAction::CreateHeading {
+                heading_id,
+                project_id,
+                title: "Phase".to_string(),
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_122)),
+            owner,
+            ActorType::Human,
+            1_200,
+            3,
+            DomainAction::CreateTask {
+                task_id,
+                title: "Open child".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: heading_parent,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: vec![],
+            },
+        ),
+        make_envelope(
+            OpId::from_uuid(Uuid::from_u128(100_123)),
+            owner,
+            ActorType::Human,
+            1_300,
+            4,
+            DomainAction::ArchiveHeading { heading_id },
+        ),
+    ];
+    assert!(
+        apply_remote_ops(&mut base, &setup_ops, ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+
+    let trash_heading_2000 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(100_130)),
+        owner,
+        ActorType::Human,
+        2_000,
+        10,
+        DomainAction::TrashHeading {
+            heading_id,
+            trash_open_tasks: true,
+        },
+    );
+    let trash_task_2500 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(100_131)),
+        owner,
+        ActorType::Human,
+        2_500,
+        11,
+        DomainAction::TrashTask { task_id },
+    );
+    let restore_heading_3000 = make_envelope(
+        OpId::from_uuid(Uuid::from_u128(100_132)),
+        owner,
+        ActorType::Human,
+        3_000,
+        12,
+        DomainAction::RestoreHeading { heading_id },
+    );
+
+    // Local reducer reference for canonical chronological order: 2000 -> 2500 -> 3000.
+    let mut local_ws = base.workspace.clone();
+    for env in [&trash_heading_2000, &trash_task_2500, &restore_heading_3000] {
+        let m = envelope_meta(env);
+        crate::reducer::apply_action(&mut local_ws, env.action.clone(), m).unwrap();
+    }
+    assert!(!local_ws.headings[&heading_id].is_trashed());
+    assert!(!local_ws.tasks[&task_id].is_trashed());
+    assert!(local_ws.heading_trash_links.is_empty());
+
+    let ops = [trash_heading_2000, trash_task_2500, restore_heading_3000];
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    let mut baseline: Option<SyncState> = None;
+    for perm in perms {
+        let ordered = [
+            ops[perm[0]].clone(),
+            ops[perm[1]].clone(),
+            ops[perm[2]].clone(),
+        ];
+        let mut st = base.clone();
+        assert!(
+            apply_remote_ops(&mut st, &ordered, ctx)
+                .iter()
+                .all(|r| r.status == PushOpStatus::Applied)
+        );
+        assert_eq!(
+            st.workspace, local_ws,
+            "perm {perm:?} diverged from local reducer"
+        );
+        assert!(!st.workspace.tasks[&task_id].is_trashed());
+        assert_eq!(st.workspace.tasks[&task_id].parent, heading_parent);
+        assert!(st.workspace.heading_trash_links.is_empty());
+        if let Some(ref base_st) = baseline {
+            assert_eq!(st.workspace, base_st.workspace, "perm {perm:?} workspace");
+            assert_eq!(
+                st.field_clocks, base_st.field_clocks,
+                "perm {perm:?} field_clocks"
+            );
+            assert_eq!(
+                st.tombstones, base_st.tombstones,
+                "perm {perm:?} tombstones"
+            );
+        } else {
+            baseline = Some(st);
+        }
+    }
+
+    // Also verify hydrated SyncState::from_workspace after TrashHeading(2000) commutes on (TrashTask(2500), RestoreHeading(3000)).
+    let mut trashed_ws = base.workspace.clone();
+    let m = envelope_meta(&ops[0]);
+    crate::reducer::apply_action(&mut trashed_ws, ops[0].action.clone(), m).unwrap();
+    let mut hyd_ab = SyncState::from_workspace(trashed_ws.clone());
+    assert!(
+        apply_remote_ops(&mut hyd_ab, &[ops[1].clone(), ops[2].clone()], ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+    let mut hyd_ba = SyncState::from_workspace(trashed_ws);
+    assert!(
+        apply_remote_ops(&mut hyd_ba, &[ops[2].clone(), ops[1].clone()], ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+    assert_eq!(hyd_ab.workspace, local_ws);
+    assert_eq!(hyd_ab.workspace, hyd_ba.workspace);
+    assert_eq!(hyd_ab.field_clocks, hyd_ba.field_clocks);
+    assert_eq!(hyd_ab.tombstones, hyd_ba.tombstones);
 }
