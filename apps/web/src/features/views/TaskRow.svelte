@@ -140,6 +140,8 @@
     }
     onDragTaskStart?.(task.id, event);
   }
+
+  const INLINE_SPACE = ' ';
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -224,7 +226,7 @@
       <div class="spine-title-flow">
         <span class="spine-title">{task.title}</span>
         {#if hasNotes}
-          {' '}<span
+          {INLINE_SPACE}<span
             class="spine-title-chip views-notes-glyph"
             data-testid={`notes-glyph-${task.id}`}
             data-no-drag="true"
@@ -234,7 +236,7 @@
           </span>
         {/if}
         {#if titleInline}
-          {' '}{@render titleInline(context)}
+          {INLINE_SPACE}{@render titleInline(context)}
         {/if}
       </div>
     </div>

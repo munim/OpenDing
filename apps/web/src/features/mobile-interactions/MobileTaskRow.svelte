@@ -405,6 +405,8 @@
     event.stopPropagation();
     checklistPeekOpen = !checklistPeekOpen;
   }
+
+  const INLINE_SPACE = ' ';
 </script>
 
 <li
@@ -487,7 +489,7 @@
         <div class="mob-title-line">
           <span class="mob-title">{task.title}</span>
           {#if hasNotes}
-            {' '}<span
+            {INLINE_SPACE}<span
               class="mob-title-chip mob-notes-glyph"
               title="Has notes"
               aria-label="Has notes"
@@ -497,7 +499,7 @@
             </span>
           {/if}
           {#if checklistTotal > 0}
-            {' '}<button
+            {INLINE_SPACE}<button
               type="button"
               class="mob-title-chip mob-chk-peek"
               class:is-open={checklistPeekOpen}
