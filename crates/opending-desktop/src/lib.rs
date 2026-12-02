@@ -23,8 +23,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tauri::Manager;
+use tauri::{Manager, webview::PageLoadEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
 
 use crate::autofill::AutofillPolicy;
@@ -335,6 +336,43 @@ impl DesktopState {
     }
 }
 
+enum MainWindowStartup {
+    Waiting { show_on_ready: bool },
+    Ready,
+}
+
+// Tray, Dock, and other explicit opens can request the window before the webview is ready.
+fn defer_main_window_open(app: &tauri::AppHandle) -> bool {
+    let Some(state) = app.try_state::<Mutex<MainWindowStartup>>() else {
+        return false;
+    };
+    let mut startup = state.lock().expect("main window startup state poisoned");
+    if let MainWindowStartup::Waiting { show_on_ready } = &mut *startup {
+        *show_on_ready = true;
+        return true;
+    }
+    false
+}
+
+fn finish_main_window_startup(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    if let Err(err) = app.run_on_main_thread(move || {
+        let state = handle.state::<Mutex<MainWindowStartup>>();
+        let startup = std::mem::replace(
+            &mut *state.lock().expect("main window startup state poisoned"),
+            MainWindowStartup::Ready,
+        );
+        // Both page load and the watchdog reach here. Only the first can reveal the window.
+        if let MainWindowStartup::Waiting { show_on_ready } = startup
+            && show_on_ready
+        {
+            tray::show_main_window(&handle);
+        }
+    }) {
+        eprintln!("warning: failed to schedule OpenDing window reveal: {err}");
+    }
+}
+
 /// Boots the OpenDing Tauri v2 desktop application.
 pub fn run() {
     let storage = SqliteStorage::open_default().unwrap_or_else(|err| {
@@ -349,17 +387,24 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .manage(state)
-        .setup(move |app| {
+        .manage(Mutex::new(MainWindowStartup::Waiting {
+            show_on_ready: !start_in_background,
+        }))
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && payload.event() == PageLoadEvent::Finished
+                && payload.url().scheme() != "about"
+            {
+                finish_main_window_startup(webview.app_handle());
+            }
+        })
+        .setup(|app| {
             hud::prewarm_quick_entry(app)?;
             tray::init_tray(app)?;
 
             let restored = window_state::restore_main_window_state(app);
             app.state::<DesktopState>()
                 .set_focus_mode(restored.focus_mode);
-
-            if start_in_background && let Some(main_win) = app.get_webview_window("main") {
-                let _ = main_win.hide();
-            }
 
             // Buffer any cold-start deep links before webview JS mounts so they are never dropped.
             let policy = app.state::<DesktopState>().deep_link_policy();
@@ -430,6 +475,12 @@ pub fn run() {
                 }
             }
 
+            // A stalled webview must not keep the main window inaccessible.
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                finish_main_window_startup(&app_handle);
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -469,6 +520,16 @@ pub fn run() {
             updater::updater_install_update,
             updater::updater_install_cli_command,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OpenDing desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building OpenDing desktop application")
+        .run(|app, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => tray::show_main_window(app),
+            _ => {
+                let _ = app;
+            }
+        });
 }

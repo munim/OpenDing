@@ -723,8 +723,11 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
-/// Restores, shows, and focuses the `main` application window.
+/// Restores, shows, and focuses the `main` application window once startup permits it.
 pub fn show_main_window(app: &AppHandle) {
+    if crate::defer_main_window_open(app) {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
