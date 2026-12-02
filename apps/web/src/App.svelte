@@ -186,6 +186,7 @@
   import FloatingSurface from './lib/ui/FloatingSurface.svelte';
   import { getSurfaceStackSize } from './lib/ui/surfaceStack';
   import Toast from './lib/ui/Toast.svelte';
+  import { overdueStyle } from './lib/ui/overdueStyle.svelte';
   import { theme } from './lib/ui/theme.svelte';
   import { toast } from './lib/ui/toastStore.svelte';
   import { viewport } from './lib/ui/viewport.svelte';
@@ -792,6 +793,13 @@
       meta: theme.resolved === 'graphite' ? 'Dark' : 'Light',
       icon: theme.resolved === 'graphite' ? 'sun' : 'moon-theme',
       run: () => toggleThemeMode(),
+    },
+    {
+      id: 'toggle-overdue-style',
+      label: 'Toggle Overdue Style',
+      meta: overdueStyle.style === 'checkbox' ? 'Checkbox & Age' : 'Sub-line Context',
+      icon: 'clock',
+      run: () => toggleOverdueStyle(),
     },
     {
       id: 'manage-tags',
@@ -3127,6 +3135,15 @@
     toast.show(next === 'graphite' ? 'Switched to Graphite Dark' : 'Switched to Calm Paper');
   }
 
+  function toggleOverdueStyle(): void {
+    const next = overdueStyle.toggle();
+    toast.show(
+      next === 'checkbox'
+        ? 'Overdue style: Checkbox & Age'
+        : 'Overdue style: Sub-line Context',
+    );
+  }
+
   function handleScroll(event: Event): void {
     const el = event.currentTarget as HTMLDivElement | null;
     const top = el?.scrollTop ?? 0;
@@ -3284,6 +3301,9 @@
       }
       case 'switch-theme':
         toggleThemeMode();
+        break;
+      case 'toggle-overdue-style':
+        toggleOverdueStyle();
         break;
       case 'new-project':
         void openSidebarCreator('project');
@@ -5190,6 +5210,7 @@
     {todayIso}
     userId={activeUserId || undefined}
     resolvedTheme={theme.resolved}
+    overdueStyle={overdueStyle.style}
     focusMode={viewRouter.focusMode}
     {unloggedCompletedCount}
     onNavigate={navigateTo}
@@ -5294,6 +5315,7 @@
       calendarVisible = !calendarVisible;
       toast.show(calendarVisible ? 'Calendar shown' : 'Calendar hidden');
     }}
+    onToggleOverdueStyle={toggleOverdueStyle}
     onProjectAction={(action) => void handleMobileProjectAction(action)}
     onOpenThemePicker={(anchorEl) => {
       nestedThemeAnchor = anchorEl;
@@ -5384,6 +5406,17 @@
         <span class="surface-action-lead">
           <Icon name="check-circle" size={16} />
           <span>Logging: {logMode === 'manual' ? 'Manual' : 'Immediate'}</span>
+        </span>
+      </button>
+      <button
+        type="button"
+        class="surface-action-row"
+        data-testid="toggle-overdue-style"
+        onclick={() => toggleOverdueStyle()}
+      >
+        <span class="surface-action-lead">
+          <Icon name="clock" size={16} />
+          <span>Overdue: {overdueStyle.style === 'checkbox' ? 'Checkbox' : 'Sub-line'}</span>
         </span>
       </button>
       <button

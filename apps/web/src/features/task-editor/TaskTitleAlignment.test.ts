@@ -90,8 +90,12 @@ describe('first-line checkbox alignment', () => {
     expect(chip).toContain('block-size: 18px;');
     expect(chip).toContain('line-height: 1;');
     expect(chip).toContain('margin-block-start: calc((var(--task-title-line-height) - 18px) / 2);');
-    expect(mobileRow).not.toContain('mob-overdue-dot');
-    expect(mobileRow).toContain('class="mob-overdue-pill"');
+    expect(desktopRow).not.toContain('te-overdue-pill');
+    expect(viewRow).not.toContain('views-overdue-pill');
+    expect(mobileRow).not.toContain('mob-overdue-pill');
+    expect(mobileRow).toContain('class="mob-overdue-age"');
+    expect(mobileRow).toContain('class="mob-overdue-subline"');
+    expect(mobileRow).not.toMatch(/class="mob-title-line"[\s\S]*mob-overdue-dot[\s\S]*class="mob-meta-line"/);
   });
 
   it.each([

@@ -7,6 +7,7 @@
     Task,
   } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
+  import { overdueStyle } from '../../lib/ui/overdueStyle.svelte';
   import {
     DND_MIME_TYPE,
     finishTaskDrag,
@@ -184,6 +185,23 @@
   const isOpenTask = $derived(isTaskOpen(task));
   const overdueState = $derived(computeTaskOverdueState(task, context.plan, todayIso));
   const carriedOverBadge = $derived(overdueState.carriedOver);
+  const isDeadlineOverdue = $derived(overdueState.isDeadlineOverdue);
+  const activeOverdueStyle = $derived(overdueStyle.style);
+  const showCheckboxAge = $derived(
+    activeOverdueStyle === 'checkbox' && Boolean(carriedOverBadge),
+  );
+  const showSublineOverdue = $derived(
+    activeOverdueStyle === 'subline' && Boolean(carriedOverBadge),
+  );
+  const checkboxOverdueTone = $derived<'deadline' | 'amber' | null>(
+    activeOverdueStyle === 'checkbox' && isOpenTask
+      ? isDeadlineOverdue
+        ? 'deadline'
+        : carriedOverBadge
+          ? 'amber'
+          : null
+      : null,
+  );
 
   const deadlineBadge = $derived(
     isOpenTask ? computeDeadlineBadge(task.deadline, todayIso) : null,
@@ -358,7 +376,6 @@
   class="te-row-item"
   class:completed={isCompleted}
   class:canceled={isCanceled}
-  class:is-overdue={overdueState.isOverdue}
   class:is-carried-over={Boolean(carriedOverBadge)}
   class:selected={isSelected}
   data-testid="engine-task-row"
@@ -368,6 +385,7 @@
   data-trashed={isTrashed ? 'true' : undefined}
   data-overdue={overdueState.isOverdue ? 'true' : undefined}
   data-carried-over={carriedOverBadge ? 'true' : undefined}
+  data-overdue-style={activeOverdueStyle}
   draggable={!isTrashed && !readOnly}
   tabindex="0"
   onpointerdowncapture={handlePointerOriginDown}
@@ -402,6 +420,9 @@
         class:checked={isCompleted}
         class:is-canceled={isCanceled}
         class:is-later={isLater && !isClosed}
+        class:is-overdue-amber={checkboxOverdueTone === 'amber'}
+        class:is-overdue-deadline={checkboxOverdueTone === 'deadline'}
+        data-overdue-tone={checkboxOverdueTone ?? undefined}
         disabled={isTrashed || readOnly}
         aria-pressed={isCompleted}
         aria-label={isCompleted ? `Mark "${task.title}" incomplete` : `Complete "${task.title}"`}
@@ -556,7 +577,7 @@
         </div>
       </div>
 
-      {#if breadcrumb || (context.showStopDate && stopDate)}
+      {#if breadcrumb || showSublineOverdue || (context.showStopDate && stopDate)}
         <div class="te-sub-line">
           {#if breadcrumb}
             <button
@@ -567,6 +588,21 @@
             >
               {breadcrumb}
             </button>
+          {/if}
+          {#if showSublineOverdue && carriedOverBadge}
+            {#if breadcrumb}
+              <span class="te-sub-sep" aria-hidden="true">·</span>
+            {/if}
+            <span
+              class="te-overdue-subline"
+              data-testid={`row-overdue-subline-${task.id}`}
+              data-no-drag="true"
+              title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
+              aria-label={carriedOverBadge.ariaLabel}
+            >
+              <span class="te-overdue-dot" aria-hidden="true"></span>
+              <span>{carriedOverBadge.relativeAgeLabel}</span>
+            </span>
           {/if}
           {#if context.showStopDate && stopDate}
             <span class="te-stop-date" data-no-drag="true">
@@ -719,16 +755,15 @@
           </button>
         </div>
 
-        {#if carriedOverBadge}
+        {#if showCheckboxAge && carriedOverBadge}
           <span
-            class="te-overdue-pill"
+            class="te-overdue-age"
             data-testid={`row-overdue-age-${task.id}`}
             data-no-drag="true"
             title={`Scheduled for ${carriedOverBadge.scheduledIso}`}
             aria-label={carriedOverBadge.ariaLabel}
           >
-            <Icon name="calendar" size={11} />
-            <span>{carriedOverBadge.label}</span>
+            {carriedOverBadge.compactAgeLabel}
           </span>
         {/if}
 
@@ -789,15 +824,6 @@
   .te-row-item:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 1px;
-  }
-
-  .te-row-item.is-overdue > .te-spine-row {
-    background: color-mix(in srgb, var(--danger-soft) 36%, transparent);
-    box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 46%, transparent);
-  }
-
-  .te-row-item.is-overdue:not(.selected):hover > .te-spine-row {
-    background: color-mix(in srgb, var(--danger-soft) 52%, var(--row-hover));
   }
 
   .te-row-item.selected > .te-spine-row {
@@ -1040,30 +1066,41 @@
     background: color-mix(in srgb, var(--ink) 12%, transparent);
   }
 
-  .te-overdue-pill {
+  .te-sub-sep {
+    color: var(--muted-faint);
+    font-size: 11.5px;
+    line-height: 1;
+    user-select: none;
+  }
+
+  .te-overdue-subline {
     display: inline-flex;
     align-items: center;
-    gap: 3.5px;
-    padding: 1.5px 7px;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 540;
+    line-height: 1.25;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    color: var(--overdue-amber-muted);
+  }
+
+  .te-overdue-dot {
+    width: 5.5px;
+    height: 5.5px;
     border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    line-height: 1.35;
+    background: var(--overdue-amber);
+    flex: none;
+  }
+
+  .te-overdue-age {
+    font-size: 11.5px;
+    font-weight: 580;
+    line-height: 1.2;
     white-space: nowrap;
     flex: none;
     font-variant-numeric: tabular-nums;
-    color: color-mix(in srgb, var(--danger) 84%, var(--ink));
-    background: color-mix(
-      in srgb,
-      var(--danger-soft) 72%,
-      color-mix(in srgb, var(--sun) 14%, transparent)
-    );
-    border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
-  }
-
-  :global([data-theme='graphite']) .te-overdue-pill {
-    color: color-mix(in srgb, var(--danger) 82%, var(--ink));
-    border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+    color: var(--overdue-amber-muted);
   }
 
   .te-dl-flag {

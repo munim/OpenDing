@@ -292,6 +292,9 @@ export function buildPaletteEntries(input: PaletteSearchInput): {
       input.resolvedTheme === 'graphite'
         ? 'Switch Theme to Calm Paper'
         : 'Switch Theme to Graphite Dark';
+    const activeOverdueStyle = input.overdueStyle ?? 'checkbox';
+    const overdueStyleMeta =
+      activeOverdueStyle === 'checkbox' ? 'Checkbox & Age' : 'Sub-line Context';
 
     const commands: PaletteEntry[] = [
       {
@@ -338,6 +341,15 @@ export function buildPaletteEntries(input: PaletteSearchInput): {
         command: 'switch-theme',
       },
       {
+        id: 'cmd:toggle-overdue-style',
+        group: 'Commands',
+        title: 'Toggle Overdue Style',
+        meta: overdueStyleMeta,
+        icon: 'clock',
+        iconTone: 'default',
+        command: 'toggle-overdue-style',
+      },
+      {
         id: 'cmd:new-project',
         group: 'Commands',
         title: 'New Project',
@@ -378,11 +390,14 @@ export function buildPaletteEntries(input: PaletteSearchInput): {
 
     for (const cmd of commands) {
       const searchable = `${cmd.title} ${cmd.meta} switch theme calm paper graphite dark`.toLowerCase();
+      const overdueSearchable =
+        `${cmd.title} ${cmd.meta} overdue style checkbox age subline sub-line context amber`.toLowerCase();
       if (
         !q ||
         cmd.title.toLowerCase().includes(q) ||
         cmd.meta.toLowerCase().includes(q) ||
-        (cmd.command === 'switch-theme' && searchable.includes(q))
+        (cmd.command === 'switch-theme' && searchable.includes(q)) ||
+        (cmd.command === 'toggle-overdue-style' && overdueSearchable.includes(q))
       ) {
         entries.push(cmd);
       }

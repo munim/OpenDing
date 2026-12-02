@@ -193,10 +193,43 @@ describe('command-palette search (Stage 1 & Stage 2 Deep Search)', () => {
     expect(actionsOnly.entries.some((e) => e.command === 'focus-mode')).toBe(true);
     expect(actionsOnly.entries.some((e) => e.command === 'log-completed')).toBe(true);
     expect(actionsOnly.entries.some((e) => e.command === 'switch-theme')).toBe(true);
+    expect(actionsOnly.entries.some((e) => e.command === 'toggle-overdue-style')).toBe(true);
     expect(actionsOnly.entries.some((e) => e.command === 'new-project')).toBe(true);
     expect(actionsOnly.entries.some((e) => e.command === 'new-area')).toBe(true);
     expect(actionsOnly.entries.some((e) => e.command === 'manage-tags')).toBe(true);
     expect(actionsOnly.entries.some((e) => e.command === 'shortcuts')).toBe(true);
+
+    const overdueCmdCheckbox = actionsOnly.entries.find(
+      (e) => e.command === 'toggle-overdue-style',
+    );
+    expect(overdueCmdCheckbox).toMatchObject({
+      title: 'Toggle Overdue Style',
+      meta: 'Checkbox & Age',
+    });
+
+    const overdueSublineSearch = buildPaletteEntries({
+      query: 'overdue',
+      scope: 'all',
+      deepSearch: false,
+      tasks: SAMPLE_TASKS,
+      plans: SAMPLE_PLANS,
+      projects: SAMPLE_PROJECTS,
+      areas: SAMPLE_AREAS,
+      tags: SAMPLE_TAGS,
+      checklistItems: SAMPLE_CHECKLISTS,
+      todayIso: TODAY,
+      userId: 'user-1',
+      resolvedTheme: 'paper',
+      overdueStyle: 'subline',
+      focusMode: false,
+      unloggedCompletedCount: 0,
+    });
+    expect(
+      overdueSublineSearch.entries.find((e) => e.command === 'toggle-overdue-style'),
+    ).toMatchObject({
+      title: 'Toggle Overdue Style',
+      meta: 'Sub-line Context',
+    });
   });
 
   it('Stage 1 matches open titles/tags only; Stage 2 Deep Search matches task notes, project notes, checklist text, and Logbook history', () => {
@@ -474,6 +507,38 @@ describe('CommandPalette & ShortcutsHub Svelte components', () => {
     // Pressing Enter activates the highlighted matched task
     await fireEvent.keyDown(sheet, { key: 'Enter' });
     expect(onSelectTask).toHaveBeenCalledWith('t-check');
+  });
+
+  it('finds and executes Toggle Overdue Style command in CommandPalette', async () => {
+    const onRunCommand = vi.fn();
+    render(CommandPalette, {
+      props: {
+        open: true,
+        tasks: SAMPLE_TASKS,
+        plans: SAMPLE_PLANS,
+        projects: SAMPLE_PROJECTS,
+        areas: SAMPLE_AREAS,
+        tags: SAMPLE_TAGS,
+        checklistItems: SAMPLE_CHECKLISTS,
+        todayIso: TODAY,
+        userId: 'user-1',
+        resolvedTheme: 'paper',
+        overdueStyle: 'checkbox',
+        focusMode: false,
+        onNavigate: vi.fn(),
+        onSelectTask: vi.fn(),
+        onRunCommand,
+      },
+    });
+
+    const input = screen.getByTestId('command-palette-input');
+    await fireEvent.input(input, { target: { value: 'overdue' } });
+    const cmdRow = screen.getByTestId('pal-item-cmd:toggle-overdue-style');
+    expect(cmdRow).toHaveTextContent('Toggle Overdue Style');
+    expect(cmdRow).toHaveTextContent('Checkbox & Age');
+
+    await fireEvent.click(cmdRow);
+    expect(onRunCommand).toHaveBeenCalledWith('toggle-overdue-style');
   });
 
   it('renders ShortcutsHub with Back navigation', async () => {

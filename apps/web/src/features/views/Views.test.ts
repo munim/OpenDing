@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
+import { overdueStyle } from '../../lib/ui/overdueStyle.svelte';
 import AreaView from '../projects/AreaView.svelte';
 import AnytimeView from './AnytimeView.svelte';
 import InboxView from './InboxView.svelte';
@@ -434,7 +435,7 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
     expect(screen.getByTestId('global-tag-list')).toHaveTextContent('Audit contrast');
   });
 
-  it('highlights carried-over tasks inline in TodayView and AnytimeView while preserving order and suppressing closed tasks', () => {
+  it('highlights carried-over tasks inline in TodayView and AnytimeView while preserving order and suppressing closed tasks', async () => {
     const firstToday = makeTask({ id: 'ord-1', title: 'First manual task' });
     const carriedOver = makeTask({
       id: 'ord-2',
@@ -453,45 +454,64 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
       makePlan('ord-3', { scheduled: '2026-11-24' }, false),
     ];
 
-    const todayView = render(TodayView, {
-      props: {
-        tasks: [firstToday, carriedOver, completedCarried],
-        plans,
-        projects,
-        areas,
-        tags,
-        todayIso: TODAY,
-      },
-    });
+    overdueStyle.setStyle('checkbox');
+    try {
+      const todayView = render(TodayView, {
+        props: {
+          tasks: [firstToday, carriedOver, completedCarried],
+          plans,
+          projects,
+          areas,
+          tags,
+          todayIso: TODAY,
+        },
+      });
 
-    // Preserves manual Today order inline (no separate Overdue section)
-    const rows = screen.getAllByTestId('engine-task-row');
-    expect(rows.map((r) => r.getAttribute('data-task-id'))).toEqual(['ord-1', 'ord-2', 'ord-3']);
-    expect(rows[0]).not.toHaveClass('is-overdue');
-    expect(rows[1]).toHaveClass('is-overdue');
-    expect(rows[1]).toHaveAttribute('data-carried-over', 'true');
-    expect(screen.getByTestId('views-row-overdue-age-ord-2')).toHaveTextContent('3d overdue');
-    // Future deadline stays calm even when start date is carried over
-    expect(screen.getByTestId('views-row-deadline-ord-2')).not.toHaveClass('overdue-meta');
-    // Completed task is never highlighted as overdue
-    expect(rows[2]).not.toHaveClass('is-overdue');
-    expect(screen.queryByTestId('views-row-overdue-age-ord-3')).not.toBeInTheDocument();
-    todayView.unmount();
+      // Preserves manual Today order inline (no separate Overdue section, no heavy row red tint)
+      const rows = screen.getAllByTestId('engine-task-row');
+      expect(rows.map((r) => r.getAttribute('data-task-id'))).toEqual(['ord-1', 'ord-2', 'ord-3']);
+      expect(rows[0]).not.toHaveClass('is-overdue');
+      expect(rows[1]).not.toHaveClass('is-overdue');
+      expect(rows[1]).toHaveAttribute('data-overdue', 'true');
+      expect(rows[1]).toHaveAttribute('data-carried-over', 'true');
+      expect(rows[1]!.querySelector('button.chk')).toHaveClass('is-overdue-amber');
+      expect(screen.getByTestId('views-row-overdue-age-ord-2')).toHaveTextContent('3d');
+      // Future deadline stays calm even when start date is carried over
+      expect(screen.getByTestId('views-row-deadline-ord-2')).not.toHaveClass('overdue-meta');
+      // Completed task is never highlighted as overdue
+      expect(rows[2]).not.toHaveClass('is-overdue');
+      expect(rows[2]!.querySelector('button.chk')).not.toHaveClass('is-overdue-amber');
+      expect(screen.queryByTestId('views-row-overdue-age-ord-3')).not.toBeInTheDocument();
 
-    // AnytimeView highlights the same carried-over task consistently
-    const anytimeView = render(AnytimeView, {
-      props: {
-        tasks: [firstToday, carriedOver],
-        plans,
-        projects,
-        areas,
-        tags,
-        todayIso: TODAY,
-      },
-    });
-    expect(screen.getByTestId('views-row-overdue-age-ord-2')).toHaveTextContent('3d overdue');
-    expect(screen.queryByTestId('views-row-overdue-age-ord-1')).not.toBeInTheDocument();
-    anytimeView.unmount();
+      // Switch live to subline mode -> neutral checkbox, no trailing age, sub-line marker rendered
+      overdueStyle.setStyle('subline');
+      await tick();
+      expect(rows[1]!.querySelector('button.chk')).not.toHaveClass('is-overdue-amber');
+      expect(screen.queryByTestId('views-row-overdue-age-ord-2')).not.toBeInTheDocument();
+      const subline = screen.getByTestId('views-row-overdue-subline-ord-2');
+      expect(subline).toHaveTextContent('3d ago');
+      expect(subline.querySelector('.views-overdue-dot')).not.toBeNull();
+      expect(screen.queryByTestId('views-row-overdue-subline-ord-3')).not.toBeInTheDocument();
+      todayView.unmount();
+
+      // AnytimeView renders the same compact age consistently in checkbox mode
+      overdueStyle.setStyle('checkbox');
+      const anytimeView = render(AnytimeView, {
+        props: {
+          tasks: [firstToday, carriedOver],
+          plans,
+          projects,
+          areas,
+          tags,
+          todayIso: TODAY,
+        },
+      });
+      expect(screen.getByTestId('views-row-overdue-age-ord-2')).toHaveTextContent('3d');
+      expect(screen.queryByTestId('views-row-overdue-age-ord-1')).not.toBeInTheDocument();
+      anytimeView.unmount();
+    } finally {
+      overdueStyle.setStyle('checkbox');
+    }
   });
 
   it('formats compact and relative overdue age labels while preserving legacy CarriedOverBadge fields', () => {

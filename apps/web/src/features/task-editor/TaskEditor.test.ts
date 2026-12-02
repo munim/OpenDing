@@ -1,8 +1,9 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
-import { createRawSnippet, type Snippet } from 'svelte';
+import { createRawSnippet, tick, type Snippet } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { clearFieldDraft, loadFieldDraft, makeDraftKey, saveFieldDraft } from '../../lib/drafts';
 import type { Area, EngineClient, Project, Task, UserTaskPlan } from '../../lib/engine/client';
+import { overdueStyle } from '../../lib/ui/overdueStyle.svelte';
 import { viewport } from '../../lib/ui/viewport.svelte';
 import type { HeadingEntity, RepeatTemplateEntity, TagEntity, TaskRowContext } from '../views/model';
 import ViewsTaskRow from '../views/TaskRow.svelte';
@@ -425,88 +426,16 @@ describe('TaskRow (v54 spine-aligned)', () => {
     expect(onExpand).toHaveBeenCalledWith('t-row');
   });
 
-  it('highlights carried-over tasks with age pill alongside distinct deadline badge, and suppresses closed/logged/trashed tasks', () => {
-    const yesterdayTask = makeTask({ id: 't-yest', title: 'Follow up with vendor' });
-    const yestView = render(TaskRowSlotHarness, {
-      props: {
-        context: {
-          task: yesterdayTask,
-          plan: makePlan({ task_id: 't-yest', planning: { scheduled: '2026-11-26' } }),
-          tags: [],
-          isEvening: false,
-          isOverdue: true,
-          isToday: true,
-        },
-        todayIso: TODAY,
-        checklistItems: [],
-      },
-    });
-    const yestRow = screen.getByTestId('engine-task-row');
-    expect(yestRow).toHaveClass('is-overdue');
-    expect(yestRow).toHaveAttribute('data-overdue', 'true');
-    const yestPill = screen.getByTestId('row-overdue-age-t-yest');
-    expect(yestPill).toHaveTextContent('Yesterday');
-    expect(yestPill).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
-    yestView.unmount();
-
-    // Both past start date and past deadline display cleanly side-by-side
-    const bothTask = makeTask({
-      id: 't-both',
-      title: 'Submit tax filing',
-      deadline: '2026-11-25',
-    });
-    const bothView = render(TaskRowSlotHarness, {
-      props: {
-        context: {
-          task: bothTask,
-          plan: makePlan({ task_id: 't-both', planning: { scheduled: '2026-11-22' } }),
-          tags: [],
-          isEvening: false,
-          isOverdue: true,
-          isToday: true,
-        },
-        todayIso: TODAY,
-        checklistItems: [],
-      },
-    });
-    expect(screen.getByTestId('row-overdue-age-t-both')).toHaveTextContent('5d overdue');
-    const dlFlag = screen.getByTestId('row-deadline-t-both');
-    expect(dlFlag).toHaveClass('is-overdue');
-    expect(dlFlag).toHaveTextContent('2d overdue');
-    bothView.unmount();
-
-    // Scheduled today -> no carried-over age pill, no overdue tint
-    const todayTask = makeTask({ id: 't-today', title: 'Ship patch' });
-    const todayView = render(TaskRowSlotHarness, {
-      props: {
-        context: {
-          task: todayTask,
-          plan: makePlan({ task_id: 't-today', planning: { scheduled: TODAY } }),
-          tags: [],
-          isEvening: false,
-          isOverdue: false,
-          isToday: true,
-        },
-        todayIso: TODAY,
-        checklistItems: [],
-      },
-    });
-    expect(screen.getByTestId('engine-task-row')).not.toHaveClass('is-overdue');
-    expect(screen.queryByTestId('row-overdue-age-t-today')).not.toBeInTheDocument();
-    todayView.unmount();
-
-    // Completed, canceled, logged, and trashed tasks NEVER render overdue styling or age pill
-    for (const [idx, task] of [
-      makeTask({ id: 't-sup-1', deadline: '2026-11-24', lifecycle: { status: 'completed', at: 100 } }),
-      makeTask({ id: 't-sup-2', deadline: '2026-11-24', lifecycle: { status: 'canceled', at: 100 } }),
-      makeTask({ id: 't-sup-3', deadline: '2026-11-24', logged_at: 100 }),
-      makeTask({ id: 't-sup-4', deadline: '2026-11-24', trashed_at: 100 }),
-    ].entries()) {
-      const view = render(TaskRowSlotHarness, {
+  it('renders switchable checkbox and subline overdue cues with deadline priority, and suppresses closed/logged/trashed tasks', async () => {
+    overdueStyle.setStyle('checkbox');
+    try {
+      // 1. Default checkbox mode: warm-amber checkbox outline + compact right-aligned age (no row red tint or pill)
+      const yesterdayTask = makeTask({ id: 't-yest', title: 'Follow up with vendor' });
+      const yestView = render(TaskRowSlotHarness, {
         props: {
           context: {
-            task,
-            plan: makePlan({ task_id: task.id, planning: { scheduled: '2026-11-20' } }),
+            task: yesterdayTask,
+            plan: makePlan({ task_id: 't-yest', planning: { scheduled: '2026-11-26' } }),
             tags: [],
             isEvening: false,
             isOverdue: true,
@@ -516,12 +445,158 @@ describe('TaskRow (v54 spine-aligned)', () => {
           checklistItems: [],
         },
       });
-      const rowEl = screen.getByTestId('engine-task-row');
-      expect(rowEl, `suppressed case ${idx}`).not.toHaveClass('is-overdue');
-      expect(rowEl, `suppressed case ${idx}`).not.toHaveAttribute('data-overdue');
-      expect(screen.queryByTestId(`row-overdue-age-${task.id}`)).not.toBeInTheDocument();
-      expect(screen.queryByTestId(`row-deadline-${task.id}`)).not.toBeInTheDocument();
-      view.unmount();
+      const yestRow = screen.getByTestId('engine-task-row');
+      expect(yestRow).not.toHaveClass('is-overdue');
+      expect(yestRow).toHaveAttribute('data-overdue', 'true');
+      expect(yestRow).toHaveAttribute('data-overdue-style', 'checkbox');
+      const yestChk = yestRow.querySelector('button.chk')!;
+      expect(yestChk).toHaveClass('is-overdue-amber');
+      expect(yestChk).not.toHaveClass('is-overdue-deadline');
+      expect(yestChk).toHaveAttribute('data-overdue-tone', 'amber');
+      const yestAge = screen.getByTestId('row-overdue-age-t-yest');
+      expect(yestAge).toHaveTextContent('1d');
+      expect(yestAge).toHaveAttribute('title', 'Scheduled for 2026-11-26');
+      expect(yestAge).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
+      expect(screen.queryByTestId('row-overdue-subline-t-yest')).not.toBeInTheDocument();
+
+      // Switch live to subline mode -> neutral checkbox, no trailing age, standalone line 2 subline when unparented
+      overdueStyle.setStyle('subline');
+      await tick();
+      expect(yestRow).toHaveAttribute('data-overdue-style', 'subline');
+      expect(yestChk).not.toHaveClass('is-overdue-amber');
+      expect(yestChk).not.toHaveAttribute('data-overdue-tone');
+      expect(screen.queryByTestId('row-overdue-age-t-yest')).not.toBeInTheDocument();
+      const yestSubline = screen.getByTestId('row-overdue-subline-t-yest');
+      expect(yestSubline).toHaveTextContent('Yesterday');
+      expect(yestSubline).toHaveAttribute('title', 'Scheduled for 2026-11-26');
+      expect(yestSubline).toHaveAttribute('aria-label', 'Carried over from yesterday (2026-11-26)');
+      expect(yestSubline.querySelector('.te-overdue-dot')).not.toBeNull();
+      yestView.unmount();
+
+      // 2. Both past start date and past deadline:
+      // checkbox mode -> red checkbox (deadline priority) + compact amber age + distinct red deadline flag
+      // subline mode -> neutral checkbox + subline dot beside project breadcrumb + distinct red deadline flag on right
+      overdueStyle.setStyle('checkbox');
+      const project: Project = {
+        id: 'p-tax',
+        title: 'MOE',
+        notes: '',
+        area_id: null,
+        planning: 'active',
+        evening_intent: false,
+        deadline: null,
+        lifecycle: { status: 'open' },
+        logged_at: null,
+        trashed_at: null,
+        created_by: 'u1',
+        updated_by: 'u1',
+        tag_ids: [],
+        created_at: 1,
+        updated_at: 1,
+      };
+      const bothTask = makeTask({
+        id: 't-both',
+        title: 'Submit tax filing',
+        parent: { project: { project_id: 'p-tax', heading_id: null } },
+        deadline: '2026-11-25',
+      });
+      const bothView = render(TaskRowSlotHarness, {
+        props: {
+          context: {
+            task: bothTask,
+            plan: makePlan({ task_id: 't-both', planning: { scheduled: '2026-11-22' } }),
+            project,
+            tags: [],
+            isEvening: false,
+            isOverdue: true,
+            isToday: true,
+            showProjectBadge: true,
+          },
+          projects: [project],
+          todayIso: TODAY,
+          checklistItems: [],
+        },
+      });
+      const bothChk = screen.getByTestId('engine-task-row').querySelector('button.chk')!;
+      expect(bothChk).toHaveClass('is-overdue-deadline');
+      expect(bothChk).not.toHaveClass('is-overdue-amber');
+      expect(bothChk).toHaveAttribute('data-overdue-tone', 'deadline');
+      expect(screen.getByTestId('row-overdue-age-t-both')).toHaveTextContent('5d');
+      const dlFlag = screen.getByTestId('row-deadline-t-both');
+      expect(dlFlag).toHaveClass('is-overdue');
+      expect(dlFlag).toHaveTextContent('2d overdue');
+
+      overdueStyle.setStyle('subline');
+      await tick();
+      expect(bothChk).not.toHaveClass('is-overdue-deadline');
+      expect(bothChk).not.toHaveClass('is-overdue-amber');
+      expect(screen.queryByTestId('row-overdue-age-t-both')).not.toBeInTheDocument();
+      expect(screen.getByTestId('row-breadcrumb-t-both')).toHaveTextContent('MOE');
+      expect(screen.getByTestId('row-overdue-subline-t-both')).toHaveTextContent('5d ago');
+      expect(screen.getByTestId('row-deadline-t-both')).toHaveClass('is-overdue');
+      bothView.unmount();
+
+      // 3. Scheduled today -> neutral checkbox, no age or subline cue
+      overdueStyle.setStyle('checkbox');
+      const todayTask = makeTask({ id: 't-today', title: 'Ship patch' });
+      const todayView = render(TaskRowSlotHarness, {
+        props: {
+          context: {
+            task: todayTask,
+            plan: makePlan({ task_id: 't-today', planning: { scheduled: TODAY } }),
+            tags: [],
+            isEvening: false,
+            isOverdue: false,
+            isToday: true,
+          },
+          todayIso: TODAY,
+          checklistItems: [],
+        },
+      });
+      const todayRow = screen.getByTestId('engine-task-row');
+      expect(todayRow).not.toHaveClass('is-overdue');
+      expect(todayRow.querySelector('button.chk')).not.toHaveAttribute('data-overdue-tone');
+      expect(screen.queryByTestId('row-overdue-age-t-today')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('row-overdue-subline-t-today')).not.toBeInTheDocument();
+      todayView.unmount();
+
+      // 4. Completed, canceled, logged, and trashed tasks NEVER render overdue cues in either mode
+      for (const mode of ['checkbox', 'subline'] as const) {
+        overdueStyle.setStyle(mode);
+        for (const [idx, task] of [
+          makeTask({ id: 't-sup-1', deadline: '2026-11-24', lifecycle: { status: 'completed', at: 100 } }),
+          makeTask({ id: 't-sup-2', deadline: '2026-11-24', lifecycle: { status: 'canceled', at: 100 } }),
+          makeTask({ id: 't-sup-3', deadline: '2026-11-24', logged_at: 100 }),
+          makeTask({ id: 't-sup-4', deadline: '2026-11-24', trashed_at: 100 }),
+        ].entries()) {
+          const view = render(TaskRowSlotHarness, {
+            props: {
+              context: {
+                task,
+                plan: makePlan({ task_id: task.id, planning: { scheduled: '2026-11-20' } }),
+                tags: [],
+                isEvening: false,
+                isOverdue: true,
+                isToday: true,
+              },
+              todayIso: TODAY,
+              checklistItems: [],
+            },
+          });
+          const rowEl = screen.getByTestId('engine-task-row');
+          const chk = rowEl.querySelector('button.chk')!;
+          expect(rowEl, `suppressed case ${idx} (${mode})`).not.toHaveClass('is-overdue');
+          expect(rowEl, `suppressed case ${idx} (${mode})`).not.toHaveAttribute('data-overdue');
+          expect(chk, `suppressed chk ${idx} (${mode})`).not.toHaveClass('is-overdue-amber');
+          expect(chk, `suppressed chk ${idx} (${mode})`).not.toHaveClass('is-overdue-deadline');
+          expect(screen.queryByTestId(`row-overdue-age-${task.id}`)).not.toBeInTheDocument();
+          expect(screen.queryByTestId(`row-overdue-subline-${task.id}`)).not.toBeInTheDocument();
+          expect(screen.queryByTestId(`row-deadline-${task.id}`)).not.toBeInTheDocument();
+          view.unmount();
+        }
+      }
+    } finally {
+      overdueStyle.setStyle('checkbox');
     }
   });
 });

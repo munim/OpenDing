@@ -2,6 +2,10 @@
   import { tick } from 'svelte';
   import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
+  import {
+    overdueStyle as overdueStyleStore,
+    type OverdueStyle,
+  } from '../../lib/ui/overdueStyle.svelte';
   import ProgressPie from '../../lib/ui/ProgressPie.svelte';
   import { registerSurfaceLayer } from '../../lib/ui/surfaceStack';
   import type { ChecklistItemEntity } from '../task-editor/model';
@@ -28,6 +32,7 @@
     todayIso: string;
     userId?: string;
     resolvedTheme: 'paper' | 'graphite';
+    overdueStyle?: OverdueStyle;
     focusMode: boolean;
     unloggedCompletedCount?: number;
     onNavigate: (route: AppRoute) => void;
@@ -49,6 +54,7 @@
     todayIso,
     userId,
     resolvedTheme,
+    overdueStyle,
     focusMode,
     unloggedCompletedCount = 0,
     onNavigate,
@@ -81,6 +87,7 @@
       todayIso,
       userId,
       resolvedTheme,
+      overdueStyle: overdueStyle ?? overdueStyleStore.style,
       focusMode,
       unloggedCompletedCount,
     }),

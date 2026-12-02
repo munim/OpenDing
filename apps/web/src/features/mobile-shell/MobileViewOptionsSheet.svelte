@@ -2,6 +2,7 @@
   import type { Snippet } from 'svelte';
   import Icon from '../../lib/icons/Icon.svelte';
   import FloatingSurface from '../../lib/ui/FloatingSurface.svelte';
+  import { overdueStyle } from '../../lib/ui/overdueStyle.svelte';
   import { theme } from '../../lib/ui/theme.svelte';
   import type {
     MobileProjectAction,
@@ -22,6 +23,7 @@
     onToggleLogMode?: () => void;
     onToggleSelectMode?: () => void;
     onToggleCalendar?: () => void;
+    onToggleOverdueStyle?: () => void;
     onProjectAction?: (action: MobileProjectAction) => void;
     onOpenThemePicker?: (anchor: HTMLElement | null) => void;
     syncStatus?: Snippet;
@@ -39,6 +41,7 @@
     onToggleLogMode,
     onToggleSelectMode,
     onToggleCalendar,
+    onToggleOverdueStyle,
     onProjectAction,
     onOpenThemePicker,
     syncStatus,
@@ -198,6 +201,27 @@
     </button>
 
     <div class="mopt-divider"></div>
+
+    <button
+      type="button"
+      class="surface-action-row"
+      data-testid="mopt-overdue-style"
+      onclick={() => {
+        if (onToggleOverdueStyle) {
+          onToggleOverdueStyle();
+        } else {
+          overdueStyle.toggle();
+        }
+      }}
+    >
+      <span class="surface-action-lead">
+        <Icon name="clock" size={16} />
+        <span>Overdue: {overdueStyle.style === 'checkbox' ? 'Checkbox' : 'Sub-line'}</span>
+      </span>
+      <small class="mopt-meta">
+        {overdueStyle.style === 'checkbox' ? 'Checkbox & Age' : 'Sub-line Context'}
+      </small>
+    </button>
 
     <button
       type="button"

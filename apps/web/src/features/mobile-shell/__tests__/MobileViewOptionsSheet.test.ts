@@ -1,11 +1,13 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { overdueStyle } from '../../../lib/ui/overdueStyle.svelte';
 import { viewport } from '../../../lib/ui/viewport.svelte';
 import MobileViewOptionsSheet from '../MobileViewOptionsSheet.svelte';
 
 describe('MobileViewOptionsSheet', () => {
   afterEach(() => {
     viewport.setForTest(1360);
+    overdueStyle.setStyle('checkbox');
   });
 
   it('renders Today context toggles and invokes toggle handlers', async () => {
@@ -116,7 +118,44 @@ describe('MobileViewOptionsSheet', () => {
     expect(screen.queryByTestId('mopt-log-mode')).not.toBeInTheDocument();
     expect(screen.queryByTestId('mopt-calendar')).not.toBeInTheDocument();
     expect(screen.getByTestId('mopt-select-mode')).toBeInTheDocument();
+    expect(screen.getByTestId('mopt-overdue-style')).toHaveTextContent('Overdue: Checkbox');
     expect(screen.getByTestId('nested-theme-trigger')).toBeInTheDocument();
+  });
+
+  it('toggles overdue display style live without closing the options sheet', async () => {
+    viewport.setForTest(390);
+    overdueStyle.setStyle('checkbox');
+    const onToggleOverdueStyle = vi.fn(() => overdueStyle.toggle());
+
+    render(MobileViewOptionsSheet, {
+      props: {
+        open: true,
+        activeView: 'today',
+        options: {
+          groupByProject: false,
+          logMode: 'manual',
+          selectMode: false,
+          calendarVisible: true,
+        },
+        onToggleOverdueStyle,
+      },
+    });
+
+    const btn = screen.getByTestId('mopt-overdue-style');
+    expect(btn).toHaveTextContent('Overdue: Checkbox');
+    expect(btn).toHaveTextContent('Checkbox & Age');
+
+    await fireEvent.click(btn);
+    expect(onToggleOverdueStyle).toHaveBeenCalledTimes(1);
+    expect(overdueStyle.style).toBe('subline');
+    expect(screen.getByTestId('options-surface')).toBeInTheDocument();
+    expect(btn).toHaveTextContent('Overdue: Sub-line');
+    expect(btn).toHaveTextContent('Sub-line Context');
+
+    await fireEvent.click(btn);
+    expect(onToggleOverdueStyle).toHaveBeenCalledTimes(2);
+    expect(overdueStyle.style).toBe('checkbox');
+    expect(btn).toHaveTextContent('Overdue: Checkbox');
   });
 
   it('renders Project utilities when viewing a project and dispatches actions', async () => {

@@ -53,6 +53,9 @@
   --twilight-glow: rgba(91, 103, 202, 0.14);
   --danger: #e11d48;
   --danger-soft: rgba(225, 29, 72, 0.11);
+  --overdue-amber: #c27803;
+  --overdue-amber-muted: #9a5b13;
+  --overdue-amber-soft: rgba(194, 120, 3, 0.1);
   --mint: #0d9488;
   --mint-soft: rgba(13, 148, 136, 0.12);
   --check: #9ca6b6;
@@ -117,6 +120,9 @@
   --moon: #8daeff;
   --danger: #fb4b70;
   --danger-soft: rgba(251, 75, 112, 0.16);
+  --overdue-amber: #f59e0b;
+  --overdue-amber-muted: #fbbf24;
+  --overdue-amber-soft: rgba(245, 158, 11, 0.14);
   --mint: #2dd4bf;
   --mint-soft: rgba(45, 212, 191, 0.15);
   --check: #6a7383;
