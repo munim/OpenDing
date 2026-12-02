@@ -1582,4 +1582,243 @@ async fn heading_trash_restore_and_purge_acl_enforced_for_viewer_outsider_and_ag
             .trashed_at
             .is_none()
     );
+
+    // 5) Post-purge ACL oracle closure: `h_active` is now permanently purged (`__purged_at` exists).
+    //    Outsider and Viewer MUST receive the exact same `not_found` rejection as an unknown heading
+    //    — NEVER `Applied` and NEVER `tombstone_conflict`.
+    let unknown_heading = HeadingId::new();
+    let outsider_post_purge = server
+        .push(
+            &outsider.pat,
+            "outsider-dev",
+            vec![
+                make_op(
+                    outsider.id,
+                    ts + 50,
+                    1,
+                    DomainAction::PurgeTrashed {
+                        target: PurgeTarget::Heading(h_active),
+                    },
+                ),
+                make_op(
+                    outsider.id,
+                    ts + 51,
+                    2,
+                    DomainAction::TrashHeading {
+                        heading_id: h_active,
+                        trash_open_tasks: false,
+                    },
+                ),
+                make_op(
+                    outsider.id,
+                    ts + 52,
+                    3,
+                    DomainAction::RestoreHeading {
+                        heading_id: h_active,
+                    },
+                ),
+            ],
+        )
+        .await;
+    let outsider_unknown = server
+        .push(
+            &outsider.pat,
+            "outsider-dev",
+            vec![
+                make_op(
+                    outsider.id,
+                    ts + 53,
+                    4,
+                    DomainAction::PurgeTrashed {
+                        target: PurgeTarget::Heading(unknown_heading),
+                    },
+                ),
+                make_op(
+                    outsider.id,
+                    ts + 54,
+                    5,
+                    DomainAction::TrashHeading {
+                        heading_id: unknown_heading,
+                        trash_open_tasks: false,
+                    },
+                ),
+                make_op(
+                    outsider.id,
+                    ts + 55,
+                    6,
+                    DomainAction::RestoreHeading {
+                        heading_id: unknown_heading,
+                    },
+                ),
+            ],
+        )
+        .await;
+    assert!(outsider_post_purge.accepted_op_ids.is_empty());
+    assert_eq!(outsider_post_purge.rejected.len(), 3);
+    assert!(
+        outsider_post_purge
+            .rejected
+            .iter()
+            .all(|r| r.code == "not_found"),
+        "outsider must get uniform not_found on purged heading, got: {:?}",
+        outsider_post_purge.rejected
+    );
+    assert_eq!(
+        outsider_post_purge
+            .rejected
+            .iter()
+            .map(|r| r.code.as_str())
+            .collect::<Vec<_>>(),
+        outsider_unknown
+            .rejected
+            .iter()
+            .map(|r| r.code.as_str())
+            .collect::<Vec<_>>(),
+    );
+
+    let viewer_post_purge = server
+        .push(
+            &viewer.pat,
+            "viewer-dev",
+            vec![
+                make_op(
+                    viewer.id,
+                    ts + 56,
+                    1,
+                    DomainAction::PurgeTrashed {
+                        target: PurgeTarget::Heading(h_active),
+                    },
+                ),
+                make_op(
+                    viewer.id,
+                    ts + 57,
+                    2,
+                    DomainAction::TrashHeading {
+                        heading_id: h_active,
+                        trash_open_tasks: false,
+                    },
+                ),
+                make_op(
+                    viewer.id,
+                    ts + 58,
+                    3,
+                    DomainAction::RestoreHeading {
+                        heading_id: h_active,
+                    },
+                ),
+            ],
+        )
+        .await;
+    assert!(viewer_post_purge.accepted_op_ids.is_empty());
+    assert_eq!(viewer_post_purge.rejected.len(), 3);
+    assert!(
+        viewer_post_purge
+            .rejected
+            .iter()
+            .all(|r| r.code == "not_found"),
+        "viewer must not get Applied or tombstone_conflict on purged heading, got: {:?}",
+        viewer_post_purge.rejected
+    );
+
+    // 6) Authorized Owner and Editor retain idempotent `PurgeTarget::Heading` and `tombstone_conflict`.
+    for (actor, dev, offset) in [(&alice, "alice-dev", 60), (&editor, "editor-dev", 70)] {
+        let member_post_purge = server
+            .push(
+                &actor.pat,
+                dev,
+                vec![
+                    make_op(
+                        actor.id,
+                        ts + offset,
+                        1,
+                        DomainAction::PurgeTrashed {
+                            target: PurgeTarget::Heading(h_active),
+                        },
+                    ),
+                    make_op(
+                        actor.id,
+                        ts + offset + 1,
+                        2,
+                        DomainAction::TrashHeading {
+                            heading_id: h_active,
+                            trash_open_tasks: false,
+                        },
+                    ),
+                    make_op(
+                        actor.id,
+                        ts + offset + 2,
+                        3,
+                        DomainAction::RestoreHeading {
+                            heading_id: h_active,
+                        },
+                    ),
+                ],
+            )
+            .await;
+        assert_eq!(member_post_purge.accepted_op_ids.len(), 1);
+        assert_eq!(member_post_purge.rejected.len(), 2);
+        assert!(
+            member_post_purge
+                .rejected
+                .iter()
+                .all(|r| r.code == "tombstone_conflict"),
+            "authorized member should get tombstone_conflict on Trash/Restore of purged heading, got: {:?}",
+            member_post_purge.rejected
+        );
+    }
+
+    // 7) Once Editor's access is revoked, even the actor who originally purged `h_active`
+    //    loses post-purge access and receives uniform `not_found`.
+    let (rm_status, _) = server
+        .remove_member(
+            &alice.pat,
+            ResourceType::Project,
+            project_id.as_uuid(),
+            editor.id,
+        )
+        .await;
+    assert_eq!(rm_status, StatusCode::OK);
+    let revoked_post_purge = server
+        .push(
+            &editor.pat,
+            "editor-dev",
+            vec![
+                make_op(
+                    editor.id,
+                    ts + 80,
+                    1,
+                    DomainAction::PurgeTrashed {
+                        target: PurgeTarget::Heading(h_active),
+                    },
+                ),
+                make_op(
+                    editor.id,
+                    ts + 81,
+                    2,
+                    DomainAction::TrashHeading {
+                        heading_id: h_active,
+                        trash_open_tasks: false,
+                    },
+                ),
+                make_op(
+                    editor.id,
+                    ts + 82,
+                    3,
+                    DomainAction::RestoreHeading {
+                        heading_id: h_active,
+                    },
+                ),
+            ],
+        )
+        .await;
+    assert!(revoked_post_purge.accepted_op_ids.is_empty());
+    assert_eq!(revoked_post_purge.rejected.len(), 3);
+    assert!(
+        revoked_post_purge
+            .rejected
+            .iter()
+            .all(|r| r.code == "not_found"),
+        "revoked former editor must get uniform not_found on purged heading, got: {:?}",
+        revoked_post_purge.rejected
+    );
 }

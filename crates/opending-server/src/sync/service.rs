@@ -54,6 +54,10 @@ pub const SCOPE_REVOKED_ENTITY_TYPE: &str = "scope_revoked";
 /// Sentinel field name stored in `entity_field_clocks` to persist permanent purge tombstones.
 const PURGED_AT_FIELD_NAME: &str = "__purged_at";
 
+/// Sentinel field prefix stored in `entity_field_clocks` alongside [`PURGED_AT_FIELD_NAME`]
+/// to record the owning project of a purged heading for post-purge ACL enforcement.
+const PURGED_PROJECT_FIELD_PREFIX: &str = "__purged_project:";
+
 /// Maximum number of `op_id -> server_seq` entries kept in the in-memory fast-path dedup cache.
 const OP_CACHE_MAX_ENTRIES: usize = 50_000;
 
@@ -797,8 +801,11 @@ impl SyncService {
             let old_heading_project = match &envelope.action {
                 DomainAction::PurgeTrashed {
                     target: PurgeTarget::Heading(heading_id),
-                }
-                | DomainAction::TrashHeading { heading_id, .. }
+                } => match self.repo.get_heading(*heading_id).await? {
+                    Some(h) => Some(h.project_id),
+                    None => self.purged_heading_project(*heading_id).await?,
+                },
+                DomainAction::TrashHeading { heading_id, .. }
                 | DomainAction::RestoreHeading { heading_id } => self
                     .repo
                     .get_heading(*heading_id)
@@ -905,6 +912,7 @@ impl SyncService {
                     )
                     .await?;
                     self.persist_field_clock_diff(
+                        &before_workspace,
                         &before_clocks,
                         &sync_state.field_clocks,
                         &before_tombstones,
@@ -1283,6 +1291,110 @@ impl SyncService {
         Ok(tasks)
     }
 
+    async fn purged_heading_project(
+        &self,
+        heading_id: HeadingId,
+    ) -> Result<Option<ProjectId>, SyncError> {
+        let clocks = self
+            .repo
+            .get_field_clocks(EntityKind::Heading.as_str(), &heading_id.to_string())
+            .await?;
+        Ok(clocks.iter().find_map(|clock| {
+            clock
+                .field_name
+                .strip_prefix(PURGED_PROJECT_FIELD_PREFIX)
+                .and_then(|raw| ProjectId::from_str(raw).ok())
+        }))
+    }
+
+    async fn has_writable_heading_op_history(
+        &self,
+        user_id: UserId,
+        heading_id: HeadingId,
+    ) -> Result<bool, SyncError> {
+        let scopes = self.acl.resolve_authorized_scopes(user_id).await?;
+        let hid_str = heading_id.to_string();
+        let mut cursor: i64 = 0;
+        loop {
+            let batch = self.repo.pull_sync_ops(cursor, &scopes, 500).await?;
+            if batch.is_empty() {
+                return Ok(false);
+            }
+            for rec in &batch {
+                if rec.entity_type == EntityKind::Heading.as_str()
+                    && rec.entity_id == hid_str
+                    && let Some(raw_pid) = rec.scope_key.strip_prefix("project:")
+                    && let Ok(pid) = ProjectId::from_str(raw_pid)
+                    && self
+                        .acl
+                        .can_write_shared(user_id, EntityRef::Project(pid))
+                        .await?
+                {
+                    return Ok(true);
+                }
+                cursor = cursor.max(rec.server_seq);
+            }
+            if batch.len() < 500 {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Authorizes write/purge actions targeting a heading that no longer exists in `headings`.
+    ///
+    /// - If no `__purged_at` tombstone exists, returns `Ok(Ok(()))` so `apply_remote_op` emits its
+    ///   standard `not_found` error.
+    /// - If a purge tombstone exists, verifies that `user_id` currently has write access to the
+    ///   heading's owning project (recorded via `__purged_project:<pid>` or authorized op history,
+    ///   falling back to the purging actor only when the owning project itself was also purged).
+    /// - Unauthorized callers (outsiders, viewers, or revoked members) receive the exact same
+    ///   `not_found` error as an unknown heading — eliminating any `Applied` or `tombstone_conflict`
+    ///   existence oracle while preserving idempotent purges and `tombstone_conflict` for authorized
+    ///   project editors/owners.
+    async fn authorize_purged_heading_write(
+        &self,
+        user_id: UserId,
+        heading_id: HeadingId,
+    ) -> Result<Result<(), ApiError>, SyncError> {
+        let clocks = self
+            .repo
+            .get_field_clocks(EntityKind::Heading.as_str(), &heading_id.to_string())
+            .await?;
+
+        let Some(purged_clock) = clocks.iter().find(|c| c.field_name == PURGED_AT_FIELD_NAME)
+        else {
+            return Ok(Ok(()));
+        };
+
+        let recorded_project_id = clocks.iter().find_map(|c| {
+            c.field_name
+                .strip_prefix(PURGED_PROJECT_FIELD_PREFIX)
+                .and_then(|raw| ProjectId::from_str(raw).ok())
+        });
+
+        let authorized = if let Some(pid) = recorded_project_id {
+            if self.repo.get_project(pid).await?.is_some() {
+                self.acl
+                    .can_write_shared(user_id, EntityRef::Project(pid))
+                    .await?
+            } else {
+                purged_clock.actor_id == ActorId::from_uuid(user_id.as_uuid())
+            }
+        } else {
+            self.has_writable_heading_op_history(user_id, heading_id)
+                .await?
+        };
+
+        if authorized {
+            Ok(Ok(()))
+        } else {
+            Ok(Err(ApiError::new(
+                "not_found",
+                format!("heading not found: {heading_id}"),
+            )))
+        }
+    }
+
     /// Enforces server-side RBAC, container ownership, assignee validity, and
     /// `UserTaskPlan` isolation BEFORE `apply_remote_op` or `sync_ops` insertion.
     async fn authorize_op(
@@ -1499,16 +1611,21 @@ impl SyncService {
                     }
                 }
                 PurgeTarget::Heading(hid) => {
-                    if self.repo.get_heading(*hid).await?.is_some()
-                        && !self
+                    if self.repo.get_heading(*hid).await?.is_some() {
+                        if !self
                             .acl
                             .can_write_shared(user_id, EntityRef::Heading(*hid))
                             .await?
+                        {
+                            return Ok(Err(ApiError::new(
+                                "permission_denied",
+                                "not authorized to purge heading in shared project",
+                            )));
+                        }
+                    } else if let Err(err) =
+                        self.authorize_purged_heading_write(user_id, *hid).await?
                     {
-                        return Ok(Err(ApiError::new(
-                            "permission_denied",
-                            "not authorized to purge heading in shared project",
-                        )));
+                        return Ok(Err(err));
                     }
                 }
             },
@@ -1708,16 +1825,22 @@ impl SyncService {
             | DomainAction::UnarchiveHeading { heading_id }
             | DomainAction::TrashHeading { heading_id, .. }
             | DomainAction::RestoreHeading { heading_id } => {
-                if self.repo.get_heading(*heading_id).await?.is_some()
-                    && !self
+                if self.repo.get_heading(*heading_id).await?.is_some() {
+                    if !self
                         .acl
                         .can_write_shared(user_id, EntityRef::Heading(*heading_id))
                         .await?
+                    {
+                        return Ok(Err(ApiError::new(
+                            "permission_denied",
+                            "not authorized to mutate heading in shared project",
+                        )));
+                    }
+                } else if let Err(err) = self
+                    .authorize_purged_heading_write(user_id, *heading_id)
+                    .await?
                 {
-                    return Ok(Err(ApiError::new(
-                        "permission_denied",
-                        "not authorized to mutate heading in shared project",
-                    )));
+                    return Ok(Err(err));
                 }
             }
 
@@ -1863,16 +1986,21 @@ impl SyncService {
                     }
                 }
                 OrderContext::Heading(hid) => {
-                    if self.repo.get_heading(*hid).await?.is_some()
-                        && !self
+                    if self.repo.get_heading(*hid).await?.is_some() {
+                        if !self
                             .acl
                             .can_write_shared(user_id, EntityRef::Heading(*hid))
                             .await?
+                        {
+                            return Ok(Err(ApiError::new(
+                                "permission_denied",
+                                "not authorized to reorder shared heading",
+                            )));
+                        }
+                    } else if let Err(err) =
+                        self.authorize_purged_heading_write(user_id, *hid).await?
                     {
-                        return Ok(Err(ApiError::new(
-                            "permission_denied",
-                            "not authorized to reorder shared heading",
-                        )));
+                        return Ok(Err(err));
                     }
                 }
                 OrderContext::Area(aid) => {
@@ -2301,6 +2429,18 @@ impl SyncService {
                         template_owners.insert(user_id);
                         if let Some(project) = ws.projects.get(&pid) {
                             template_owners.insert(project.created_by);
+                            if let Some(aid) = project.area_id {
+                                if let Some(area) = ws.areas.get(&aid) {
+                                    template_owners.insert(area.created_by);
+                                }
+                                for grant in self
+                                    .repo
+                                    .list_resource_shares(ShareScope::Area(aid))
+                                    .await?
+                                {
+                                    template_owners.insert(grant.user_id);
+                                }
+                            }
                         }
                         for grant in self
                             .repo
@@ -2985,8 +3125,10 @@ impl SyncService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn persist_field_clock_diff(
         &self,
+        before_workspace: &WorkspaceState,
         before_clocks: &BTreeMap<(EntityKind, Uuid, FieldKey), FieldStamp>,
         after_clocks: &BTreeMap<(EntityKind, Uuid, FieldKey), FieldStamp>,
         before_tombstones: &BTreeMap<(EntityKind, Uuid), TombstoneRecord>,
@@ -3023,6 +3165,23 @@ impl SyncService {
                         actor_id,
                         op_id,
                     });
+                    if kind == EntityKind::Heading
+                        && let Some(heading) = before_workspace
+                            .headings
+                            .get(&HeadingId::from_uuid(entity_uuid))
+                    {
+                        updates.push(FieldClock {
+                            entity_type: kind.as_str().to_string(),
+                            entity_id: entity_uuid.to_string(),
+                            field_name: format!(
+                                "{PURGED_PROJECT_FIELD_PREFIX}{}",
+                                heading.project_id
+                            ),
+                            hlc_timestamp: purged_at,
+                            actor_id,
+                            op_id,
+                        });
+                    }
                 }
             }
         }

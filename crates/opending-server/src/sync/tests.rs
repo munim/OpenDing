@@ -15,7 +15,8 @@ use opending_core::{
     ActorId, ActorType, Area, AreaId, CalendarDate, ChecklistItemId, DomainAction, ExternalRefId,
     ExternalSyncMode, FieldPatch, HeadingId, IanaTz, LifecycleState, LocalWallTime, OpId,
     OrderContext, OrderKey, PlanningBucket, ProcessingState, Project, ProjectId, PurgeTarget,
-    ReminderId, ShareGrant, ShareRole, ShareScope, TaskId, TaskParent, Timestamp, UserId,
+    ReminderId, RepeatCadence, RepeatMode, RepeatTargetKind, RepeatTemplateId, ShareGrant,
+    ShareRole, ShareScope, TaskId, TaskParent, Timestamp, UserId,
 };
 use serde_json::Value;
 use tower::ServiceExt;
@@ -2005,4 +2006,196 @@ async fn heading_trash_restore_purge_and_tombstone_anti_resurrection() {
     assert!(zombie_resp.accepted_op_ids.is_empty());
     assert_eq!(zombie_resp.rejected.len(), 3);
     assert!(h.repo.get_heading(heading_detach).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn purge_heading_detaches_area_shared_member_and_area_owner_repeat_templates() {
+    let h = TestHarness::new().await;
+    let (alice, alice_pat) = h
+        .create_user_with_pat("alice-area-owner", &["sync", "write_tasks"])
+        .await;
+    let (bob, bob_pat) = h
+        .create_user_with_pat("bob-area-editor", &["sync", "write_tasks"])
+        .await;
+    let (carol, carol_pat) = h
+        .create_user_with_pat("carol-area-editor", &["sync", "write_tasks"])
+        .await;
+
+    let base_ts = 1_772_100_000_000_i64;
+    let now = Timestamp::from_millis(base_ts);
+    let area_id = AreaId::new();
+    let project_id = ProjectId::new();
+    let heading_id = HeadingId::new();
+    let alice_tpl_id = RepeatTemplateId::new();
+    let carol_tpl_id = RepeatTemplateId::new();
+
+    // Alice owns the Area and shares it with Bob and Carol as Editors (NO direct Project shares).
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({
+                "ops": [make_envelope(
+                    alice,
+                    base_ts,
+                    1,
+                    DomainAction::CreateArea {
+                        area_id,
+                        name: "Shared Engineering Area".to_string(),
+                        tag_ids: vec![],
+                    },
+                )]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(resp.accepted_op_ids.len(), 1);
+
+    for (uid, role) in [
+        (alice, ShareRole::Owner),
+        (bob, ShareRole::Editor),
+        (carol, ShareRole::Editor),
+    ] {
+        h.repo
+            .upsert_share(&ShareGrant {
+                scope: ShareScope::Area(area_id),
+                user_id: uid,
+                role,
+                granted_by: alice,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Bob (Area editor) creates a Project inside Alice's Area and a Heading inside that Project.
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&bob_pat),
+            Some(serde_json::json!({
+                "ops": [
+                    make_envelope(
+                        bob,
+                        base_ts + 10,
+                        1,
+                        DomainAction::CreateProject {
+                            project_id,
+                            title: "Area Project".to_string(),
+                            notes: String::new(),
+                            area_id: Some(area_id),
+                            planning: PlanningBucket::Active,
+                            deadline: None,
+                            tag_ids: vec![],
+                        },
+                    ),
+                    make_envelope(
+                        bob,
+                        base_ts + 11,
+                        2,
+                        DomainAction::CreateHeading {
+                            heading_id,
+                            project_id,
+                            title: "Recurring Section".to_string(),
+                        },
+                    ),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(resp.accepted_op_ids.len(), 2);
+
+    // Alice (Area owner, not project creator) and Carol (Area-shared editor) each create a
+    // RepeatTemplate targeting the heading inside the Area-inherited project.
+    for (uid, pat, tpl_id, title, offset) in [
+        (alice, &alice_pat, alice_tpl_id, "Alice Area Owner Tpl", 20),
+        (carol, &carol_pat, carol_tpl_id, "Carol Area Member Tpl", 21),
+    ] {
+        let (st, body, _) = h
+            .send_json(
+                Method::POST,
+                "/api/v1/sync/push",
+                Some(pat),
+                Some(serde_json::json!({
+                    "ops": [make_envelope(
+                        uid,
+                        base_ts + offset,
+                        1,
+                        DomainAction::UpsertRepeatTemplate {
+                            template_id: tpl_id,
+                            target_kind: RepeatTargetKind::Task,
+                            title: title.to_string(),
+                            notes: String::new(),
+                            parent: Some(TaskParent::Project {
+                                project_id,
+                                heading_id: Some(heading_id),
+                            }),
+                            mode: RepeatMode::FixedSchedule,
+                            cadence: RepeatCadence::Daily { interval: 1 },
+                            deadline_offset_days: None,
+                            reminder_time: None,
+                            end_date: None,
+                        },
+                    )]
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let resp: PushResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(resp.accepted_op_ids.len(), 1);
+    }
+
+    // Bob trashes and permanently purges the heading.
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&bob_pat),
+            Some(serde_json::json!({
+                "ops": [
+                    make_envelope(
+                        bob,
+                        base_ts + 30,
+                        3,
+                        DomainAction::TrashHeading {
+                            heading_id,
+                            trash_open_tasks: false,
+                        },
+                    ),
+                    make_envelope(
+                        bob,
+                        base_ts + 31,
+                        4,
+                        DomainAction::PurgeTrashed {
+                            target: PurgeTarget::Heading(heading_id),
+                        },
+                    ),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(resp.accepted_op_ids.len(), 2);
+    assert!(h.repo.get_heading(heading_id).await.unwrap().is_none());
+
+    // BOTH Area owner (Alice) and Area-shared member (Carol) RepeatTemplates MUST be detached
+    // (`heading_id: None`) while remaining attached to `project_id`.
+    for tpl_id in [alice_tpl_id, carol_tpl_id] {
+        let tpl = h.repo.get_repeat_template(tpl_id).await.unwrap().unwrap();
+        assert_eq!(
+            tpl.parent,
+            Some(TaskParent::Project {
+                project_id,
+                heading_id: None,
+            }),
+            "expected RepeatTemplate {tpl_id} to be detached from purged heading"
+        );
+    }
 }
