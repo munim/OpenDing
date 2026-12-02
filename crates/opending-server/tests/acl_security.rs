@@ -1205,3 +1205,381 @@ async fn cookie_csrf_and_cswsh_cross_origin_rejected() {
         .await
         .expect("same-origin WS cookie upgrade should succeed");
 }
+
+#[tokio::test]
+async fn heading_trash_restore_and_purge_acl_enforced_for_viewer_outsider_and_agent() {
+    let server = TestServer::start().await;
+    let alice = server.register_user("alice").await;
+    let editor = server.register_user("editor").await;
+    let viewer = server.register_user("viewer").await;
+    let outsider = server.register_user("outsider").await;
+    let ts = 1_750_250_000_000_i64;
+
+    let project_id = ProjectId::new();
+    let trashed_project_id = ProjectId::new();
+    let h_active = HeadingId::new();
+    let h_trashed = HeadingId::new();
+    let h_in_trashed_proj = HeadingId::new();
+    let task_under_h = TaskId::new();
+
+    // Seed active project + headings, plus a second project that is trashed.
+    let seed = server
+        .push(
+            &alice.pat,
+            "alice-dev",
+            vec![
+                make_op(
+                    alice.id,
+                    ts,
+                    1,
+                    DomainAction::CreateProject {
+                        project_id,
+                        title: "Shared Heading ACL Project".to_string(),
+                        notes: String::new(),
+                        area_id: None,
+                        planning: PlanningBucket::Active,
+                        deadline: None,
+                        tag_ids: vec![],
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 1,
+                    2,
+                    DomainAction::CreateHeading {
+                        heading_id: h_active,
+                        project_id,
+                        title: "Active Heading".to_string(),
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 2,
+                    3,
+                    DomainAction::CreateHeading {
+                        heading_id: h_trashed,
+                        project_id,
+                        title: "Trashed Heading".to_string(),
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 3,
+                    4,
+                    DomainAction::CreateTask {
+                        task_id: task_under_h,
+                        title: "Linked Task".to_string(),
+                        notes: String::new(),
+                        processing: ProcessingState::Processed,
+                        parent: Some(TaskParent::Project {
+                            project_id,
+                            heading_id: Some(h_trashed),
+                        }),
+                        deadline: None,
+                        effort_minutes: None,
+                        assignee_id: None,
+                        source_url: None,
+                        tag_ids: vec![],
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 4,
+                    5,
+                    DomainAction::TrashHeading {
+                        heading_id: h_trashed,
+                        trash_open_tasks: true,
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 5,
+                    6,
+                    DomainAction::CreateProject {
+                        project_id: trashed_project_id,
+                        title: "Trashed Shared Project".to_string(),
+                        notes: String::new(),
+                        area_id: None,
+                        planning: PlanningBucket::Active,
+                        deadline: None,
+                        tag_ids: vec![],
+                    },
+                ),
+                make_op(
+                    alice.id,
+                    ts + 6,
+                    7,
+                    DomainAction::CreateHeading {
+                        heading_id: h_in_trashed_proj,
+                        project_id: trashed_project_id,
+                        title: "Heading inside trashed project".to_string(),
+                    },
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(seed.accepted_op_ids.len(), 7);
+
+    // Mark second project trashed directly in repo to verify ACL still holds on trashed projects.
+    let mut tp = server
+        .repo
+        .get_project(trashed_project_id)
+        .await
+        .unwrap()
+        .expect("trashed_project exists");
+    tp.trashed_at = Some(Timestamp::from_millis(ts + 7));
+    server.repo.upsert_project(alice.id, &tp).await.unwrap();
+
+    // Share both projects with Editor and Viewer.
+    for pid in [project_id, trashed_project_id] {
+        let (ed_st, ed_body) = server
+            .create_invite(
+                &alice.pat,
+                ResourceType::Project,
+                pid.as_uuid(),
+                CreateInviteInput {
+                    role: ShareRole::Editor,
+                    email: None,
+                    username: None,
+                    max_uses: Some(1),
+                    expires_in_secs: Some(3600),
+                    expires_at: None,
+                },
+            )
+            .await;
+        assert_eq!(ed_st, StatusCode::CREATED);
+        let (acc_ed, _) = server
+            .accept_invite(&editor.pat, ed_body["token"].as_str().unwrap())
+            .await;
+        assert_eq!(acc_ed, StatusCode::OK);
+
+        let (vw_st, vw_body) = server
+            .create_invite(
+                &alice.pat,
+                ResourceType::Project,
+                pid.as_uuid(),
+                CreateInviteInput {
+                    role: ShareRole::Viewer,
+                    email: None,
+                    username: None,
+                    max_uses: Some(1),
+                    expires_in_secs: Some(3600),
+                    expires_at: None,
+                },
+            )
+            .await;
+        assert_eq!(vw_st, StatusCode::CREATED);
+        let (acc_vw, _) = server
+            .accept_invite(&viewer.pat, vw_body["token"].as_str().unwrap())
+            .await;
+        assert_eq!(acc_vw, StatusCode::OK);
+    }
+
+    // 1) Viewer MUST be rejected for TrashHeading, RestoreHeading, and PurgeTarget::Heading
+    //    (on both active and trashed projects).
+    let viewer_attacks = server
+        .push(
+            &viewer.pat,
+            "viewer-dev",
+            vec![
+                make_op(
+                    viewer.id,
+                    ts + 20,
+                    1,
+                    DomainAction::TrashHeading {
+                        heading_id: h_active,
+                        trash_open_tasks: false,
+                    },
+                ),
+                make_op(
+                    viewer.id,
+                    ts + 21,
+                    2,
+                    DomainAction::RestoreHeading {
+                        heading_id: h_trashed,
+                    },
+                ),
+                make_op(
+                    viewer.id,
+                    ts + 22,
+                    3,
+                    DomainAction::PurgeTrashed {
+                        target: PurgeTarget::Heading(h_trashed),
+                    },
+                ),
+                make_op(
+                    viewer.id,
+                    ts + 23,
+                    4,
+                    DomainAction::TrashHeading {
+                        heading_id: h_in_trashed_proj,
+                        trash_open_tasks: true,
+                    },
+                ),
+            ],
+        )
+        .await;
+    assert!(viewer_attacks.accepted_op_ids.is_empty());
+    assert_eq!(viewer_attacks.rejected.len(), 4);
+    assert!(
+        viewer_attacks
+            .rejected
+            .iter()
+            .all(|r| r.code == "permission_denied")
+    );
+
+    // 2) Outsider MUST be rejected for TrashHeading, RestoreHeading, and PurgeTarget::Heading.
+    let outsider_attacks = server
+        .push(
+            &outsider.pat,
+            "outsider-dev",
+            vec![
+                make_op(
+                    outsider.id,
+                    ts + 30,
+                    1,
+                    DomainAction::TrashHeading {
+                        heading_id: h_active,
+                        trash_open_tasks: true,
+                    },
+                ),
+                make_op(
+                    outsider.id,
+                    ts + 31,
+                    2,
+                    DomainAction::RestoreHeading {
+                        heading_id: h_trashed,
+                    },
+                ),
+                make_op(
+                    outsider.id,
+                    ts + 32,
+                    3,
+                    DomainAction::PurgeTrashed {
+                        target: PurgeTarget::Heading(h_trashed),
+                    },
+                ),
+            ],
+        )
+        .await;
+    assert!(outsider_attacks.accepted_op_ids.is_empty());
+    assert_eq!(outsider_attacks.rejected.len(), 3);
+    assert!(
+        outsider_attacks
+            .rejected
+            .iter()
+            .all(|r| r.code == "permission_denied")
+    );
+
+    // Verify zero state corruption after viewer + outsider attacks.
+    assert!(
+        server
+            .repo
+            .get_heading(h_active)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at
+            .is_none()
+    );
+    assert!(
+        server
+            .repo
+            .get_heading(h_trashed)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at
+            .is_some()
+    );
+    assert_eq!(
+        server
+            .repo
+            .list_heading_trash_links(h_trashed)
+            .await
+            .unwrap(),
+        vec![task_under_h]
+    );
+
+    // 3) Agent/MCP PAT (`forbid_hard_delete`) MUST be blocked from PurgeTarget::Heading (ADR 0006).
+    let mcp_pat = server
+        .create_pat(&alice, "mcp-heading-guard", &["sync", "mcp"])
+        .await;
+    let mcp_purge = server
+        .push(
+            &mcp_pat.token,
+            "mcp-agent",
+            vec![make_op_with_type(
+                alice.id,
+                ActorType::Agent,
+                ts + 35,
+                1,
+                DomainAction::PurgeTrashed {
+                    target: PurgeTarget::Heading(h_trashed),
+                },
+            )],
+        )
+        .await;
+    assert!(mcp_purge.accepted_op_ids.is_empty());
+    assert_eq!(mcp_purge.rejected.len(), 1);
+    assert_eq!(mcp_purge.rejected[0].code, "hard_delete_forbidden");
+    assert!(server.repo.get_heading(h_trashed).await.unwrap().is_some());
+
+    // 4) Editor IS authorized to TrashHeading, RestoreHeading, and PurgeTarget::Heading on shared project.
+    let editor_ops = server
+        .push(
+            &editor.pat,
+            "editor-dev",
+            vec![
+                make_op(
+                    editor.id,
+                    ts + 40,
+                    1,
+                    DomainAction::TrashHeading {
+                        heading_id: h_active,
+                        trash_open_tasks: false,
+                    },
+                ),
+                make_op(
+                    editor.id,
+                    ts + 41,
+                    2,
+                    DomainAction::RestoreHeading {
+                        heading_id: h_trashed,
+                    },
+                ),
+                make_op(
+                    editor.id,
+                    ts + 42,
+                    3,
+                    DomainAction::PurgeTrashed {
+                        target: PurgeTarget::Heading(h_active),
+                    },
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(editor_ops.accepted_op_ids.len(), 3);
+    assert!(editor_ops.rejected.is_empty());
+    assert!(server.repo.get_heading(h_active).await.unwrap().is_none());
+    assert!(
+        server
+            .repo
+            .get_heading(h_trashed)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at
+            .is_none()
+    );
+    assert!(
+        server
+            .repo
+            .get_task(task_under_h)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at
+            .is_none()
+    );
+}

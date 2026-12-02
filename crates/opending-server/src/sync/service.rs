@@ -15,9 +15,9 @@ use opending_core::wire::{
 };
 use opending_core::{
     ActorCapabilities, ActorId, ActorType, Area, AreaId, ChecklistItem, DomainAction, ExternalRef,
-    FieldPatch, Heading, OpId, OrderContext, OrderEntry, Project, ProjectId, PurgeTarget, Reminder,
-    RepeatTemplate, ShareGrant, ShareRole, ShareScope, Snapshot, Tag, TagTarget, Task, TaskId,
-    TaskParent, Timestamp, UserId, UserTaskPlan, WorkspaceState,
+    FieldPatch, Heading, HeadingId, OpId, OrderContext, OrderEntry, Project, ProjectId,
+    PurgeTarget, Reminder, RepeatTemplate, ShareGrant, ShareRole, ShareScope, Snapshot, Tag,
+    TagTarget, Task, TaskId, TaskParent, Timestamp, UserId, UserTaskPlan, WorkspaceState,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -28,7 +28,7 @@ use crate::auth::{AuthContext, Scope};
 use crate::db::{FieldClock, NewSyncOp, Repository, SyncOpStatus};
 use crate::observability::MetricsRegistry;
 use crate::realtime::{
-    LiveDeltaEvent, RealtimeHub, is_op_visible_to_user, is_personal_plan_action,
+    LiveDeltaEvent, PresenceEntityKind, RealtimeHub, is_op_visible_to_user, is_personal_plan_action,
 };
 use crate::sharing::{
     AclService, AssigneeResource, EntityRef, ResourceType, ScopeRevokedEvent, SharingService,
@@ -103,6 +103,9 @@ pub struct SyncSnapshotResponse {
     pub order_entries: Vec<OrderEntry>,
     /// Share grants on containers authorized for the authenticated user.
     pub shares: Vec<ShareGrant>,
+    /// Cascade-trashed task IDs linked to authorized trashed headings (for restore-with-tasks).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
     /// Highest server sequence number at snapshot time.
     pub latest_seq: u64,
     /// Current compaction watermark sequence (`0` when uncompacted).
@@ -525,6 +528,23 @@ impl SyncService {
             );
         }
 
+        // Collect cascade-trash links strictly for authorized trashed headings and authorized tasks.
+        let mut heading_trash_links = BTreeMap::new();
+        for heading in &headings {
+            if heading.trashed_at.is_some() {
+                let linked: Vec<TaskId> = self
+                    .repo
+                    .list_heading_trash_links(heading.id)
+                    .await?
+                    .into_iter()
+                    .filter(|tid| tasks_map.contains_key(tid))
+                    .collect();
+                if !linked.is_empty() {
+                    heading_trash_links.insert(heading.id, linked);
+                }
+            }
+        }
+
         let latest_seq = self.repo.latest_server_seq().await?.max(0) as u64;
         let compaction_watermark = self
             .effective_compaction_watermark(&authorized_scopes)
@@ -547,6 +567,7 @@ impl SyncService {
             user_task_plans,
             order_entries,
             shares,
+            heading_trash_links,
             latest_seq,
             compaction_watermark,
             server_time_ms: now_timestamp(),
@@ -695,6 +716,7 @@ impl SyncService {
         let mut rejected = Vec::new();
         let mut acks = Vec::with_capacity(req.ops.len());
         let mut fanout_items: Vec<(Vec<String>, ServerOpRecord)> = Vec::new();
+        let mut cascade_trashed_task_ids: Vec<TaskId> = Vec::new();
 
         for envelope in req.ops {
             let op_id = envelope.op_id;
@@ -772,6 +794,18 @@ impl SyncService {
                 }
                 _ => None,
             };
+            let old_heading_project = match &envelope.action {
+                DomainAction::PurgeTrashed {
+                    target: PurgeTarget::Heading(heading_id),
+                }
+                | DomainAction::TrashHeading { heading_id, .. }
+                | DomainAction::RestoreHeading { heading_id } => self
+                    .repo
+                    .get_heading(*heading_id)
+                    .await?
+                    .map(|h| h.project_id),
+                _ => None,
+            };
 
             let mut sync_state = self
                 .hydrate_sync_state_for_action(auth.user_id, &envelope.action)
@@ -821,6 +855,7 @@ impl SyncService {
                     &envelope.action,
                     &sync_state.workspace,
                     old_task_parent,
+                    old_heading_project,
                 )
                 .await?;
 
@@ -880,6 +915,19 @@ impl SyncService {
                     .await?;
                     self.save_cached_note_states(&sync_state);
 
+                    if matches!(envelope.action, DomainAction::TrashHeading { .. }) {
+                        for (&tid, after_task) in &sync_state.workspace.tasks {
+                            if after_task.trashed_at.is_some()
+                                && before_workspace
+                                    .tasks
+                                    .get(&tid)
+                                    .is_none_or(|b| b.trashed_at.is_none())
+                            {
+                                cascade_trashed_task_ids.push(tid);
+                            }
+                        }
+                    }
+
                     // 10. If UpdateProject moved a project out of a shared Area, emit ScopeRevoked.
                     if let Some((project_id, old_area_id)) = old_project_area {
                         let new_area_id = sync_state
@@ -935,6 +983,16 @@ impl SyncService {
             );
             if let Some(hook) = &self.post_commit_hook {
                 Arc::clone(hook).on_committed(scopes, record);
+            }
+        }
+        if !cascade_trashed_task_ids.is_empty() {
+            let now_ms = now_timestamp();
+            for tid in cascade_trashed_task_ids {
+                self.realtime.invalidate_entity_presence(
+                    PresenceEntityKind::Task,
+                    &tid.to_string(),
+                    now_ms,
+                );
             }
         }
 
@@ -2180,6 +2238,10 @@ impl SyncService {
                         .await?;
                     for heading in self.repo.list_headings_by_project(*pid).await? {
                         clock_targets.insert((EntityKind::Heading, heading.id.as_uuid()));
+                        let linked = self.repo.list_heading_trash_links(heading.id).await?;
+                        if !linked.is_empty() {
+                            ws.heading_trash_links.insert(heading.id, linked);
+                        }
                         ws.headings.insert(heading.id, heading);
                     }
                     for task in self.repo.list_tasks_by_project(*pid, None, true).await? {
@@ -2197,6 +2259,71 @@ impl SyncService {
                         ws.headings.insert(heading.id, heading);
                         self.load_project_with_area(&mut ws, &mut clock_targets, pid)
                             .await?;
+                        for task in self
+                            .repo
+                            .list_tasks_by_project(pid, Some(*hid), true)
+                            .await?
+                        {
+                            clock_targets.insert((EntityKind::Task, task.id.as_uuid()));
+                            ws.tasks.insert(task.id, task);
+                        }
+                        let linked = self.repo.list_heading_trash_links(*hid).await?;
+                        if !linked.is_empty() {
+                            for &tid in &linked {
+                                if !ws.tasks.contains_key(&tid) {
+                                    self.load_task_with_ancestors(&mut ws, &mut clock_targets, tid)
+                                        .await?;
+                                } else {
+                                    clock_targets.insert((EntityKind::Task, tid.as_uuid()));
+                                }
+                            }
+                            ws.heading_trash_links.insert(*hid, linked);
+                        }
+                        for entry in self
+                            .repo
+                            .list_order_entries(user_id, OrderContext::Heading(*hid))
+                            .await?
+                        {
+                            ws.order_entries
+                                .insert((entry.context, entry.item_id), entry);
+                        }
+                        for entry in self
+                            .repo
+                            .list_order_entries(user_id, OrderContext::Project(pid))
+                            .await?
+                        {
+                            if entry.item_id == hid.as_uuid() {
+                                ws.order_entries
+                                    .insert((entry.context, entry.item_id), entry);
+                            }
+                        }
+                        let mut template_owners = BTreeSet::new();
+                        template_owners.insert(user_id);
+                        if let Some(project) = ws.projects.get(&pid) {
+                            template_owners.insert(project.created_by);
+                        }
+                        for grant in self
+                            .repo
+                            .list_resource_shares(ShareScope::Project(pid))
+                            .await?
+                        {
+                            template_owners.insert(grant.user_id);
+                        }
+                        for owner_id in template_owners {
+                            for tpl in self.repo.list_repeat_templates_by_owner(owner_id).await? {
+                                if matches!(
+                                    tpl.parent,
+                                    Some(TaskParent::Project {
+                                        heading_id: Some(h),
+                                        ..
+                                    }) if h == *hid
+                                ) {
+                                    clock_targets
+                                        .insert((EntityKind::RepeatTemplate, tpl.id.as_uuid()));
+                                    ws.repeat_templates.insert(tpl.id, tpl);
+                                }
+                            }
+                        }
                     }
                 }
             },
@@ -2266,8 +2393,16 @@ impl SyncService {
             }
             DomainAction::RenameHeading { heading_id, .. }
             | DomainAction::ArchiveHeading { heading_id }
-            | DomainAction::UnarchiveHeading { heading_id }
-            | DomainAction::TrashHeading { heading_id, .. }
+            | DomainAction::UnarchiveHeading { heading_id } => {
+                clock_targets.insert((EntityKind::Heading, heading_id.as_uuid()));
+                if let Some(heading) = self.repo.get_heading(*heading_id).await? {
+                    let pid = heading.project_id;
+                    ws.headings.insert(heading.id, heading);
+                    self.load_project_with_area(&mut ws, &mut clock_targets, pid)
+                        .await?;
+                }
+            }
+            DomainAction::TrashHeading { heading_id, .. }
             | DomainAction::RestoreHeading { heading_id } => {
                 clock_targets.insert((EntityKind::Heading, heading_id.as_uuid()));
                 if let Some(heading) = self.repo.get_heading(*heading_id).await? {
@@ -2275,6 +2410,26 @@ impl SyncService {
                     ws.headings.insert(heading.id, heading);
                     self.load_project_with_area(&mut ws, &mut clock_targets, pid)
                         .await?;
+                    for task in self
+                        .repo
+                        .list_tasks_by_project(pid, Some(*heading_id), true)
+                        .await?
+                    {
+                        clock_targets.insert((EntityKind::Task, task.id.as_uuid()));
+                        ws.tasks.insert(task.id, task);
+                    }
+                    let linked = self.repo.list_heading_trash_links(*heading_id).await?;
+                    if !linked.is_empty() {
+                        for &tid in &linked {
+                            if !ws.tasks.contains_key(&tid) {
+                                self.load_task_with_ancestors(&mut ws, &mut clock_targets, tid)
+                                    .await?;
+                            } else {
+                                clock_targets.insert((EntityKind::Task, tid.as_uuid()));
+                            }
+                        }
+                        ws.heading_trash_links.insert(*heading_id, linked);
+                    }
                 }
             }
             DomainAction::UpsertChecklistItem {
@@ -2584,6 +2739,14 @@ impl SyncService {
             ws.tasks.insert(task.id, task);
             self.load_parent_ancestors(ws, clock_targets, parent)
                 .await?;
+            if let Some(linked_hid) = self.repo.find_heading_trash_link_for_task(task_id).await?
+                && !ws.heading_trash_links.contains_key(&linked_hid)
+            {
+                let linked = self.repo.list_heading_trash_links(linked_hid).await?;
+                if !linked.is_empty() {
+                    ws.heading_trash_links.insert(linked_hid, linked);
+                }
+            }
         }
         Ok(())
     }
@@ -2709,6 +2872,20 @@ impl SyncService {
             }
         }
 
+        // Heading trash links (headings and tasks already upserted for FK integrity).
+        for (heading_id, task_ids) in &after.heading_trash_links {
+            if before.heading_trash_links.get(heading_id) != Some(task_ids) {
+                self.repo
+                    .set_heading_trash_links(*heading_id, task_ids)
+                    .await?;
+            }
+        }
+        for heading_id in before.heading_trash_links.keys() {
+            if !after.heading_trash_links.contains_key(heading_id) {
+                self.repo.clear_heading_trash_links(*heading_id).await?;
+            }
+        }
+
         // Checklist items.
         for (id, item) in &after.checklist_items {
             if before.checklist_items.get(id) != Some(item) {
@@ -2736,7 +2913,9 @@ impl SyncService {
         // Repeat templates.
         for (id, tpl) in &after.repeat_templates {
             if before.repeat_templates.get(id) != Some(tpl) {
-                self.repo.upsert_repeat_template(actor_id, tpl).await?;
+                self.repo
+                    .upsert_repeat_template(tpl.created_by, tpl)
+                    .await?;
             }
         }
         for id in before.repeat_templates.keys() {
@@ -2864,6 +3043,7 @@ impl SyncService {
         action: &DomainAction,
         after: &WorkspaceState,
         old_task_parent: Option<TaskParent>,
+        old_heading_project: Option<ProjectId>,
     ) -> Result<OpRouting, SyncError> {
         let user_scope = user_scope_key(actor_id);
 
@@ -2989,12 +3169,21 @@ impl SyncService {
                         fanout_scopes: vec![pscope, user_scope],
                     })
                 }
-                PurgeTarget::Heading(hid) => Ok(OpRouting {
-                    scope_key: user_scope.clone(),
-                    entity_type: EntityKind::Heading.as_str().to_string(),
-                    entity_id: hid.to_string(),
-                    fanout_scopes: vec![user_scope],
-                }),
+                PurgeTarget::Heading(hid) => {
+                    let (scope_key, fanout_scopes) = match old_heading_project {
+                        Some(pid) => {
+                            let ps = project_scope_key(pid);
+                            (ps.clone(), vec![ps, user_scope])
+                        }
+                        None => (user_scope.clone(), vec![user_scope]),
+                    };
+                    Ok(OpRouting {
+                        scope_key,
+                        entity_type: EntityKind::Heading.as_str().to_string(),
+                        entity_id: hid.to_string(),
+                        fanout_scopes,
+                    })
+                }
             },
             DomainAction::ConvertTaskToProject { new_project_id, .. } => {
                 let pscope = project_scope_key(*new_project_id);
@@ -3058,7 +3247,11 @@ impl SyncService {
             | DomainAction::UnarchiveHeading { heading_id }
             | DomainAction::TrashHeading { heading_id, .. }
             | DomainAction::RestoreHeading { heading_id } => {
-                let pid = after.headings.get(heading_id).map(|h| h.project_id);
+                let pid = after
+                    .headings
+                    .get(heading_id)
+                    .map(|h| h.project_id)
+                    .or(old_heading_project);
                 let (scope_key, fanout) = match pid {
                     Some(p) => {
                         let ps = project_scope_key(p);

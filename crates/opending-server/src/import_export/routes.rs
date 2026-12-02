@@ -17,8 +17,8 @@ use opending_core::import_export::{
 use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION};
 use opending_core::{
     ActionContext, ActionMetadata, ActorCapabilities, ActorId, ActorType, AreaId, DomainAction,
-    FieldPatch, OpId, OrderContext, ProjectId, ShareRole, ShareScope, Snapshot, TagId, TagTarget,
-    TaskParent, Timestamp, UserId, WorkspaceState, apply_action_with_context,
+    FieldPatch, OpId, OrderContext, ProjectId, PurgeTarget, ShareRole, ShareScope, Snapshot, TagId,
+    TagTarget, TaskParent, Timestamp, UserId, WorkspaceState, apply_action_with_context,
     workspace_state_from_snapshot,
 };
 use serde::{Deserialize, Serialize};
@@ -991,6 +991,49 @@ async fn preflight_authorize_actions(
                     });
                 }
                 _ => {}
+            },
+            DomainAction::PurgeTrashed { target } => match target {
+                PurgeTarget::Task(tid) => {
+                    if repo.get_task(*tid).await?.is_some()
+                        && !acl.can_write_shared(user_id, EntityRef::Task(*tid)).await?
+                    {
+                        return Err(ImportExportError::Forbidden {
+                            code: "forbidden_task",
+                            message: format!(
+                                "import action #{idx} lacks write permission on task {tid}"
+                            ),
+                        });
+                    }
+                }
+                PurgeTarget::Project(pid) => {
+                    if !created_projects.contains(pid)
+                        && repo.get_project(*pid).await?.is_some()
+                        && !acl
+                            .can_trash_resource(user_id, ShareScope::Project(*pid))
+                            .await?
+                    {
+                        return Err(ImportExportError::Forbidden {
+                            code: "forbidden_project",
+                            message: format!(
+                                "import action #{idx} lacks owner permission to purge project {pid}"
+                            ),
+                        });
+                    }
+                }
+                PurgeTarget::Heading(hid) => {
+                    if repo.get_heading(*hid).await?.is_some()
+                        && !acl
+                            .can_write_shared(user_id, EntityRef::Heading(*hid))
+                            .await?
+                    {
+                        return Err(ImportExportError::Forbidden {
+                            code: "forbidden_heading",
+                            message: format!(
+                                "import action #{idx} lacks write permission on heading {hid}"
+                            ),
+                        });
+                    }
+                }
             },
             _ => {}
         }

@@ -114,6 +114,23 @@ pub trait WorkspaceRepo: Send + Sync {
     async fn list_headings_by_project(&self, project_id: ProjectId) -> DbResult<Vec<Heading>>;
     /// Deletes a Heading by ID.
     async fn delete_heading(&self, heading_id: HeadingId) -> DbResult<bool>;
+    /// Replaces the cascade-trashed task IDs linked to a Heading atomically.
+    ///
+    /// Passing an empty slice clears all links for `heading_id`.
+    async fn set_heading_trash_links(
+        &self,
+        heading_id: HeadingId,
+        task_ids: &[TaskId],
+    ) -> DbResult<()>;
+    /// Lists cascade-trashed task IDs linked to a Heading (sorted by `task_id`).
+    async fn list_heading_trash_links(&self, heading_id: HeadingId) -> DbResult<Vec<TaskId>>;
+    /// Finds the Heading (if any) to which `task_id` is cascade-trash-linked.
+    async fn find_heading_trash_link_for_task(
+        &self,
+        task_id: TaskId,
+    ) -> DbResult<Option<HeadingId>>;
+    /// Clears all cascade-trash links for a Heading.
+    async fn clear_heading_trash_links(&self, heading_id: HeadingId) -> DbResult<()>;
 
     /// Creates or updates a Task (and synchronizes its `item_tags` + FTS index atomically).
     async fn upsert_task(&self, owner_id: UserId, task: &Task) -> DbResult<()>;

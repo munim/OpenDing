@@ -1561,3 +1561,448 @@ async fn snapshot_includes_direct_area_tasks_created_by_former_area_member() {
         "Alice's snapshot must include direct Area tasks created by former collaborators"
     );
 }
+
+#[tokio::test]
+async fn heading_trash_restore_purge_and_tombstone_anti_resurrection() {
+    let h = TestHarness::new().await;
+    let (alice, alice_pat) = h
+        .create_user_with_pat("alice-heading-trash", &["sync", "write_tasks"])
+        .await;
+    let base_ts = now_timestamp().as_millis();
+
+    let project_id = ProjectId::new();
+    let heading_detach = HeadingId::new();
+    let heading_cascade = HeadingId::new();
+    let t_detach_open = TaskId::new();
+    let t_detach_done = TaskId::new();
+    let t_cascade_a = TaskId::new();
+    let t_cascade_b = TaskId::new();
+    let t_already_trashed = TaskId::new();
+
+    // Seed project, two headings, and tasks under each.
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({
+                "ops": [
+                    make_envelope(
+                        alice,
+                        base_ts + 1,
+                        1,
+                        DomainAction::CreateProject {
+                            project_id,
+                            title: "Heading Sync Project".to_string(),
+                            notes: String::new(),
+                            area_id: None,
+                            planning: PlanningBucket::Active,
+                            deadline: None,
+                            tag_ids: vec![],
+                        },
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 2,
+                        2,
+                        DomainAction::CreateHeading {
+                            heading_id: heading_detach,
+                            project_id,
+                            title: "Detach Heading".to_string(),
+                        },
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 3,
+                        3,
+                        DomainAction::CreateHeading {
+                            heading_id: heading_cascade,
+                            project_id,
+                            title: "Cascade Heading".to_string(),
+                        },
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 4,
+                        4,
+                        create_task_action(
+                            t_detach_open,
+                            "Open under detach",
+                            Some(TaskParent::Project {
+                                project_id,
+                                heading_id: Some(heading_detach),
+                            }),
+                        ),
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 5,
+                        5,
+                        create_task_action(
+                            t_detach_done,
+                            "Done under detach",
+                            Some(TaskParent::Project {
+                                project_id,
+                                heading_id: Some(heading_detach),
+                            }),
+                        ),
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 6,
+                        6,
+                        DomainAction::CompleteTask {
+                            task_id: t_detach_done,
+                            completed_by: alice,
+                        },
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 7,
+                        7,
+                        create_task_action(
+                            t_cascade_a,
+                            "Cascade A",
+                            Some(TaskParent::Project {
+                                project_id,
+                                heading_id: Some(heading_cascade),
+                            }),
+                        ),
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 8,
+                        8,
+                        create_task_action(
+                            t_cascade_b,
+                            "Cascade B",
+                            Some(TaskParent::Project {
+                                project_id,
+                                heading_id: Some(heading_cascade),
+                            }),
+                        ),
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 9,
+                        9,
+                        create_task_action(
+                            t_already_trashed,
+                            "Pre-trashed",
+                            Some(TaskParent::Project {
+                                project_id,
+                                heading_id: Some(heading_cascade),
+                            }),
+                        ),
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 10,
+                        10,
+                        DomainAction::TrashTask {
+                            task_id: t_already_trashed,
+                        },
+                    ),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let seed_resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(seed_resp.accepted_op_ids.len(), 10);
+
+    // 1. TrashHeading with trash_open_tasks: false detaches open tasks to project root.
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({
+                "ops": [make_envelope(
+                    alice,
+                    base_ts + 20,
+                    11,
+                    DomainAction::TrashHeading {
+                        heading_id: heading_detach,
+                        trash_open_tasks: false,
+                    },
+                )]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(resp.accepted_op_ids.len(), 1);
+
+    let persisted_detach = h.repo.get_heading(heading_detach).await.unwrap().unwrap();
+    assert_eq!(
+        persisted_detach.trashed_at,
+        Some(Timestamp::from_millis(base_ts + 20))
+    );
+    let persisted_open = h.repo.get_task(t_detach_open).await.unwrap().unwrap();
+    assert_eq!(
+        persisted_open.parent,
+        Some(TaskParent::Project {
+            project_id,
+            heading_id: None,
+        })
+    );
+    assert!(persisted_open.trashed_at.is_none());
+    let persisted_done = h.repo.get_task(t_detach_done).await.unwrap().unwrap();
+    assert_eq!(
+        persisted_done.parent,
+        Some(TaskParent::Project {
+            project_id,
+            heading_id: Some(heading_detach),
+        })
+    );
+    assert!(
+        h.repo
+            .list_heading_trash_links(heading_detach)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. TrashHeading with trash_open_tasks: true cascades to open tasks and persists heading_trash_links.
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({
+                "ops": [make_envelope(
+                    alice,
+                    base_ts + 30,
+                    12,
+                    DomainAction::TrashHeading {
+                        heading_id: heading_cascade,
+                        trash_open_tasks: true,
+                    },
+                )]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(resp.accepted_op_ids.len(), 1);
+
+    let persisted_cascade = h.repo.get_heading(heading_cascade).await.unwrap().unwrap();
+    assert_eq!(
+        persisted_cascade.trashed_at,
+        Some(Timestamp::from_millis(base_ts + 30))
+    );
+    assert!(
+        h.repo
+            .get_task(t_cascade_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at
+            .is_some()
+    );
+    assert!(
+        h.repo
+            .get_task(t_cascade_b)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at
+            .is_some()
+    );
+
+    let mut expected_links = vec![t_cascade_a, t_cascade_b];
+    expected_links.sort();
+    assert_eq!(
+        h.repo
+            .list_heading_trash_links(heading_cascade)
+            .await
+            .unwrap(),
+        expected_links
+    );
+
+    // Snapshot exposes heading.trashed_at and heading_trash_links.
+    let (st, snap_body, _) = h
+        .send_json(Method::GET, "/api/v1/sync/snapshot", Some(&alice_pat), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap: SyncSnapshotResponse = serde_json::from_value(snap_body).unwrap();
+    assert_eq!(
+        snap.heading_trash_links.get(&heading_cascade),
+        Some(&expected_links)
+    );
+    assert!(
+        snap.entities
+            .headings
+            .iter()
+            .find(|hd| hd.id == heading_cascade)
+            .unwrap()
+            .trashed_at
+            .is_some()
+    );
+
+    // 3. Individually restoring t_cascade_b removes it from heading_trash_links.
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({
+                "ops": [make_envelope(
+                    alice,
+                    base_ts + 40,
+                    13,
+                    DomainAction::RestoreTask {
+                        task_id: t_cascade_b,
+                    },
+                )]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(resp.accepted_op_ids.len(), 1);
+    assert_eq!(
+        h.repo
+            .list_heading_trash_links(heading_cascade)
+            .await
+            .unwrap(),
+        vec![t_cascade_a]
+    );
+
+    // 4. RestoreHeading cascades to remaining linked task (t_cascade_a), clears links,
+    //    and leaves pre-trashed task trashed.
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({
+                "ops": [make_envelope(
+                    alice,
+                    base_ts + 50,
+                    14,
+                    DomainAction::RestoreHeading {
+                        heading_id: heading_cascade,
+                    },
+                )]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(resp.accepted_op_ids.len(), 1);
+
+    assert!(
+        h.repo
+            .get_heading(heading_cascade)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at
+            .is_none()
+    );
+    assert!(
+        h.repo
+            .get_task(t_cascade_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at
+            .is_none()
+    );
+    assert!(
+        h.repo
+            .get_task(t_already_trashed)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at
+            .is_some()
+    );
+    assert!(
+        h.repo
+            .list_heading_trash_links(heading_cascade)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 5. PurgeTrashed::Heading permanently deletes heading_detach, detaches remaining child tasks,
+    //    and persists tombstone preventing resurrection.
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({
+                "ops": [make_envelope(
+                    alice,
+                    base_ts + 60,
+                    15,
+                    DomainAction::PurgeTrashed {
+                        target: PurgeTarget::Heading(heading_detach),
+                    },
+                )]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(resp.accepted_op_ids.len(), 1);
+
+    assert!(h.repo.get_heading(heading_detach).await.unwrap().is_none());
+    let detached_done = h.repo.get_task(t_detach_done).await.unwrap().unwrap();
+    assert_eq!(
+        detached_done.parent,
+        Some(TaskParent::Project {
+            project_id,
+            heading_id: None,
+        })
+    );
+
+    // Anti-resurrection: RenameHeading / RestoreHeading / CreateHeading on purged heading MUST be rejected.
+    let (st, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&alice_pat),
+            Some(serde_json::json!({
+                "ops": [
+                    make_envelope(
+                        alice,
+                        base_ts + 70,
+                        16,
+                        DomainAction::RenameHeading {
+                            heading_id: heading_detach,
+                            title: "Zombie Rename".to_string(),
+                        },
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 71,
+                        17,
+                        DomainAction::RestoreHeading {
+                            heading_id: heading_detach,
+                        },
+                    ),
+                    make_envelope(
+                        alice,
+                        base_ts + 72,
+                        18,
+                        DomainAction::CreateHeading {
+                            heading_id: heading_detach,
+                            project_id,
+                            title: "Zombie Recreate".to_string(),
+                        },
+                    ),
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let zombie_resp: PushResponse = serde_json::from_value(body).unwrap();
+    assert!(zombie_resp.accepted_op_ids.is_empty());
+    assert_eq!(zombie_resp.rejected.len(), 3);
+    assert!(h.repo.get_heading(heading_detach).await.unwrap().is_none());
+}

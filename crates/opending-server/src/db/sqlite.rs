@@ -1,6 +1,6 @@
 //! SQLite WAL storage adapter with split writer (`max=1`) and concurrent reader pools.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -306,7 +306,9 @@ fn map_heading(row: &SqliteRow) -> DbResult<Heading> {
         archived_at: row
             .try_get::<Option<i64>, _>("archived_at")?
             .map(Timestamp::from_millis),
-        trashed_at: None,
+        trashed_at: row
+            .try_get::<Option<i64>, _>("trashed_at")?
+            .map(Timestamp::from_millis),
         created_at: Timestamp::from_millis(row.try_get("created_at")?),
         updated_at: Timestamp::from_millis(row.try_get("updated_at")?),
     })
@@ -1141,6 +1143,13 @@ impl WorkspaceRepo for SqliteRepository {
         .bind(&id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "DELETE FROM heading_trash_links
+             WHERE heading_id IN (SELECT id FROM headings WHERE project_id = ?)",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM projects WHERE id = ?")
             .bind(&id)
             .execute(&mut *tx)
@@ -1151,18 +1160,20 @@ impl WorkspaceRepo for SqliteRepository {
 
     async fn upsert_heading(&self, heading: &Heading) -> DbResult<()> {
         sqlx::query(
-            "INSERT INTO headings (id, project_id, title, archived_at, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)
+            "INSERT INTO headings (id, project_id, title, archived_at, trashed_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                  project_id = excluded.project_id,
                  title = excluded.title,
                  archived_at = excluded.archived_at,
+                 trashed_at = excluded.trashed_at,
                  updated_at = excluded.updated_at",
         )
         .bind(heading.id.to_string())
         .bind(heading.project_id.to_string())
         .bind(&heading.title)
         .bind(heading.archived_at.map(|t| t.as_millis()))
+        .bind(heading.trashed_at.map(|t| t.as_millis()))
         .bind(heading.created_at.as_millis())
         .bind(heading.updated_at.as_millis())
         .execute(&self.writer)
@@ -1191,6 +1202,10 @@ impl WorkspaceRepo for SqliteRepository {
     async fn delete_heading(&self, heading_id: HeadingId) -> DbResult<bool> {
         let id = heading_id.to_string();
         let mut tx = self.writer.begin().await?;
+        sqlx::query("DELETE FROM heading_trash_links WHERE heading_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "DELETE FROM order_entries WHERE (context_kind = 'heading' AND context_id = ?) OR item_id = ?",
         )
@@ -1204,6 +1219,70 @@ impl WorkspaceRepo for SqliteRepository {
             .await?;
         tx.commit().await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    async fn set_heading_trash_links(
+        &self,
+        heading_id: HeadingId,
+        task_ids: &[TaskId],
+    ) -> DbResult<()> {
+        let hid = heading_id.to_string();
+        let unique: BTreeSet<TaskId> = task_ids.iter().copied().collect();
+        let mut tx = self.writer.begin().await?;
+        sqlx::query("DELETE FROM heading_trash_links WHERE heading_id = ?")
+            .bind(&hid)
+            .execute(&mut *tx)
+            .await?;
+        for tid in unique {
+            sqlx::query(
+                "INSERT INTO heading_trash_links (heading_id, task_id)
+                 VALUES (?, ?)
+                 ON CONFLICT(heading_id, task_id) DO NOTHING",
+            )
+            .bind(&hid)
+            .bind(tid.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_heading_trash_links(&self, heading_id: HeadingId) -> DbResult<Vec<TaskId>> {
+        let rows = sqlx::query(
+            "SELECT task_id FROM heading_trash_links WHERE heading_id = ? ORDER BY task_id ASC",
+        )
+        .bind(heading_id.to_string())
+        .fetch_all(&self.reader)
+        .await?;
+        let mut task_ids: Vec<TaskId> = rows
+            .iter()
+            .map(|row| parse_id::<TaskId>(&row.try_get::<String, _>("task_id")?, "task_id"))
+            .collect::<DbResult<_>>()?;
+        task_ids.sort();
+        Ok(task_ids)
+    }
+
+    async fn find_heading_trash_link_for_task(
+        &self,
+        task_id: TaskId,
+    ) -> DbResult<Option<HeadingId>> {
+        let row = sqlx::query(
+            "SELECT heading_id FROM heading_trash_links WHERE task_id = ? ORDER BY heading_id ASC LIMIT 1",
+        )
+        .bind(task_id.to_string())
+        .fetch_optional(&self.reader)
+        .await?;
+        row.map(|r| parse_id::<HeadingId>(&r.try_get::<String, _>("heading_id")?, "heading_id"))
+            .transpose()
+    }
+
+    async fn clear_heading_trash_links(&self, heading_id: HeadingId) -> DbResult<()> {
+        sqlx::query("DELETE FROM heading_trash_links WHERE heading_id = ?")
+            .bind(heading_id.to_string())
+            .execute(&self.writer)
+            .await?;
+        Ok(())
     }
 
     async fn upsert_task(&self, owner_id: UserId, task: &Task) -> DbResult<()> {

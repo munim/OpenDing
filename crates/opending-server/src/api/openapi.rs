@@ -1603,6 +1603,7 @@ fn insert_domain_schemas(schemas: &mut serde_json::Map<String, Value>) {
                 "project_id": { "$ref": "#/components/schemas/Uuid" },
                 "title": { "type": "string" },
                 "archived_at": { "type": ["integer", "null"], "format": "int64" },
+                "trashed_at": { "type": ["integer", "null"], "format": "int64" },
                 "created_at": { "$ref": "#/components/schemas/TimestampMs" },
                 "updated_at": { "$ref": "#/components/schemas/TimestampMs" }
             }

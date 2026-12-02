@@ -92,6 +92,7 @@ async fn run_repository_contract_suite(repo: &dyn Repository) {
     contract_fts_search_and_visibility(repo).await;
     contract_sync_ops_idempotency_rollback_clocks_watermarks(repo).await;
     contract_integrations_crud(repo).await;
+    contract_heading_trash_and_links(repo).await;
 }
 
 async fn contract_user_auth_lifecycle(repo: &dyn Repository) {
@@ -1653,6 +1654,194 @@ async fn contract_integrations_crud(repo: &dyn Repository) {
     assert!(repo.delete_email_inbox(inbox.id).await.unwrap());
 }
 
+async fn contract_heading_trash_and_links(repo: &dyn Repository) {
+    let owner = make_user("heading-trash-owner", UserRole::Member);
+    repo.create_user(&owner).await.expect("create owner");
+
+    let project = Project {
+        id: ProjectId::new(),
+        title: "Heading Trash Project".to_string(),
+        notes: String::new(),
+        area_id: None,
+        planning: PlanningBucket::Active,
+        deadline: None,
+        evening_intent: false,
+        lifecycle: LifecycleState::Open,
+        logged_at: None,
+        trashed_at: None,
+        tag_ids: Vec::new(),
+        created_by: owner.id,
+        updated_by: owner.id,
+        created_at: ts(100),
+        updated_at: ts(100),
+    };
+    repo.upsert_project(owner.id, &project)
+        .await
+        .expect("upsert project");
+
+    let mut heading = Heading {
+        id: HeadingId::new(),
+        project_id: project.id,
+        title: "Phase 1".to_string(),
+        archived_at: None,
+        trashed_at: Some(ts(200)),
+        created_at: ts(110),
+        updated_at: ts(200),
+    };
+    repo.upsert_heading(&heading).await.expect("upsert heading");
+
+    let fetched = repo
+        .get_heading(heading.id)
+        .await
+        .expect("get heading")
+        .expect("heading exists");
+    assert_eq!(fetched.trashed_at, Some(ts(200)));
+    assert_eq!(fetched, heading);
+
+    let listed = repo
+        .list_headings_by_project(project.id)
+        .await
+        .expect("list headings");
+    assert_eq!(listed, vec![heading.clone()]);
+
+    // Clear trashed_at and verify round-trip.
+    heading.trashed_at = None;
+    heading.updated_at = ts(250);
+    repo.upsert_heading(&heading)
+        .await
+        .expect("restore heading");
+    assert_eq!(
+        repo.get_heading(heading.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .trashed_at,
+        None
+    );
+
+    // Re-trash and persist cascade heading_trash_links.
+    heading.trashed_at = Some(ts(300));
+    heading.updated_at = ts(300);
+    repo.upsert_heading(&heading)
+        .await
+        .expect("re-trash heading");
+
+    let mut task_a = make_task(owner.id, "Task A", "");
+    task_a.parent = Some(TaskParent::Project {
+        project_id: project.id,
+        heading_id: Some(heading.id),
+    });
+    task_a.trashed_at = Some(ts(300));
+    let mut task_b = make_task(owner.id, "Task B", "");
+    task_b.parent = Some(TaskParent::Project {
+        project_id: project.id,
+        heading_id: Some(heading.id),
+    });
+    task_b.trashed_at = Some(ts(300));
+    repo.upsert_task(owner.id, &task_a)
+        .await
+        .expect("upsert task_a");
+    repo.upsert_task(owner.id, &task_b)
+        .await
+        .expect("upsert task_b");
+
+    // Duplicate IDs should be deduplicated and returned in sorted order.
+    repo.set_heading_trash_links(heading.id, &[task_b.id, task_a.id, task_b.id])
+        .await
+        .expect("set heading trash links");
+
+    let mut expected = vec![task_a.id, task_b.id];
+    expected.sort();
+    assert_eq!(
+        repo.list_heading_trash_links(heading.id)
+            .await
+            .expect("list links"),
+        expected
+    );
+    assert_eq!(
+        repo.find_heading_trash_link_for_task(task_a.id)
+            .await
+            .expect("find link for task_a"),
+        Some(heading.id)
+    );
+    assert_eq!(
+        repo.find_heading_trash_link_for_task(task_b.id)
+            .await
+            .expect("find link for task_b"),
+        Some(heading.id)
+    );
+
+    // Deleting a single task cascades only its link.
+    assert!(repo.delete_task(task_a.id).await.expect("delete task_a"));
+    assert_eq!(
+        repo.list_heading_trash_links(heading.id)
+            .await
+            .expect("list remaining links"),
+        vec![task_b.id]
+    );
+    assert_eq!(
+        repo.find_heading_trash_link_for_task(task_a.id)
+            .await
+            .expect("deleted task has no link"),
+        None
+    );
+
+    // Explicit clear removes all links.
+    repo.clear_heading_trash_links(heading.id)
+        .await
+        .expect("clear links");
+    assert!(
+        repo.list_heading_trash_links(heading.id)
+            .await
+            .expect("links empty after clear")
+            .is_empty()
+    );
+
+    // Deleting heading cleans up links.
+    repo.set_heading_trash_links(heading.id, &[task_b.id])
+        .await
+        .expect("re-set links");
+    assert!(
+        repo.delete_heading(heading.id)
+            .await
+            .expect("delete heading")
+    );
+    assert!(
+        repo.list_heading_trash_links(heading.id)
+            .await
+            .expect("links empty after heading delete")
+            .is_empty()
+    );
+
+    // Deleting project cleans up links for its headings.
+    let heading_2 = Heading {
+        id: HeadingId::new(),
+        project_id: project.id,
+        title: "Phase 2".to_string(),
+        archived_at: None,
+        trashed_at: Some(ts(400)),
+        created_at: ts(350),
+        updated_at: ts(400),
+    };
+    repo.upsert_heading(&heading_2)
+        .await
+        .expect("upsert heading_2");
+    repo.set_heading_trash_links(heading_2.id, &[task_b.id])
+        .await
+        .expect("set heading_2 links");
+    assert!(
+        repo.delete_project(project.id)
+            .await
+            .expect("delete project")
+    );
+    assert!(
+        repo.list_heading_trash_links(heading_2.id)
+            .await
+            .expect("links empty after project delete")
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn sqlite_contract_suite_in_memory() {
     let repo = SqliteRepository::connect("sqlite::memory:", 4)
@@ -1853,7 +2042,7 @@ async fn sqlite_idempotent_migrations_on_existing_populated_db() {
             .fetch_one(repo.reader_pool())
             .await
             .unwrap();
-        assert_eq!(migration_count, 1);
+        assert_eq!(migration_count, 2);
 
         let loaded_task = repo
             .get_task(task.id)
