@@ -329,7 +329,7 @@
   .danger-pill {
     font-size: 12.5px;
     font-weight: 600;
-    color: var(--danger);
+    color: color-mix(in srgb, var(--danger) 75%, var(--ink));
     background: var(--danger-soft);
     border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
     padding: 5px 12px;
@@ -379,7 +379,7 @@
   .danger-solid {
     font-size: 12px;
     font-weight: 620;
-    color: #ffffff;
+    color: var(--danger-ink);
     background: var(--danger);
     padding: 5px 11px;
     border-radius: 8px;

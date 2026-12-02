@@ -730,7 +730,7 @@
     font-size: 11.5px;
     font-weight: 600;
     background: var(--danger);
-    color: #fff;
+    color: var(--danger-ink);
   }
 
   .confirm-no-btn {
