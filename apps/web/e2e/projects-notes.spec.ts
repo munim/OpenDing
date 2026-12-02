@@ -447,4 +447,234 @@ for (const themeId of THEMES) {
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  test(`archived heading Trash UI: empty immediate + Undo, non-empty Keep tasks vs Trash all inline choices, TrashView Restore & Empty Trash in ${themeId}`, async ({
+    page,
+  }, testInfo) => {
+    const isPhone = testInfo.project.name === 'phone';
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await page.addInitScript((t: string) => {
+      window.localStorage.setItem('opending-theme', t);
+    }, themeId);
+
+    await page.goto('/');
+    await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
+
+    // Helper: create a heading in the current project
+    const createHeading = async (title: string): Promise<string> => {
+      if (isPhone) {
+        await page.getByTestId('mob-more-btn').click();
+        await page.getByTestId('mopt-proj-heading').click();
+      } else {
+        await page.getByTestId('proj-more-btn').click();
+        await page.getByTestId('proj-menu-add-heading').click();
+      }
+      await expect(page.getByTestId('inline-heading-form')).toBeVisible();
+      await page.getByTestId('inline-heading-input').fill(title);
+      await page.getByTestId('inline-heading-submit').click();
+      const section = page
+        .locator('[data-testid^="project-heading-section-"]')
+        .filter({ hasText: title })
+        .first();
+      await expect(section).toBeVisible();
+      const id = await section.getAttribute('data-heading-id');
+      expect(id).toBeTruthy();
+      return id!;
+    };
+
+    const createProjectTask = async (title: string): Promise<void> => {
+      if (isPhone) {
+        await page.getByTestId('mtab-add').click();
+        await expect(page.getByTestId('mob-quick-entry-input')).toBeVisible();
+        await page.getByTestId('mob-quick-entry-input').fill(title);
+        await page.getByTestId('mob-quick-entry-submit').click();
+      } else {
+        await captureInActiveView(page, title);
+      }
+      await expect(page.getByTestId('project-unheaded-list')).toContainText(title);
+    };
+
+    const moveUnheadedTaskToHeading = async (taskTitle: string, headingId: string): Promise<void> => {
+      if (isPhone) {
+        const row = page
+          .getByTestId('project-unheaded-list')
+          .getByTestId('mobile-edit-task')
+          .filter({ hasText: taskTitle })
+          .first();
+        await row.click();
+        await row.click();
+        await expect(page.getByTestId('inline-task-editor')).toBeVisible();
+        await page.getByTestId('mob-pill-move').click();
+        await page.getByTestId(`move-opt-heading-${headingId}`).click();
+        await page.getByTestId('inline-task-editor-done').click();
+      } else {
+        await page
+          .getByTestId('project-unheaded-list')
+          .getByTestId('engine-task-row')
+          .filter({ hasText: taskTitle })
+          .dragTo(page.getByTestId(`project-heading-section-${headingId}`).locator('[data-heading-dropzone]'));
+      }
+      await expect(page.getByTestId(`project-heading-section-${headingId}`)).toContainText(taskTitle);
+    };
+
+    const openTrash = async (): Promise<void> => {
+      if (isPhone) {
+        await page.getByTestId('mobile-menu').click();
+        await page.getByTestId('drawer-nav-trash').click();
+      } else {
+        await page.getByTestId('nav-trash').click();
+      }
+      await expect(page.getByTestId('trash-view')).toBeVisible();
+    };
+
+    const openProjectById = async (projectId: string): Promise<void> => {
+      if (isPhone) {
+        await page.getByTestId('mobile-menu').click();
+        await page.getByTestId(`drawer-project-${projectId}`).click();
+      } else {
+        await page.getByTestId(`nav-project-${projectId}`).click();
+      }
+      await expect(page.getByTestId('special-view-project')).toBeVisible();
+    };
+
+    // 1. Create a fresh project
+    if (isPhone) {
+      await page.getByTestId('mobile-menu').click();
+      await page.getByTestId('drawer-new-list-trigger').click();
+    } else {
+      await page.getByTestId('new-list-trigger').click();
+    }
+    await page.getByTestId('rc-name').fill('Trash Heading Lab');
+    await page.getByTestId('rc-save').click();
+    await expect(page.getByTestId('special-view-project')).toContainText('Trash Heading Lab');
+    const projectId = await page.getByTestId('special-view-project').getAttribute('data-project-id');
+    expect(projectId).toBeTruthy();
+
+    // 2. Empty archived heading -> immediate trash + atomic Undo toast
+    const emptyHeadingId = await createHeading('Empty Phase');
+    await page.getByTestId(`archive-heading-${emptyHeadingId}`).click();
+    await expect(page.getByTestId('toggle-archived-headings')).toContainText('Archived headings (1)');
+    await page.getByTestId('toggle-archived-headings').click();
+
+    const emptyUnarchiveBtn = page.getByTestId(`unarchive-heading-${emptyHeadingId}`);
+    const emptyTrashBtn = page.getByTestId(`trash-heading-${emptyHeadingId}`);
+    await expect(emptyUnarchiveBtn).toBeVisible();
+    await expect(emptyTrashBtn).toBeVisible();
+    await expect(emptyUnarchiveBtn).toHaveText('');
+    await expect(emptyTrashBtn).toHaveText('');
+
+    if (isPhone) {
+      const trashBox = await emptyTrashBtn.boundingBox();
+      expect(trashBox).not.toBeNull();
+      expect(trashBox!.height).toBeGreaterThanOrEqual(32);
+    }
+
+    await emptyTrashBtn.click();
+    await expect(page.getByTestId('project-archived-headings-section')).toHaveCount(0);
+    await expect(page.getByTestId('toast')).toContainText('Moved heading "Empty Phase" to Trash');
+    await page.getByTestId('toast').getByRole('button', { name: 'Undo' }).click();
+    await expect(page.getByTestId('toggle-archived-headings')).toContainText('Archived headings (1)');
+
+    // Trash empty heading again so we verify TrashView handles heading-only trash + Empty Trash
+    await page.getByTestId(`trash-heading-${emptyHeadingId}`).click();
+    await expect(page.getByTestId('project-archived-headings-section')).toHaveCount(0);
+
+    if (!isPhone) {
+      await expect(page.getByTestId('nav-count-trash')).toHaveText('1');
+    }
+    await openTrash();
+    await expect(page.getByTestId(`trashed-heading-${emptyHeadingId}`)).toBeVisible();
+    await expect(page.getByTestId(`trashed-heading-project-${emptyHeadingId}`)).toHaveText('Trash Heading Lab');
+    await expect(page.getByTestId('empty-trash-trigger')).toContainText('Empty Trash (1)');
+    await page.getByTestId('empty-trash-trigger').click();
+    await page.getByTestId('confirm-empty-trash').click();
+    await expect(page.getByTestId('trash-empty')).toBeVisible();
+
+    // 3. Non-empty archived heading -> inline 3 choices: Cancel / Escape, Keep tasks + Undo, Trash all -> TrashView Restore -> Empty Trash
+    await openProjectById(projectId!);
+    const busyHeadingId = await createHeading('Active Sprint');
+    await createProjectTask('Ship heading trash');
+    await moveUnheadedTaskToHeading('Ship heading trash', busyHeadingId);
+
+    await page.getByTestId(`archive-heading-${busyHeadingId}`).click();
+    await expect(page.getByTestId('toggle-archived-headings')).toContainText('Archived headings (1)');
+    await page.getByTestId('toggle-archived-headings').click();
+
+    await page.getByTestId(`trash-heading-${busyHeadingId}`).click();
+    const choices = page.getByTestId(`trash-heading-choices-${busyHeadingId}`);
+    await expect(choices).toBeVisible();
+    await expect(page.getByTestId(`trash-heading-keep-${busyHeadingId}`)).toBeVisible();
+    await expect(page.getByTestId(`trash-heading-all-${busyHeadingId}`)).toBeVisible();
+    await expect(page.getByTestId(`trash-heading-cancel-${busyHeadingId}`)).toBeVisible();
+
+    if (isPhone) {
+      const keepBox = await page.getByTestId(`trash-heading-keep-${busyHeadingId}`).boundingBox();
+      expect(keepBox).not.toBeNull();
+      expect(keepBox!.height).toBeGreaterThanOrEqual(32);
+      const mobileOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      );
+      expect(mobileOverflow).toBe(true);
+    }
+
+    // Dismiss via Escape
+    await page.keyboard.press('Escape');
+    await expect(choices).toHaveCount(0);
+
+    // Keep tasks -> detaches open task to project root; Undo restores heading + reattaches task
+    await page.getByTestId(`trash-heading-${busyHeadingId}`).click();
+    await page.getByTestId(`trash-heading-keep-${busyHeadingId}`).click();
+    await expect(page.getByTestId('project-archived-headings-section')).toHaveCount(0);
+    await expect(page.getByTestId('project-unheaded-list')).toContainText('Ship heading trash');
+
+    await page.getByTestId('toast').getByRole('button', { name: 'Undo' }).click();
+    await expect(page.getByTestId('toggle-archived-headings')).toContainText('Archived headings (1)');
+    await expect(page.getByTestId('project-unheaded-list')).toHaveCount(0);
+
+    // Trash all -> trashes heading + linked open task -> Restore from TrashView cascades both back
+    await page.getByTestId(`trash-heading-${busyHeadingId}`).click();
+    await page.getByTestId(`trash-heading-all-${busyHeadingId}`).click();
+    await expect(page.getByTestId('project-archived-headings-section')).toHaveCount(0);
+    await expect(page.getByTestId('project-unheaded-list')).toHaveCount(0);
+
+    await openTrash();
+    await expect(page.getByTestId(`trashed-heading-${busyHeadingId}`)).toBeVisible();
+    await expect(page.getByTestId('trash-task-list')).toContainText('Ship heading trash');
+    await expect(page.getByTestId('empty-trash-trigger')).toContainText('Empty Trash (2)');
+
+    await page.getByTestId(`restore-heading-${busyHeadingId}`).click();
+    await expect(page.getByTestId('trash-empty')).toBeVisible();
+
+    await openProjectById(projectId!);
+    await expect(page.getByTestId('toggle-archived-headings')).toContainText('Archived headings (1)');
+    await page.getByTestId('toggle-archived-headings').click();
+    await expect(page.getByTestId(`archived-heading-tasks-${busyHeadingId}`)).toContainText('Ship heading trash');
+
+    // Final Trash all + Empty Trash purge verification
+    await page.getByTestId(`trash-heading-${busyHeadingId}`).click();
+    await page.getByTestId(`trash-heading-all-${busyHeadingId}`).click();
+    await openTrash();
+    await expect(page.getByTestId('empty-trash-trigger')).toContainText('Empty Trash (2)');
+    await page.getByTestId('empty-trash-trigger').click();
+    await page.getByTestId('confirm-empty-trash').click();
+    await expect(page.getByTestId('trash-empty')).toBeVisible();
+
+    const layoutMetrics = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+      dialogCount: document.querySelectorAll('dialog').length,
+    }));
+    expect(layoutMetrics.scrollWidth).toBeLessThanOrEqual(layoutMetrics.innerWidth);
+    expect(layoutMetrics.dialogCount).toBe(0);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 }

@@ -7,6 +7,7 @@
     getEffectiveTagIds,
     getTaskAreaId,
     getTaskProjectId,
+    type HeadingEntity,
     type TagEntity,
     type TaskRowContext,
   } from './model';
@@ -18,9 +19,11 @@
     projects: readonly Project[];
     areas: readonly Area[];
     tags: readonly TagEntity[];
+    headings?: readonly HeadingEntity[];
     userId?: string;
     onRestoreTask?: (taskId: string) => void | Promise<void>;
-    onEmptyTrash?: (taskIds: string[]) => void | Promise<void>;
+    onRestoreHeading?: (headingId: string) => void | Promise<void>;
+    onEmptyTrash?: (taskIds: string[], headingIds?: string[]) => void | Promise<void>;
     onOpenProject?: (projectId: string) => void;
     onOpenArea?: (areaId: string) => void;
     taskRow?: Snippet<[TaskRowContext]>;
@@ -32,8 +35,10 @@
     projects,
     areas,
     tags,
+    headings = [],
     userId,
     onRestoreTask,
+    onRestoreHeading,
     onEmptyTrash,
     onOpenProject,
     onOpenArea,
@@ -53,6 +58,14 @@
       .filter((t) => t.trashed_at !== null)
       .sort((a, b) => (b.trashed_at ?? 0) - (a.trashed_at ?? 0)),
   );
+
+  const trashedHeadings = $derived(
+    headings
+      .filter((h) => h.trashed_at != null && projectById.has(h.project_id))
+      .sort((a, b) => (b.trashed_at ?? 0) - (a.trashed_at ?? 0)),
+  );
+
+  const totalTrashedCount = $derived(trashedTasks.length + trashedHeadings.length);
 
   function buildContext(task: Task): TaskRowContext {
     const plan = planByTask.get(task.id);
@@ -75,10 +88,16 @@
   }
 
   async function handleConfirmEmpty(): Promise<void> {
-    if (!onEmptyTrash || busy || trashedTasks.length === 0) return;
+    if (!onEmptyTrash || busy || totalTrashedCount === 0) return;
     busy = true;
     try {
-      await onEmptyTrash(trashedTasks.map((t) => t.id));
+      const taskIds = trashedTasks.map((t) => t.id);
+      const headingIds = trashedHeadings.map((h) => h.id);
+      if (headingIds.length > 0) {
+        await onEmptyTrash(taskIds, headingIds);
+      } else {
+        await onEmptyTrash(taskIds);
+      }
       confirmingEmpty = false;
     } finally {
       busy = false;
@@ -99,7 +118,7 @@
     <p class="head-sub">Restore items or permanently empty Trash.</p>
   </header>
 
-  {#if trashedTasks.length > 0}
+  {#if totalTrashedCount > 0}
     <div class="trash-controls">
       {#if !confirmingEmpty}
         <button
@@ -108,7 +127,7 @@
           data-testid="empty-trash-trigger"
           onclick={() => (confirmingEmpty = true)}
         >
-          Empty Trash ({trashedTasks.length})
+          Empty Trash ({totalTrashedCount})
         </button>
       {:else}
         <div
@@ -118,8 +137,8 @@
           aria-label="Confirm empty trash"
         >
           <span class="confirm-text">
-            Permanently delete {trashedTasks.length}
-            {trashedTasks.length === 1 ? 'item' : 'items'}? This cannot be undone.
+            Permanently delete {totalTrashedCount}
+            {totalTrashedCount === 1 ? 'item' : 'items'}? This cannot be undone.
           </span>
           <div class="confirm-actions">
             <button
@@ -145,34 +164,107 @@
       {/if}
     </div>
 
-    <ul class="spine-list" data-testid="trash-task-list">
-      {#each trashedTasks as task (task.id)}
-        {@const ctx = buildContext(task)}
-        {#if taskRow}
-          {@render taskRow(ctx)}
-        {:else}
-          <TaskRow
-            context={ctx}
-            {onOpenProject}
-            {onOpenArea}
-          >
-            {#snippet trailing()}
-              {#if onRestoreTask}
+    {#if trashedHeadings.length > 0}
+      <div class="trash-group" data-testid="trash-headings-section">
+        {#if trashedTasks.length > 0}
+          <h2 class="trash-group-title">Headings</h2>
+        {/if}
+        <ul class="spine-list trash-heading-list" data-testid="trash-heading-list">
+          {#each trashedHeadings as heading (heading.id)}
+            {@const parentProject = projectById.get(heading.project_id)}
+            <li
+              class="trashed-heading-row"
+              data-testid={`trashed-heading-${heading.id}`}
+            >
+              <div class="trashed-heading-main">
+                <span class="trashed-heading-ico" aria-hidden="true">
+                  <Icon name="archive-box" size={15} />
+                </span>
+                <span
+                  class="trashed-heading-title"
+                  data-testid={`trashed-heading-title-${heading.id}`}
+                >
+                  {heading.title}
+                </span>
+                {#if parentProject}
+                  {#if onOpenProject && !parentProject.trashed_at}
+                    <button
+                      type="button"
+                      class="trashed-heading-crumb is-link"
+                      data-testid={`trashed-heading-project-${heading.id}`}
+                      onclick={() => onOpenProject?.(parentProject.id)}
+                    >
+                      <Icon name="layers" size={11} />
+                      <span>{parentProject.title}</span>
+                    </button>
+                  {:else}
+                    <span
+                      class="trashed-heading-crumb"
+                      data-testid={`trashed-heading-project-${heading.id}`}
+                    >
+                      <Icon name="layers" size={11} />
+                      <span>{parentProject.title}</span>
+                    </span>
+                  {/if}
+                {/if}
+              </div>
+
+              {#if onRestoreHeading}
                 <button
                   type="button"
                   class="restore-btn"
-                  data-testid={`restore-task-${task.id}`}
-                  onclick={() => void onRestoreTask?.(task.id)}
+                  data-testid={`restore-heading-${heading.id}`}
+                  disabled={Boolean(parentProject?.trashed_at)}
+                  title={parentProject?.trashed_at
+                    ? 'Restore parent project first'
+                    : `Restore heading ${heading.title}`}
+                  onclick={() => void onRestoreHeading?.(heading.id)}
                 >
                   <Icon name="undo" size={13} />
                   <span>Restore</span>
                 </button>
               {/if}
-            {/snippet}
-          </TaskRow>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+
+    {#if trashedTasks.length > 0}
+      <div class="trash-group" data-testid="trash-tasks-section">
+        {#if trashedHeadings.length > 0}
+          <h2 class="trash-group-title">Tasks</h2>
         {/if}
-      {/each}
-    </ul>
+        <ul class="spine-list" data-testid="trash-task-list">
+          {#each trashedTasks as task (task.id)}
+            {@const ctx = buildContext(task)}
+            {#if taskRow}
+              {@render taskRow(ctx)}
+            {:else}
+              <TaskRow
+                context={ctx}
+                {onOpenProject}
+                {onOpenArea}
+              >
+                {#snippet trailing()}
+                  {#if onRestoreTask}
+                    <button
+                      type="button"
+                      class="restore-btn"
+                      data-testid={`restore-task-${task.id}`}
+                      onclick={() => void onRestoreTask?.(task.id)}
+                    >
+                      <Icon name="undo" size={13} />
+                      <span>Restore</span>
+                    </button>
+                  {/if}
+                {/snippet}
+              </TaskRow>
+            {/if}
+          {/each}
+        </ul>
+      </div>
+    {/if}
   {:else}
     <div class="empty-state" data-testid="trash-empty">
       Trash is empty.
@@ -263,6 +355,104 @@
 
   .restore-btn:hover {
     background: color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+
+  .restore-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .trash-group + .trash-group {
+    margin-top: 18px;
+  }
+
+  .trash-group-title {
+    margin: 0 0 8px;
+    font-size: 11.5px;
+    font-weight: 640;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+
+  .trash-heading-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .trashed-heading-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--rail);
+  }
+
+  .trashed-heading-main {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .trashed-heading-ico {
+    display: inline-flex;
+    align-items: center;
+    color: var(--muted);
+    flex: none;
+  }
+
+  .trashed-heading-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink-soft);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+  }
+
+  .trashed-heading-crumb {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 540;
+    color: var(--muted);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 1px 8px;
+    max-width: 220px;
+  }
+
+  .trashed-heading-crumb span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  button.trashed-heading-crumb.is-link:hover {
+    color: var(--accent);
+    border-color: var(--select-border);
+    background: var(--accent-soft);
+  }
+
+  @media (max-width: 780px) {
+    .trashed-heading-row {
+      padding: 9px 10px;
+    }
+
+    .restore-btn {
+      min-height: 32px;
+      padding: 5px 10px;
+    }
   }
 
   .empty-state {

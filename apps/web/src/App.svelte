@@ -90,11 +90,13 @@
     extractHeadings,
     extractRepeatTemplates,
     extractTags,
+    getTaskHeadingId,
     getTaskProjectId,
     InboxView,
     isTaskClosed,
     isTaskInArchivedHeading,
     isTaskInToday,
+    isTaskOpen,
     isTaskOverdue,
     LogbookView,
     offsetIsoDate,
@@ -512,6 +514,16 @@
   });
 
   const archivedHeadingIds = $derived(buildArchivedHeadingIdSet(allHeadings));
+
+  const visibleTrashedHeadingsCount = $derived(
+    allHeadings.filter((h) => h.trashed_at != null && projectById[h.project_id] !== undefined)
+      .length,
+  );
+
+  const navCounts = $derived<ViewCounts>({
+    ...engineCounts,
+    trash: engineCounts.trash + visibleTrashedHeadingsCount,
+  });
 
   const activeAllTasks = $derived(
     archivedHeadingIds.size === 0
@@ -1842,8 +1854,52 @@
     }
   }
 
-  async function handleEmptyTrash(taskIds: string[]): Promise<void> {
-    if (!engineClient || !engineReady || taskIds.length === 0) return;
+  async function handleRestoreHeading(headingId: string): Promise<void> {
+    if (!engineClient || !engineReady) return;
+    const heading = allHeadings.find((h) => h.id === headingId);
+    const beforeOpenUnderHeading = new Set(
+      allTasks
+        .filter((t) => isTaskOpen(t) && getTaskHeadingId(t) === headingId)
+        .map((t) => t.id),
+    );
+    try {
+      await engineClient.dispatch({ type: 'restore_heading', heading_id: headingId });
+      await refreshSnapshot();
+      const restoredLinkedOpen = allTasks.some(
+        (t) =>
+          isTaskOpen(t) &&
+          getTaskHeadingId(t) === headingId &&
+          !beforeOpenUnderHeading.has(t.id),
+      );
+      const undoEntry: UndoEntry = {
+        label: heading ? `restore heading "${heading.title}"` : 'restore heading',
+        inverseActions: [
+          {
+            type: 'trash_heading',
+            heading_id: headingId,
+            trash_open_tasks: restoredLinkedOpen,
+          },
+        ],
+      };
+      handlePushUndo(undoEntry);
+      toast.show(
+        heading ? `Restored heading "${heading.title}"` : 'Restored heading from Trash',
+        {
+          duration: 5000,
+          action: {
+            label: 'Undo',
+            onClick: () => void handleUndoEntry(undoEntry),
+          },
+        },
+      );
+    } catch (err) {
+      toast.show(`Restore failed: ${formatError(err)}`);
+    }
+  }
+
+  async function handleEmptyTrash(taskIds: string[], headingIds: string[] = []): Promise<void> {
+    const total = taskIds.length + headingIds.length;
+    if (!engineClient || !engineReady || total === 0) return;
     try {
       for (const id of taskIds) {
         await engineClient.dispatch(
@@ -1851,8 +1907,14 @@
           { capabilities: { allow_permanent_purge: true } },
         );
       }
+      for (const id of headingIds) {
+        await engineClient.dispatch(
+          { type: 'purge_trashed', target: { heading: id } },
+          { capabilities: { allow_permanent_purge: true } },
+        );
+      }
       await refreshSnapshot();
-      toast.show(`Emptied ${taskIds.length} ${taskIds.length === 1 ? 'item' : 'items'} from Trash`);
+      toast.show(`Emptied ${total} ${total === 1 ? 'item' : 'items'} from Trash`);
     } catch (err) {
       toast.show(`Empty Trash failed: ${formatError(err)}`);
     }
@@ -4627,7 +4689,7 @@
     <MobileListsDrawer
       bind:open={mobileShell.drawerOpen}
       activeView={mobileViewId}
-      counts={engineCounts}
+      counts={navCounts}
       areas={mobileAreas}
       projects={mobileProjects}
       collapsedAreas={mobileShell.collapsedAreas}
@@ -4651,7 +4713,7 @@
 
     <Sidebar
       activeRoute={viewRouter.current}
-      counts={engineCounts}
+      counts={navCounts}
       {overdueTodayCount}
       areas={allAreas}
       projects={allProjects}
@@ -5000,8 +5062,10 @@
             projects={allProjects}
             areas={allAreas}
             tags={allTags}
+            headings={allHeadings}
             userId={activeUserId || undefined}
             onRestoreTask={handleRestoreTask}
+            onRestoreHeading={handleRestoreHeading}
             onEmptyTrash={handleEmptyTrash}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}

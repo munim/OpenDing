@@ -52,6 +52,15 @@ export type ExtendedProjectAction =
   | {
       type: 'unarchive_heading';
       heading_id: string;
+    }
+  | {
+      type: 'trash_heading';
+      heading_id: string;
+      trash_open_tasks: boolean;
+    }
+  | {
+      type: 'restore_heading';
+      heading_id: string;
     };
 
 export function generateUuid(): string {
@@ -134,6 +143,27 @@ export async function dispatchUnarchiveHeading(
   return dispatchHeadingAction(engineClient, {
     type: 'unarchive_heading',
     heading_id: headingId,
+  });
+}
+
+export async function dispatchTrashHeading(
+  engineClient: EngineClient | null | undefined,
+  params: { headingId: string; trashOpenTasks: boolean },
+): Promise<boolean> {
+  return dispatchHeadingAction(engineClient, {
+    type: 'trash_heading',
+    heading_id: params.headingId,
+    trash_open_tasks: params.trashOpenTasks,
+  });
+}
+
+export async function dispatchRestoreHeading(
+  engineClient: EngineClient | null | undefined,
+  params: { headingId: string },
+): Promise<boolean> {
+  return dispatchHeadingAction(engineClient, {
+    type: 'restore_heading',
+    heading_id: params.headingId,
   });
 }
 
@@ -283,7 +313,7 @@ export async function dispatchDuplicateProject(
 
   const headingMap = new Map<string, string>();
   const activeHeadings = params.headings.filter(
-    (h) => h.project_id === params.project.id && h.archived_at === null,
+    (h) => h.project_id === params.project.id && h.archived_at === null && !h.trashed_at,
   );
   for (const h of activeHeadings) {
     const nextHeadingId = generateUuid();

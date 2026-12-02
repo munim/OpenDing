@@ -412,6 +412,74 @@ describe('AnytimeView, LogbookView, TrashView & SpecialViews', () => {
     expect(onEmptyTrash).toHaveBeenCalledWith(['tr-1']);
   });
 
+  it('renders trashed headings with parent project breadcrumb, supports Restore, and includes headings in Empty Trash even when no tasks are trashed', async () => {
+    const onRestoreHeading = vi.fn();
+    const onOpenProject = vi.fn();
+    const onEmptyTrash = vi.fn();
+    const trashedHeadings: HeadingEntity[] = [
+      {
+        id: 'h-tr-1',
+        project_id: 'p-web',
+        title: 'Retired Phase',
+        archived_at: 1000,
+        trashed_at: 2000,
+      },
+      {
+        id: 'h-tr-orphan',
+        project_id: 'p-missing',
+        title: 'Orphan Heading',
+        archived_at: 1000,
+        trashed_at: 2100,
+      },
+      {
+        id: 'h-active',
+        project_id: 'p-web',
+        title: 'Active Phase',
+        archived_at: null,
+        trashed_at: null,
+      },
+    ];
+
+    render(TrashView, {
+      props: {
+        tasks: [],
+        plans: [],
+        projects,
+        areas,
+        tags,
+        headings: trashedHeadings,
+        onRestoreHeading,
+        onOpenProject,
+        onEmptyTrash,
+      },
+    });
+
+    // Not empty when only trashed headings exist; orphan & non-trashed headings excluded
+    expect(screen.queryByTestId('trash-empty')).not.toBeInTheDocument();
+    expect(screen.getByTestId('trashed-heading-h-tr-1')).toBeInTheDocument();
+    expect(screen.getByTestId('trashed-heading-title-h-tr-1')).toHaveTextContent('Retired Phase');
+    expect(screen.getByTestId('trashed-heading-project-h-tr-1')).toHaveTextContent('Web App');
+    expect(screen.queryByTestId('trashed-heading-h-tr-orphan')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('trashed-heading-h-active')).not.toBeInTheDocument();
+
+    // Parent project breadcrumb opens parent project
+    await fireEvent.click(screen.getByTestId('trashed-heading-project-h-tr-1'));
+    expect(onOpenProject).toHaveBeenCalledWith('p-web');
+
+    // Restore heading callback
+    await fireEvent.click(screen.getByTestId('restore-heading-h-tr-1'));
+    expect(onRestoreHeading).toHaveBeenCalledWith('h-tr-1');
+
+    // Empty Trash counter & inline confirm includes trashed headings
+    expect(screen.getByTestId('empty-trash-trigger')).toHaveTextContent('Empty Trash (1)');
+    await fireEvent.click(screen.getByTestId('empty-trash-trigger'));
+    expect(screen.getByTestId('empty-trash-confirm')).toHaveTextContent(
+      'Permanently delete 1 item?',
+    );
+    await fireEvent.click(screen.getByTestId('confirm-empty-trash'));
+    expect(onEmptyTrash).toHaveBeenCalledWith([], ['h-tr-1']);
+  });
+
   it('renders SpecialViews global-tag and all-projects cleanly', () => {
     const tagged = makeTask({
       id: 'gt-1',
