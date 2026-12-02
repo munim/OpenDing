@@ -181,8 +181,9 @@ export class ViewRouter {
   current = $state<AppRoute>({ kind: 'today' });
   history = $state<AppRoute[]>([]);
   focusMode = $state<boolean>(false);
+  #browserBackPending = $state(false);
 
-  canGoBack = $derived(this.history.length > 0);
+  canGoBack = $derived(!this.#browserBackPending && this.history.length > 0);
   previous = $derived<AppRoute | null>(
     this.history.length > 0 ? (this.history[this.history.length - 1] ?? null) : null,
   );
@@ -220,6 +221,7 @@ export class ViewRouter {
     this.#entry = entry;
     this.history = entry.previous.map(routeOrToday);
     this.current = routeOrToday(entry.hash);
+    this.#browserBackPending = false;
   }
 
   #replaceBrowserEntry(browser: Window, entry: BrowserEntry, hash?: string): void {
@@ -280,6 +282,7 @@ export class ViewRouter {
       this.#applyBrowserEntry(readBrowserEntry(browser) ?? entry);
       return;
     }
+    this.#browserBackPending = false;
     this.history = [...this.history, this.current].slice(-MAX_HISTORY);
     this.current = next;
   }
@@ -299,13 +302,16 @@ export class ViewRouter {
   }
 
   back(): boolean {
+    if (this.#browserBackPending) return false;
     const browser = this.#activeBrowser();
     if (browser) this.#syncFromBrowser();
     if (this.history.length === 0) {
       return false;
     }
     if (browser) {
+      // Do not queue another Back while the router still has the old history.
       browser.history.back();
+      this.#browserBackPending = true;
       return true;
     }
     const prev = this.history[this.history.length - 1];
@@ -345,6 +351,7 @@ export class ViewRouter {
       };
       this.#replaceBrowserEntry(browser, entry, entry.hash);
     } else {
+      this.#browserBackPending = false;
       this.current = initial;
       this.history = [];
     }
@@ -356,6 +363,7 @@ export class ViewRouter {
     this.#browser?.removeEventListener('hashchange', this.#syncFromBrowser);
     this.#browser = null;
     this.#entry = undefined;
+    this.#browserBackPending = false;
     this.#syncUrl = false;
   }
 }

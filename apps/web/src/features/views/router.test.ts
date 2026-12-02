@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   formatEffort,
   groupTasksByHierarchy,
@@ -154,6 +154,33 @@ describe('ViewRouter browser history', () => {
     expect(current.current).toEqual({ kind: 'project', id: 'p/1' });
     expect(current.history).toEqual([{ kind: 'today' }, { kind: 'global-tag', tag: 'Deep Work' }]);
     expect(window.history.length).toBe(length + 2);
+  });
+
+  it('queues only one app Back before the browser applies it', async () => {
+    const current = syncedRouter(path + '#/today');
+    current.navigate('inbox');
+    expect(current.canGoBack).toBe(true);
+
+    const back = vi.spyOn(window.history, 'back').mockImplementation(() => {});
+    try {
+      const first = current.back();
+      const repeated = current.back();
+      expect(back).toHaveBeenCalledTimes(1);
+      expect(first).toBe(true);
+      expect(repeated).toBe(false);
+      expect(current.canGoBack).toBe(false);
+      expect(current.current).toEqual({ kind: 'inbox' });
+    } finally {
+      back.mockRestore();
+    }
+
+    await traverseBrowser('back');
+    expect(current.current).toEqual({ kind: 'today' });
+    expect(current.canGoBack).toBe(false);
+    expect(current.back()).toBe(false);
+    await traverseBrowser('forward');
+    expect(current.current).toEqual({ kind: 'inbox' });
+    expect(current.canGoBack).toBe(true);
   });
 
   it('adopts external hash entries, including a replacement for the Forward branch', async () => {
