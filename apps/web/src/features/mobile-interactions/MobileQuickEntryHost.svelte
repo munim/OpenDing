@@ -200,10 +200,6 @@
     width: 100%;
   }
 
-  .mob-qe-host :global(.qe-kbd-hint) {
-    display: none !important;
-  }
-
   .mob-qe-host :global(.qe-next-btn),
   .mob-qe-host :global(.qe-save-btn) {
     min-height: 40px !important;

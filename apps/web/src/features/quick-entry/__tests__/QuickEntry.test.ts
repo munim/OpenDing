@@ -932,6 +932,47 @@ describe('QuickEntry v38/v58 component', () => {
     expect(dispatched).toHaveLength(0);
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('omits footer shortcut strip, keeps toolbar shortcut tooltips, and renders decorative button keycaps', () => {
+    const { engine } = createMockEngine();
+    const { container } = render(QuickEntry, {
+      props: {
+        mode: 'modal',
+        engine,
+        snapshot: createMockSnapshot(),
+        todayIso: TODAY,
+        onClose: vi.fn(),
+      },
+    });
+
+    // Legacy .qe-kbd-hint footer strip is completely removed
+    expect(container.querySelector('.qe-kbd-hint')).toBeNull();
+
+    // All 7 toolbar buttons retain hover tooltips documenting their keyboard shortcuts
+    expect(screen.getByTestId('qe-when-pill')).toHaveAttribute('title', expect.stringContaining('⌘S'));
+    expect(screen.getByTestId('qe-dest-pill')).toHaveAttribute('title', expect.stringContaining('⇧⌘M'));
+    expect(screen.getByTestId('qe-btn-dl')).toHaveAttribute('title', expect.stringContaining('⇧⌘D'));
+    expect(screen.getByTestId('qe-btn-checklist')).toHaveAttribute('title', expect.stringContaining('⇧⌘C'));
+    expect(screen.getByTestId('qe-btn-tags')).toHaveAttribute('title', expect.stringContaining('⇧⌘T'));
+    expect(screen.getByTestId('qe-btn-effort')).toHaveAttribute('title', expect.stringContaining('⇧⌘E'));
+    expect(screen.getByTestId('qe-btn-link')).toHaveAttribute('title', expect.stringContaining('⇧⌘L'));
+
+    // Primary footer buttons render aria-hidden keycap glyphs without polluting accessible names
+    const nextBtn = screen.getByRole('button', { name: '+ Next' });
+    const saveBtn = screen.getByRole('button', { name: 'Save' });
+    expect(nextBtn).toBe(screen.getByTestId('qe-save-next'));
+    expect(saveBtn).toBe(screen.getByTestId('qe-save'));
+
+    const nextKeycap = nextBtn.querySelector('.qe-btn-kbd');
+    const saveKeycap = saveBtn.querySelector('.qe-btn-kbd');
+    expect(nextKeycap).not.toBeNull();
+    expect(nextKeycap).toHaveAttribute('aria-hidden', 'true');
+    expect(nextKeycap).toHaveTextContent('⌘↵');
+
+    expect(saveKeycap).not.toBeNull();
+    expect(saveKeycap).toHaveAttribute('aria-hidden', 'true');
+    expect(saveKeycap).toHaveTextContent('↵');
+  });
 });
 
 describe('buildQuickEntryContextForRoute & sanitizeSingleLineTitle', () => {
