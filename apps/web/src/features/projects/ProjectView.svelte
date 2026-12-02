@@ -77,7 +77,9 @@
     dispatchDuplicateProject,
     dispatchRenameHeading,
     dispatchReorderHeadings,
+    dispatchRestoreHeading,
     dispatchSetItemTags,
+    dispatchTrashHeading,
     dispatchTrashProject,
     dispatchUnarchiveHeading,
     dispatchUpdateProject,
@@ -250,6 +252,7 @@
   let showLater = $state(false);
   let showLogged = $state(false);
   let showArchivedHeadings = $state(false);
+  let trashingHeadingId = $state<string | null>(null);
   let confirmCompleteOpen = $state(false);
 
   // Local fallback overrides for standalone unit tests without engineClient
@@ -257,6 +260,7 @@
   let localOrderEntries = $state<OrderEntry[] | null>(null);
   let localProjectOverride = $state<Project | null>(null);
   let localCompletedTaskIds = $state<Set<string>>(new Set());
+  let localTaskOverrides = $state<Record<string, Task>>({});
 
   // Heading drag-and-drop state (strictly isolated from task drag state)
   let draggedHeadingId = $state<string | null>(null);
@@ -344,11 +348,13 @@
       renameHeadingDraft = '';
       renameHeadingBaseline = '';
       showArchivedHeadings = false;
+      trashingHeadingId = null;
       confirmCompleteOpen = false;
       localHeadings = null;
       localOrderEntries = null;
       localProjectOverride = null;
       localCompletedTaskIds = new Set();
+      localTaskOverrides = {};
       clearHeadingDragVisuals();
 
       titleBaseline = incomingTitle;
@@ -381,6 +387,7 @@
       emitEndEditing();
       addingHeading = false;
       renamingHeadingId = null;
+      trashingHeadingId = null;
       renameHeadingDraft = '';
       renameHeadingBaseline = '';
       clearHeadingDragVisuals();
@@ -421,8 +428,34 @@
   });
 
   $effect(() => {
+    void tasks;
+    localTaskOverrides = {};
+  });
+
+  $effect(() => {
     void orderEntries;
     localOrderEntries = null;
+  });
+
+  $effect(() => {
+    if (!trashingHeadingId) return;
+    if (!showArchivedHeadings || !archivedHeadings.some((h) => h.id === trashingHeadingId)) {
+      trashingHeadingId = null;
+    }
+  });
+
+  $effect(() => {
+    if (!trashingHeadingId || typeof window === 'undefined') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        trashingHeadingId = null;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
   });
 
   const activeProject = $derived(localProjectOverride ?? project);
@@ -432,13 +465,15 @@
   const tagById = $derived(new Map(tags.map((t) => [t.id, t])));
 
   const effectiveTasks = $derived.by(() => {
-    if (localCompletedTaskIds.size === 0) return tasks;
+    const hasTaskOverrides = Object.keys(localTaskOverrides).length > 0;
+    if (localCompletedTaskIds.size === 0 && !hasTaskOverrides) return tasks;
     const now = Date.now();
-    return tasks.map((t) =>
-      localCompletedTaskIds.has(t.id)
-        ? { ...t, lifecycle: { status: 'completed' as const, at: now } }
-        : t,
-    );
+    return tasks.map((t) => {
+      const base = hasTaskOverrides && localTaskOverrides[t.id] ? localTaskOverrides[t.id]! : t;
+      return localCompletedTaskIds.has(base.id)
+        ? { ...base, lifecycle: { status: 'completed' as const, at: now } }
+        : base;
+    });
   });
 
   const parentArea = $derived(
@@ -458,7 +493,7 @@
   const projectHeadings = $derived.by(() => {
     if (!activeProject) return [];
     const active = effectiveHeadings.filter(
-      (h) => h.project_id === activeProject.id && h.archived_at === null,
+      (h) => h.project_id === activeProject.id && h.archived_at === null && !h.trashed_at,
     );
     return sortHeadingsByOrderContext(active, effectiveOrderEntries, activeProject.id);
   });
@@ -466,12 +501,18 @@
   const archivedHeadings = $derived.by(() => {
     if (!activeProject) return [];
     const archived = effectiveHeadings.filter(
-      (h) => h.project_id === activeProject.id && h.archived_at !== null,
+      (h) => h.project_id === activeProject.id && h.archived_at !== null && !h.trashed_at,
     );
     return sortHeadingsByOrderContext(archived, effectiveOrderEntries, activeProject.id);
   });
 
-  const archivedHeadingIds = $derived(buildArchivedHeadingIdSet(archivedHeadings));
+  const archivedHeadingIds = $derived(
+    buildArchivedHeadingIdSet(
+      activeProject
+        ? effectiveHeadings.filter((h) => h.project_id === activeProject.id)
+        : [],
+    ),
+  );
 
   const archivedHeadingTasksById = $derived.by(() => {
     const grouped: Record<string, Task[]> = {};
@@ -494,6 +535,16 @@
           heading: heading.id,
         });
       }
+    }
+    return grouped;
+  });
+
+  const archivedHeadingOpenTasksById = $derived.by(() => {
+    const grouped: Record<string, Task[]> = {};
+    for (const heading of archivedHeadings) {
+      grouped[heading.id] = (archivedHeadingTasksById[heading.id] ?? []).filter((task) =>
+        isTaskOpen(task),
+      );
     }
     return grouped;
   });
@@ -1320,6 +1371,9 @@
     opts?: { fromUndo?: boolean },
   ): Promise<void> {
     if (isReadOnly) return;
+    if (trashingHeadingId === heading.id) {
+      trashingHeadingId = null;
+    }
     try {
       const dispatched = await dispatchUnarchiveHeading(engineClient, heading.id);
       if (dispatched) {
@@ -1359,6 +1413,151 @@
       }
     } catch (err) {
       toast.show(`Unarchive heading failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  function handleTrashHeadingClick(heading: HeadingEntity): void {
+    if (isReadOnly) return;
+    const openTasks = archivedHeadingOpenTasksById[heading.id] ?? [];
+    if (openTasks.length === 0) {
+      trashingHeadingId = null;
+      void handleTrashHeading(heading, false, []);
+      return;
+    }
+    trashingHeadingId = trashingHeadingId === heading.id ? null : heading.id;
+  }
+
+  async function handleRestoreHeadingFallback(
+    heading: HeadingEntity,
+    reattachTasks: readonly Task[],
+  ): Promise<void> {
+    try {
+      const dispatched = await dispatchRestoreHeading(engineClient, { headingId: heading.id });
+      if (dispatched) {
+        for (const task of reattachTasks) {
+          await engineClient!.dispatch({
+            type: 'move_task',
+            task_id: task.id,
+            parent: {
+              project: {
+                project_id: heading.project_id,
+                heading_id: heading.id,
+              },
+            },
+            processing: task.processing,
+          });
+        }
+        await onMutated?.();
+      } else {
+        const base = localHeadings ?? [...headings];
+        localHeadings = base.map((h) =>
+          h.id === heading.id ? { ...h, trashed_at: null } : h,
+        );
+        if (Object.keys(localTaskOverrides).length > 0) {
+          const next = { ...localTaskOverrides };
+          for (const task of reattachTasks) {
+            delete next[task.id];
+          }
+          for (const [id, t] of Object.entries(next)) {
+            if (getTaskHeadingId(t) === heading.id && t.trashed_at) {
+              delete next[id];
+            }
+          }
+          localTaskOverrides = next;
+        }
+      }
+    } catch (err) {
+      toast.show(`Restore heading failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleTrashHeading(
+    heading: HeadingEntity,
+    trashOpenTasks: boolean,
+    openTasks: readonly Task[],
+  ): Promise<void> {
+    if (isReadOnly) return;
+    if (trashingHeadingId === heading.id) {
+      trashingHeadingId = null;
+    }
+    const snapshotOpenTasks = [...openTasks];
+    try {
+      const dispatched = await dispatchTrashHeading(engineClient, {
+        headingId: heading.id,
+        trashOpenTasks,
+      });
+      if (dispatched) {
+        await onMutated?.();
+      } else {
+        const now = Date.now();
+        const base = localHeadings ?? [...headings];
+        localHeadings = base.map((h) =>
+          h.id === heading.id ? { ...h, trashed_at: now } : h,
+        );
+        if (snapshotOpenTasks.length > 0) {
+          const next = { ...localTaskOverrides };
+          for (const task of snapshotOpenTasks) {
+            next[task.id] = trashOpenTasks
+              ? { ...task, trashed_at: now }
+              : {
+                  ...task,
+                  parent: {
+                    project: {
+                      project_id: heading.project_id,
+                      heading_id: null,
+                    },
+                  },
+                };
+          }
+          localTaskOverrides = next;
+        }
+      }
+      const reattachTasks = !trashOpenTasks ? snapshotOpenTasks : [];
+      const inverseActions: UndoEntry['inverseActions'] = [
+        {
+          type: 'restore_heading',
+          heading_id: heading.id,
+        },
+        ...reattachTasks.map((task) => ({
+          type: 'move_task' as const,
+          task_id: task.id,
+          parent: {
+            project: {
+              project_id: heading.project_id,
+              heading_id: heading.id,
+            },
+          },
+          processing: task.processing,
+        })),
+      ];
+      const undoEntry: UndoEntry = {
+        label: `trash heading "${heading.title}"`,
+        inverseActions,
+      };
+      onPushUndo?.(undoEntry);
+      let fallbackUndone = false;
+      const message =
+        snapshotOpenTasks.length === 0
+          ? `Moved heading "${heading.title}" to Trash`
+          : trashOpenTasks
+            ? `Moved heading "${heading.title}" and ${snapshotOpenTasks.length} ${snapshotOpenTasks.length === 1 ? 'task' : 'tasks'} to Trash`
+            : `Moved heading "${heading.title}" to Trash (${snapshotOpenTasks.length} ${snapshotOpenTasks.length === 1 ? 'task' : 'tasks'} kept)`;
+      toast.show(message, {
+        duration: 5000,
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            if (onUndoEntry) {
+              void onUndoEntry(undoEntry);
+            } else if (!fallbackUndone) {
+              fallbackUndone = true;
+              void handleRestoreHeadingFallback(heading, reattachTasks);
+            }
+          },
+        },
+      });
+    } catch (err) {
+      toast.show(`Trash heading failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -2239,6 +2438,8 @@
         <div class="archived-headings-list" data-testid="project-archived-headings-list">
           {#each archivedHeadings as heading (heading.id)}
             {@const hTasks = archivedHeadingTasksById[heading.id] ?? []}
+            {@const openTasks = archivedHeadingOpenTasksById[heading.id] ?? []}
+            {@const isTrashing = trashingHeadingId === heading.id}
             <div
               class="archived-heading-card"
               role="region"
@@ -2246,7 +2447,7 @@
               data-archived-heading-id={heading.id}
               data-testid={`archived-heading-section-${heading.id}`}
             >
-              <div class="archived-heading-head">
+              <div class="archived-heading-head" class:is-trashing={isTrashing}>
                 <div class="archived-heading-meta">
                   <span class="archived-heading-ico" aria-hidden="true">
                     <Icon name="archive-box" size={14} />
@@ -2266,16 +2467,82 @@
                 </div>
 
                 {#if !isReadOnly}
-                  <button
-                    type="button"
-                    class="unarchive-heading-btn"
-                    data-unarchive-heading={heading.id}
-                    data-testid={`unarchive-heading-${heading.id}`}
-                    onclick={() => void handleUnarchiveHeading(heading)}
-                  >
-                    <Icon name="undo" size={13} />
-                    <span>Unarchive</span>
-                  </button>
+                  {#if !isTrashing}
+                    <div
+                      class="archived-heading-actions"
+                      data-testid={`archived-heading-actions-${heading.id}`}
+                    >
+                      <button
+                        type="button"
+                        class="archived-heading-icon-btn"
+                        data-unarchive-heading={heading.id}
+                        data-testid={`unarchive-heading-${heading.id}`}
+                        title="Unarchive heading"
+                        aria-label={`Unarchive heading ${heading.title}`}
+                        onclick={() => void handleUnarchiveHeading(heading)}
+                      >
+                        <Icon name="undo" size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        class="archived-heading-icon-btn is-danger"
+                        data-trash-heading={heading.id}
+                        data-testid={`trash-heading-${heading.id}`}
+                        title="Move heading to Trash"
+                        aria-label={`Move heading ${heading.title} to Trash`}
+                        onclick={() => handleTrashHeadingClick(heading)}
+                      >
+                        <Icon name="trash" size={14} />
+                      </button>
+                    </div>
+                  {:else}
+                    <div
+                      class="archived-trash-choices"
+                      role="group"
+                      aria-label={`Trash options for heading ${heading.title}`}
+                      data-testid={`trash-heading-choices-${heading.id}`}
+                    >
+                      <button
+                        type="button"
+                        class="trash-choice-pill"
+                        data-testid={`trash-heading-keep-${heading.id}`}
+                        title={`Keep ${openTasks.length} ${openTasks.length === 1 ? 'task' : 'tasks'} in project`}
+                        aria-label="Keep tasks"
+                        onclick={() => void handleTrashHeading(heading, false, openTasks)}
+                      >
+                        <span class="trash-choice-ico" aria-hidden="true">
+                          <Icon name="folder" size={14} />
+                        </span>
+                        <span class="trash-choice-label">Keep tasks</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="trash-choice-pill is-danger"
+                        data-testid={`trash-heading-all-${heading.id}`}
+                        title={`Trash heading and ${openTasks.length} ${openTasks.length === 1 ? 'task' : 'tasks'}`}
+                        aria-label="Trash all"
+                        onclick={() => void handleTrashHeading(heading, true, openTasks)}
+                      >
+                        <span class="trash-choice-ico" aria-hidden="true">
+                          <Icon name="trash" size={14} />
+                        </span>
+                        <span class="trash-choice-label">Trash all</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="trash-choice-pill is-cancel"
+                        data-testid={`trash-heading-cancel-${heading.id}`}
+                        title="Cancel"
+                        aria-label="Cancel"
+                        onclick={() => (trashingHeadingId = null)}
+                      >
+                        <span class="trash-choice-ico" aria-hidden="true">
+                          <Icon name="x" size={14} />
+                        </span>
+                        <span class="trash-choice-label">Cancel</span>
+                      </button>
+                    </div>
+                  {/if}
                 {/if}
               </div>
 
@@ -3095,24 +3362,130 @@
     flex: none;
   }
 
-  button.unarchive-heading-btn {
+  .archived-heading-actions {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: 12px;
-    font-weight: 560;
-    color: var(--ink-soft);
-    background: var(--card);
-    border: 1px solid var(--card-border);
-    border-radius: 7px;
-    padding: 3px 9px;
+    gap: 4px;
     flex: none;
   }
 
-  button.unarchive-heading-btn:hover:not(:disabled) {
+  .archived-heading-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    color: var(--muted);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    flex: none;
+    transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+  }
+
+  button.archived-heading-icon-btn:hover:not(:disabled) {
     color: var(--accent);
     background: var(--accent-soft);
     border-color: var(--select-border);
+  }
+
+  button.archived-heading-icon-btn.is-danger:hover:not(:disabled) {
+    color: var(--danger);
+    background: var(--danger-soft);
+    border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+  }
+
+  button.archived-heading-icon-btn:focus-visible,
+  button.trash-choice-pill:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .archived-trash-choices {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+  }
+
+  .trash-choice-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 26px;
+    padding: 0 6px;
+    border-radius: 7px;
+    border: 1px solid var(--card-border);
+    background: var(--card);
+    color: var(--ink-soft);
+    font-size: 12px;
+    font-weight: 560;
+    flex: none;
+    transition:
+      padding 0.16s ease,
+      color 0.12s ease,
+      background 0.12s ease,
+      border-color 0.12s ease;
+  }
+
+  .trash-choice-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+
+  .trash-choice-label {
+    display: inline-block;
+    max-width: 0;
+    opacity: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    margin-left: 0;
+    transition:
+      max-width 0.16s ease,
+      opacity 0.14s ease,
+      margin-left 0.16s ease;
+  }
+
+  button.trash-choice-pill:hover:not(:disabled),
+  button.trash-choice-pill:focus-visible {
+    padding: 0 9px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: var(--select-border);
+  }
+
+  button.trash-choice-pill:hover:not(:disabled) .trash-choice-label,
+  button.trash-choice-pill:focus-visible .trash-choice-label {
+    max-width: 96px;
+    opacity: 1;
+    margin-left: 5px;
+  }
+
+  .trash-choice-pill.is-danger {
+    color: var(--danger);
+    background: var(--danger-soft);
+    border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+  }
+
+  button.trash-choice-pill.is-danger:hover:not(:disabled),
+  button.trash-choice-pill.is-danger:focus-visible {
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 18%, transparent);
+    border-color: color-mix(in srgb, var(--danger) 46%, transparent);
+  }
+
+  .trash-choice-pill.is-cancel {
+    color: var(--muted);
+  }
+
+  button.trash-choice-pill.is-cancel:hover:not(:disabled),
+  button.trash-choice-pill.is-cancel:focus-visible {
+    color: var(--ink);
+    background: var(--row-hover);
+    border-color: var(--line);
   }
 
   .archived-task-list {
@@ -3288,6 +3661,45 @@
       width: 32px;
       height: 32px;
       opacity: 1;
+    }
+
+    .archived-heading-icon-btn {
+      width: 32px;
+      height: 32px;
+    }
+
+    .archived-heading-head.is-trashing {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+
+    .archived-trash-choices {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+    }
+
+    .trash-choice-pill {
+      min-height: 32px;
+      height: auto;
+      padding: 5px 10px;
+      gap: 5px;
+    }
+
+    button.trash-choice-pill:hover:not(:disabled),
+    button.trash-choice-pill:focus-visible {
+      padding: 5px 10px;
+    }
+
+    .trash-choice-label,
+    button.trash-choice-pill:hover:not(:disabled) .trash-choice-label,
+    button.trash-choice-pill:focus-visible .trash-choice-label {
+      max-width: none;
+      opacity: 1;
+      margin-left: 0;
     }
   }
 </style>

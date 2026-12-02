@@ -1591,6 +1591,198 @@ describe('ProjectView (v57)', () => {
     expect(archiveBtn.textContent?.trim()).toBe('');
     expect(archiveBtn.querySelector('svg')).not.toBeNull();
   });
+
+  it('renders compact undo/trash icons on archived headings, trashes empty/logged-only headings immediately with Undo, supports inline Keep tasks / Trash all / Cancel + Escape on non-empty headings, and hides actions for viewers', async () => {
+    const project = makeProject({ id: 'p-htrash', title: 'Heading Trash Flow' });
+    const otherProject = makeProject({ id: 'p-other', title: 'Other Project' });
+    const headings: HeadingEntity[] = [
+      {
+        id: 'h-empty',
+        project_id: 'p-htrash',
+        title: 'Logged Only',
+        archived_at: 1000,
+        trashed_at: null,
+        created_at: 100,
+      },
+      {
+        id: 'h-nonempty',
+        project_id: 'p-htrash',
+        title: 'Open Phase',
+        archived_at: 1100,
+        trashed_at: null,
+        created_at: 200,
+      },
+      {
+        id: 'h-already-trashed',
+        project_id: 'p-htrash',
+        title: 'Already Trashed',
+        archived_at: 1200,
+        trashed_at: 1500,
+        created_at: 300,
+      },
+    ];
+    const tasks: Task[] = [
+      makeTask({
+        id: 't-logged-under-empty',
+        title: 'Logged task only',
+        lifecycle: { status: 'completed', at: 500 },
+        logged_at: 600,
+        parent: { project: { project_id: 'p-htrash', heading_id: 'h-empty' } },
+      }),
+      makeTask({
+        id: 't-closed-under-empty',
+        title: 'Unlogged completed task',
+        lifecycle: { status: 'completed', at: 550 },
+        logged_at: null,
+        parent: { project: { project_id: 'p-htrash', heading_id: 'h-empty' } },
+      }),
+      makeTask({
+        id: 't-open-1',
+        title: 'Open task 1',
+        parent: { project: { project_id: 'p-htrash', heading_id: 'h-nonempty' } },
+      }),
+      makeTask({
+        id: 't-open-2',
+        title: 'Open task 2',
+        parent: { project: { project_id: 'p-htrash', heading_id: 'h-nonempty' } },
+      }),
+    ];
+
+    const { client, dispatched } = makeMockEngine();
+    const pushedUndo: UndoEntry[] = [];
+    const onUndoEntry = vi.fn();
+    const onMutated = vi.fn();
+
+    const baseProps = {
+      project,
+      tasks,
+      plans: [] as UserTaskPlan[],
+      projects: [project, otherProject],
+      areas: [] as Area[],
+      tags: [] as TagEntity[],
+      headings,
+      todayIso: TODAY,
+      userId: 'u1',
+      engineClient: client,
+      onMutated,
+      onPushUndo: (entry: UndoEntry) => pushedUndo.push(entry),
+      onUndoEntry,
+    };
+
+    const { rerender } = render(ProjectView, { props: baseProps });
+
+    // Trashed heading is excluded from Archived headings (N)
+    const toggleBtn = screen.getByTestId('toggle-archived-headings');
+    expect(toggleBtn).toHaveTextContent('Archived headings (2)');
+    await fireEvent.click(toggleBtn);
+    expect(screen.queryByTestId('archived-heading-section-h-already-trashed')).not.toBeInTheDocument();
+
+    // Compact monochrome undo + trash icon buttons (zero visible text "Unarchive" button)
+    const unarchiveEmptyBtn = screen.getByTestId('unarchive-heading-h-empty');
+    const trashEmptyBtn = screen.getByTestId('trash-heading-h-empty');
+    expect(unarchiveEmptyBtn).toHaveAttribute('title', 'Unarchive heading');
+    expect(unarchiveEmptyBtn).toHaveAttribute('aria-label', 'Unarchive heading Logged Only');
+    expect(unarchiveEmptyBtn.textContent?.trim()).toBe('');
+    expect(unarchiveEmptyBtn.querySelector('svg')).not.toBeNull();
+    expect(trashEmptyBtn).toHaveAttribute('title', 'Move heading to Trash');
+    expect(trashEmptyBtn).toHaveAttribute('aria-label', 'Move heading Logged Only to Trash');
+    expect(trashEmptyBtn.textContent?.trim()).toBe('');
+    expect(trashEmptyBtn.querySelector('svg')).not.toBeNull();
+
+    // 1. Empty open-task archived heading (has logged + unlogged completed tasks, 0 open) trashes immediately + Undo toast
+    await fireEvent.click(trashEmptyBtn);
+    expect(screen.queryByTestId('trash-heading-choices-h-empty')).not.toBeInTheDocument();
+    expect(document.querySelector('dialog')).toBeNull();
+    await waitFor(() =>
+      expect(dispatched).toContainEqual({
+        type: 'trash_heading',
+        heading_id: 'h-empty',
+        trash_open_tasks: false,
+      }),
+    );
+    expect(pushedUndo[0]).toEqual({
+      label: 'trash heading "Logged Only"',
+      inverseActions: [{ type: 'restore_heading', heading_id: 'h-empty' }],
+    });
+    expect(toast.current?.text).toBe('Moved heading "Logged Only" to Trash');
+    expect(toast.current?.action?.label).toBe('Undo');
+    toast.current?.action?.onClick();
+    expect(onUndoEntry).toHaveBeenCalledWith(pushedUndo[0]);
+    toast.dismiss();
+
+    // 2. Non-empty archived heading opens 3 inline choices (zero modal dialogs); Cancel & Escape dismiss cleanly
+    dispatched.length = 0;
+    pushedUndo.length = 0;
+    await fireEvent.click(screen.getByTestId('trash-heading-h-nonempty'));
+    expect(document.querySelector('dialog')).toBeNull();
+    expect(screen.getByTestId('trash-heading-choices-h-nonempty')).toBeInTheDocument();
+    expect(screen.getByTestId('trash-heading-keep-h-nonempty')).toHaveTextContent('Keep tasks');
+    expect(screen.getByTestId('trash-heading-all-h-nonempty')).toHaveTextContent('Trash all');
+    expect(screen.getByTestId('trash-heading-cancel-h-nonempty')).toHaveTextContent('Cancel');
+    expect(dispatched).toHaveLength(0);
+
+    await fireEvent.click(screen.getByTestId('trash-heading-cancel-h-nonempty'));
+    expect(screen.queryByTestId('trash-heading-choices-h-nonempty')).not.toBeInTheDocument();
+
+    // Open again and dismiss via Escape key
+    await fireEvent.click(screen.getByTestId('trash-heading-h-nonempty'));
+    expect(screen.getByTestId('trash-heading-choices-h-nonempty')).toBeInTheDocument();
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('trash-heading-choices-h-nonempty')).not.toBeInTheDocument();
+
+    // 3. Keep tasks -> dispatches trash_heading(trash_open_tasks: false) + Undo restores heading & reattaches tasks
+    await fireEvent.click(screen.getByTestId('trash-heading-h-nonempty'));
+    await fireEvent.click(screen.getByTestId('trash-heading-keep-h-nonempty'));
+    await waitFor(() =>
+      expect(dispatched).toContainEqual({
+        type: 'trash_heading',
+        heading_id: 'h-nonempty',
+        trash_open_tasks: false,
+      }),
+    );
+    expect(pushedUndo[0]?.inverseActions).toEqual([
+      { type: 'restore_heading', heading_id: 'h-nonempty' },
+      {
+        type: 'move_task',
+        task_id: 't-open-1',
+        parent: { project: { project_id: 'p-htrash', heading_id: 'h-nonempty' } },
+        processing: 'processed',
+      },
+      {
+        type: 'move_task',
+        task_id: 't-open-2',
+        parent: { project: { project_id: 'p-htrash', heading_id: 'h-nonempty' } },
+        processing: 'processed',
+      },
+    ]);
+    expect(toast.current?.text).toBe('Moved heading "Open Phase" to Trash (2 tasks kept)');
+    toast.dismiss();
+
+    // 4. Trash all -> dispatches trash_heading(trash_open_tasks: true) + atomic restore_heading Undo
+    dispatched.length = 0;
+    pushedUndo.length = 0;
+    await fireEvent.click(screen.getByTestId('trash-heading-h-nonempty'));
+    await fireEvent.click(screen.getByTestId('trash-heading-all-h-nonempty'));
+    await waitFor(() =>
+      expect(dispatched).toContainEqual({
+        type: 'trash_heading',
+        heading_id: 'h-nonempty',
+        trash_open_tasks: true,
+      }),
+    );
+    expect(pushedUndo[0]).toEqual({
+      label: 'trash heading "Open Phase"',
+      inverseActions: [{ type: 'restore_heading', heading_id: 'h-nonempty' }],
+    });
+    expect(toast.current?.text).toBe('Moved heading "Open Phase" and 2 tasks to Trash');
+    toast.dismiss();
+
+    // 5. Viewer read-only role hides both undo and trash icon buttons
+    await rerender({ ...baseProps, shareRole: 'viewer' });
+    expect(screen.getByTestId('archived-heading-section-h-nonempty')).toBeInTheDocument();
+    expect(screen.queryByTestId('unarchive-heading-h-nonempty')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('trash-heading-h-nonempty')).not.toBeInTheDocument();
+  });
 });
 
 describe('AreaView', () => {

@@ -28,6 +28,7 @@ export const ICON_NAMES = [
   'help',
   'share',
   'user',
+  'x',
 ] as const;
 
 export type IconName = (typeof ICON_NAMES)[number];
@@ -188,4 +189,5 @@ export const ICON_PRIMITIVES: Record<IconName, readonly SvgPrimitive[]> = {
     { tag: 'circle', cx: 10, cy: 7.2, r: 3.2 },
     { tag: 'path', d: 'M4.2 16.8a5.8 5.8 0 0 1 11.6 0' },
   ],
+  x: [{ tag: 'path', d: 'M5.2 5.2 14.8 14.8M14.8 5.2 5.2 14.8' }],
 };

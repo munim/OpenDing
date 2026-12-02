@@ -622,6 +622,7 @@ export function extractHeadings(raw: ReadonlyArray<Record<string, unknown>>): He
         project_id: item.project_id,
         title: item.title,
         archived_at: typeof item.archived_at === 'number' ? item.archived_at : null,
+        trashed_at: typeof item.trashed_at === 'number' ? item.trashed_at : null,
         ...(typeof item.created_at === 'number' ? { created_at: item.created_at } : {}),
       });
     }
