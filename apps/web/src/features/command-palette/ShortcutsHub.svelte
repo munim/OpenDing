@@ -5,6 +5,7 @@
     getActiveShortcutMap,
     isDesktopRuntime,
   } from '../../lib/keyboard/desktop-map';
+  import Button from '../../lib/ui/Button.svelte';
   import { createFocusTrap } from '../../lib/ui/focusTrap';
   import { getSurfaceStackSize } from '../../lib/ui/surfaceStack';
 
@@ -37,14 +38,9 @@
   use:trapShortcuts={{ active: true, tabOnly: true }}
 >
   <div class="hub-top">
-    <button
-      type="button"
-      class="back-btn"
-      data-testid="shortcuts-back"
-      onclick={onBack}
-    >
+    <Button variant="ghost" size="sm" class="back-btn" data-testid="shortcuts-back" onclick={onBack}>
       ← {backLabel}
-    </button>
+    </Button>
     <span class="mode-badge" data-testid="shortcuts-mode-badge">{activeMap.label}</span>
   </div>
 
@@ -107,17 +103,17 @@
     padding: 2px 9px;
   }
 
-  .back-btn {
+  .hub-top :global(.back-btn) {
+    min-height: 0;
+    padding: 4px 10px;
+    border: 0;
+    color: var(--muted);
     font-size: 12.5px;
     font-weight: 560;
-    color: var(--muted);
-    padding: 4px 10px;
-    border-radius: 7px;
   }
 
-  .back-btn:hover {
+  .hub-top :global(.back-btn:hover) {
     color: var(--ink);
-    background: var(--row-hover);
   }
 
   .head-ico {

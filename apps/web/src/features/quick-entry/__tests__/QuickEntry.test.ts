@@ -552,6 +552,36 @@ describe('QuickEntry v38/v58 component', () => {
     }
   });
 
+  it('keeps focus, draft and opener when switching between dialog and sheet', async () => {
+    const opener = document.body.appendChild(document.createElement('button'));
+    opener.focus();
+    const { engine } = createMockEngine();
+    const { rerender, unmount } = render(QuickEntry, {
+      props: { mode: 'modal', engine, snapshot: createMockSnapshot(), todayIso: TODAY, onClose: vi.fn() },
+    });
+    try {
+      const title = screen.getByTestId('qe-title');
+      const save = screen.getByTestId('qe-save');
+      await fireEvent.input(title, { target: { value: 'Plan tomorrow' } });
+      await fireEvent.keyDown(title, { key: 'Tab', shiftKey: true });
+      expect(save).toHaveFocus();
+
+      await rerender({ mode: 'mobile-sheet' });
+      expect(screen.getByTestId('qe-card')).toHaveAttribute('data-qe-mode', 'mobile-sheet');
+      expect(save).toHaveFocus();
+      await fireEvent.keyDown(save, { key: 'Tab' });
+      expect(title).toHaveFocus();
+      expect(title).toHaveValue('Plan tomorrow');
+
+      await rerender({ mode: 'modal' });
+      expect(title).toHaveFocus();
+      unmount();
+      expect(opener).toHaveFocus();
+    } finally {
+      opener.remove();
+    }
+  });
+
   it('opens sub-pickers in FloatingSurface and dismisses LIFO on Esc before closing Quick Entry', async () => {
     const { engine } = createMockEngine();
     const onClose = vi.fn();

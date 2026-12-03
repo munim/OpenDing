@@ -175,9 +175,11 @@
     return modalLayer;
   });
 
-  function trapQuickEntry(node: HTMLElement, presentation: QuickEntryMode) {
-    if (presentation === 'standalone-hud') return;
-    return trapModal(node, { active: true, initialFocus: '.qe-title' });
+  function trapQuickEntry(node: HTMLElement, modal: boolean) {
+    if (!modal) return;
+    // Keep one registration and return target when the modal switches to a sheet.
+    const { destroy } = trapModal(node, { active: true, initialFocus: '.qe-title' });
+    return { destroy };
   }
 
   $effect(() => {
@@ -915,7 +917,7 @@
 
 <svelte:window onkeydown={onWindowKeydown} />
 
-{#snippet cardBody()}
+{#snippet cardBody(modal: boolean)}
   <div
     bind:this={cardEl}
     class="qe-card"
@@ -923,11 +925,11 @@
     class:qe-mode-sheet={mode === 'mobile-sheet'}
     role="dialog"
     aria-label="Quick Entry"
-    aria-modal={mode === 'modal' || mode === 'mobile-sheet' ? 'true' : undefined}
+    aria-modal={modal ? 'true' : undefined}
     data-testid="qe-card"
     data-qe-mode={mode}
     tabindex="-1"
-    use:trapQuickEntry={mode}
+    use:trapQuickEntry={modal}
     onkeydown={onCardKeydown}
   >
     {#if mode === 'mobile-sheet'}
@@ -1364,25 +1366,18 @@
   />
 {/snippet}
 
-{#if mode === 'modal'}
+{#if mode !== 'standalone-hud'}
   <div
-    class="qe-backdrop"
+    class:qe-backdrop={mode === 'modal'}
+    class:qe-sheet-backdrop={mode === 'mobile-sheet'}
     style:z-index={modalZIndex}
     data-testid="qe-backdrop"
     role="presentation"
   >
-    {@render cardBody()}
-  </div>
-{:else if mode === 'mobile-sheet'}
-  <div
-    class="qe-sheet-backdrop"
-    data-testid="qe-backdrop"
-    role="presentation"
-  >
-    {@render cardBody()}
+    {@render cardBody(true)}
   </div>
 {:else}
-  {@render cardBody()}
+  {@render cardBody(false)}
 {/if}
 
 <style>
@@ -1417,29 +1412,27 @@
     }
   }
 
-  .qe-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--z-modal);
-    display: grid;
-    place-items: center;
-    padding: 20px 16px 10vh;
-    background: var(--scrim);
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
-    animation: qe-fade-in 120ms ease-out;
-  }
-
+  .qe-backdrop,
   .qe-sheet-backdrop {
     position: fixed;
     inset: 0;
     z-index: var(--z-modal);
-    display: flex;
-    align-items: flex-end;
-    justify-content: center;
     background: var(--scrim);
     backdrop-filter: blur(4px);
     -webkit-backdrop-filter: blur(4px);
+  }
+
+  .qe-backdrop {
+    display: grid;
+    place-items: center;
+    padding: 20px 16px 10vh;
+    animation: qe-fade-in 120ms ease-out;
+  }
+
+  .qe-sheet-backdrop {
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
     animation: qe-fade-in 140ms ease-out;
   }
 
@@ -1927,20 +1920,24 @@
     white-space: nowrap;
   }
 
-  .qe-next-btn {
+  .qe-next-btn,
+  .qe-save-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     height: 31px;
-    padding: 0 9px 0 12px;
     border-radius: 8px;
+    white-space: nowrap;
+  }
+
+  .qe-next-btn {
+    padding: 0 9px 0 12px;
     font-size: 12px;
     font-weight: 560;
     color: var(--ink-soft);
     background: var(--card);
     border: 1px solid var(--card-border);
-    white-space: nowrap;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
     transition:
       border-color 120ms ease,
       color 120ms ease,
@@ -1967,19 +1964,12 @@
   }
 
   .qe-save-btn {
-    height: 31px;
     padding: 0 11px 0 15px;
-    border-radius: 8px;
     font-size: 12.5px;
     font-weight: 620;
     background: var(--accent);
     color: var(--accent-ink);
-    white-space: nowrap;
     box-shadow: 0 1px 2px rgba(15, 23, 42, 0.14);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
     transition:
       background-color 120ms ease,
       opacity 120ms ease;

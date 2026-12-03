@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from '../../lib/icons/Icon.svelte';
+  import Button from '../../lib/ui/Button.svelte';
   import { createFocusTrap } from '../../lib/ui/focusTrap';
   import { getSurfaceStackSize } from '../../lib/ui/surfaceStack';
 
@@ -105,8 +106,8 @@
     </div>
 
     <div class="welcome-actions">
-      <button
-        type="button"
+      <Button
+        variant="primary"
         class="welcome-btn is-primary"
         data-testid="first-run-sign-in"
         onclick={handleSignIn}
@@ -118,10 +119,9 @@
           <span class="welcome-btn-label">Sign in to server</span>
           <span class="welcome-btn-hint">Sync devices and collaborate with others</span>
         </span>
-      </button>
+      </Button>
 
-      <button
-        type="button"
+      <Button
         class="welcome-btn is-secondary"
         data-testid="first-run-continue-local"
         onclick={handleContinueLocally}
@@ -133,7 +133,7 @@
           <span class="welcome-btn-label">Continue locally</span>
           <span class="welcome-btn-hint">Keep everything on this device — connect anytime</span>
         </span>
-      </button>
+      </Button>
     </div>
   </div>
 {/if}
@@ -234,43 +234,32 @@
     gap: 8px;
   }
 
-  .welcome-btn {
+  .welcome-actions :global(.welcome-btn) {
     width: 100%;
     min-height: 46px;
     padding: 8px 12px;
     border-radius: 10px;
-    display: flex;
-    align-items: center;
+    justify-content: flex-start;
     gap: 10px;
     text-align: left;
-    cursor: pointer;
-    transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+    font-weight: inherit;
   }
 
-  .welcome-btn:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
+  .welcome-actions :global(.welcome-btn.is-primary) {
+    --button-hover: var(--accent);
   }
 
-  .welcome-btn.is-primary {
-    border: 1px solid transparent;
-    background: var(--accent);
-    color: var(--accent-ink);
-  }
-
-  .welcome-btn.is-primary:hover:not(:disabled) {
-    background: var(--accent);
+  .welcome-actions :global(.welcome-btn.is-primary:hover:not(:disabled)) {
     filter: brightness(0.95);
   }
 
-  .welcome-btn.is-secondary {
-    border: 1px solid var(--line);
-    background: var(--paper);
-    color: var(--ink);
+  .welcome-actions :global(.welcome-btn.is-secondary) {
+    --button-hover: var(--row-hover);
+    border-color: var(--line);
   }
 
-  .welcome-btn.is-secondary:hover {
-    background: var(--row-hover);
+  .welcome-actions :global(.welcome-btn.is-secondary:where(:not(:hover))) {
+    background: var(--paper);
   }
 
   .welcome-btn-ico {
@@ -283,16 +272,16 @@
     flex: none;
   }
 
-  .welcome-btn.is-primary .welcome-btn-ico {
+  :global(.welcome-btn.is-primary) .welcome-btn-ico {
     background: rgba(255, 255, 255, 0.16);
     color: var(--accent-ink);
   }
 
-  :global([data-theme='graphite']) .welcome-btn.is-primary .welcome-btn-ico {
+  :global([data-theme='graphite'] .welcome-btn.is-primary) .welcome-btn-ico {
     background: rgba(11, 18, 32, 0.14);
   }
 
-  .welcome-btn.is-secondary .welcome-btn-ico {
+  :global(.welcome-btn.is-secondary) .welcome-btn-ico {
     background: var(--input);
     color: var(--muted);
   }
@@ -315,15 +304,15 @@
     line-height: 1.32;
   }
 
-  .welcome-btn.is-primary .welcome-btn-hint {
+  :global(.welcome-btn.is-primary) .welcome-btn-hint {
     color: rgba(255, 255, 255, 0.84);
   }
 
-  :global([data-theme='graphite']) .welcome-btn.is-primary .welcome-btn-hint {
+  :global([data-theme='graphite'] .welcome-btn.is-primary) .welcome-btn-hint {
     color: rgba(11, 18, 32, 0.82);
   }
 
-  .welcome-btn.is-secondary .welcome-btn-hint {
+  :global(.welcome-btn.is-secondary) .welcome-btn-hint {
     color: var(--muted);
   }
 
