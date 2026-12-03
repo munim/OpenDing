@@ -350,6 +350,10 @@
 
   const todayIso = $derived(localTodayIso());
   const activeRoute = $derived(viewRouter.current);
+  const workspaceViewKey = $derived(
+    inviteToken ? `invite:${inviteToken}` : shortcutsHubOpen ? 'shortcuts'
+      : initialHydrated && tagManagerOpen ? 'tags' : viewRouter.currentKey,
+  );
 
   const projectById = $derived(
     Object.fromEntries(allProjects.map((p) => [p.id, p])) as Record<string, Project>,
@@ -3458,7 +3462,7 @@
     preferencesOpen = false;
   }
 
-  function dismissLoadingEditorOnEscape(_node: HTMLLIElement) {
+  function dismissTaskEditorOnEscape(_node: HTMLLIElement) {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !event.defaultPrevented && getSurfaceStackSize() === 0) {
         event.preventDefault();
@@ -3467,6 +3471,18 @@
     };
     window.addEventListener('keydown', onKeyDown);
     return { destroy: () => window.removeEventListener('keydown', onKeyDown) };
+  }
+
+  // Only watch navigation while the workspace fallback is mounted, so healthy views keep their state.
+  function resetFailedWorkspaceOnNavigation(
+    _node: HTMLElement,
+    initial: { key: string; reset: () => void },
+  ) {
+    return {
+      update(next: typeof initial) {
+        if (next.key !== initial.key) next.reset();
+      },
+    };
   }
 
   function reportRenderError(error: unknown): void {
@@ -4702,9 +4718,15 @@
 {/snippet}
 
 {#snippet loadingTaskEditor()}
-  <li class="chunk-loading" use:dismissLoadingEditorOnEscape>
+  <li class="chunk-loading" use:dismissTaskEditorOnEscape>
     <span role="status">Loading editor…</span>
     <button type="button" onclick={cancelEditingTask}>Cancel</button>
+  </li>
+{/snippet}
+
+{#snippet failedTaskEditor(error: unknown, reset: () => void)}
+  <li class="chunk-loading" use:dismissTaskEditorOnEscape>
+    {@render renderFailure(error, reset, cancelEditingTask)}
   </li>
 {/snippet}
 
@@ -4766,6 +4788,7 @@
     : null}
   {#if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
     {@const capturedTaskId = ctx.task.id}
+    <svelte:boundary failed={failedTaskEditor} onerror={reportRenderError}>
     {#await import('./features/task-editor/TaskEditorCard.svelte')}
       {@render loadingTaskEditor()}
     {:then { default: TaskEditorCard }}
@@ -4817,6 +4840,7 @@
       checklistSlot={checklistSlot ?? defaultChecklistSlot}
     />
     {/await}
+    </svelte:boundary>
   {:else}
     <EditorTaskRow
       context={ctx}
@@ -4864,6 +4888,7 @@
     {@render defaultTaskRow(ctx)}
   {:else if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
     {@const capturedTaskId = ctx.task.id}
+    <svelte:boundary failed={failedTaskEditor} onerror={reportRenderError}>
     {#await import('./features/mobile-interactions/MobileTaskEditor.svelte')}
       {@render loadingTaskEditor()}
     {:then { default: MobileTaskEditor }}
@@ -4905,6 +4930,7 @@
       checklistSlot={checklistSlot ?? defaultChecklistSlot}
     />
     {/await}
+    </svelte:boundary>
   {:else}
     <MobileTaskRow
       context={ctx}
@@ -5494,7 +5520,13 @@
           {/await}
         {/if}
         {#snippet failed(error, reset)}
-          {@render renderFailure(error, reset)}
+          <div use:resetFailedWorkspaceOnNavigation={{ key: workspaceViewKey, reset }}>
+            {@render renderFailure(
+              error, reset,
+              inviteToken ? dismissInviteView : shortcutsHubOpen ? () => (shortcutsHubOpen = false)
+                : tagManagerOpen ? () => (tagManagerOpen = false) : undefined,
+            )}
+          </div>
         {/snippet}
         </svelte:boundary>
       </div>

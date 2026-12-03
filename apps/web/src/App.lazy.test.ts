@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { createRawSnippet, tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
@@ -6,13 +6,53 @@ import { viewRouter } from './features/views/router.svelte';
 import { createEmptySnapshot, type EngineClient, type Task, type ViewSnapshot } from './lib/engine/client';
 import { viewport } from './lib/ui/viewport.svelte';
 
-const faults = vi.hoisted(() => ({ sharing: false }));
+const faults = vi.hoisted(() => ({ sharing: false, invite: false, editor: false, importWizard: false }));
 vi.mock(import('./features/sharing/ShareSheet.svelte'), async (importOriginal) => {
   const { default: ShareSheet } = await importOriginal();
   return {
     default: (...args: Parameters<typeof ShareSheet>) => {
       if (faults.sharing) throw new Error('share render failed');
       return ShareSheet(...args);
+    },
+  };
+});
+
+vi.mock(import('./features/sharing/InviteAcceptView.svelte'), async (importOriginal) => {
+  const { default: InviteAcceptView } = await importOriginal();
+  return {
+    default: (...args: Parameters<typeof InviteAcceptView>) => {
+      if (faults.invite) throw new Error('invite render failed');
+      return InviteAcceptView(...args);
+    },
+  };
+});
+
+vi.mock(import('./features/task-editor/TaskEditorCard.svelte'), async (importOriginal) => {
+  const { default: TaskEditorCard } = await importOriginal();
+  return {
+    default: (...args: Parameters<typeof TaskEditorCard>) => {
+      if (faults.editor) throw new Error('editor render failed');
+      return TaskEditorCard(...args);
+    },
+  };
+});
+
+vi.mock(import('./features/mobile-interactions/MobileTaskEditor.svelte'), async (importOriginal) => {
+  const { default: MobileTaskEditor } = await importOriginal();
+  return {
+    default: (...args: Parameters<typeof MobileTaskEditor>) => {
+      if (faults.editor) throw new Error('editor render failed');
+      return MobileTaskEditor(...args);
+    },
+  };
+});
+
+vi.mock(import('./features/import-export/ImportWizard.svelte'), async (importOriginal) => {
+  const { default: ImportWizard } = await importOriginal();
+  return {
+    default: (...args: Parameters<typeof ImportWizard>) => {
+      if (faults.importWizard) throw new Error('import render failed');
+      return ImportWizard(...args);
     },
   };
 });
@@ -83,6 +123,9 @@ afterEach(() => {
   window.history.replaceState({}, '', '/');
   viewRouter.reset();
   faults.sharing = false;
+  faults.invite = false;
+  faults.editor = false;
+  faults.importWizard = false;
   vi.restoreAllMocks();
 });
 
@@ -111,6 +154,18 @@ describe('lazy workspace surfaces', () => {
     expect(await screen.findByTestId('invite-accept-view')).toBeVisible();
     expect(screen.getByTestId('invite-token-preview')).toHaveTextContent('sample-token');
     expect(screen.getByTestId('auth-screen')).toBeVisible();
+  });
+
+  it('dismisses a failed invitation and returns to the workspace', async () => {
+    window.history.replaceState({}, '', '/invite/sample-token');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    faults.invite = true;
+    render(App, { props: fakeBoot() });
+    const recovery = await screen.findByTestId('render-recovery');
+    expect(within(recovery).getByRole('textbox', { name: 'Error detail' })).toHaveValue('invite render failed');
+    await fireEvent.click(within(recovery).getByRole('button', { name: 'Close' }));
+    expect(await screen.findByTestId('today-view')).toBeVisible();
+    expect(window.location.pathname).toBe('/');
   });
 
   it('only applies the newest overlapping subscribed refresh, including view counts', async () => {
@@ -152,6 +207,82 @@ describe('lazy workspace surfaces', () => {
     fail = false;
     await fireEvent.click(screen.getByRole('button', { name: 'Reload view' }));
     expect(await screen.findByText('Recovered row')).toBeVisible();
+  });
+
+  it('leaves a failed view via Shortcuts, Tags, or a different route without reloading', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const taskRow = createRawSnippet(() => ({ render: () => { throw new Error('inbox render failed'); } }));
+    render(App, { props: { ...fakeBoot(), taskRow } });
+    expect(await screen.findByTestId('render-recovery')).toBeVisible();
+
+    await fireEvent.keyDown(window, { key: '?' });
+    expect(await screen.findByTestId('shortcuts-hub')).toBeVisible();
+    await escape();
+    expect(await screen.findByTestId('render-recovery')).toBeVisible();
+
+    await fireEvent.click(screen.getByTestId('manage-tags-trigger'));
+    expect(await screen.findByTestId('tag-manager-view')).toBeVisible();
+    await escape();
+    expect(await screen.findByTestId('render-recovery')).toBeVisible();
+
+    await fireEvent.click(screen.getByTestId('nav-today'));
+    expect(await screen.findByTestId('today-view')).toBeVisible();
+    expect(screen.queryByTestId('render-recovery')).not.toBeInTheDocument();
+  });
+
+  it.each([1360, 390])('dismisses a failed editor without remounting the view at width %i', async (width) => {
+    viewport.setForTest(width);
+    viewRouter.reset({ kind: 'inbox' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    faults.editor = true;
+    render(App, { props: fakeBoot() });
+    const inbox = await screen.findByTestId('inbox-view');
+    if (width === 390) {
+      await fireEvent.keyDown(await screen.findByTestId('mobile-edit-task'), { key: 'Enter' });
+    } else {
+      await fireEvent.dblClick(await screen.findByTestId('engine-task-row'));
+    }
+    const recovery = await screen.findByTestId('render-recovery');
+    expect(inbox).toContainElement(recovery);
+    await fireEvent.click(within(recovery).getByRole('button', { name: 'Close' }));
+    expect(await screen.findByText('Initial todo')).toBeVisible();
+    expect(screen.getByTestId('inbox-view')).toBe(inbox);
+    expect(screen.queryByTestId('render-recovery')).not.toBeInTheDocument();
+  });
+
+  it('retries a failed Preferences section without losing search, category, or backup preview', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    render(App, { props: fakeBoot() });
+    const isMac = /mac|iphone|ipad|ipod/i.test(navigator.platform);
+    await fireEvent.keyDown(window, { key: ',', metaKey: isMac, ctrlKey: !isMac });
+    const dialog = await screen.findByTestId('preferences-view');
+    await fireEvent.click(screen.getByTestId('pref-cat-data'));
+    expect(await screen.findByTestId('import-wizard')).toBeVisible();
+
+    const content = JSON.stringify(snapshotWithTitle('Backup task'));
+    const file = new File([content], 'backup.json', { type: 'application/json' });
+    Object.defineProperty(file, 'text', { value: async () => content });
+    await fireEvent.change(screen.getByTestId('pref-import-input'), { target: { files: [file] } });
+    expect(await screen.findByTestId('pref-import-preview')).toHaveTextContent('backup.json');
+
+    faults.importWizard = true;
+    const search = screen.getByRole('searchbox', { name: 'Search settings' });
+    await fireEvent.input(search, { target: { value: 'import' } });
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    const backupPreview = screen.getByTestId('pref-import-preview');
+    expect(dialog).toContainElement(retry);
+    expect(search).toHaveValue('import');
+    expect(backupPreview).toBeVisible();
+
+    faults.importWizard = false;
+    await fireEvent.click(retry);
+    expect(await screen.findByTestId('import-wizard')).toBeVisible();
+    expect(screen.getByTestId('preferences-view')).toBe(dialog);
+    expect(screen.getByTestId('pref-import-preview')).toBe(backupPreview);
+    expect(search).toHaveValue('import');
+    await fireEvent.click(screen.getByTestId('preferences-search-clear'));
+    expect(screen.getByTestId('pref-cat-data')).toHaveAttribute('aria-selected', 'true');
   });
 
   it('isolates a broken lazy overlay and retries it without remounting the workspace', async () => {

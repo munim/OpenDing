@@ -51,6 +51,10 @@
     email: () => import('../integrations/EmailSettings.svelte'),
   } satisfies Record<IntegrationKey, () => Promise<unknown>>;
 
+  function reportSettingsError(error: unknown): void {
+    console.error('OpenDing settings section failed to render', error);
+  }
+
   export interface IntegrationStatusOverride {
     label: string;
     tone?: StatusPillTone;
@@ -774,6 +778,13 @@
   <p class="loading-settings" role="status">Loading settings…</p>
 {/snippet}
 
+{#snippet failedSettings(_error: unknown, retry: () => void)}
+  <div class="loading-settings" role="alert">
+    <p>Could not load this settings section.</p>
+    <button type="button" class="pref-secondary-btn" onclick={retry}>Retry</button>
+  </div>
+{/snippet}
+
 {#snippet integrationItem(key: IntegrationKey)}
   {@const meta = INTEGRATION_BY_KEY[key]}
   {@const status = getIntegrationStatus(key)}
@@ -787,11 +798,13 @@
     expanded={expandedIntegrations[key]}
     onToggle={() => toggleIntegration(key)}
   >
-    {#await integrationModules[key]()}
-      {@render loadingSettings()}
-    {:then { default: IntegrationSettings }}
-      <IntegrationSettings store={authStore} />
-    {/await}
+    <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+      {#await integrationModules[key]()}
+        {@render loadingSettings()}
+      {:then { default: IntegrationSettings }}
+        <IntegrationSettings store={authStore} />
+      {/await}
+    </svelte:boundary>
   </IntegrationRow>
 {/snippet}
 
@@ -818,11 +831,13 @@
     </div>
   {:else if sectionId === 'push'}
     <div class="pref-group embedded-section">
-      {#await import('../push/PushNotificationsSettings.svelte')}
-        {@render loadingSettings()}
-      {:then { default: PushNotificationsSettings }}
-        <PushNotificationsSettings store={authStore} />
-      {/await}
+      <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+        {#await import('../push/PushNotificationsSettings.svelte')}
+          {@render loadingSettings()}
+        {:then { default: PushNotificationsSettings }}
+          <PushNotificationsSettings store={authStore} />
+        {/await}
+      </svelte:boundary>
     </div>
   {:else if sectionId === 'calendar'}
     <div class="pref-group">
@@ -844,29 +859,35 @@
     {@render backupsGroup()}
   {:else if sectionId === 'import'}
     <div class="pref-group embedded-section">
-      {#await import('../import-export/ImportWizard.svelte')}
-        {@render loadingSettings()}
-      {:then { default: ImportWizard }}
-        <ImportWizard {engineClient} {todayIso} {onImported} />
-      {/await}
+      <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+        {#await import('../import-export/ImportWizard.svelte')}
+          {@render loadingSettings()}
+        {:then { default: ImportWizard }}
+          <ImportWizard {engineClient} {todayIso} {onImported} />
+        {/await}
+      </svelte:boundary>
     </div>
   {:else if sectionId === 'offline'}
     {@render offlineGroup()}
   {:else if sectionId === 'desktop-hotkeys' && showHotkeysSection}
     <div class="pref-group embedded-section">
-      {#await import('./DesktopHotkeySettings.svelte')}
-        {@render loadingSettings()}
-      {:then { default: DesktopHotkeySettings }}
-        <DesktopHotkeySettings forceVisible={showHotkeysSection} />
-      {/await}
+      <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+        {#await import('./DesktopHotkeySettings.svelte')}
+          {@render loadingSettings()}
+        {:then { default: DesktopHotkeySettings }}
+          <DesktopHotkeySettings forceVisible={showHotkeysSection} />
+        {/await}
+      </svelte:boundary>
     </div>
   {:else if sectionId === 'desktop-updater' && showUpdaterSection}
     <div class="pref-group embedded-section">
-      {#await import('./DesktopUpdaterSettings.svelte')}
-        {@render loadingSettings()}
-      {:then { default: DesktopUpdaterSettings }}
-        <DesktopUpdaterSettings forceVisible={showUpdaterSection} />
-      {/await}
+      <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+        {#await import('./DesktopUpdaterSettings.svelte')}
+          {@render loadingSettings()}
+        {:then { default: DesktopUpdaterSettings }}
+          <DesktopUpdaterSettings forceVisible={showUpdaterSection} />
+        {/await}
+      </svelte:boundary>
     </div>
   {/if}
 {/snippet}
