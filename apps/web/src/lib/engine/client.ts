@@ -142,6 +142,38 @@ export interface Snapshot {
   heading_trash_links?: Record<string, string[]>;
 }
 
+/** Tag field clock shared with the v1 sync snapshot response. */
+export interface TagFieldStamp {
+  timestamp_ms: number;
+  logical: number;
+  node_id: number;
+  actor_id: string;
+  op_id: string;
+}
+
+export interface TagSyncMetadata {
+  owner_id: string;
+  deletion_clocks: Record<string, TagFieldStamp>;
+  parent_clocks: Record<string, TagFieldStamp>;
+  parent_sources: Record<string, string | null>;
+}
+
+/** Internal WASM/IndexedDB state, not the user-facing backup format. */
+export interface StoredSnapshot extends Snapshot {
+  tag_state_v1?: TagSyncMetadata | null;
+}
+
+/** Internal snapshot installation request. Never written to IndexedDB or exported. */
+export interface SyncSnapshotInstall extends StoredSnapshot {
+  sync_replay_v1: { pending: OpLogEntry[]; today: string };
+}
+
+export function publicSnapshot(snapshot: StoredSnapshot): Snapshot {
+  if (!('tag_state_v1' in snapshot)) return snapshot;
+  const { tag_state_v1: _tagState, ...plain } = snapshot;
+  return plain;
+}
+
 export function createEmptySnapshot(): Snapshot {
   return {
     tasks: [],
@@ -440,6 +472,7 @@ export interface EntityDeltas {
   deleted_order_keys: string[];
   upserted_heading_trash_links?: HeadingTrashLinkRecord[];
   deleted_heading_trash_link_ids?: string[];
+  tag_state_v1?: TagSyncMetadata;
 }
 
 export interface DispatchResult {

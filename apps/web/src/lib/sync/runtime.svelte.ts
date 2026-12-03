@@ -1,11 +1,15 @@
 import { SvelteSet } from 'svelte/reactivity';
-import type {
-  DispatchOptions,
-  DispatchResult,
-  DomainAction,
-  EngineClient,
-  EngineEvent,
-  Snapshot,
+import {
+  localTodayIso,
+  type DispatchOptions,
+  type DispatchResult,
+  type DomainAction,
+  type EngineClient,
+  type EngineEvent,
+  type Snapshot,
+  type StoredSnapshot,
+  type SyncSnapshotInstall,
+  type TagSyncMetadata,
 } from '../engine/client';
 import { computeBackoffMs, type BackoffOptions } from './backoff';
 import { SyncOutbox, type SyncOutboxOptions } from './outbox';
@@ -22,6 +26,7 @@ import {
   evictRevokedScope,
   isActivelyTyping,
   reconcileSnapshotWithOutbox,
+  serverSnapshotToCoreSnapshot,
 } from './reconcile';
 import {
   SyncAuthError,
@@ -66,6 +71,7 @@ export interface SyncRuntimeOptions {
 }
 
 const APPLIED_OP_CACHE_LIMIT = 5_000;
+type TagAwareSnapshot = SyncSnapshotResponse & { tag_sync?: TagSyncMetadata };
 
 export class SyncRuntime {
   status = $state<SyncState>({ kind: 'local_only' });
@@ -103,6 +109,8 @@ export class SyncRuntime {
   private configGeneration = 0;
   private bootstrapped = false;
   private forceSnapshot = false;
+  private lastRemoteScope: string | null = null;
+  private readonly resolvedTagDeletes = new SvelteSet<string>();
   private suppressEngineNotifications = false;
   private syncInFlight: Promise<void> | null = null;
   private syncLockTail = Promise.resolve();
@@ -266,7 +274,8 @@ export class SyncRuntime {
         this.rememberAppliedOp(result.op.meta.op_id);
 
         // A dispatch already committed locally must finish enqueueing during shutdown.
-        if (config && gen === this.configGeneration) {
+        // Native Desktop handles DeleteTag through its own durable sync worker.
+        if (config && gen === this.configGeneration && (result.op.action.type !== 'delete_tag' || transformSnapshotJson)) {
           try {
             await this.outbox.enqueue({
               op_id: result.op.meta.op_id,
@@ -379,6 +388,7 @@ export class SyncRuntime {
     this.configGeneration += 1;
     const gen = this.configGeneration;
     this.clearTimers();
+    this.resolvedTagDeletes.clear();
 
     if (this.remoteConfig !== null) {
       this.presence.endEditing();
@@ -410,6 +420,10 @@ export class SyncRuntime {
     this.presence.reset();
     this.remoteConfig = config;
     this.remoteConfigured = true;
+    const scope = JSON.stringify([config.baseUrl, config.userId]);
+    this.forceSnapshot = Boolean(this.rawEngine?.transformSnapshotJson) &&
+      this.lastRemoteScope !== null && this.lastRemoteScope !== scope;
+    this.lastRemoteScope = scope;
     this.retryAttempt = 0;
     this.deferredRemoteOps = [];
     this.deferredLatestSeq = 0;
@@ -586,25 +600,38 @@ export class SyncRuntime {
       lastSyncedAt: this.lastSyncedAt,
     };
 
-    // Fresh bootstrap if we have never fetched a snapshot or an explicit resync was requested.
-    if (this.forceSnapshot || (!this.bootstrapped && this.cursor === 0)) {
-      await this.bootstrapFromSnapshot(config, gen);
+    // Capability is pass-local. A persisted clock or a positive response from a
+    // previous pass cannot authorize a delete after a downgrade/account switch.
+    let tagOwner: string | undefined;
+    if (this.forceSnapshot || (!this.bootstrapped && this.cursor === 0 && !this.deferredRefreshPending)) {
+      tagOwner = await this.bootstrapFromSnapshot(config, gen);
       if (this.isStale(gen, config)) return;
       this.forceSnapshot = false;
+    } else if (!this.deferredRefreshPending && (await this.outbox.getAll()).some((op) =>
+      op.action.type === 'delete_tag' && (!config.userId || config.userId === op.actor_id),
+    )) {
+      if (this.isStale(gen, config)) return;
+      try {
+        tagOwner = await this.bootstrapFromSnapshot(config, gen, false);
+      } catch (err) {
+        // A failed optional probe must not block compatible writes.
+        if (err instanceof SyncAuthError) throw err;
+      }
     }
+    if (this.isStale(gen, config)) return;
 
     // 1. Flush durable outbox in <=200-op batches.
-    await this.flushOutbox(config, gen);
+    await this.flushOutbox(config, gen, tagOwner);
     if (this.isStale(gen, config)) return;
 
     // 2. Paginated pull since cursor (handling 410 Gone transparently while preserving outbox).
-    await this.pullDeltasWithRecovery(config, gen);
+    const recoveredTagOwner = await this.pullDeltasWithRecovery(config, gen);
     if (this.isStale(gen, config)) return;
 
     // 3. If a 410 recovery or merge re-queued pending ops, ensure they are flushed.
     if ((await this.outbox.count()) > 0) {
       if (this.isStale(gen, config)) return;
-      await this.flushOutbox(config, gen);
+      await this.flushOutbox(config, gen, recoveredTagOwner);
       if (this.isStale(gen, config)) return;
     }
 
@@ -626,9 +653,19 @@ export class SyncRuntime {
     }
   }
 
-  private async bootstrapFromSnapshot(config: RemoteSyncConfig, gen: number): Promise<void> {
-    const serverSnapshot = await this.http.fetchSnapshot(config);
+  private async bootstrapFromSnapshot(
+    config: RemoteSyncConfig,
+    gen: number,
+    required = true,
+  ): Promise<string | undefined> {
+    const serverSnapshot: TagAwareSnapshot = await this.http.fetchSnapshot(config);
     if (this.isStale(gen, config)) return;
+    const owner = serverSnapshot.tag_sync?.owner_id;
+    if (owner && config.userId && owner !== config.userId) {
+      throw new SyncHttpError(409, 'Sync snapshot belongs to a different account');
+    }
+    if (!required && !owner) return;
+    let tagOwner: string | undefined;
     if (this.rawEngine) {
       if (isActivelyTyping(this.getDoc())) {
         // Defer replacing snapshot AND persisting cursor until active text input loses focus
@@ -640,7 +677,7 @@ export class SyncRuntime {
         return;
       }
 
-      await this.applyServerSnapshot(serverSnapshot, config, gen);
+      tagOwner = await this.applyServerSnapshot(serverSnapshot, config, gen);
       if (this.isStale(gen, config)) return;
       this.emitSnapshotRefreshed();
       if (this.isStale(gen, config)) return;
@@ -655,6 +692,7 @@ export class SyncRuntime {
     if (this.isStale(gen, config)) return;
     this.cursor = this.outbox.getCursor();
     this.bootstrapped = true;
+    return tagOwner;
   }
 
   private withLocalWriteLock<T>(apply: () => Promise<T>): Promise<T> {
@@ -677,23 +715,66 @@ export class SyncRuntime {
     });
   }
 
-  private async applyServerSnapshot(snapshot: SyncSnapshotResponse, config: RemoteSyncConfig, gen: number): Promise<void> {
-    await this.withLocalWriteLock(async () => {
+  private applyServerSnapshot(snapshot: TagAwareSnapshot, config: RemoteSyncConfig, gen: number): Promise<string | undefined> {
+    return this.withLocalWriteLock(async () => {
       if (this.isStale(gen, config)) return;
       const pending = await this.outbox.getAll();
       const engine = this.rawEngine;
       if (!engine || this.isStale(gen, config)) return;
-      await this.withSuppressedEngineNotifications(() =>
-        reconcileSnapshotWithOutbox(engine, snapshot, pending, this.getAppliedOpSetAdapter()),
-      );
+      const metadata = snapshot.tag_sync;
+      const owner = metadata?.owner_id ?? config.userId ?? engine.getUserId();
+      const resolvedIds = new SvelteSet(pending.filter((op) =>
+        metadata && op.actor_id === owner && this.resolvedTagDeletes.has(op.op_id),
+      ).map((op) => op.op_id));
+      const overlay = pending.filter((op) => op.action.type !== 'delete_tag' || (
+        op.actor_id === owner && !resolvedIds.has(op.op_id)
+      ));
+      return this.withSuppressedEngineNotifications(async () => {
+        if (!engine.transformSnapshotJson) {
+          await reconcileSnapshotWithOutbox(engine, snapshot, overlay.filter((op) => op.action.type !== 'delete_tag'), this.getAppliedOpSetAdapter());
+          return;
+        }
+        await engine.transformSnapshotJson((payload) => {
+          if (this.isStale(gen, config)) throw new Error('Sync configuration changed during snapshot installation');
+          const previous = JSON.parse(payload) as StoredSnapshot;
+          const install: SyncSnapshotInstall = {
+            ...serverSnapshotToCoreSnapshot(snapshot),
+            // Legacy servers cannot supply tombstones. Retain the same owner's existing
+            // projection when recovering a cursor; never carry it across owners.
+            tag_state_v1: metadata ?? (previous.tag_state_v1?.owner_id === owner ? previous.tag_state_v1 : null),
+            sync_replay_v1: {
+              today: localTodayIso(),
+              pending: overlay.map(({ action, actor_id, actor_type, op_id, timestamp_ms }) => ({
+                action,
+                meta: { actor_id, actor_type, op_id, timestamp_ms },
+                synced: false,
+              })),
+            },
+          };
+          return JSON.stringify(install);
+        });
+        if (this.isStale(gen, config)) return;
+        for (const op of overlay) this.rememberAppliedOp(op.op_id);
+        if (resolvedIds.size > 0) {
+          // Keep the delete retryable across crashes until authoritative state is durable,
+          // regardless of whether the server accepted or rejected the optimistic delete.
+          await this.outbox.removeByOpIds([...resolvedIds]);
+          for (const id of resolvedIds) this.resolvedTagDeletes.delete(id);
+        }
+        return metadata?.owner_id;
+      });
     });
   }
 
-  private async flushOutbox(config: RemoteSyncConfig, gen: number): Promise<void> {
+  private async flushOutbox(config: RemoteSyncConfig, gen: number, tagOwner?: string): Promise<void> {
     while (true) {
       if (this.isStale(gen, config)) return;
-      const batch = await this.outbox.peekBatch(MAX_CLIENT_PUSH_BATCH);
-      if (this.isStale(gen, config) || batch.length === 0) break;
+      const pending = await this.outbox.getAll();
+      if (this.isStale(gen, config)) return;
+      const batch = pending.filter((op) => op.action.type !== 'delete_tag' || (
+        op.actor_id === tagOwner && !this.resolvedTagDeletes.has(op.op_id)
+      )).slice(0, MAX_CLIENT_PUSH_BATCH);
+      if (batch.length === 0) break;
 
       const resp = await this.http.pushOps(config, {
         protocol_version: PROTOCOL_VERSION,
@@ -702,18 +783,16 @@ export class SyncRuntime {
       });
       if (this.isStale(gen, config)) return;
 
-      await this.processPushResponse(batch, resp, config, gen);
+      const deleteResolved = await this.processPushResponse(batch, resp, config, gen);
       if (this.isStale(gen, config)) return;
-      const pending = await this.outbox.count();
-      if (this.isStale(gen, config)) return;
-      this.pendingOps = pending;
-
-      // Safety guard against misbehaving server that acknowledges zero ops from batch.
-      const remaining = await this.outbox.peekBatch(1);
-      if (this.isStale(gen, config)) return;
-      if (remaining.length > 0 && remaining[0].op_id === batch[0].op_id) {
-        throw new SyncHttpError(500, 'Server did not acknowledge pushed operation batch');
+      if (deleteResolved) {
+        // v1 pull/live intentionally never carry DeleteTag. Fetch the resulting snapshot.
+        tagOwner = await this.bootstrapFromSnapshot(config, gen, false);
+        if (this.isStale(gen, config)) return;
       }
+      const pendingCount = await this.outbox.count();
+      if (this.isStale(gen, config)) return;
+      this.pendingOps = pendingCount;
     }
   }
 
@@ -722,7 +801,7 @@ export class SyncRuntime {
     resp: PushResponse,
     config: RemoteSyncConfig,
     gen: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const byOpId: Record<string, OpEnvelope> = Object.create(null) as Record<string, OpEnvelope>;
     for (const env of batch) {
       byOpId[env.op_id] = env;
@@ -778,17 +857,29 @@ export class SyncRuntime {
     const rejectedList = Object.values(rejectedMap);
     if (rejectedList.length > 0) {
       const rejectedOps = await this.outbox.addRejectedOps(rejectedList);
-      if (this.isStale(gen, config)) return;
+      if (this.isStale(gen, config)) return false;
       this.rejectedOps = rejectedOps;
     }
 
-    const removableIds = Object.keys(removableMap);
-    if (removableIds.length > 0) {
-      await this.outbox.removeByOpIds(removableIds);
+    const acknowledged = batch.filter((op) => removableMap[op.op_id]);
+    if (acknowledged.length === 0) {
+      throw new SyncHttpError(500, 'Server did not acknowledge pushed operation batch');
     }
+    let deleteResolved = false;
+    const removableIds: string[] = [];
+    for (const op of acknowledged) {
+      if (op.action.type === 'delete_tag') {
+        this.resolvedTagDeletes.add(op.op_id);
+        deleteResolved = true;
+      } else {
+        removableIds.push(op.op_id);
+      }
+    }
+    if (removableIds.length > 0) await this.outbox.removeByOpIds(removableIds);
+    return deleteResolved;
   }
 
-  private async pullDeltasWithRecovery(config: RemoteSyncConfig, gen: number): Promise<void> {
+  private async pullDeltasWithRecovery(config: RemoteSyncConfig, gen: number): Promise<string | undefined> {
     // Keep pagination cursor in memory during pull; only persist durable cursor when ops are applied.
     let since = Math.max(this.cursor, this.deferredLatestSeq);
     let hasMore = true;
@@ -832,13 +923,13 @@ export class SyncRuntime {
       } catch (err) {
         if (this.isStale(gen, config)) return;
         if (err instanceof SyncGoneError) {
-          // 410 Gone: re-bootstrap cleanly via /snapshot while preserving ALL unpushed outbox ops!
-          await this.bootstrapFromSnapshot(config, gen);
-          return;
+          // 410 Gone: re-bootstrap without losing unpushed operations.
+          return this.bootstrapFromSnapshot(config, gen);
         }
         throw err;
       }
     }
+    return undefined;
   }
 
   private async handleRealtimeEvent(event: LiveDeltaEvent): Promise<void> {
@@ -1002,6 +1093,7 @@ export class SyncRuntime {
       await this.advanceCursor(appliedCursor, config, gen);
       if (this.isStale(gen, config)) return;
       this.bootstrapped = true;
+      if ((await this.outbox.count()) > 0 && !this.isStale(gen, config)) this.scheduleDebouncedPush();
       return;
     }
 
@@ -1236,10 +1328,10 @@ export class SyncRuntime {
     this.pendingOps = pendingCount;
   }
 
-  private async withSuppressedEngineNotifications(fn: () => Promise<void>): Promise<void> {
+  private async withSuppressedEngineNotifications<T>(fn: () => Promise<T>): Promise<T> {
     this.suppressEngineNotifications = true;
     try {
-      await fn();
+      return await fn();
     } finally {
       this.suppressEngineNotifications = false;
     }
@@ -1336,6 +1428,8 @@ export class SyncRuntime {
     this.remoteConfig = null;
     this.remoteConfigured = false;
     this.forceSnapshot = false;
+    this.lastRemoteScope = null;
+    this.resolvedTagDeletes.clear();
     this.deferredRemoteOps = [];
     this.deferredLatestSeq = 0;
     this.deferredSnapshot = null;

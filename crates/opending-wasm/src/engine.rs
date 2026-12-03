@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, HashSet};
 use opending_core::reducer::{
     ActionContext, StateMutation, WorkspaceState, apply_action_with_context, apply_undo,
 };
+use opending_core::sync::{FieldStamp, SyncState};
+use opending_core::wire::TagSyncMetadata;
 use opending_core::{
     ActionMetadata, ActorCapabilities, ActorId, ActorType, Area, CalendarDate, ChecklistItem,
     DomainAction, DomainError, ExternalRef, Heading, HeadingId, OpId, OpLogEntry, OrderContext,
@@ -126,6 +128,9 @@ pub struct EntityDeltas {
     /// Heading identifiers whose cascading trash recovery links were cleared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_heading_trash_link_ids: Vec<HeadingId>,
+    /// Updated tag merge state; stored with the entity deltas and op log in one transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_state_v1: Option<TagSyncMetadata>,
 }
 
 /// Structured result returned after a successful `apply_action`.
@@ -262,6 +267,12 @@ impl ImportSummary {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SyncReplay {
+    pending: Vec<OpLogEntry>,
+    today: CalendarDate,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct EngineSnapshotPayload {
     tasks: Vec<Task>,
@@ -278,12 +289,17 @@ struct EngineSnapshotPayload {
     share_grants: Vec<ShareGrant>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag_state_v1: Option<TagSyncMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync_replay_v1: Option<SyncReplay>,
 }
 
 impl EngineSnapshotPayload {
     fn from_snapshot_and_links(
         snapshot: Snapshot,
         heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
+        tag_state_v1: Option<TagSyncMetadata>,
     ) -> Self {
         Self {
             tasks: snapshot.tasks,
@@ -302,10 +318,12 @@ impl EngineSnapshotPayload {
                 .into_iter()
                 .filter(|(_, ids)| !ids.is_empty())
                 .collect(),
+            tag_state_v1,
+            sync_replay_v1: None,
         }
     }
 
-    fn into_workspace(self) -> WorkspaceState {
+    fn into_workspace(self) -> (WorkspaceState, Option<TagSyncMetadata>) {
         let mut workspace = WorkspaceState::from_snapshot(Snapshot {
             tasks: self.tasks,
             user_task_plans: self.user_task_plans,
@@ -325,7 +343,14 @@ impl EngineSnapshotPayload {
             .into_iter()
             .filter(|(_, ids)| !ids.is_empty())
             .collect();
-        workspace
+        if let Some(metadata) = self.tag_state_v1 {
+            let owner = metadata.owner_id;
+            let state = SyncState::from_tag_snapshot(workspace, Some(metadata));
+            let metadata = state.tag_sync_metadata(owner);
+            (state.workspace, Some(metadata))
+        } else {
+            (workspace, None)
+        }
     }
 }
 
@@ -334,6 +359,7 @@ impl EngineSnapshotPayload {
 pub struct EngineCore {
     workspace: WorkspaceState,
     snapshot: Snapshot,
+    tag_state: Option<TagSyncMetadata>,
     default_actor_id: ActorId,
 }
 
@@ -346,11 +372,12 @@ impl EngineCore {
             }
             _ => EngineSnapshotPayload::default(),
         };
-        let workspace = parsed.into_workspace();
+        let (workspace, tag_state) = parsed.into_workspace();
         let snapshot = workspace.to_snapshot();
         Ok(Self {
             workspace,
             snapshot,
+            tag_state,
             default_actor_id: ActorId::new(),
         })
     }
@@ -367,23 +394,46 @@ impl EngineCore {
         &self.workspace.heading_trash_links
     }
 
-    /// Exports the current workspace [`Snapshot`] (plus non-empty `heading_trash_links`) as JSON.
+    /// Exports the workspace with its internal, versioned storage metadata as JSON.
     pub fn export_snapshot_json(&self) -> Result<String, DomainError> {
         let payload = EngineSnapshotPayload::from_snapshot_and_links(
             self.snapshot.clone(),
             self.workspace.heading_trash_links.clone(),
+            self.tag_state.clone(),
         );
         Ok(serde_json::to_string(&payload)?)
     }
 
     /// Replaces the current workspace [`Snapshot`] from a JSON payload.
     pub fn import_snapshot_json(&mut self, payload: &str) -> Result<ImportSummary, DomainError> {
-        let parsed: EngineSnapshotPayload = serde_json::from_str(payload)?;
-        let workspace = parsed.into_workspace();
-        let snapshot = workspace.to_snapshot();
-        let summary = ImportSummary::from_snapshot(&snapshot);
-        self.workspace = workspace;
-        self.snapshot = snapshot;
+        let mut parsed: EngineSnapshotPayload = serde_json::from_str(payload)?;
+        let replay = parsed.sync_replay_v1.take();
+        let (workspace, tag_state) = parsed.into_workspace();
+        let mut next = Self {
+            snapshot: workspace.to_snapshot(),
+            workspace,
+            tag_state,
+            default_actor_id: self.default_actor_id,
+        };
+        if let Some(replay) = replay {
+            for entry in replay.pending {
+                let is_delete = matches!(entry.action, DomainAction::DeleteTag { .. });
+                let result = next.apply_action(
+                    entry.action,
+                    entry.meta,
+                    ActorCapabilities {
+                        allow_permanent_purge: true,
+                    },
+                    Some(replay.today),
+                );
+                // Non-applicable ordinary ops still receive a server ACK/rejection.
+                if is_delete {
+                    result?;
+                }
+            }
+        }
+        let summary = ImportSummary::from_snapshot(&next.snapshot);
+        *self = next;
         Ok(summary)
     }
 
@@ -425,7 +475,37 @@ impl EngineCore {
             capabilities,
             today,
         };
-        let effect = apply_action_with_context(&mut self.workspace, action.clone(), meta, ctx)?;
+        if matches!(
+            action,
+            DomainAction::UpsertTag { .. } | DomainAction::DeleteTag { .. }
+        ) {
+            return self.apply_tag_action(action, meta, ctx);
+        }
+        let mut projected = action.clone();
+        if let Some(state) = &self.tag_state {
+            match &mut projected {
+                DomainAction::CreateTask { tag_ids, .. }
+                | DomainAction::CreateProject { tag_ids, .. }
+                | DomainAction::CreateArea { tag_ids, .. }
+                | DomainAction::SetItemTags { tag_ids, .. } => {
+                    tag_ids.retain(|id| !state.deletion_clocks.contains_key(id));
+                }
+                DomainAction::ReorderItem {
+                    context: OrderContext::Tags,
+                    item_id,
+                    ..
+                } if state
+                    .deletion_clocks
+                    .contains_key(&opending_core::TagId::from_uuid(*item_id)) =>
+                {
+                    return Err(DomainError::InvalidTransition(
+                        "tag has been deleted".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let effect = apply_action_with_context(&mut self.workspace, projected, meta, ctx)?;
 
         let result = (|| -> Result<DispatchResult, DomainError> {
             let (deltas, affected_ids) =
@@ -435,6 +515,7 @@ impl EngineCore {
                 serde_json::to_string(&EngineSnapshotPayload::from_snapshot_and_links(
                     next_snapshot.clone(),
                     self.workspace.heading_trash_links.clone(),
+                    None,
                 ))?;
             self.snapshot = next_snapshot;
 
@@ -455,6 +536,64 @@ impl EngineCore {
         }
 
         result
+    }
+
+    fn apply_tag_action(
+        &mut self,
+        action: DomainAction,
+        meta: ActionMetadata,
+        ctx: ActionContext,
+    ) -> Result<DispatchResult, DomainError> {
+        let previous = &self.tag_state;
+        let mut next = SyncState::from_tag_snapshot(self.workspace.clone(), previous.clone());
+        action.validate(&meta, ctx.capabilities)?;
+        if let DomainAction::UpsertTag {
+            tag_id, parent_id, ..
+        } = &action
+            && !next.is_purged(opending_core::sync::EntityKind::Tag, tag_id.as_uuid())
+            && !parent_id.is_some_and(|id| {
+                next.is_purged(opending_core::sync::EntityKind::Tag, id.as_uuid())
+            })
+        {
+            // Preserve the reducer's hierarchy validation for ordinary tag edits. A
+            // late reference to a tombstone must instead use sync's ancestry projection.
+            let effect = apply_action_with_context(&mut next.workspace, action.clone(), meta, ctx)?;
+            apply_undo(&mut next.workspace, &effect.undo_patch)?;
+        }
+        next.merge_tag_mutation(
+            &action,
+            FieldStamp::new(meta.timestamp_ms, 0, meta.actor_id, meta.op_id),
+        );
+        let owner = previous.as_ref().map_or_else(
+            || UserId::from_uuid(meta.actor_id.as_uuid()),
+            |state| state.owner_id,
+        );
+        let next_metadata = next.tag_sync_metadata(owner);
+        let mutations = tag_action_mutations(&self.workspace, &next.workspace, &action);
+        let (mut deltas, affected_ids) = collect_entity_deltas(&next.workspace, &mutations)?;
+        if previous.as_ref() != Some(&next_metadata) {
+            deltas.tag_state_v1 = Some(next_metadata.clone());
+        }
+        let snapshot = next.workspace.to_snapshot();
+        let snapshot_json =
+            serde_json::to_string(&EngineSnapshotPayload::from_snapshot_and_links(
+                snapshot.clone(),
+                next.workspace.heading_trash_links.clone(),
+                None,
+            ))?;
+        self.workspace = next.workspace;
+        self.snapshot = snapshot;
+        self.tag_state = Some(next_metadata);
+        Ok(DispatchResult {
+            op: OpLogEntry {
+                meta,
+                action,
+                synced: false,
+            },
+            affected_ids,
+            snapshot_json,
+            entity_deltas: deltas,
+        })
     }
 
     /// Evaluates a smart-list [`ViewQuery`] against the current [`Snapshot`].
@@ -620,6 +759,47 @@ pub fn order_context_key(context: OrderContext) -> String {
         OrderContext::Tags => "tags".to_string(),
         OrderContext::PersonalToday(id) => format!("personal_today:{id}"),
     }
+}
+
+fn tag_action_mutations(
+    previous: &WorkspaceState,
+    next: &WorkspaceState,
+    action: &DomainAction,
+) -> Vec<StateMutation> {
+    let mut mutations = Vec::new();
+    for (id, tag) in &next.tags {
+        if previous.tags.get(id) != Some(tag) {
+            mutations.push(StateMutation::UpsertTag(tag.clone()));
+        }
+    }
+    if let DomainAction::DeleteTag { tag_id } = action {
+        if previous.tags.contains_key(tag_id) && !next.tags.contains_key(tag_id) {
+            mutations.push(StateMutation::DeleteTag(*tag_id));
+        }
+        for (id, entity) in &next.tasks {
+            if previous.tasks.get(id) != Some(entity) {
+                mutations.push(StateMutation::UpsertTask(entity.clone()));
+            }
+        }
+        for (id, entity) in &next.projects {
+            if previous.projects.get(id) != Some(entity) {
+                mutations.push(StateMutation::UpsertProject(entity.clone()));
+            }
+        }
+        for (id, entity) in &next.areas {
+            if previous.areas.get(id) != Some(entity) {
+                mutations.push(StateMutation::UpsertArea(entity.clone()));
+            }
+        }
+        let key = (OrderContext::Tags, tag_id.as_uuid());
+        if previous.order_entries.contains_key(&key) && !next.order_entries.contains_key(&key) {
+            mutations.push(StateMutation::DeleteOrderEntry {
+                context: key.0,
+                item_id: key.1,
+            });
+        }
+    }
+    mutations
 }
 
 fn collect_entity_deltas(
@@ -993,7 +1173,8 @@ mod tests {
             )
             .unwrap();
 
-        let input = serde_json::json!({"type": "delete_tag", "tag_id": tag_id});
+        let deletion = meta(300);
+        let input = serde_json::json!({"action": {"type": "delete_tag", "tag_id": tag_id}, "meta": deletion});
         let result = engine.apply_action_json(&input.to_string()).unwrap();
         assert_eq!(result.op.action, DomainAction::DeleteTag { tag_id });
         assert_eq!(
@@ -1008,6 +1189,10 @@ mod tests {
         assert_eq!(promoted.id, child.to_string());
         assert!(promoted.data["parent_id"].is_null());
         assert_eq!(result.entity_deltas.deleted_order_keys, ["tags"]);
+        let captured = result.entity_deltas.tag_state_v1.unwrap();
+        assert_eq!(captured.deletion_clocks[&tag_id].op_id, deletion.op_id);
+        assert_eq!(captured.parent_sources[&tag_id], None);
+        assert_eq!(captured.parent_sources[&child], Some(tag_id));
         assert_eq!(
             engine
                 .apply_action_json(&input.to_string())
@@ -1015,6 +1200,94 @@ mod tests {
                 .entity_deltas,
             EntityDeltas::default()
         );
+    }
+
+    #[test]
+    fn server_tag_clocks_and_sources_govern_pending_upserts_after_reopen() {
+        let victim = opending_core::TagId::new();
+        let child = opending_core::TagId::new();
+        let root = opending_core::TagId::new();
+        let owner = UserId::new();
+        let deleted = FieldStamp {
+            node_id: 7,
+            ..FieldStamp::new(
+                Timestamp::from_millis(300),
+                4,
+                meta(0).actor_id,
+                meta(0).op_id,
+            )
+        };
+        let parent = FieldStamp {
+            timestamp_ms: Timestamp::from_millis(200),
+            ..deleted
+        };
+        let metadata = TagSyncMetadata {
+            owner_id: owner,
+            deletion_clocks: BTreeMap::from([(victim, deleted)]),
+            parent_clocks: BTreeMap::from([(victim, parent), (child, parent)]),
+            parent_sources: BTreeMap::from([(victim, None), (child, Some(victim))]),
+        };
+        let tag = |id| Tag {
+            id,
+            name: "Context".into(),
+            parent_id: None,
+            shortcut_slot: None,
+            created_at: Timestamp::from_millis(10),
+            updated_at: Timestamp::from_millis(200),
+        };
+        let stale = OpLogEntry {
+            meta: meta(200),
+            action: DomainAction::UpsertTag {
+                tag_id: victim,
+                name: "Stale".into(),
+                parent_id: Some(root),
+                shortcut_slot: None,
+            },
+            synced: false,
+        };
+        let mut payload = EngineSnapshotPayload {
+            tags: vec![tag(child), tag(root)],
+            tag_state_v1: Some(metadata),
+            sync_replay_v1: Some(SyncReplay {
+                pending: vec![stale.clone()],
+                today: CalendarDate::new(2026, 12, 2).unwrap(),
+            }),
+            ..EngineSnapshotPayload::default()
+        };
+        let mut engine = EngineCore::from_snapshot_json(None).unwrap();
+        engine
+            .import_snapshot_json(&serde_json::to_string(&payload).unwrap())
+            .unwrap();
+        let stored = engine.export_snapshot_json().unwrap();
+        assert!(!stored.contains("sync_replay_v1"));
+        let mut engine = EngineCore::from_snapshot_json(Some(&stored)).unwrap();
+        assert!(!engine.workspace.tags.contains_key(&victim));
+        assert_eq!(engine.workspace.tags[&child].parent_id, None);
+        let tag_state = engine.tag_state.as_ref().unwrap();
+        assert_eq!(tag_state.deletion_clocks[&victim], deleted);
+        assert_eq!(tag_state.parent_clocks[&victim], parent);
+        assert_eq!(tag_state.parent_sources[&victim], None);
+
+        let result = engine
+            .apply_action(stale.action, meta(201), ActorCapabilities::default(), None)
+            .unwrap();
+        assert_eq!(result.entity_deltas.upserted_entities.len(), 1);
+        assert_eq!(
+            result.entity_deltas.upserted_entities[0].id,
+            child.to_string()
+        );
+        assert_eq!(engine.workspace.tags[&child].parent_id, Some(root));
+        assert!(!engine.workspace.tags.contains_key(&victim));
+
+        // The same owner's older snapshot may still contain the deleted tag.
+        payload.tags.push(tag(victim));
+        payload.tag_state_v1 = engine.tag_state.clone();
+        payload.sync_replay_v1 = None;
+        engine
+            .import_snapshot_json(&serde_json::to_string(&payload).unwrap())
+            .unwrap();
+        assert_eq!(engine.workspace.tags[&child].parent_id, Some(root));
+        assert!(!engine.workspace.tags.contains_key(&victim));
     }
 
     #[test]
