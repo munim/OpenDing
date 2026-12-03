@@ -9,6 +9,10 @@ importers:
   .: {}
 
   apps/clipper:
+    dependencies:
+      '@opending/date-shorthand':
+        specifier: workspace:*
+        version: link:../../packages/date-shorthand
     devDependencies:
       '@eslint/js':
         specifier: ^9.22.0
