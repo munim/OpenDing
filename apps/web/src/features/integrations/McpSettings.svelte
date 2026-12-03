@@ -557,7 +557,7 @@
 
   .mcp-primary-btn {
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
   }
 
   .mcp-primary-btn:disabled {

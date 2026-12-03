@@ -501,7 +501,7 @@
 
   .pat-primary-btn {
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
   }
 
   .pat-primary-btn:disabled {
