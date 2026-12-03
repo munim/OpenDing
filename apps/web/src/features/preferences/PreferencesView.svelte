@@ -2,17 +2,14 @@
   import type { EngineClient } from '../../lib/engine/client';
   import { localTodayIso } from '../../lib/engine/client';
   import { isTauriRuntime } from '../../lib/engine/factory';
+  import { createSurfaceFocusTrap, isTopSurfaceLayer } from '../../lib/ui/focusTrap';
   import {
     OVERDUE_STYLE_LABELS,
     overdueStyle,
     type OverdueStyle,
   } from '../../lib/ui/overdueStyle.svelte';
   import { theme, type ThemeMode } from '../../lib/ui/theme.svelte';
-  import {
-    getSurfaceStackSize,
-    registerSurfaceLayer,
-    wasSurfaceJustDismissed,
-  } from '../../lib/ui/surfaceStack';
+  import { registerSurfaceLayer, wasSurfaceJustDismissed } from '../../lib/ui/surfaceStack';
   import { toast } from '../../lib/ui/toastStore.svelte';
   import { viewport } from '../../lib/ui/viewport.svelte';
   import type { LogMode } from '../views/model';
@@ -182,7 +179,7 @@
 
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
-  let dialogEl = $state<HTMLDivElement | null>(null);
+  let modalLayer: ReturnType<typeof registerSurfaceLayer> | undefined;
   let layerDepth = $state(0);
   let exportBusy = $state(false);
   let importBusy = $state(false);
@@ -250,9 +247,8 @@
   }
 
   function handleBackdropClick(event: MouseEvent): void {
-    if (event.target === event.currentTarget && !wasSurfaceJustDismissed()) {
-      handleClose();
-    }
+    if (event.target !== event.currentTarget || wasSurfaceJustDismissed()) return;
+    if (modalLayer && isTopSurfaceLayer(modalLayer)) handleClose();
   }
 
   function selectCategory(category: PreferenceCategory): void {
@@ -323,50 +319,30 @@
     return { label: 'Not configured', tone: 'neutral' };
   }
 
-  $effect(() => {
-    if (!isModal || typeof window === 'undefined') return;
-
-    const previouslyFocused =
-      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-
-    if (dialogEl && typeof document !== 'undefined' && !dialogEl.contains(document.activeElement)) {
-      dialogEl.focus();
-    }
-
-    const registration = registerSurfaceLayer({
+  const trapPreferences = createSurfaceFocusTrap((node) => {
+    modalLayer = registerSurfaceLayer({
       id: Symbol('PreferencesModal'),
       close: handleClose,
       onEscape: handleModalEscape,
-      containsTarget: (target) =>
-        target instanceof Node && dialogEl !== null && dialogEl.contains(target),
+      containsTarget: (target) => target instanceof Node && node.contains(target),
       containsAnchor: () => false,
     });
-    layerDepth = registration.getDepth();
-
-    // Fallback for Escape events dispatched directly on window (e.g. unit tests)
-    const onWindowKeydown = (event: KeyboardEvent): void => {
-      if (
-        event.key === 'Escape' &&
-        !event.defaultPrevented &&
-        getSurfaceStackSize() <= layerDepth + 1
-      ) {
-        event.preventDefault();
-        handleModalEscape();
-      }
-    };
-
-    window.addEventListener('keydown', onWindowKeydown);
-
-    return () => {
-      registration.unregister();
-      window.removeEventListener('keydown', onWindowKeydown);
-      if (previouslyFocused && typeof document !== 'undefined' && document.contains(previouslyFocused)) {
-        previouslyFocused.focus();
-      }
-    };
+    layerDepth = modalLayer.getDepth();
+    return modalLayer;
   });
+
+  function focusPreferences(node: HTMLElement) {
+    return trapPreferences(node, { active: true, initialFocus: node });
+  }
+
+  // Fallback for Escape events dispatched directly on window.
+  function onWindowKeydown(event: KeyboardEvent): void {
+    if (event.key !== 'Escape' || event.defaultPrevented || !isModal) return;
+    if (modalLayer && isTopSurfaceLayer(modalLayer)) {
+      event.preventDefault();
+      handleModalEscape();
+    }
+  }
 
   async function handleExportJson(): Promise<void> {
     if (!engineClient || exportBusy) return;
@@ -1134,6 +1110,8 @@
   </div>
 {/snippet}
 
+<svelte:window onkeydown={onWindowKeydown} />
+
 {#if isModal}
   <div
     class="prefs-backdrop"
@@ -1143,7 +1121,7 @@
     onclick={handleBackdropClick}
   >
     <div
-      bind:this={dialogEl}
+      use:focusPreferences
       class="prefs-shell prefs-modal"
       role="dialog"
       aria-modal="true"

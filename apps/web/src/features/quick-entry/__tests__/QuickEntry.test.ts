@@ -529,6 +529,29 @@ describe('QuickEntry v38/v58 component', () => {
     expect(document.activeElement).toBe(step0);
   });
 
+  it.each(['modal', 'mobile-sheet'] as const)('cycles focus in %s and restores the opener', async (mode) => {
+    const opener = document.body.appendChild(document.createElement('button'));
+    opener.focus();
+    try {
+      const { engine } = createMockEngine();
+      const { unmount } = render(QuickEntry, {
+        props: { mode, engine, snapshot: createMockSnapshot(), todayIso: TODAY, onClose: vi.fn() },
+      });
+      const title = screen.getByTestId('qe-title');
+      const save = screen.getByTestId('qe-save');
+      expect(title).toHaveFocus();
+      await fireEvent.input(title, { target: { value: 'Plan tomorrow' } });
+      await fireEvent.keyDown(title, { key: 'Tab', shiftKey: true });
+      expect(save).toHaveFocus();
+      await fireEvent.keyDown(save, { key: 'Tab' });
+      expect(title).toHaveFocus();
+      unmount();
+      expect(opener).toHaveFocus();
+    } finally {
+      opener.remove();
+    }
+  });
+
   it('opens sub-pickers in FloatingSurface and dismisses LIFO on Esc before closing Quick Entry', async () => {
     const { engine } = createMockEngine();
     const onClose = vi.fn();

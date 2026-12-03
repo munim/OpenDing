@@ -1,7 +1,35 @@
+import { getSurfaceStackSize, type registerSurfaceLayer } from './surfaceStack';
+
 export interface FocusTrapOptions {
   active: boolean;
   returnFocusTo?: HTMLElement | null;
   initialFocus?: string | HTMLElement | null;
+  /** Cycle Tab only while focus is inside; allow pointer and programmatic focus to leave. */
+  tabOnly?: boolean;
+  focusOnOpen?: boolean;
+}
+
+export function isTopSurfaceLayer(layer: ReturnType<typeof registerSurfaceLayer>): boolean {
+  return layer.getDepth() === getSurfaceStackSize() - 1;
+}
+
+/** Register even non-modal presentations so they can suspend a trap underneath. */
+export function createSurfaceFocusTrap(
+  register: (node: HTMLElement) => ReturnType<typeof registerSurfaceLayer>,
+) {
+  return (node: HTMLElement, options: FocusTrapOptions) => {
+    const layer = register(node);
+    let restoreOnDestroy: boolean | undefined;
+    const trap = createFocusTrap(() => restoreOnDestroy ?? isTopSurfaceLayer(layer))(node, options);
+    return {
+      update: trap.update,
+      destroy() {
+        restoreOnDestroy = isTopSurfaceLayer(layer);
+        layer.unregister();
+        trap.destroy();
+      },
+    };
+  };
 }
 
 const TAB_STOP_SELECTOR = [
@@ -88,6 +116,8 @@ export function createFocusTrap(ownsFocus: () => boolean) {
   return function focusTrap(node: HTMLElement, options: FocusTrapOptions) {
     const doc = node.ownerDocument;
     let active = false;
+    let tabOnly = false;
+    let captureReturnOnEntry = false;
     let returnTarget: HTMLElement | null = null;
     let previousTabIndex: string | null | undefined;
     let redirectingFocus = false;
@@ -108,7 +138,8 @@ export function createFocusTrap(ownsFocus: () => boolean) {
     function handleKeydown(event: KeyboardEvent): void {
       if (
         event.key !== 'Tab' || event.defaultPrevented || event.isComposing ||
-        event.altKey || event.ctrlKey || event.metaKey || !ownsFocus()
+        event.altKey || event.ctrlKey || event.metaKey || !ownsFocus() ||
+        (tabOnly && !node.contains(doc.activeElement))
       ) return;
       const { ordered, stops, radioStop } = tabSequence(node);
       if (event.shiftKey) stops.reverse();
@@ -130,8 +161,17 @@ export function createFocusTrap(ownsFocus: () => boolean) {
       focusInside([...stops.slice(index + 1), ...stops.slice(0, index + 1)]);
     }
 
-    function handleFocusin(): void {
-      if (redirectingFocus || !ownsFocus() || node.contains(doc.activeElement)) return;
+    function handleFocusin(event: FocusEvent): void {
+      if (redirectingFocus || !ownsFocus()) return;
+      if (tabOnly) {
+        if (!captureReturnOnEntry || !node.contains(doc.activeElement)) return;
+        const from = event.relatedTarget;
+        if (!(from instanceof Node) || !node.contains(from)) {
+          returnTarget = from instanceof HTMLElement ? from : null;
+        }
+        return;
+      }
+      if (node.contains(doc.activeElement)) return;
       // A focus handler on a candidate can synchronously move focus again.
       redirectingFocus = true;
       try {
@@ -153,7 +193,10 @@ export function createFocusTrap(ownsFocus: () => boolean) {
       previousTabIndex = undefined;
       const target = returnTarget;
       returnTarget = null;
-      if (target?.isConnected && ownsFocus()) target.focus();
+      const current = doc.activeElement;
+      if (target?.isConnected && ownsFocus() && (current === doc.body || node.contains(current))) {
+        target.focus();
+      }
     }
 
     function update(next: FocusTrapOptions): void {
@@ -163,13 +206,16 @@ export function createFocusTrap(ownsFocus: () => boolean) {
         return;
       }
       active = true;
+      tabOnly = next.tabOnly === true;
+      captureReturnOnEntry = tabOnly && next.focusOnOpen === false && next.returnFocusTo === undefined;
       const current = doc.activeElement;
       returnTarget = next.returnFocusTo !== undefined
         ? next.returnFocusTo
-        : current instanceof HTMLElement ? current : null;
+        : !captureReturnOnEntry && current instanceof HTMLElement ? current : null;
       doc.addEventListener('keydown', handleKeydown);
       doc.addEventListener('focusin', handleFocusin, true);
-      if (!ownsFocus()) return;
+      if (!ownsFocus() || next.focusOnOpen === false) return;
+      if (next.initialFocus === undefined && node.contains(current)) return;
       const preferred = resolveInitialFocus(node, next.initialFocus);
       const { stops } = tabSequence(node);
       if (preferred instanceof HTMLElement && node.contains(preferred) && canFocus(preferred)) {

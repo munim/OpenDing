@@ -21,6 +21,11 @@ describe('FloatingSurface', () => {
     const surface = screen.getByTestId('outer-surface');
     expect(surface).toBeInTheDocument();
     expect(surface).toHaveAttribute('data-surface-mode', 'popover');
+    expect(surface).not.toHaveAttribute('aria-modal');
+    const outside = screen.getByTestId('outside-btn');
+    outside.focus();
+    expect(outside).toHaveFocus();
+    expect(await fireEvent.keyDown(outside, { key: 'Tab' })).toBe(true);
 
     // Inside pointerdown keeps surface open
     await fireEvent.pointerDown(screen.getByText('Outer body'));
@@ -77,6 +82,47 @@ describe('FloatingSurface', () => {
     await fireEvent.pointerMove(grab, { pointerId: 2, clientY: 180 });
     await fireEvent.pointerUp(grab, { pointerId: 2, clientY: 180 });
     expect(screen.queryByTestId('outer-surface')).not.toBeInTheDocument();
+  });
+
+  it('traps only the foreground sheet and restores focus one trigger at a time', async () => {
+    viewport.setForTest(390);
+    render(FloatingSurfaceHarness);
+    const outerTrigger = screen.getByTestId('open-outer');
+    await fireEvent.click(outerTrigger);
+    const innerTrigger = screen.getByTestId('open-inner');
+    expect(innerTrigger).toHaveFocus();
+    expect(await fireEvent.keyDown(innerTrigger, { key: 'Tab', shiftKey: true })).toBe(false);
+    expect(innerTrigger).toHaveFocus();
+
+    await fireEvent.click(innerTrigger);
+    const inner = screen.getByTestId('inner-surface');
+    expect(inner).toHaveFocus();
+    innerTrigger.focus();
+    expect(inner).toHaveFocus();
+    expect(await fireEvent.keyDown(inner, { key: 'Tab' })).toBe(false);
+    expect(inner).toHaveFocus();
+
+    await fireEvent.keyDown(inner, { key: 'Escape' });
+    expect(inner).not.toBeInTheDocument();
+    expect(innerTrigger).toHaveFocus();
+    await fireEvent.keyDown(innerTrigger, { key: 'Escape' });
+    expect(innerTrigger).not.toBeInTheDocument();
+    expect(outerTrigger).toHaveFocus();
+  });
+
+  it('contains focus in an unanchored desktop dialog without changing its surface selector', async () => {
+    viewport.setForTest(1360);
+    render(FloatingSurface, {
+      props: {
+        open: true,
+        children: createRawSnippet(() => ({ render: () => '<button type="button">Confirm</button>' })),
+      },
+    });
+    expect(screen.getByTestId('floating-surface')).toHaveAttribute('data-surface-mode', 'popover');
+    expect(screen.getByRole('dialog')).toHaveAttribute('aria-modal', 'true');
+    const confirm = screen.getByRole('button', { name: 'Confirm' });
+    expect(confirm).toHaveFocus();
+    expect(await fireEvent.keyDown(confirm, { key: 'Tab' })).toBe(false);
   });
 
   it('reserves a scrim and panel slot per sheet before a later modal', async () => {

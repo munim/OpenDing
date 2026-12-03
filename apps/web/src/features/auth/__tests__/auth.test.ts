@@ -1039,6 +1039,45 @@ describe('FirstRunWelcomeModal', () => {
     expect(onEscLocal).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves startup and pointer focus alone, and only cycles while inside the foreground card', async () => {
+    const workspace = document.body.appendChild(document.createElement('button'));
+    workspace.focus();
+    try {
+      render(FirstRunWelcomeModal, {
+        props: { open: true, onSignIn: vi.fn(), onContinueLocally: vi.fn() },
+      });
+      expect(workspace).toHaveFocus();
+      expect(await fireEvent.keyDown(workspace, { key: 'Tab' })).toBe(true);
+
+      const dismiss = screen.getByTestId('first-run-dismiss');
+      const continueLocal = screen.getByTestId('first-run-continue-local');
+      dismiss.focus();
+      await fireEvent.keyDown(dismiss, { key: 'Tab', shiftKey: true });
+      expect(continueLocal).toHaveFocus();
+      await fireEvent.keyDown(continueLocal, { key: 'Tab' });
+      expect(dismiss).toHaveFocus();
+
+      for (const testId of ['mobile-lists-drawer', 'inline-task-editor', 'task-editor-card']) {
+        const foreground = document.body.appendChild(document.createElement('div'));
+        foreground.dataset.testid = testId;
+        try {
+          expect(await fireEvent.keyDown(dismiss, { key: 'Tab', shiftKey: true })).toBe(true);
+          expect(await fireEvent.keyDown(dismiss, { key: 'Escape' })).toBe(true);
+        } finally {
+          foreground.remove();
+        }
+      }
+
+      workspace.focus();
+      expect(workspace).toHaveFocus();
+      continueLocal.focus();
+      await fireEvent.keyDown(continueLocal, { key: 'Escape' });
+      expect(workspace).toHaveFocus();
+    } finally {
+      workspace.remove();
+    }
+  });
+
   it('does not render when closed', () => {
     render(FirstRunWelcomeModal, {
       props: { open: false, onSignIn: vi.fn(), onContinueLocally: vi.fn() },

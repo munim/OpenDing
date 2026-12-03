@@ -2,6 +2,7 @@
   import { onMount, tick, untrack } from 'svelte';
   import type { EngineClient, ViewSnapshot } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
+  import { createSurfaceFocusTrap, isTopSurfaceLayer } from '../../lib/ui/focusTrap';
   import { getSurfaceStackSize, registerSurfaceLayer } from '../../lib/ui/surfaceStack';
   import { commitPasteBurstLines, commitSingleDraft, generateUuid } from './commit';
   import {
@@ -146,11 +147,8 @@
   let checklistContainerEl = $state<HTMLDivElement | null>(null);
   let cardEl = $state<HTMLDivElement | null>(null);
 
-  const initialPreviouslyFocused =
-    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
-  let modalLayerDepth = $state<number | null>(null);
+  let modalLayer: ReturnType<typeof registerSurfaceLayer> | undefined;
+  let modalLayerDepth = $state(0);
   const modalZIndex = $derived(
     modalLayerDepth ? `calc(var(--z-surface) + ${modalLayerDepth} * 2)` : undefined,
   );
@@ -159,10 +157,8 @@
     onPickerOpenChange?.(openPicker !== null);
   });
 
-  $effect(() => {
-    if (mode !== 'modal' || typeof window === 'undefined') return;
-
-    const registration = registerSurfaceLayer({
+  const trapModal = createSurfaceFocusTrap((node) => {
+    modalLayer = registerSurfaceLayer({
       id: Symbol('QuickEntryModal'),
       close: () => {
         if (justClosedPicker || openPicker !== null) return;
@@ -172,27 +168,17 @@
         if (openPicker !== null) return;
         onClose();
       },
-      containsTarget: (target) =>
-        target instanceof Node && cardEl !== null && cardEl.contains(target),
+      containsTarget: (target) => target instanceof Node && node.contains(target),
       containsAnchor: () => false,
     });
-    modalLayerDepth = registration.getDepth();
-
-    return () => {
-      registration.unregister();
-      modalLayerDepth = null;
-      if (
-        initialPreviouslyFocused &&
-        typeof document !== 'undefined' &&
-        document.contains(initialPreviouslyFocused)
-      ) {
-        const active = document.activeElement;
-        if (active === null || active === document.body || cardEl?.contains(active)) {
-          initialPreviouslyFocused.focus();
-        }
-      }
-    };
+    modalLayerDepth = modalLayer.getDepth();
+    return modalLayer;
   });
+
+  function trapQuickEntry(node: HTMLElement, presentation: QuickEntryMode) {
+    if (presentation === 'standalone-hud') return;
+    return trapModal(node, { active: true, initialFocus: '.qe-title' });
+  }
 
   $effect(() => {
     const nextContextKey = computeInitialContextKey();
@@ -324,7 +310,7 @@
   }
 
   onMount(() => {
-    titleInputEl?.focus();
+    if (mode === 'standalone-hud') titleInputEl?.focus();
     autoGrowTitle();
     autoGrowNotes();
 
@@ -382,9 +368,12 @@
         justClosedPicker = false;
       });
     }
+    // A modal picker restores its connected trigger. Keep title refocus for
+    // non-modal popovers and when a picker action replaces the trigger.
+    const sheetAnchor = pickerForceMode === 'sheet' ? activePickerAnchor : null;
     openPicker = null;
     activePickerAnchor = null;
-    if (refocusTitle) {
+    if (refocusTitle && !sheetAnchor?.isConnected) {
       focusTitle();
     }
   }
@@ -913,20 +902,14 @@
   function onWindowKeydown(event: KeyboardEvent): void {
     if (event.key !== 'Escape') return;
     if (event.defaultPrevented) return;
-    // FloatingSurface registers on surfaceStack and handles Escape in capture phase.
-    // Only dismiss Quick Entry when no sub-picker surface is open above it.
-    const maxAllowedStackSize = modalLayerDepth === null ? 0 : modalLayerDepth + 1;
-    if (openPicker !== null || getSurfaceStackSize() > maxAllowedStackSize) return;
+    // Real dialog events are handled by the stack in capture phase. Keep the
+    // standalone listener and the fallback for events dispatched on window.
+    const ownsEscape = mode === 'standalone-hud'
+      ? getSurfaceStackSize() === 0
+      : modalLayer && isTopSurfaceLayer(modalLayer);
+    if (openPicker !== null || !ownsEscape) return;
     event.preventDefault();
     onClose();
-  }
-
-  function onBackdropPointerdown(event: PointerEvent): void {
-    if (modalLayerDepth !== null) return;
-    if (justClosedPicker) return;
-    if (event.target === event.currentTarget && openPicker === null) {
-      onClose();
-    }
   }
 </script>
 
@@ -944,6 +927,7 @@
     data-testid="qe-card"
     data-qe-mode={mode}
     tabindex="-1"
+    use:trapQuickEntry={mode}
     onkeydown={onCardKeydown}
   >
     {#if mode === 'mobile-sheet'}
@@ -1386,7 +1370,6 @@
     style:z-index={modalZIndex}
     data-testid="qe-backdrop"
     role="presentation"
-    onpointerdown={onBackdropPointerdown}
   >
     {@render cardBody()}
   </div>
@@ -1395,7 +1378,6 @@
     class="qe-sheet-backdrop"
     data-testid="qe-backdrop"
     role="presentation"
-    onpointerdown={onBackdropPointerdown}
   >
     {@render cardBody()}
   </div>
