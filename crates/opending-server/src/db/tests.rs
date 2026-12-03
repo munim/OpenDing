@@ -14,6 +14,7 @@ use opending_core::{
 use uuid::Uuid;
 
 use crate::config::ServerConfig;
+use crate::db::models::TagReverseReferences;
 use crate::db::{
     CalendarFeed, CalendarFeedDirection, DbError, EmailInbox, FieldClock, NewSyncOp, OidcIdentity,
     PersonalAccessToken, Repository, ShareInvite, SqliteRepository, SyncOpStatus, TaggedItemType,
@@ -87,6 +88,7 @@ async fn run_repository_contract_suite(repo: &dyn Repository) {
     repo.health_check().await.expect("health_check should pass");
     contract_user_auth_lifecycle(repo).await;
     contract_workspace_crud_and_dates(repo).await;
+    contract_tag_reverse_references(repo).await;
     contract_delete_cleanup_and_repeat_template_detachment(repo).await;
     contract_sharing_and_personal_today_isolation(repo).await;
     contract_fts_search_and_visibility(repo).await;
@@ -268,6 +270,136 @@ async fn contract_user_auth_lifecycle(repo: &dyn Repository) {
             .expect("get deleted")
             .is_none()
     );
+}
+
+async fn contract_tag_reverse_references(repo: &dyn Repository) {
+    let owner = make_user("tag_refs", UserRole::Member);
+    let other_owner = make_user("tag_refs_other", UserRole::Member);
+    repo.create_user(&owner).await.unwrap();
+    repo.create_user(&other_owner).await.unwrap();
+
+    let (target, unrelated, unused, unknown) =
+        (TagId::new(), TagId::new(), TagId::new(), TagId::new());
+    let mut children = [TagId::new(), TagId::new()];
+    children.sort_unstable();
+    for (id, parent_id) in [
+        (target, None),
+        (unrelated, None),
+        (children[1], Some(target)),
+        (children[0], Some(target)),
+        (unused, Some(children[0])), // A grandchild is not a direct reference.
+    ] {
+        repo.upsert_tag(
+            owner.id,
+            &Tag {
+                id,
+                name: "Same name".to_string(),
+                parent_id,
+                shortcut_slot: None,
+                created_at: ts(100),
+                updated_at: ts(100),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let area = Area {
+        id: AreaId::new(),
+        name: "Tagged Area".to_string(),
+        tag_ids: vec![target],
+        created_by: other_owner.id,
+        updated_by: other_owner.id,
+        created_at: ts(200),
+        updated_at: ts(200),
+    };
+    repo.upsert_area(other_owner.id, &area).await.unwrap();
+    let project = Project {
+        id: ProjectId::new(),
+        title: "Trashed tagged Project".to_string(),
+        notes: String::new(),
+        area_id: Some(area.id),
+        planning: PlanningBucket::Active,
+        deadline: None,
+        evening_intent: false,
+        lifecycle: LifecycleState::Open,
+        logged_at: None,
+        trashed_at: Some(ts(301)),
+        tag_ids: vec![target],
+        created_by: other_owner.id,
+        updated_by: other_owner.id,
+        created_at: ts(300),
+        updated_at: ts(301),
+    };
+    repo.upsert_project(other_owner.id, &project).await.unwrap();
+
+    let mut active = make_task(owner.id, "Active tagged Task", "");
+    active.tag_ids = vec![target, unrelated];
+    let mut trashed = make_task(other_owner.id, "Trashed tagged Task", "");
+    trashed.tag_ids = vec![target];
+    trashed.trashed_at = Some(ts(401));
+    repo.upsert_task(other_owner.id, &trashed).await.unwrap();
+    repo.upsert_task(owner.id, &active).await.unwrap();
+    let mut inherited_only = make_task(other_owner.id, "No matching Direct Tag", "");
+    inherited_only.parent = Some(TaskParent::Area(area.id));
+    inherited_only.tag_ids = vec![unrelated];
+    repo.upsert_task(other_owner.id, &inherited_only)
+        .await
+        .unwrap();
+
+    // A polymorphic link must point to an existing item of the specified type.
+    repo.set_item_tags(TaggedItemType::Task, area.id.as_uuid(), &[target])
+        .await
+        .unwrap();
+
+    let order = OrderEntry {
+        context: OrderContext::Tags,
+        item_id: target.as_uuid(),
+        position: OrderKey::new("a1").unwrap(),
+        updated_at: ts(500),
+    };
+    repo.upsert_order_entry(other_owner.id, &order)
+        .await
+        .unwrap();
+    repo.upsert_order_entry(
+        owner.id,
+        &OrderEntry {
+            context: OrderContext::Inbox,
+            ..order.clone()
+        },
+    )
+    .await
+    .unwrap();
+    repo.upsert_order_entry(
+        owner.id,
+        &OrderEntry {
+            item_id: unknown.as_uuid(),
+            ..order.clone()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut task_ids = vec![active.id, trashed.id];
+    task_ids.sort_unstable();
+    let mut expected = TagReverseReferences {
+        child_tag_ids: children.to_vec(),
+        area_ids: vec![area.id],
+        project_ids: vec![project.id],
+        task_ids,
+        order_entry: None,
+    };
+    assert_eq!(repo.list_tag_references(target).await.unwrap(), expected);
+
+    repo.upsert_order_entry(owner.id, &order).await.unwrap();
+    expected.order_entry = Some(order);
+    assert_eq!(repo.list_tag_references(target).await.unwrap(), expected);
+    for id in [unused, unknown] {
+        assert_eq!(
+            repo.list_tag_references(id).await.unwrap(),
+            TagReverseReferences::default()
+        );
+    }
 }
 
 async fn contract_workspace_crud_and_dates(repo: &dyn Repository) {
