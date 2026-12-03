@@ -23,7 +23,7 @@ interface BatchServices {
   blockReadOnlyRoute(): boolean;
   blockReadOnlyTarget(parent: TaskParent | null): boolean;
   filterEditableTaskIds(ids: readonly string[]): string[];
-  handleEditorSelectWhen(taskId: string, planning: PlanningBucket, evening: boolean): Promise<void>;
+  handleEditorSelectWhen(taskId: string, planning: PlanningBucket, evening: boolean): Promise<boolean>;
   handlePushUndo(entry: UndoEntry): void;
   peekUndo(): UndoEntry | undefined;
   undoToast(entry: UndoEntry | undefined): Parameters<WorkspaceMutationOptions['notify']>[1];
@@ -51,8 +51,7 @@ export function createTaskBatchMutations(
     label?: string,
   ): Promise<void> {
     const task = workspace.snapshot.allTasks.find((t) => t.id === taskId);
-    await handleEditorSelectWhen(taskId, planning, evening);
-    if (task) {
+    if (task && await handleEditorSelectWhen(taskId, planning, evening)) {
       notify(`Scheduled "${task.title}"${label ? ` for ${label}` : ''}`);
     }
   }
@@ -68,8 +67,9 @@ export function createTaskBatchMutations(
       return;
     }
     if (target.kind === 'date') {
-      await handleDropOnDate(target.dateIso, [taskId]);
-      notify(`Scheduled for ${target.dateIso}`);
+      if (await handleDropOnDate(target.dateIso, [taskId])) {
+        notify(`Scheduled for ${target.dateIso}`);
+      }
       return;
     }
     if (target.kind === 'heading') {
@@ -96,47 +96,31 @@ export function createTaskBatchMutations(
       const wasCarriedOverToToday =
         targetZone === 'daytime' && isDaytimeCarriedOverTask(taskId);
 
-      await handleReorderRow({
+      const reordered = await handleReorderRow({
         draggedIds: [taskId],
         targetTaskId: target.taskId,
         edge: target.position === 'before' ? 'above' : 'below',
         orderedIds,
         targetZone,
       });
-      if (!wasCarriedOverToToday) {
+      if (reordered && !wasCarriedOverToToday) {
         notify('Reordered task');
       }
     }
   }
 
   async function handleMobileBatchWhen(planning: PlanningBucket, evening: boolean): Promise<void> {
-    const engineClient = workspace.engineClient;
-    if (!engineClient || state.mobileSelectedIds.length === 0) return;
-    const ids = [...state.mobileSelectedIds];
+    const ctx = getBatchContext();
+    if (!ctx || state.mobileSelectedIds.length === 0) return;
+    const ids = filterEditableTaskIds(state.mobileSelectedIds);
+    if (ids.length === 0) return;
     try {
-      for (const taskId of ids) {
-        const task = workspace.snapshot.allTasks.find((t) => t.id === taskId);
-        if (!task) continue;
-        if (task.processing === 'inbox' && !isTaskReadOnly(task.id)) {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: task.parent,
-            processing: 'processed',
-          });
-        }
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: getCurrentActorId(),
-          task_id: taskId,
-          planning,
-          evening_intent: evening,
-          today_order: 'unchanged',
-        });
-      }
+      const { affectedCount } = await executeBatchWhen(ctx, ids, planning, evening);
+      if (affectedCount === 0) return;
+      const undoEntry = peekUndo();
       await refreshSnapshot();
       options.exitMobileSelectMode();
-      notify(`Scheduled ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'}`);
+      notify(`Scheduled ${affectedCount} ${affectedCount === 1 ? 'task' : 'tasks'}`, undoToast(undoEntry));
     } catch (err) {
       reportFailure('Batch schedule', err);
     }
@@ -144,34 +128,36 @@ export function createTaskBatchMutations(
 
   async function handleMobileBatchEvening(): Promise<void> {
     const ids = [...state.mobileSelectedIds];
-    if (ids.length === 0) return;
-    await moveTasksToTodaySlot(ids, true);
-    options.exitMobileSelectMode();
+    if (ids.length > 0 && await moveTasksToTodaySlot(ids, true)) {
+      options.exitMobileSelectMode();
+    }
   }
 
-  async function handleMobileBatchMove(
+  async function moveMobileBatchTasks(
+    taskIds: readonly string[],
     parent: TaskParent | null,
     processing: ProcessingState,
-  ): Promise<void> {
-    const engineClient = workspace.engineClient;
-    if (!engineClient || state.mobileSelectedIds.length === 0) return;
-    if (blockReadOnlyTarget(parent)) return;
-    const ids = filterEditableTaskIds(state.mobileSelectedIds);
-    if (ids.length === 0) return;
+  ): Promise<boolean> {
+    const ctx = getBatchContext();
+    if (!ctx || taskIds.length === 0 || blockReadOnlyTarget(parent)) return false;
+    const ids = filterEditableTaskIds(taskIds);
+    if (ids.length === 0) return false;
     try {
-      for (const taskId of ids) {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent,
-          processing,
-        });
-      }
+      const { affectedCount } = await executeBatchMove(ctx, ids, parent, processing);
+      if (affectedCount === 0) return false;
+      const undoEntry = peekUndo();
       await refreshSnapshot();
-      options.exitMobileSelectMode();
-      notify(`Moved ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'}`);
+      notify(`Moved ${affectedCount} ${affectedCount === 1 ? 'task' : 'tasks'}`, undoToast(undoEntry));
+      return true;
     } catch (err) {
       reportFailure('Batch move', err);
+      return false;
+    }
+  }
+
+  async function handleMobileBatchMove(parent: TaskParent | null, processing: ProcessingState): Promise<void> {
+    if (await moveMobileBatchTasks(state.mobileSelectedIds, parent, processing)) {
+      options.exitMobileSelectMode();
     }
   }
 
@@ -179,7 +165,7 @@ export function createTaskBatchMutations(
     const engineClient = workspace.engineClient;
     if (!engineClient || state.mobileSelectedIds.length === 0) return;
     const ids = filterEditableTaskIds(state.mobileSelectedIds);
-    if (ids.length === 0) return;
+    if (!workspace.snapshot.allTasks.some((task) => task.trashed_at === null && ids.includes(task.id))) return;
     const cleanTitle = projectTitle.trim();
     if (!cleanTitle) return;
     const projectId = crypto.randomUUID();
@@ -194,10 +180,14 @@ export function createTaskBatchMutations(
         deadline: null,
         tag_ids: [],
       });
-      await handleMobileBatchMove(
+      if (workspace.engineClient !== engineClient) return;
+      const moved = await moveMobileBatchTasks(
+        ids,
         { project: { project_id: projectId, heading_id: null } },
         'processed',
       );
+      if (moved) options.exitMobileSelectMode();
+      else await refreshSnapshot();
     } catch (err) {
       reportFailure('Create & move', err);
     }
@@ -235,30 +225,30 @@ export function createTaskBatchMutations(
   }
 
   async function handleMobileBatchTrash(): Promise<void> {
-    const engineClient = workspace.engineClient;
-    if (!engineClient || state.mobileSelectedIds.length === 0) return;
+    const ctx = getBatchContext();
+    if (!ctx || state.mobileSelectedIds.length === 0) return;
     const ids = filterEditableTaskIds(state.mobileSelectedIds);
     if (ids.length === 0) return;
     try {
-      for (const taskId of ids) {
-        await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
-      }
+      const { affectedCount } = await executeBatchTrash(ctx, ids);
+      if (affectedCount === 0) return;
+      const undoEntry = peekUndo();
       await refreshSnapshot();
       options.exitMobileSelectMode();
-      notify(`Moved ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'} to Trash`);
+      notify(`Moved ${affectedCount} ${affectedCount === 1 ? 'task' : 'tasks'} to Trash`, undoToast(undoEntry));
     } catch (err) {
       reportFailure('Batch trash', err);
     }
   }
 
-  async function moveTasksToTodaySlot(taskIds: string[], evening: boolean): Promise<void> {
+  async function moveTasksToTodaySlot(taskIds: string[], evening: boolean): Promise<boolean> {
     const ctx = getBatchContext();
     const resolvedIds = taskIds.length > 0 ? taskIds : [...options.getActiveDragIds()];
-    if (!ctx || resolvedIds.length === 0) return;
+    if (!ctx || resolvedIds.length === 0) return false;
 
     try {
       const result = await executeBatchEvening(ctx, resolvedIds, state.todayIso, evening);
-      if (result.affectedCount === 0) return;
+      if (result.affectedCount === 0) return false;
       await refreshSnapshot();
       const targetLabel = evening ? 'This Evening' : 'Daytime';
       if (result.affectedCount === 1) {
@@ -269,8 +259,10 @@ export function createTaskBatchMutations(
       } else {
         notify(`Moved ${result.affectedCount} items to ${targetLabel}`);
       }
+      return true;
     } catch (err) {
       reportFailure('Move', err);
+      return false;
     }
   }
 
@@ -487,21 +479,21 @@ export function createTaskBatchMutations(
     }
   }
 
-  async function handleReorderRow(payload: RowReorderPayload): Promise<void> {
+  async function handleReorderRow(payload: RowReorderPayload): Promise<boolean> {
     const engineClient = workspace.engineClient;
-    if (!engineClient || payload.draggedIds.length === 0) return;
+    if (!engineClient || payload.draggedIds.length === 0) return false;
     // Keep the drop's route even if navigation changes while dispatch is in flight.
     const route = state.route;
-    if ((route.kind === 'project' || route.kind === 'area') && blockReadOnlyRoute()) return;
+    if ((route.kind === 'project' || route.kind === 'area') && blockReadOnlyRoute()) return false;
     const targetTask = workspace.snapshot.allTasks.find((t) => t.id === payload.targetTaskId);
-    if (!targetTask) return;
+    if (!targetTask) return false;
 
     // Disallow dropping non-carried-over tasks (Today, This Evening, or mixed batches) into Carried over.
     if (
       payload.targetZone === 'carried_over' &&
       !payload.draggedIds.every((id) => isDaytimeCarriedOverTask(id))
     ) {
-      return;
+      return false;
     }
 
     let effectiveDraggedIds = payload.draggedIds;
@@ -509,7 +501,7 @@ export function createTaskBatchMutations(
       const hasCarriedOver = payload.draggedIds.some((id) => isDaytimeCarriedOverTask(id));
       if (hasCarriedOver) {
         const editableIds = filterEditableTaskIds(payload.draggedIds);
-        if (editableIds.length === 0) return;
+        if (editableIds.length === 0) return false;
         effectiveDraggedIds = editableIds;
       }
     }
@@ -642,8 +634,10 @@ export function createTaskBatchMutations(
           `Rescheduled ${rescheduledToTodayCount === 1 ? '1 task' : `${rescheduledToTodayCount} tasks`} to Today`,
         );
       }
+      return inverseActions.length > 0;
     } catch (err) {
       reportFailure('Reorder', err);
+      return false;
     }
   }
 
@@ -737,15 +731,18 @@ export function createTaskBatchMutations(
     }
   }
 
-  async function handleDropOnDate(dateIso: string, taskIds: string[]): Promise<void> {
+  async function handleDropOnDate(dateIso: string, taskIds: string[]): Promise<boolean> {
     const ctx = getBatchContext();
     const resolvedIds = taskIds.length > 0 ? taskIds : [...options.getActiveDragIds()];
-    if (!ctx || resolvedIds.length === 0) return;
+    if (!ctx || resolvedIds.length === 0) return false;
     try {
-      await executeBatchWhen(ctx, resolvedIds, { scheduled: dateIso }, false);
+      const { affectedCount } = await executeBatchWhen(ctx, resolvedIds, { scheduled: dateIso }, false);
+      if (affectedCount === 0) return false;
       await refreshSnapshot();
+      return true;
     } catch (err) {
       reportFailure('Schedule', err);
+      return false;
     }
   }
 

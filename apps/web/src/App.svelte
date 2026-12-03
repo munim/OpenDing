@@ -215,6 +215,12 @@
     openInbox: () => viewRouter.navigate('inbox'),
     resetCapturePreset: () => { capturePreset = 'inbox'; },
   }));
+  const selectTaskWhen = async (...args: Parameters<typeof mutations.handleEditorSelectWhen>): Promise<void> => {
+    await mutations.handleEditorSelectWhen(...args);
+  };
+  const moveTask = async (...args: Parameters<typeof mutations.handleEditorMoveTask>): Promise<void> => {
+    await mutations.handleEditorMoveTask(...args);
+  };
   const visibleTaskRows = provideVisibleTaskRows();
   const quickFindOpen = $derived(modals.isOpen('quick-find'));
   const quickEntryOpen = $derived(modals.isOpen('quick-entry'));
@@ -1834,10 +1840,10 @@
       onSelectAssignee={mutations.handleEditorSelectAssignee}
       onSaveContent={mutations.handleSaveTaskContent}
       onToggleComplete={mutations.handleToggleComplete}
-      onSelectWhen={mutations.handleEditorSelectWhen}
+      onSelectWhen={selectTaskWhen}
       onClearWhen={mutations.handleEditorClearWhen}
       onSelectDeadline={mutations.handleEditorSelectDeadline}
-      onMoveTask={mutations.handleEditorMoveTask}
+      onMoveTask={moveTask}
       onCreateProjectAndMove={mutations.handleEditorCreateProjectAndMove}
       onToggleTag={mutations.handleEditorToggleTag}
       onCreateAndAttachTag={mutations.handleEditorCreateAndAttachTag}
@@ -1930,10 +1936,10 @@
       onEndEditing={(id) => syncRuntime.presence.endEditing('task', id)}
       onSaveContent={mutations.handleSaveTaskContent}
       onToggleComplete={mutations.handleToggleComplete}
-      onSelectWhen={mutations.handleEditorSelectWhen}
+      onSelectWhen={selectTaskWhen}
       onClearWhen={mutations.handleEditorClearWhen}
       onSelectDeadline={mutations.handleEditorSelectDeadline}
-      onMoveTask={mutations.handleEditorMoveTask}
+      onMoveTask={moveTask}
       onCreateProjectAndMove={mutations.handleEditorCreateProjectAndMove}
       onToggleTag={mutations.handleEditorToggleTag}
       onCreateAndAttachTag={mutations.handleEditorCreateAndAttachTag}
@@ -2117,7 +2123,7 @@
           getSelectedIds: () => selectionStore.ids,
           getProjectHeadings: () => activeProjectHeadings,
           canDropOnRow: mutations.canDropOnRow,
-          onReorderRow: mutations.handleReorderRow,
+          onReorderRow: (payload) => void mutations.handleReorderRow(payload),
           onDropHeading: mutations.handleDropHeading,
         }}
       >

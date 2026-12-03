@@ -2,7 +2,7 @@ import { createSubscriber } from 'svelte/reactivity';
 import type { BatchContext } from '../../features/batch-dock/batchOps';
 import type { SelectionStore } from '../../features/batch-dock/selectionStore.svelte';
 import type { MobileProjectAction } from '../../features/mobile-shell';
-import { dispatchCompleteProject } from '../../features/projects/actions';
+import { dispatchCompleteProject, dispatchTrashProject } from '../../features/projects/actions';
 import type { sharingStore } from '../../features/sharing/sharingStore.svelte';
 import {
   buildRepeatCadence, cleanTagName, getLocalTimezone,
@@ -444,8 +444,28 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
           );
         }
       } else if (action === 'trash-project') {
+        if (project.trashed_at !== null) return;
+        const { dispatched, previousSnapshotJson } = await dispatchTrashProject(engineClient, project.id);
+        if (!dispatched) return;
+        await refreshSnapshot();
         options.navigateTo({ kind: 'today' });
-        notify(`Moved "${project.title}" to Trash`);
+        notify(
+          `Moved "${project.title}" to Trash`,
+          previousSnapshotJson
+            ? {
+                duration: 6000,
+                action: {
+                  label: 'Undo',
+                  onClick: () => {
+                    if (workspace.engineClient !== engineClient) return;
+                    void engineClient.importJson(previousSnapshotJson)
+                      .then(() => refreshSnapshot())
+                      .catch((err) => reportFailure('Undo', err));
+                  },
+                },
+              }
+            : undefined,
+        );
       }
     } catch (err) {
       notify(`Action failed: ${formatError(err)}`);
@@ -844,11 +864,11 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
     taskId: string,
     planning: PlanningBucket,
     evening: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const engineClient = workspace.engineClient;
-    if (!engineClient) return;
+    if (!engineClient) return false;
     const task = workspace.snapshot.allTasks.find((t) => t.id === taskId);
-    if (!task) return;
+    if (!task) return false;
     const prevPlan = workspace.planByTask.get(taskId);
     try {
       const inverseActions: ExtendedDomainAction[] = [];
@@ -884,8 +904,10 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
       });
       handlePushUndo({ label: 'schedule change', inverseActions });
       await refreshSnapshot();
+      return true;
     } catch (err) {
-      notify(`Schedule failed: ${formatError(err)}`);
+      reportFailure('Schedule', err);
+      return false;
     }
   }
 
@@ -931,12 +953,11 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
     taskId: string,
     parent: TaskParent | null,
     processing: ProcessingState,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const engineClient = workspace.engineClient;
-    if (!engineClient || blockReadOnlyTask(taskId)) return;
-    if (blockReadOnlyTarget(parent)) return;
+    if (!engineClient || blockReadOnlyTask(taskId) || blockReadOnlyTarget(parent)) return false;
     const task = workspace.snapshot.allTasks.find((t) => t.id === taskId);
-    if (!task) return;
+    if (!task) return false;
     const prevParent = task.parent;
     const prevProcessing = task.processing;
     try {
@@ -958,8 +979,10 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
         ],
       });
       await refreshSnapshot();
+      return true;
     } catch (err) {
-      notify(`Move failed: ${formatError(err)}`);
+      reportFailure('Move', err);
+      return false;
     }
   }
 
@@ -969,6 +992,7 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
   ): Promise<void> {
     const engineClient = workspace.engineClient;
     if (!engineClient || blockReadOnlyTask(taskId)) return;
+    if (!workspace.snapshot.allTasks.some((task) => task.id === taskId && task.trashed_at === null)) return;
     const cleanTitle = projectTitle.trim();
     if (!cleanTitle) return;
     const projectId = crypto.randomUUID();
@@ -983,12 +1007,14 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
         deadline: null,
         tag_ids: [],
       });
-      await handleEditorMoveTask(
+      if (workspace.engineClient !== engineClient) return;
+      const moved = await handleEditorMoveTask(
         taskId,
         { project: { project_id: projectId, heading_id: null } },
         'processed',
       );
-      notify(`Created "${cleanTitle}" and moved task`);
+      if (moved) notify(`Created "${cleanTitle}" and moved task`);
+      else await refreshSnapshot();
     } catch (err) {
       notify(`Create & move failed: ${formatError(err)}`);
     }

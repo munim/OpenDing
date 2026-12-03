@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createFakeEngineClient } from '../../../test-utils/fakeEngine';
 import type { Project, Snapshot, Task, TaskParent } from '../../engine/client';
 import { createWorkspaceContext } from '../context';
+import type { TaskMutations } from '../taskMutations';
 import { mutationFixture, today } from './mutationFixture';
 
 const project: Project = {
@@ -118,8 +119,8 @@ describe('workspace mutations', () => {
     expect(exitMobileSelectMode).toHaveBeenCalledOnce();
   });
 
-  it('keeps viewer Inbox processing untouched during personal scheduling on desktop and mobile', async () => {
-    const { mutations, state, selection, sharing, actions } = await setup({
+  it('keeps viewer Inbox processing untouched during personal scheduling outside mobile batch actions', async () => {
+    const { mutations, state, selection, sharing, actions, notify, exitMobileSelectMode } = await setup({
       areas: [area], tasks: [task('viewer', { parent: { area: 'area' }, processing: 'inbox' })],
     });
     seedAreaViewer(sharing);
@@ -132,9 +133,170 @@ describe('workspace mutations', () => {
     expect(actions()).toEqual([plan]);
     await mutations.handleUndo();
     expect(actions().at(-1)).toEqual({ ...plan, planning: 'active', evening_intent: false });
+    await mutations.handleMobileSwipeSchedule('viewer', { scheduled: today }, true);
+    expect(actions().slice(2)).toEqual([plan]);
     state.mobileSelectedIds = ['viewer'];
     await mutations.handleMobileBatchWhen({ scheduled: today }, true);
-    expect(actions().slice(2)).toEqual([plan]);
+    expect(actions()).toHaveLength(3);
+    expect(notify).toHaveBeenLastCalledWith(viewerToast);
+    expect(exitMobileSelectMode).not.toHaveBeenCalled();
+  });
+
+  it('trashes a mobile project and its tasks before navigating, and restores both on Undo', async () => {
+    const { mutations, state, workspace, notify, navigateTo } = await setup({
+      projects: [project], tasks: [task('child', { parent: projectParent() }), task('other')],
+    });
+    state.route = { kind: 'project', id: project.id };
+    navigateTo.mockImplementationOnce(() => {
+      expect(workspace.snapshot.projectById[project.id].trashed_at).toEqual(expect.any(Number));
+      expect(workspace.snapshot.allTasks.find(({ id }) => id === 'child')?.trashed_at).toEqual(expect.any(Number));
+      expect(workspace.snapshot.allTasks.find(({ id }) => id === 'other')?.trashed_at).toBeNull();
+    });
+    await mutations.handleMobileProjectAction('trash-project');
+    expect(navigateTo).toHaveBeenCalledWith({ kind: 'today' });
+    expect(notify).toHaveBeenLastCalledWith('Moved "Project" to Trash', expect.any(Object));
+    const undo = notify.mock.lastCall?.[1]?.action;
+    expect(undo?.label).toBe('Undo');
+    undo?.onClick();
+    await vi.waitFor(() => {
+      expect(workspace.snapshot.projectById[project.id].trashed_at).toBeNull();
+      expect(workspace.snapshot.allTasks.find(({ id }) => id === 'child')?.trashed_at).toBeNull();
+    });
+  });
+
+  it('does not navigate on a rejected or read-only mobile project trash', async () => {
+    const { mutations, state, engine, sharing, notify, navigateTo } = await setup({
+      projects: [project], areas: [area],
+    });
+    state.route = { kind: 'project', id: project.id };
+    const imported = vi.spyOn(engine, 'importJson').mockRejectedValueOnce(new Error('offline'));
+    await mutations.handleMobileProjectAction('trash-project');
+    expect(notify).toHaveBeenLastCalledWith('Action failed: offline');
+    seedAreaViewer(sharing);
+    await mutations.handleMobileProjectAction('trash-project');
+    expect(notify).toHaveBeenLastCalledWith(viewerToast);
+    expect(imported).toHaveBeenCalledOnce();
+    expect(navigateTo).not.toHaveBeenCalled();
+  });
+
+  it.each(['editor', 'batch'] as const)('refreshes a partial %s Create & Move without claiming success', async (source) => {
+    const { mutations, state, workspace, engine, actions, notify, exitMobileSelectMode } = await setup({ tasks: [task('a')] });
+    const refresh = vi.spyOn(workspace, 'refreshSnapshot');
+    const dispatch = engine.dispatch;
+    vi.spyOn(engine, 'dispatch')
+      .mockImplementationOnce(dispatch)
+      .mockRejectedValueOnce(new Error('offline'));
+    state.mobileSelectedIds = ['a'];
+    if (source === 'editor') await mutations.handleEditorCreateProjectAndMove('a', 'New project');
+    else await mutations.handleMobileBatchCreateProjectAndMove('New project');
+    expect(notify.mock.calls.map(([message]) => message)).toEqual([
+      source === 'editor' ? 'Move failed: offline' : 'Batch move failed: offline',
+    ]);
+    expect(refresh).toHaveBeenCalledTimes(2); // Engine notification plus explicit partial-create refresh.
+    expect(actions()).toMatchObject([{ type: 'create_project', title: 'New project' }]);
+    expect(exitMobileSelectMode).not.toHaveBeenCalled();
+    expect(mutations.canUndo).toBe(false);
+  });
+
+  it.each(['editor', 'batch'] as const)('reports %s Create & Move success after the task moves and can undo the move', async (source) => {
+    const { mutations, actions, state, notify, exitMobileSelectMode } = await setup({ tasks: [task('a', { processing: 'inbox' })] });
+    if (source === 'editor') await mutations.handleEditorCreateProjectAndMove('a', ' New project ');
+    else {
+      state.mobileSelectedIds = ['a'];
+      await mutations.handleMobileBatchCreateProjectAndMove(' New project ');
+    }
+    const created = actions()[0];
+    expect(created).toMatchObject({ type: 'create_project', title: 'New project' });
+    if (created?.type !== 'create_project') throw new Error('Expected project creation before move');
+    expect(actions()[1]).toEqual({
+      type: 'move_task', task_id: 'a',
+      parent: { project: { project_id: created.project_id, heading_id: null } },
+      processing: 'processed',
+    });
+    if (source === 'editor') {
+      expect(notify).toHaveBeenLastCalledWith('Created "New project" and moved task');
+    } else {
+      expect(notify).toHaveBeenLastCalledWith('Moved 1 task', expect.any(Object));
+      expect(exitMobileSelectMode).toHaveBeenCalledOnce();
+    }
+    await mutations.handleUndo();
+    expect(actions()[2]).toEqual({ type: 'move_task', task_id: 'a', parent: null, processing: 'inbox' });
+  });
+
+  it.each([
+    ['when', (m: TaskMutations) => m.handleMobileBatchWhen('someday', false), 'Scheduled 1 task',
+      { type: 'assign_personal_plan', task_id: 'a', planning: 'someday' },
+      { type: 'assign_personal_plan', task_id: 'a', planning: 'active' }],
+    ['move', (m: TaskMutations) => m.handleMobileBatchMove(null, 'inbox'), 'Moved 1 task',
+      { type: 'move_task', task_id: 'a', processing: 'inbox' },
+      { type: 'move_task', task_id: 'a', processing: 'processed' }],
+    ['trash', (m: TaskMutations) => m.handleMobileBatchTrash(), 'Moved 1 task to Trash',
+      { type: 'trash_task', task_id: 'a' }, { type: 'restore_task', task_id: 'a' }],
+  ] as const)('uses affected editable tasks and a single toast Undo for mobile batch %s', async (_name, run, label, action, inverse) => {
+    const { mutations, state, sharing, actions, notify, exitMobileSelectMode } = await setup({
+      areas: [area], tasks: [task('a'), task('viewer', { parent: { area: 'area' } })],
+    });
+    seedAreaViewer(sharing);
+    state.mobileSelectedIds = ['a', 'missing', 'viewer'];
+    await run(mutations);
+    expect(actions()).toMatchObject([action]);
+    expect(exitMobileSelectMode).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenLastCalledWith(label, expect.any(Object));
+    const undo = notify.mock.lastCall?.[1]?.action;
+    expect(undo?.label).toBe('Undo');
+    undo?.onClick();
+    await vi.waitFor(() => expect(actions()).toMatchObject([action, inverse]));
+    expect(mutations.canUndo).toBe(false);
+  });
+
+  it('only reports swipe and date/row drop success when the engine performs the action', async () => {
+    const { mutations, state, engine, notify, resolveRowDropOrder } = await setup({ tasks: [task('a'), task('b')] });
+    state.route = { kind: 'today' };
+    resolveRowDropOrder.mockReturnValue(['b', 'a']);
+    const dispatch = vi.spyOn(engine, 'dispatch');
+    dispatch.mockRejectedValueOnce(new Error('offline'));
+    await mutations.handleMobileSwipeSchedule('a', { scheduled: today }, false);
+    dispatch.mockRejectedValueOnce(new Error('offline'));
+    await mutations.handleMobileTouchDrop('a', { kind: 'date', dateIso: today });
+    dispatch.mockRejectedValueOnce(new Error('offline'));
+    const drop = { kind: 'row', taskId: 'b', position: 'before' } as const;
+    await mutations.handleMobileTouchDrop('a', drop);
+    expect(notify.mock.calls.map(([message]) => message)).toEqual([
+      'Schedule failed: offline', 'Schedule failed: offline', 'Reorder failed: offline',
+    ]);
+    await mutations.handleMobileSwipeSchedule('a', { scheduled: today }, false);
+    await mutations.handleMobileTouchDrop('a', { kind: 'date', dateIso: today });
+    await mutations.handleMobileTouchDrop('a', drop);
+    expect(notify.mock.calls.slice(3).map(([message]) => message)).toEqual([
+      'Scheduled "a"', `Scheduled for ${today}`, 'Reordered task',
+    ]);
+  });
+
+  it('does not report success for a blocked row drop or a stale date drop', async () => {
+    const { mutations, state, sharing, actions, notify } = await setup({
+      projects: [project], areas: [area],
+      tasks: [task('a', { parent: projectParent() }), task('b', { parent: projectParent() })],
+    });
+    seedAreaViewer(sharing);
+    state.route = { kind: 'project', id: project.id };
+    await mutations.handleMobileTouchDrop('a', { kind: 'row', taskId: 'b', position: 'before' });
+    await mutations.handleMobileTouchDrop('missing', { kind: 'date', dateIso: today });
+    expect(notify.mock.calls).toEqual([[viewerToast]]);
+    expect(actions()).toEqual([]);
+  });
+
+  it('keeps mobile selection on a failed or empty Evening move', async () => {
+    const { mutations, state, engine, notify, exitMobileSelectMode } = await setup({ tasks: [task('a')] });
+    vi.spyOn(engine, 'dispatch').mockRejectedValueOnce(new Error('offline'));
+    state.mobileSelectedIds = ['a'];
+    await mutations.handleMobileBatchEvening();
+    expect(notify).toHaveBeenLastCalledWith('Move failed: offline');
+    state.mobileSelectedIds = ['missing'];
+    await mutations.handleMobileBatchEvening();
+    expect(exitMobileSelectMode).not.toHaveBeenCalled();
+    state.mobileSelectedIds = ['a'];
+    await mutations.handleMobileBatchEvening();
+    expect(exitMobileSelectMode).toHaveBeenCalledOnce();
   });
 
   it('uses the rendered mobile sibling order for cross-heading drops and undoes rank before parent', async () => {
