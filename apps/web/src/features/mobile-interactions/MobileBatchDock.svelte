@@ -135,7 +135,7 @@
     left: 10px;
     right: 10px;
     bottom: calc(64px + env(safe-area-inset-bottom, 0px));
-    z-index: 26;
+    z-index: var(--z-dock);
     display: flex;
     justify-content: center;
     pointer-events: none;
