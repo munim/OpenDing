@@ -1,6 +1,6 @@
 //! Modular async repository traits implemented by both SQLite and PostgreSQL backends.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use async_trait::async_trait;
 use opending_core::{
@@ -15,7 +15,7 @@ use crate::db::error::DbResult;
 use crate::db::models::{
     AppendSyncOpResult, CalendarFeed, CompactionWatermark, EmailInbox, FieldClock, NewSyncOp,
     OidcIdentity, PersonalAccessToken, ShareInvite, SyncOpRecord, TagReverseReferences,
-    TaggedItemType, TaskSearchHit, User, UserSession, Webhook, WebhookDelivery,
+    TagSyncPatch, TaggedItemType, TaskSearchHit, User, UserSession, Webhook, WebhookDelivery,
 };
 
 /// User accounts, sessions, OIDC links, and Personal Access Tokens.
@@ -309,6 +309,27 @@ pub trait SyncOpRepo: Send + Sync {
     /// Duplicate `op_id` entries are strict no-ops that return `SyncOpStatus::Duplicate` with their
     /// previously assigned `server_seq` without failing the batch.
     async fn append_sync_ops(&self, ops: &[NewSyncOp]) -> DbResult<Vec<AppendSyncOpResult>>;
+
+    /// Loads the owner's sparse declared-parent overrides. A present key with a `None` value is
+    /// an explicit root, and overrides for deleted tags outlive their materialized rows.
+    /// Load each relevant tag's `deleted` and `parent_id` clocks via [`Self::get_field_clocks`].
+    async fn list_tag_parent_sources(
+        &self,
+        owner_id: UserId,
+    ) -> DbResult<BTreeMap<TagId, Option<TagId>>>;
+
+    /// Commits the op-log record, tag projection, causal metadata, and scoped resync watermarks
+    /// in one transaction. Duplicate ops leave every part of the patch untouched.
+    ///
+    /// The caller must serialize authorization, hydration, and commit with competing sync/REST
+    /// writers; it must authorize each affected row and supply only intended resync scopes. The
+    /// transaction rejects changed delete references and never rewrites another owner's tag.
+    async fn commit_tag_sync_op(
+        &self,
+        owner_id: UserId,
+        op: &NewSyncOp,
+        patch: &TagSyncPatch,
+    ) -> DbResult<AppendSyncOpResult>;
 
     /// Pulls sync ops strictly after `since_seq` matching any scope in `scopes`, ordered by `server_seq ASC`.
     async fn pull_sync_ops(

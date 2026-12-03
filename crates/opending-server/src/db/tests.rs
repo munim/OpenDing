@@ -22,6 +22,9 @@ use crate::db::{
     WorkspaceRepo, connect_repository,
 };
 
+#[path = "tag_sync_tests.rs"]
+mod tag_sync_tests;
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
