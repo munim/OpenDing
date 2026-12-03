@@ -200,13 +200,16 @@ test.describe('Milestone 1 Exit Gate', () => {
     const precache = await page.request.get('/sw-precache.json');
     expect(precache.ok()).toBe(true);
     const { urls } = (await precache.json()) as { urls: string[] };
-    for (const chunk of ['FirstRunWelcomeModal', 'TaskEditorCard', 'MobileTaskEditor', 'TagPicker']) {
+    for (const chunk of [
+      'FirstRunWelcomeModal', 'TaskEditorCard', 'MobileTaskEditor', 'TagPicker',
+      'ChecklistEditor', 'MarkdownNotes', 'UpcomingView', 'AnytimeView',
+    ]) {
       expect(urls).toEqual(expect.arrayContaining([
         expect.stringMatching(new RegExp(`^/assets/${chunk}-[^/]+\\.js$`)),
         expect.stringMatching(new RegExp(`^/assets/${chunk}-[^/]+\\.css$`)),
       ]));
     }
-    expect(urls.filter((url) => /^\/assets\/(PreferencesView|AuthScreen|ImportWizard)-/.test(url))).toEqual([]);
+    expect(urls.filter((url) => /^\/assets\/(PreferencesView|AuthScreen|ImportWizard|MobileProjectNotesPreview)-/.test(url))).toEqual([]);
 
     // Wait for SW precache + active controller
     await waitForServiceWorkerReady(page);
@@ -218,6 +221,13 @@ test.describe('Milestone 1 Exit Gate', () => {
       await expect(page.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true');
       await expect(page.getByTestId('offline-status-badge')).toBeVisible();
       await assertZeroOverflowAndNoDialogs(page);
+
+      // These views now use separate chunks; the install must cover their first offline visit.
+      await navigateBuiltIn(page, isPhone, 'upcoming');
+      await expect(page.getByTestId('upcoming-view')).toBeAttached();
+      if (isPhone) await expect(page.getByTestId('mobile-upcoming-strip')).toBeVisible();
+      await navigateBuiltIn(page, isPhone, 'anytime');
+      await expect(page.getByTestId('anytime-view')).toBeVisible();
 
       // Full CRUD completely offline: capture task, verify visible, complete it
       await navigateBuiltIn(page, isPhone, 'inbox');

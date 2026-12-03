@@ -10,10 +10,9 @@
 
 <script lang="ts">
   import { type Snippet } from 'svelte';
-  import { ChecklistEditor, InlineChecklistPeek } from '../../features/checklists';
+  import InlineChecklistPeek from '../../features/checklists/InlineChecklistPeek.svelte';
   import MobileTaskRow from '../../features/mobile-interactions/MobileTaskRow.svelte';
   import { mobileShell } from '../../features/mobile-shell';
-  import { MarkdownNotes } from '../../features/notes';
   import { type ChecklistSlotProps, type NotesSlotProps } from '../../features/task-editor/TaskEditorCard.svelte';
   import EditorTaskRow, { type ChecklistPeekSlotProps } from '../../features/task-editor/TaskRow.svelte';
   import { type RepeatTemplateEntity, type TaskRowContext } from '../../features/views/model';
@@ -176,6 +175,15 @@
   }
 
 
+  // Load editor-only fields with either editor, never with the collapsed task rows.
+  function loadEditor<T>(editor: Promise<{ default: T }>) {
+    return Promise.all([
+      editor,
+      import('../../features/checklists/ChecklistEditor.svelte'),
+      import('../../features/notes/MarkdownNotes.svelte'),
+    ]);
+  }
+
   function dismissTaskEditorOnEscape(_node: HTMLLIElement) {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !event.defaultPrevented && getSurfaceStackSize() === 0) {
@@ -211,33 +219,41 @@
   />
 {/snippet}
 
-{#snippet defaultChecklistSlot(slot: ChecklistSlotProps)}
-  <ChecklistEditor
-    taskId={slot.task.id}
-    items={checklistByTask[slot.task.id] ?? []}
-    orderEntries={allOrderEntries}
-    draftScope={activeUserId || 'local'}
-    readOnly={slot.readOnly ?? false}
-    onFocusStep={slot.onFocusStep}
-    onBlurStep={slot.onBlurStep}
-    {engineClient}
-    onMutated={refreshSnapshot}
-  />
+{#snippet renderChecklistSlot(slot: ChecklistSlotProps, ChecklistEditor: typeof import('../../features/checklists/ChecklistEditor.svelte').default)}
+  {#if checklistSlot}
+    {@render checklistSlot(slot)}
+  {:else}
+    <ChecklistEditor
+      taskId={slot.task.id}
+      items={checklistByTask[slot.task.id] ?? []}
+      orderEntries={allOrderEntries}
+      draftScope={activeUserId || 'local'}
+      readOnly={slot.readOnly ?? false}
+      onFocusStep={slot.onFocusStep}
+      onBlurStep={slot.onBlurStep}
+      {engineClient}
+      onMutated={refreshSnapshot}
+    />
+  {/if}
 {/snippet}
 
-{#snippet defaultNotesSlot(slot: NotesSlotProps)}
-  <MarkdownNotes
-    value={slot.notes}
-    readonly={slot.readOnly ?? false}
-    placeholder="Notes"
-    ariaLabel="Task notes"
-    testId="task-editor-notes"
-    onFocus={slot.onFocusNotes}
-    onChange={slot.onChangeNotes}
-    onCommit={(next, event) => {
-      slot.onBlurNotes(next, event);
-    }}
-  />
+{#snippet renderNotesSlot(slot: NotesSlotProps, MarkdownNotes: typeof import('../../features/notes/MarkdownNotes.svelte').default)}
+  {#if notesSlot}
+    {@render notesSlot(slot)}
+  {:else}
+    <MarkdownNotes
+      value={slot.notes}
+      readonly={slot.readOnly ?? false}
+      placeholder="Notes"
+      ariaLabel="Task notes"
+      testId="task-editor-notes"
+      onFocus={slot.onFocusNotes}
+      onChange={slot.onChangeNotes}
+      onCommit={(next, event) => {
+        slot.onBlurNotes(next, event);
+      }}
+    />
+  {/if}
 {/snippet}
 
 {#snippet defaultTaskRow(ctx: TaskRowContext)}
@@ -251,16 +267,14 @@
   {#if rowState.editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
     {@const capturedTaskId = ctx.task.id}
     <svelte:boundary failed={failedTaskEditor} onerror={reportRenderError}>
-    {#await import('../../features/task-editor/TaskEditorCard.svelte')}
+    {#await loadEditor(import('../../features/task-editor/TaskEditorCard.svelte'))}
       {@render loadingTaskEditor()}
-    {:then { default: TaskEditorCard }}
+    {:then [{ default: TaskEditorCard }, { default: ChecklistEditor }, { default: MarkdownNotes }]}
     <TaskEditorCard
       task={ctx.task}
       plan={ctx.plan}
       {...taskInputs(ctx.task)}
       {...editorActions}
-      notesSlot={notesSlot ?? defaultNotesSlot}
-      checklistSlot={checklistSlot ?? defaultChecklistSlot}
       isShared={taskSharing.isShared}
       readOnly={taskSharing.readOnly}
       draftScope={activeUserId || 'local'}
@@ -274,7 +288,14 @@
           cancelEditingTask();
         }
       }}
-    />
+    >
+      {#snippet notesSlot(slot)}
+        {@render renderNotesSlot(slot, MarkdownNotes)}
+      {/snippet}
+      {#snippet checklistSlot(slot)}
+        {@render renderChecklistSlot(slot, ChecklistEditor)}
+      {/snippet}
+    </TaskEditorCard>
     {/await}
     </svelte:boundary>
   {:else}
@@ -318,20 +339,25 @@
   {:else if rowState.editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
     {@const capturedTaskId = ctx.task.id}
     <svelte:boundary failed={failedTaskEditor} onerror={reportRenderError}>
-    {#await import('../../features/mobile-interactions/MobileTaskEditor.svelte')}
+    {#await loadEditor(import('../../features/mobile-interactions/MobileTaskEditor.svelte'))}
       {@render loadingTaskEditor()}
-    {:then { default: MobileTaskEditor }}
+    {:then [{ default: MobileTaskEditor }, { default: ChecklistEditor }, { default: MarkdownNotes }]}
     <MobileTaskEditor
       task={ctx.task}
       plan={ctx.plan}
       {...taskInputs(ctx.task)}
       {...editorActions}
-      notesSlot={notesSlot ?? defaultNotesSlot}
-      checklistSlot={checklistSlot ?? defaultChecklistSlot}
       draftScope={activeUserId || 'local'}
       editingNotice={syncRuntime.presence.formatEditingNotice('task', capturedTaskId, presenceUserId)}
       onClose={cancelEditingTask}
-    />
+    >
+      {#snippet notesSlot(slot)}
+        {@render renderNotesSlot(slot, MarkdownNotes)}
+      {/snippet}
+      {#snippet checklistSlot(slot)}
+        {@render renderChecklistSlot(slot, ChecklistEditor)}
+      {/snippet}
+    </MobileTaskEditor>
     {/await}
     </svelte:boundary>
   {:else}

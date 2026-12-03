@@ -121,12 +121,16 @@ const STATIC_PRECACHE_URLS = [
   '/icons/icon-512.png',
 ];
 
-// First launch and everyday task editing must work before any online lazy load.
-// Quick Entry is already part of the static entry; rare surfaces stay on demand.
+// These assets load on demand in the page but must also work on first use offline.
+// Today, Inbox and Quick Entry are part of the static entry.
 const OFFLINE_CORE_MODULES = [
   '/src/features/auth/FirstRunWelcomeModal.svelte',
   '/src/features/task-editor/TaskEditorCard.svelte',
   '/src/features/mobile-interactions/MobileTaskEditor.svelte',
+  '/src/features/checklists/ChecklistEditor.svelte',
+  '/src/features/notes/MarkdownNotes.svelte',
+  '/src/features/views/UpcomingView.svelte',
+  '/src/features/views/AnytimeView.svelte',
 ];
 
 function stableVersionHash(input: string): string {
