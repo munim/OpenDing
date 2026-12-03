@@ -29,8 +29,8 @@ use crate::db::error::{DbError, DbResult};
 use crate::db::models::{
     AppendSyncOpResult, CalendarFeed, CalendarFeedDirection, CompactionWatermark, EmailInbox,
     FieldClock, NewSyncOp, OidcIdentity, PersonalAccessToken, ShareInvite, SyncOpRecord,
-    SyncOpStatus, TaggedItemType, TaskSearchHit, User, UserRole, UserSession, Webhook,
-    WebhookDelivery, WebhookDeliveryStatus,
+    SyncOpStatus, TagReverseReferences, TaggedItemType, TaskSearchHit, User, UserRole, UserSession,
+    Webhook, WebhookDelivery, WebhookDeliveryStatus,
 };
 use crate::db::repository::{
     IntegrationRepo, Repository, ShareRepo, SyncOpRepo, UserRepo, WorkspaceRepo,
@@ -1521,6 +1521,63 @@ impl WorkspaceRepo for PostgresRepository {
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(map_tag).collect()
+    }
+
+    async fn list_tag_references(&self, tag_id: TagId) -> DbResult<TagReverseReferences> {
+        // Read one snapshot and ignore dangling links from the polymorphic item_tags table.
+        let rows = sqlx::query(
+            "SELECT slot.context_kind AS kind, slot.item_id, slot.position, slot.updated_at
+             FROM tags AS tag JOIN order_entries AS slot
+                 ON slot.context_kind = 'tags' AND slot.context_id = tag.owner_id
+                 AND slot.item_id = tag.id
+             WHERE tag.id = $1
+             UNION ALL
+             SELECT 'child', id, NULL, NULL FROM tags WHERE parent_id = $1
+             UNION ALL
+             SELECT item_type, item_id, NULL, NULL
+             FROM item_tags AS link WHERE tag_id = $1 AND CASE item_type
+                 WHEN 'area' THEN EXISTS (SELECT 1 FROM areas WHERE id = link.item_id)
+                 WHEN 'project' THEN EXISTS (SELECT 1 FROM projects WHERE id = link.item_id)
+                 WHEN 'task' THEN EXISTS (SELECT 1 FROM tasks WHERE id = link.item_id)
+                 ELSE FALSE END",
+        )
+        .bind(tag_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut references = TagReverseReferences::default();
+        for row in rows {
+            let item_id: String = row.try_get("item_id")?;
+            match row.try_get::<&str, _>("kind")? {
+                "child" => references
+                    .child_tag_ids
+                    .push(parse_id(&item_id, "item_id")?),
+                "area" => references.area_ids.push(parse_id(&item_id, "item_id")?),
+                "project" => references.project_ids.push(parse_id(&item_id, "item_id")?),
+                "task" => references.task_ids.push(parse_id(&item_id, "item_id")?),
+                "tags" => {
+                    references.order_entry = Some(OrderEntry {
+                        context: OrderContext::Tags,
+                        item_id: tag_id.as_uuid(),
+                        position: parse_order_key(
+                            &row.try_get::<String, _>("position")?,
+                            "position",
+                        )?,
+                        updated_at: Timestamp::from_millis(row.try_get("updated_at")?),
+                    });
+                }
+                kind => {
+                    return Err(DbError::Query(format!(
+                        "invalid tag reference kind '{kind}'"
+                    )));
+                }
+            }
+        }
+        references.child_tag_ids.sort_unstable();
+        references.area_ids.sort_unstable();
+        references.project_ids.sort_unstable();
+        references.task_ids.sort_unstable();
+        Ok(references)
     }
 
     async fn delete_tag(&self, tag_id: TagId) -> DbResult<bool> {

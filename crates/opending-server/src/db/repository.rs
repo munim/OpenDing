@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::db::error::DbResult;
 use crate::db::models::{
     AppendSyncOpResult, CalendarFeed, CompactionWatermark, EmailInbox, FieldClock, NewSyncOp,
-    OidcIdentity, PersonalAccessToken, ShareInvite, SyncOpRecord, TaggedItemType, TaskSearchHit,
-    User, UserSession, Webhook, WebhookDelivery,
+    OidcIdentity, PersonalAccessToken, ShareInvite, SyncOpRecord, TagReverseReferences,
+    TaggedItemType, TaskSearchHit, User, UserSession, Webhook, WebhookDelivery,
 };
 
 /// User accounts, sessions, OIDC links, and Personal Access Tokens.
@@ -165,6 +165,11 @@ pub trait WorkspaceRepo: Send + Sync {
     async fn get_tag(&self, tag_id: TagId) -> DbResult<Option<Tag>>;
     /// Lists Tags owned by `owner_id`.
     async fn list_tags_by_owner(&self, owner_id: UserId) -> DbResult<Vec<Tag>>;
+    /// Lists direct references to this exact tag ID, including references from Trash.
+    ///
+    /// This read does not apply authorization or expand inherited tags. Unknown and
+    /// unreferenced tags without a manual order entry return an empty result.
+    async fn list_tag_references(&self, tag_id: TagId) -> DbResult<TagReverseReferences>;
     /// Deletes a Tag by ID.
     async fn delete_tag(&self, tag_id: TagId) -> DbResult<bool>;
 

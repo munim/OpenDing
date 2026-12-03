@@ -3,7 +3,8 @@
 use std::str::FromStr;
 
 use opending_core::{
-    ActorId, ActorType, OpId, ProjectId, ShareRole, ShareScope, Task, Timestamp, UserId,
+    ActorId, ActorType, AreaId, OpId, OrderEntry, ProjectId, ShareRole, ShareScope, TagId, Task,
+    TaskId, Timestamp, UserId,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -164,6 +165,21 @@ impl TaggedItemType {
             Self::Task => "task",
         }
     }
+}
+
+/// Persisted references to one tag, with each ID list sorted in ascending order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagReverseReferences {
+    /// Tags whose direct parent is the queried tag.
+    pub child_tag_ids: Vec<TagId>,
+    /// Existing Areas with a direct association to the tag.
+    pub area_ids: Vec<AreaId>,
+    /// Existing Projects with a direct association to the tag, including Trash.
+    pub project_ids: Vec<ProjectId>,
+    /// Existing Tasks with a direct association to the tag, including Trash.
+    pub task_ids: Vec<TaskId>,
+    /// Manual position of the tag in its owner's [`opending_core::OrderContext::Tags`] context.
+    pub order_entry: Option<OrderEntry>,
 }
 
 /// Ranked full-text task search result.
