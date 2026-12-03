@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { createRawSnippet, tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
+import { authStore } from './features/auth/authStore.svelte';
 import { viewRouter } from './features/views/router.svelte';
 import { createEmptySnapshot, type EngineClient, type Task, type ViewSnapshot } from './lib/engine/client';
 import { viewport } from './lib/ui/viewport.svelte';
@@ -87,6 +88,7 @@ function fakeBoot() {
   const exportJson = vi.fn<EngineClient['exportJson']>()
     .mockResolvedValue(JSON.stringify(snapshotWithTitle('Initial todo')));
   const queryView = vi.fn<EngineClient['queryView']>().mockResolvedValue(view);
+  const dispatch = vi.fn<EngineClient['dispatch']>();
   const client: EngineClient = {
     init: async () => {},
     subscribe: (listener) => {
@@ -95,7 +97,7 @@ function fakeBoot() {
     },
     queryView,
     exportJson,
-    dispatch: vi.fn(),
+    dispatch,
     importJson: vi.fn(),
     parseQuickEntry: vi.fn(),
     getUserId: () => 'local-user',
@@ -105,6 +107,7 @@ function fakeBoot() {
     takeBrowserBoot: () => ({ client, bootstrapSync: null, preview: Promise.resolve(null), ready: Promise.resolve() }),
     exportJson,
     queryView,
+    dispatch,
     changed: () => notify?.({ type: 'initialized' }),
   };
 }
@@ -168,7 +171,7 @@ describe('lazy workspace surfaces', () => {
     expect(window.location.pathname).toBe('/');
   });
 
-  it('only applies the newest overlapping subscribed refresh, including view counts', async () => {
+  it('serializes subscribed refreshes and publishes only the latest tasks and counts', async () => {
     viewRouter.reset({ kind: 'inbox' });
     const { takeBrowserBoot, exportJson, queryView, changed } = fakeBoot();
     render(App, { props: { takeBrowserBoot } });
@@ -180,15 +183,53 @@ describe('lazy workspace surfaces', () => {
     exportJson.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(JSON.stringify(snapshotWithTitle('Newest todo')));
     queryView.mockResolvedValueOnce({ ...view, counts: { ...counts, inbox: 9 } }).mockReturnValueOnce(fast.promise);
     changed();
+    await waitFor(() => expect(exportJson).toHaveBeenCalledTimes(2));
     changed();
+    await tick();
+    expect(queryView).toHaveBeenCalledTimes(2);
+
+    slow.resolve(JSON.stringify(snapshotWithTitle('Stale todo')));
+    await waitFor(() => expect(queryView).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText('Stale todo')).not.toBeInTheDocument();
+    expect(screen.getByText('Initial todo')).toBeVisible();
+    expect(screen.getByTestId('nav-count-inbox')).toHaveTextContent(/^1$/);
+
     fast.resolve({ ...view, counts: { ...counts, inbox: 2 } });
     expect(await screen.findByText('Newest todo')).toBeVisible();
-    slow.resolve(JSON.stringify(snapshotWithTitle('Stale todo')));
-    await Promise.all([slow.promise, fast.promise]);
-    await tick();
-    expect(screen.queryByText('Stale todo')).not.toBeInTheDocument();
-    expect(screen.getByText('Newest todo')).toBeVisible();
     expect(screen.getByTestId('nav-count-inbox')).toHaveTextContent(/^2$/);
+  });
+
+  it('refreshes for the effective auth identity and retains it during expiry', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    const { takeBrowserBoot, queryView } = fakeBoot();
+    const { mode, user, serverUrl } = authStore;
+    try {
+      render(App, { props: { takeBrowserBoot } });
+      await screen.findByText('Initial todo');
+      expect(queryView).toHaveBeenLastCalledWith(expect.objectContaining({ user_id: 'local-user' }));
+
+      authStore.serverUrl = '';
+      authStore.mode = 'authenticated';
+      authStore.user = {
+        id: 'remote-user', display_name: 'Remote User', username: 'remote', email: 'remote@example.test',
+        role: 'member', scopes: [], actor_type: 'human', forbid_hard_delete: false,
+        totp_enabled: false, passkey_count: 0,
+      };
+      await waitFor(() => expect(queryView).toHaveBeenLastCalledWith(expect.objectContaining({ user_id: 'remote-user' })));
+      const authenticatedReads = queryView.mock.calls.length;
+
+      authStore.user = null;
+      authStore.mode = 'auth-expired';
+      await tick();
+      expect(queryView).toHaveBeenCalledTimes(authenticatedReads);
+
+      authStore.mode = 'local-only';
+      await waitFor(() => expect(queryView).toHaveBeenLastCalledWith(expect.objectContaining({ user_id: 'local-user' })));
+    } finally {
+      authStore.mode = mode;
+      authStore.user = user;
+      authStore.serverUrl = serverUrl;
+    }
   });
 
   it('isolates a broken workspace view and remounts it on demand', async () => {
@@ -251,6 +292,30 @@ describe('lazy workspace surfaces', () => {
     expect(screen.queryByTestId('render-recovery')).not.toBeInTheDocument();
   });
 
+  it('enables BatchDock Undo after saving an editor change', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    const { takeBrowserBoot, dispatch } = fakeBoot();
+    render(App, { props: { takeBrowserBoot } });
+    const row = await screen.findByTestId('engine-task-row');
+    const undo = screen.getByTestId('dock-undo');
+    expect(undo).toBeDisabled();
+
+    await fireEvent.dblClick(row);
+    const title = await screen.findByRole('textbox', { name: /task title/i });
+    await fireEvent.input(title, { target: { value: 'Edited todo' } });
+    await fireEvent.blur(title);
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'update_task_content', task_id: 'todo-1', title: 'Edited todo',
+    }));
+    await waitFor(() => expect(undo).toBeEnabled());
+
+    await fireEvent.click(undo);
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'update_task_content', task_id: 'todo-1', title: 'Initial todo',
+    }));
+    await waitFor(() => expect(undo).toBeDisabled());
+  });
+
   it('retries a failed Preferences section without losing search, category, or backup preview', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     render(App, { props: fakeBoot() });
@@ -299,6 +364,46 @@ describe('lazy workspace surfaces', () => {
     expect(await screen.findByTestId('share-sheet')).toBeVisible();
     await escape();
     expect(screen.queryByTestId('share-sheet')).not.toBeInTheDocument();
+  });
+
+  it.each([390, 1360])('keeps Welcome behind Quick Entry only on mobile (width %i)', async (width) => {
+    const phone = width === 390;
+    viewport.setForTest(width);
+    const { takeBrowserBoot, exportJson } = fakeBoot();
+    exportJson.mockResolvedValue(JSON.stringify(createEmptySnapshot()));
+    render(App, { props: { takeBrowserBoot } });
+    const welcome = await screen.findByTestId('first-run-welcome-modal');
+    expect(welcome).toBeVisible();
+
+    await fireEvent.click(screen.getByTestId(phone ? 'mtab-add' : 'dock-new-task'));
+    expect(screen.getByTestId(phone ? 'mobile-quick-entry-sheet' : 'qe-card')).toBeVisible();
+    if (phone) {
+      expect(welcome).toBeVisible();
+    } else {
+      expect(welcome).not.toBeInTheDocument();
+    }
+  });
+
+  it('dismisses the nested mobile theme via its binding and clears workspace modals on navigation', async () => {
+    viewport.setForTest(390);
+    viewRouter.reset({ kind: 'today' });
+    render(App, { props: fakeBoot() });
+    await screen.findByTestId('today-view');
+    const options = screen.getByRole('button', { name: 'View options' });
+    await fireEvent.click(options);
+    await fireEvent.click(screen.getByTestId('nested-theme-trigger'));
+    expect(screen.getByTestId('nested-theme-surface')).toBeVisible();
+    await escape();
+    expect(screen.queryByTestId('nested-theme-surface')).not.toBeInTheDocument();
+    expect(screen.getByTestId('options-surface')).toBeVisible();
+
+    await fireEvent.click(options);
+    expect(screen.queryByTestId('options-surface')).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId('mtab-add'));
+    expect(screen.getByTestId('mobile-quick-entry-sheet')).toBeVisible();
+    await fireEvent.click(screen.getByTestId('mtab-inbox'));
+    expect(screen.queryByTestId('mobile-quick-entry-sheet')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('inbox-view')).toBeVisible();
   });
 
   it.each([1360, 390])('opens and dismisses lazy surfaces at width %i', async (width) => {
