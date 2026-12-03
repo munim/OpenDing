@@ -397,6 +397,38 @@ describe('lazy workspace surfaces', () => {
     expect(exportJson).not.toHaveBeenCalled();
   });
 
+  it('closes a pending boot and removes late native listeners after unmount', async () => {
+    const ready = deferred<void>();
+    const listen = deferred<number>();
+    const close = vi.fn(async () => {});
+    const invoke = vi.fn((command: string) => command === 'plugin:event|listen'
+      ? listen.promise
+      : Promise.resolve(undefined));
+    const { takeBrowserBoot, queryView } = fakeBoot();
+    const boot = takeBrowserBoot();
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke, transformCallback: () => 11 });
+    try {
+      const { unmount } = render(App, { props: {
+        takeBrowserBoot: () => ({ ...boot, client: { ...boot.client, close }, ready: ready.promise }),
+      } });
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith('plugin:event|listen', expect.anything()));
+      unmount();
+      expect(close).toHaveBeenCalledTimes(1);
+
+      listen.resolve(42);
+      ready.resolve();
+      await waitFor(() => expect(close).toHaveBeenCalledTimes(2));
+      expect(invoke).toHaveBeenCalledWith('plugin:event|unlisten', {
+        event: 'opending:deeplink', eventId: 42,
+      });
+      expect(invoke.mock.calls.map(([command]) => command)).not.toContain('take_pending_deep_link');
+      expect(queryView).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('loads the invitation and its sign-in screen on a direct link', async () => {
     window.history.replaceState({}, '', '/invite/sample-token');
     render(App, { props: fakeBoot() });
