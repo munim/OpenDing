@@ -88,6 +88,7 @@ function fakeBoot() {
   const exportJson = vi.fn<EngineClient['exportJson']>()
     .mockResolvedValue(JSON.stringify(snapshotWithTitle('Initial todo')));
   const queryView = vi.fn<EngineClient['queryView']>().mockResolvedValue(view);
+  const dispatch = vi.fn<EngineClient['dispatch']>();
   const client: EngineClient = {
     init: async () => {},
     subscribe: (listener) => {
@@ -96,7 +97,7 @@ function fakeBoot() {
     },
     queryView,
     exportJson,
-    dispatch: vi.fn(),
+    dispatch,
     importJson: vi.fn(),
     parseQuickEntry: vi.fn(),
     getUserId: () => 'local-user',
@@ -106,6 +107,7 @@ function fakeBoot() {
     takeBrowserBoot: () => ({ client, bootstrapSync: null, preview: Promise.resolve(null), ready: Promise.resolve() }),
     exportJson,
     queryView,
+    dispatch,
     changed: () => notify?.({ type: 'initialized' }),
   };
 }
@@ -290,6 +292,30 @@ describe('lazy workspace surfaces', () => {
     expect(screen.queryByTestId('render-recovery')).not.toBeInTheDocument();
   });
 
+  it('enables BatchDock Undo after saving an editor change', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    const { takeBrowserBoot, dispatch } = fakeBoot();
+    render(App, { props: { takeBrowserBoot } });
+    const row = await screen.findByTestId('engine-task-row');
+    const undo = screen.getByTestId('dock-undo');
+    expect(undo).toBeDisabled();
+
+    await fireEvent.dblClick(row);
+    const title = await screen.findByRole('textbox', { name: /task title/i });
+    await fireEvent.input(title, { target: { value: 'Edited todo' } });
+    await fireEvent.blur(title);
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'update_task_content', task_id: 'todo-1', title: 'Edited todo',
+    }));
+    await waitFor(() => expect(undo).toBeEnabled());
+
+    await fireEvent.click(undo);
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'update_task_content', task_id: 'todo-1', title: 'Initial todo',
+    }));
+    await waitFor(() => expect(undo).toBeDisabled());
+  });
+
   it('retries a failed Preferences section without losing search, category, or backup preview', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     render(App, { props: fakeBoot() });
@@ -338,6 +364,24 @@ describe('lazy workspace surfaces', () => {
     expect(await screen.findByTestId('share-sheet')).toBeVisible();
     await escape();
     expect(screen.queryByTestId('share-sheet')).not.toBeInTheDocument();
+  });
+
+  it.each([390, 1360])('keeps Welcome behind Quick Entry only on mobile (width %i)', async (width) => {
+    const phone = width === 390;
+    viewport.setForTest(width);
+    const { takeBrowserBoot, exportJson } = fakeBoot();
+    exportJson.mockResolvedValue(JSON.stringify(createEmptySnapshot()));
+    render(App, { props: { takeBrowserBoot } });
+    const welcome = await screen.findByTestId('first-run-welcome-modal');
+    expect(welcome).toBeVisible();
+
+    await fireEvent.click(screen.getByTestId(phone ? 'mtab-add' : 'dock-new-task'));
+    expect(screen.getByTestId(phone ? 'mobile-quick-entry-sheet' : 'qe-card')).toBeVisible();
+    if (phone) {
+      expect(welcome).toBeVisible();
+    } else {
+      expect(welcome).not.toBeInTheDocument();
+    }
   });
 
   it('dismisses the nested mobile theme via its binding and clears workspace modals on navigation', async () => {

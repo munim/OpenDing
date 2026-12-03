@@ -339,7 +339,7 @@
       !authStore.authSheetOpen &&
       !inviteToken &&
       !preferencesOpen &&
-      !quickEntryOpen &&
+      (viewport.isMobile || !quickEntryOpen) &&
       !shortcutsHubOpen &&
       !tagManagerOpen &&
       allTasks.length === 0 &&
@@ -1241,8 +1241,10 @@
     navigateTo({ kind: view as BuiltInViewKind });
   }
 
-  function refreshSnapshot(): Promise<void> {
-    return workspace.refreshSnapshot();
+  async function refreshSnapshot(): Promise<void> {
+    await workspace.refreshSnapshot();
+    // Editor actions can push to the non-reactive undo stack before refreshing.
+    bumpUndo();
   }
 
   function openShareForProject(project: Project, anchor: HTMLElement | null): void {
