@@ -1,6 +1,7 @@
-use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION};
+use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION, PushOpStatus};
 use opending_core::{
-    ActorId, ActorType, OpId, OrderContext, OrderEntry, OrderKey, TagId, TagTarget, Timestamp,
+    ActionMetadata, ActorId, ActorType, OpId, OrderContext, OrderEntry, OrderKey, TagId, TagTarget,
+    Timestamp, WorkspaceState, apply_action,
 };
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -8,6 +9,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use super::*;
 use crate::sharing::{ResourceType, area_scope_key, project_scope_key, user_scope_key};
 use crate::sync::{GLOBAL_WATERMARK_SCOPE, PushResponse, SyncSnapshotResponse};
+
+const DEVICE_ID: &str = "desktop-tag-client";
 
 struct Api<'a>(&'a TestHarness, &'a str);
 
@@ -67,7 +70,7 @@ impl Api<'_> {
             .request(
                 Method::POST,
                 "/api/v1/sync/push",
-                Some(json!({"ops":[op]})),
+                Some(json!({"protocol_version":PROTOCOL_VERSION,"device_id":DEVICE_ID,"ops":[op]})),
                 StatusCode::OK,
             )
             .await;
@@ -77,12 +80,28 @@ impl Api<'_> {
 
 #[tokio::test]
 async fn tag_delete_atomic_sqlite() {
-    tag_delete_contract(TestHarness::new().await).await;
+    tag_delete_contract(TestHarness::new().await, false).await;
+}
+
+#[tokio::test]
+async fn tag_delete_sync_push_sqlite() {
+    tag_delete_contract(TestHarness::new().await, true).await;
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn tag_delete_atomic_postgres() {
+    postgres_tag_delete_contract(false).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn tag_delete_sync_push_postgres() {
+    postgres_tag_delete_contract(true).await;
+}
+
+#[cfg(feature = "postgres")]
+async fn postgres_tag_delete_contract(via_sync: bool) {
     use crate::db::PostgresRepository;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
@@ -111,11 +130,10 @@ async fn tag_delete_atomic_postgres() {
             .await
             .unwrap();
         let repo = PostgresRepository::from_pool(pool.clone()).await.unwrap();
-        tag_delete_contract(TestHarness::with_repo(
-            Arc::new(repo),
-            ApiRateLimitConfig::default(),
-            true,
-        ))
+        tag_delete_contract(
+            TestHarness::with_repo(Arc::new(repo), ApiRateLimitConfig::default(), true),
+            via_sync,
+        )
         .await;
         pool.close().await;
     })
@@ -127,7 +145,7 @@ async fn tag_delete_atomic_postgres() {
     result.unwrap();
 }
 
-async fn tag_delete_contract(h: TestHarness) {
+async fn tag_delete_contract(h: TestHarness, via_sync: bool) {
     let owner = h.create_user("tag-owner").await;
     let area_owner = h.create_user("tag-collab").await;
     let returning_member = h.create_user("tag-returning").await;
@@ -206,8 +224,34 @@ async fn tag_delete_contract(h: TestHarness) {
     let delete_path = format!("/api/v1/tags/{}", victim.id);
     let before_seq = repo.latest_server_seq().await.unwrap();
     let refs = repo.list_tag_references(victim.id).await.unwrap();
-    shared.delete(&delete_path, StatusCode::NOT_FOUND).await;
-    api.delete(&delete_path, StatusCode::FORBIDDEN).await;
+    let delete_op = OpEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        op_id: OpId::new(),
+        actor_id: ActorId::from_uuid(owner.as_uuid()),
+        actor_type: ActorType::Human,
+        timestamp_ms: now,
+        client_seq: 42,
+        action: DomainAction::DeleteTag { tag_id: victim.id },
+    };
+    if via_sync {
+        assert_eq!(
+            shared.push(&delete_op).await.rejected[0].code,
+            "actor_mismatch"
+        );
+        let foreign = OpEnvelope {
+            op_id: OpId::new(),
+            actor_id: ActorId::from_uuid(area_owner.as_uuid()),
+            ..delete_op.clone()
+        };
+        assert_eq!(shared.push(&foreign).await.rejected[0].code, "not_found");
+        assert_eq!(
+            api.push(&delete_op).await.rejected[0].code,
+            "permission_denied"
+        );
+    } else {
+        shared.delete(&delete_path, StatusCode::NOT_FOUND).await;
+        api.delete(&delete_path, StatusCode::FORBIDDEN).await;
+    }
     assert_eq!(repo.latest_server_seq().await.unwrap(), before_seq);
     assert_eq!(repo.list_tag_references(victim.id).await.unwrap(), refs);
     assert!(
@@ -222,7 +266,14 @@ async fn tag_delete_contract(h: TestHarness) {
     shared.patch(&role_path, json!({"role":"editor"})).await;
     let foreign_child = shared.tag("foreign child", Some(victim.id)).await;
     let before_seq = repo.latest_server_seq().await.unwrap();
-    api.delete(&delete_path, StatusCode::FORBIDDEN).await;
+    if via_sync {
+        assert_eq!(
+            api.push(&delete_op).await.rejected[0].code,
+            "permission_denied"
+        );
+    } else {
+        api.delete(&delete_path, StatusCode::FORBIDDEN).await;
+    }
     assert_eq!(repo.latest_server_seq().await.unwrap(), before_seq);
     shared
         .patch(
@@ -249,7 +300,50 @@ async fn tag_delete_contract(h: TestHarness) {
         .get_field_clocks("tag", &child.id.to_string())
         .await
         .unwrap();
-    api.delete(&delete_path, StatusCode::NO_CONTENT).await;
+    let local = if via_sync {
+        let (_, agent_pat) = h.create_pat(owner, "agent", &["write_tasks", "mcp"]).await;
+        assert_eq!(
+            Api(&h, &agent_pat).push(&delete_op).await.rejected[0].code,
+            "hard_delete_forbidden"
+        );
+        let snapshot: SyncSnapshotResponse =
+            serde_json::from_value(api.get("/api/v1/sync/snapshot", StatusCode::OK).await).unwrap();
+        let mut local = WorkspaceState::from_snapshot(snapshot.to_core_snapshot());
+        apply_action(
+            &mut local,
+            delete_op.action.clone(),
+            ActionMetadata {
+                op_id: delete_op.op_id,
+                actor_id: delete_op.actor_id,
+                actor_type: delete_op.actor_type,
+                timestamp_ms: delete_op.timestamp_ms,
+            },
+        )
+        .unwrap();
+
+        let (server, mut ws) = connect_v1_realtime(&shared).await;
+        let response = api.push(&delete_op).await;
+        assert_eq!(response.accepted_op_ids, vec![delete_op.op_id]);
+        assert_eq!(response.acks[0].status, PushOpStatus::Applied);
+        assert_eq!(response.acks[0].server_seq, (before_seq + 1) as u64);
+        assert_eq!(
+            next_v1_event(&mut ws).await,
+            LiveDeltaEvent::ResyncRequired {
+                reason: "tag_projection_changed".into(),
+            }
+        );
+        assert_delete_retry(&api, &delete_op, (before_seq + 1) as u64).await;
+        assert!(
+            timeout(Duration::from_millis(100), ws.next())
+                .await
+                .is_err()
+        );
+        server.abort();
+        Some(local)
+    } else {
+        api.delete(&delete_path, StatusCode::NO_CONTENT).await;
+        None
+    };
     let seq = repo.latest_server_seq().await.unwrap();
     assert_eq!(seq, before_seq + 1);
     let rows = repo
@@ -258,10 +352,13 @@ async fn tag_delete_contract(h: TestHarness) {
         .unwrap();
     assert_eq!(rows.len(), 1);
     let internal: OpEnvelope = serde_json::from_str(&rows[0].payload_json).unwrap();
-    assert_eq!(
-        internal.action,
-        DomainAction::DeleteTag { tag_id: victim.id }
-    );
+    assert_eq!(internal.action, delete_op.action);
+    if via_sync {
+        assert_eq!(internal, delete_op);
+        assert_eq!(rows[0].op_id, delete_op.op_id);
+        let payload: Value = serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(payload["device_id"], DEVICE_ID);
+    }
     assert!(repo.get_tag(victim.id).await.unwrap().is_none());
     assert_eq!(
         repo.get_tag(child.id).await.unwrap().unwrap(),
@@ -326,6 +423,9 @@ async fn tag_delete_contract(h: TestHarness) {
     let h = TestHarness::with_repo(h.repo, ApiRateLimitConfig::default(), true);
     let api = Api(&h, &pat);
     let repo = &h.repo;
+    if via_sync {
+        assert_delete_retry(&api, &delete_op, seq as u64).await;
+    }
     for scope in [
         user_scope_key(owner),
         user_scope_key(area_owner),
@@ -353,6 +453,14 @@ async fn tag_delete_contract(h: TestHarness) {
     let snap: SyncSnapshotResponse =
         serde_json::from_value(api.get("/api/v1/sync/snapshot", StatusCode::OK).await).unwrap();
     assert_eq!(snap.latest_seq, u64::try_from(seq).unwrap());
+    if let Some(local) = local {
+        let synced = WorkspaceState::from_snapshot(snap.to_core_snapshot());
+        assert_eq!(synced.tags, local.tags);
+        assert_eq!(synced.tasks, local.tasks);
+        assert_eq!(synced.projects, local.projects);
+        assert_eq!(synced.areas, local.areas);
+        assert_eq!(synced.order_entries, local.order_entries);
+    }
     assert!(!snap.entities.tags.iter().any(|tag| tag.id == victim.id));
     assert!(
         snap.entities
@@ -480,6 +588,14 @@ async fn tag_delete_contract(h: TestHarness) {
         .await;
     assert_eq!(next_v1_event(&mut returning_ws).await, pull_required);
     server.abort();
+}
+
+async fn assert_delete_retry(api: &Api<'_>, op: &OpEnvelope, seq: u64) {
+    let retry = api.push(op).await;
+    assert_eq!(retry.duplicate_op_ids, vec![op.op_id]);
+    assert_eq!(retry.acks[0].status, PushOpStatus::Duplicate);
+    assert_eq!(retry.acks[0].server_seq, seq);
+    assert_eq!(retry.latest_seq, seq);
 }
 
 type V1Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;

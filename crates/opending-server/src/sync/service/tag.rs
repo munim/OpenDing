@@ -1,20 +1,28 @@
-//! Atomic server tag writes. DeleteTag is REST-only until sync clients negotiate its wire format.
+//! Atomic server tag writes shared by REST and sync push.
 
 use std::collections::BTreeSet;
 
 use opending_core::TagId;
 
 use super::{
-    ActorId, ApiError, AuthContext, DomainAction, EntityKind, EntityRef, FieldClock, NewSyncOp,
-    OpEnvelope, OpId, PROTOCOL_VERSION, Scope, SyncApplyContext, SyncError, SyncOpStatus,
-    SyncService, SyncState, Timestamp, UserId, WorkspaceState, apply_remote_op, area_scope_key,
-    field_key_to_str, now_timestamp, parent_scope_key, project_scope_key, user_scope_key,
+    ActorId, ApiError, AuthContext, DomainAction, EntityKind, EntityRef, FieldClock, FieldKey,
+    NewSyncOp, OpEnvelope, OpId, PROTOCOL_VERSION, Scope, SyncApplyContext, SyncError,
+    SyncOpStatus, SyncService, SyncState, Timestamp, UserId, WorkspaceState, apply_remote_op,
+    area_scope_key, field_key_to_str, now_timestamp, parent_scope_key, project_scope_key,
+    user_scope_key,
 };
 use crate::db::models::{
     AppendSyncOpResult, TagParentSourceChange, TagReverseReferences, TagSyncPatch,
 };
 use crate::realtime::LiveDeltaEvent;
 use crate::sharing::ShareError;
+
+#[derive(serde::Serialize)]
+struct SubmittedTagOp<'a> {
+    #[serde(flatten)]
+    envelope: &'a OpEnvelope,
+    device_id: &'a str,
+}
 
 impl SyncService {
     /// Deletes an owned tag atomically, provided the actor can edit every affected association.
@@ -25,9 +33,46 @@ impl SyncService {
     ) -> Result<(), SyncError> {
         auth.require_scope(Scope::WriteTasks)?;
         let _guard = self.write_guard().await;
+        let envelope = OpEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            op_id: OpId::new(),
+            actor_id: ActorId::from_uuid(auth.user_id.as_uuid()),
+            actor_type: auth.actor_type,
+            timestamp_ms: now_timestamp(),
+            client_seq: 1,
+            action: DomainAction::DeleteTag { tag_id },
+        };
+        self.apply_tag_delete(auth, tag_id, &envelope, None).await?;
+        Ok(())
+    }
+
+    /// Applies a delete with its original envelope. The caller holds the sync write guard.
+    pub(super) async fn apply_tag_delete(
+        &self,
+        auth: &AuthContext,
+        tag_id: TagId,
+        envelope: &OpEnvelope,
+        device_id: Option<&str>,
+    ) -> Result<AppendSyncOpResult, SyncError> {
         let owner = auth.user_id;
         let before = self.hydrate_owned_tags(owner, tag_id).await?;
         if !before.workspace.tags.contains_key(&tag_id) {
+            // A retry after restart no longer has a live tag to authorize. The owned
+            // ancestry and matching deletion stamp prove this is an already-applied op.
+            if device_id.is_some()
+                && before.tag_parent_sources().contains_key(&tag_id)
+                && before
+                    .field_clocks
+                    .get(&(EntityKind::Tag, tag_id.as_uuid(), FieldKey::Deleted))
+                    .is_some_and(|stamp| stamp.op_id == envelope.op_id)
+                && let Some(server_seq) = self.find_persisted_op_seq(owner, envelope.op_id).await?
+            {
+                return Ok(AppendSyncOpResult {
+                    op_id: envelope.op_id,
+                    server_seq: server_seq as i64,
+                    status: SyncOpStatus::Duplicate,
+                });
+            }
             return Err(ShareError::NotFound("tag not found".into()).into());
         }
         if auth.forbid_hard_delete {
@@ -47,17 +92,8 @@ impl SyncService {
         self.collect_tag_reference_scopes(&refs, Some(owner), &mut scopes)
             .await?;
 
-        let envelope = OpEnvelope {
-            protocol_version: PROTOCOL_VERSION,
-            op_id: OpId::new(),
-            actor_id: ActorId::from_uuid(owner.as_uuid()),
-            actor_type: auth.actor_type,
-            timestamp_ms: now_timestamp(),
-            client_seq: 1,
-            action: DomainAction::DeleteTag { tag_id },
-        };
         let mut after = before.clone();
-        let result = apply_remote_op(&mut after, &envelope, SyncApplyContext::default());
+        let result = apply_remote_op(&mut after, envelope, SyncApplyContext::default());
         if let Some(err) = result.error {
             return Err(SyncError::Internal(format!(
                 "tag deletion rejected: {}",
@@ -78,9 +114,10 @@ impl SyncService {
         patch
             .parent_sources
             .insert(tag_id, TagParentSourceChange::Set(parent));
-        self.commit_tag_projection(owner, tag_id, &envelope, patch, Some(scopes))
+        let (committed, _) = self
+            .commit_tag_projection(owner, tag_id, envelope, device_id, patch, Some(scopes))
             .await?;
-        Ok(())
+        Ok(committed)
     }
 
     /// Applies a normal or late tag upsert with the same persisted ancestry as deletion.
@@ -128,7 +165,7 @@ impl SyncService {
             || parent_id.is_some_and(|id| before.is_purged(EntityKind::Tag, id.as_uuid()));
         let scopes = needs_resync.then(|| BTreeSet::from([user_scope_key(owner)]));
         let (committed, received_at) = self
-            .commit_tag_projection(owner, tag_id, envelope, patch, scopes)
+            .commit_tag_projection(owner, tag_id, envelope, None, patch, scopes)
             .await?;
         Ok(Ok((committed, (!needs_resync).then_some(received_at))))
     }
@@ -163,11 +200,22 @@ impl SyncService {
         owner: UserId,
         tag_id: TagId,
         envelope: &OpEnvelope,
+        device_id: Option<&str>,
         mut patch: TagSyncPatch,
         resync: Option<BTreeSet<String>>,
     ) -> Result<(AppendSyncOpResult, Timestamp), SyncError> {
         let scope_key = user_scope_key(owner);
         let received_at = now_timestamp();
+        // Device identity belongs to the push batch, not the wire envelope. Keep it
+        // alongside the original submitted delete in the private op-log payload.
+        let payload_json = match device_id {
+            Some(device_id) => serde_json::to_string(&SubmittedTagOp {
+                envelope,
+                device_id,
+            }),
+            None => serde_json::to_string(envelope),
+        }
+        .map_err(|err| SyncError::Internal(format!("failed to serialize tag op: {err}")))?;
         let op = NewSyncOp {
             op_id: envelope.op_id,
             scope_key,
@@ -176,8 +224,7 @@ impl SyncService {
             actor_id: envelope.actor_id,
             actor_type: envelope.actor_type,
             client_timestamp: envelope.timestamp_ms,
-            payload_json: serde_json::to_string(envelope)
-                .map_err(|err| SyncError::Internal(format!("failed to serialize tag op: {err}")))?,
+            payload_json,
             received_at,
         };
         if let Some(mut scopes) = resync {

@@ -163,7 +163,7 @@ fn create_task_action(task_id: TaskId, title: &str, parent: Option<TaskParent>) 
 }
 
 #[tokio::test]
-async fn sync_push_keeps_delete_tag_disabled() {
+async fn tag_delete_push_requires_write_scope() {
     let h = TestHarness::new().await;
     let (owner, pat) = h.create_user_with_pat("tag-owner", &["sync"]).await;
     let tag_id = opending_core::TagId::new();
@@ -207,7 +207,7 @@ async fn sync_push_keeps_delete_tag_disabled() {
     assert_eq!(response.acks[1].status, PushOpStatus::Rejected);
     assert_eq!(
         response.acks[1].error.as_ref().unwrap().code,
-        "unsupported_action"
+        "insufficient_scope"
     );
     assert!(h.repo.get_tag(tag_id).await.unwrap().is_some());
 }

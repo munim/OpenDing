@@ -340,6 +340,10 @@ export type DomainAction =
       shortcut_slot: number | null;
     }
   | {
+      type: 'delete_tag';
+      tag_id: string;
+    }
+  | {
       type: 'set_item_tags';
       target: TagTarget;
       tag_ids: string[];
