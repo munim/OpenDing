@@ -9,7 +9,8 @@
  *   is emitted.
  */
 
-import { IndexedDbStorage } from '../storage/indexeddb';
+import { IndexedDbStorage, StorageSnapshotConflictError } from '../storage/indexeddb';
+import { TabCoordinator } from '../sync/tabCoordinator';
 import {
   localTodayIso,
   type ActorType,
@@ -60,6 +61,8 @@ export class WasmEngineClient implements EngineClient {
   private closePromise: Promise<void> | null = null;
   private initGeneration = 0;
   private mutationQueue: Promise<unknown> = Promise.resolve();
+  private tabCoordinator: TabCoordinator | null = null;
+  private snapshotRevision = 0;
 
   constructor(options: WasmEngineClientOptions = {}) {
     this.storage = options.storage ?? null;
@@ -84,16 +87,21 @@ export class WasmEngineClient implements EngineClient {
       await storage.open();
       if (this.initGeneration !== generation) return;
 
-      const [persistedSnapshot, storedUserId] = await Promise.all([
-        storage.loadSnapshot(),
+      // Register before reading so a commit during the preview/WASM boot cannot be missed.
+      this.tabCoordinator = new TabCoordinator(storage.dbName, (message) => {
+        if (message.type !== 'sync_completed') this.scheduleSnapshotReload(generation);
+      });
+      const [{ snapshot: persistedSnapshot, revision }, storedUserId] = await Promise.all([
+        storage.loadSnapshotState(),
         storage.getMeta<string>('user_id'),
       ]);
       if (this.initGeneration !== generation) return;
 
-      const userId = config.userId ?? storedUserId ?? generateUuid();
+      const userId = config.userId ?? storedUserId ?? await storage.getOrSetMeta('user_id', generateUuid());
+      if (this.initGeneration !== generation) return;
       config.onHydratedSnapshot?.(persistedSnapshot, userId);
       if (this.initGeneration !== generation) return;
-      if (!storedUserId || (config.userId && config.userId !== storedUserId)) {
+      if (config.userId && config.userId !== storedUserId) {
         await storage.setMeta('user_id', userId);
       }
 
@@ -106,6 +114,7 @@ export class WasmEngineClient implements EngineClient {
       }
 
       this.engine = createdEngine;
+      this.snapshotRevision = revision;
       this.userId = userId;
       this.actorType = config.actorType ?? 'human';
       this.initialized = true;
@@ -114,6 +123,8 @@ export class WasmEngineClient implements EngineClient {
     })().catch((err) => {
       if (this.initGeneration === generation) {
         this.initPromise = null;
+        this.tabCoordinator?.dispose();
+        this.tabCoordinator = null;
       }
       throw err;
     });
@@ -134,15 +145,16 @@ export class WasmEngineClient implements EngineClient {
   }
 
   async dispatch(action: DomainAction, options: DispatchOptions = {}): Promise<DispatchResult> {
-    return this.enqueueMutation(async ({ engine, storage }) => {
-      const previousSnapshotJson = engine.export_snapshot_json();
+    const opId = options.opId ?? generateUuid();
+    const timestampMs = options.timestampMs ?? Date.now();
+    return this.commitWithRebase(async ({ engine, storage }, revision) => {
       const envelope = {
         action,
         meta: {
-          op_id: options.opId ?? generateUuid(),
+          op_id: opId,
           actor_id: options.actorId ?? this.userId,
           actor_type: options.actorType ?? this.actorType,
-          timestamp_ms: options.timestampMs ?? Date.now(),
+          timestamp_ms: timestampMs,
         },
         capabilities: options.capabilities ?? { allow_permanent_purge: false },
         today: options.today ?? localTodayIso(),
@@ -150,19 +162,11 @@ export class WasmEngineClient implements EngineClient {
 
       const result = engine.apply_action(JSON.stringify(envelope)) as DispatchResult;
 
-      try {
-        await storage.commitMutation({
-          op: result.op,
-          deltas: result.entity_deltas,
-        });
-      } catch (storageErr) {
-        // Roll back in-memory WASM state so it never diverges from durable IndexedDB.
-        engine.import_snapshot_json(previousSnapshotJson);
-        throw storageErr;
-      }
-
-      this.emit({ type: 'mutation_committed', result });
+      await storage.commitMutation({ op: result.op, deltas: result.entity_deltas }, revision);
       return result;
+    }, (result) => {
+      this.tabCoordinator?.broadcast({ type: 'mutation_committed', opId: result.op.meta.op_id });
+      if (this.initialized) this.emit({ type: 'mutation_committed', result });
     });
   }
 
@@ -182,21 +186,75 @@ export class WasmEngineClient implements EngineClient {
   }
 
   async importJson(payload: string): Promise<ImportSummary> {
-    return this.enqueueMutation(async ({ engine, storage }) => {
-      const previousSnapshotJson = engine.export_snapshot_json();
+    return this.commitWithRebase(async ({ engine, storage }, revision) => {
       const summary = engine.import_snapshot_json(payload) as ImportSummary;
       const normalizedSnapshot = JSON.parse(engine.export_snapshot_json()) as Snapshot;
-
-      try {
-        await storage.replaceSnapshot(normalizedSnapshot);
-      } catch (storageErr) {
-        engine.import_snapshot_json(previousSnapshotJson);
-        throw storageErr;
-      }
-
-      this.emit({ type: 'snapshot_imported', summary });
+      await storage.replaceSnapshot(normalizedSnapshot, revision);
       return summary;
+    }, (summary) => {
+      this.tabCoordinator?.broadcast({ type: 'snapshot_replaced' });
+      if (this.initialized) this.emit({ type: 'snapshot_imported', summary });
     });
+  }
+
+  private commitWithRebase<T>(
+    commit: (ready: ReturnType<WasmEngineClient['requireReady']>, revision: number) => Promise<T>,
+    notify: (result: T) => void,
+  ): Promise<T> {
+    const generation = this.initGeneration;
+    return this.enqueueMutation((ready) => ready.coordinator.withLock('snapshot', async () => {
+      // Web Locks avoid contention. The IndexedDB revision check is still required:
+      // a tab without Web Locks can write concurrently and broadcasts can be lost.
+      for (let attempt = 0; ; attempt += 1) {
+        await this.reloadSnapshot(ready, generation);
+        this.requireGeneration(generation);
+        const revision = this.snapshotRevision;
+        const previous = ready.engine.export_snapshot_json();
+        let result: T;
+        try {
+          result = await commit(ready, revision);
+        } catch (err) {
+          ready.engine.import_snapshot_json(previous);
+          if (err instanceof StorageSnapshotConflictError && attempt < 4) continue;
+          throw err;
+        }
+        this.snapshotRevision = revision + 1;
+        // Siblings still need the invalidation if close started during a durable commit.
+        notify(result);
+        return result;
+      }
+    }));
+  }
+
+  private async reloadSnapshot(
+    { engine, storage }: ReturnType<WasmEngineClient['requireReady']>,
+    generation: number,
+  ): Promise<ImportSummary | null> {
+    this.requireGeneration(generation);
+    const { revision, snapshot } = await storage.loadSnapshotState(this.snapshotRevision);
+    this.requireGeneration(generation);
+    if (!snapshot) return null;
+    const summary = engine.import_snapshot_json(JSON.stringify(snapshot)) as ImportSummary;
+    this.snapshotRevision = revision;
+    return summary;
+  }
+
+  private scheduleSnapshotReload(generation: number): void {
+    if (this.initGeneration !== generation) return;
+    void this.enqueueMutation(async (ready) => {
+      const summary = await this.reloadSnapshot(ready, generation);
+      if (summary && this.initGeneration === generation) {
+        this.emit({ type: 'snapshot_imported', summary });
+      }
+    }).catch((err: unknown) => {
+      if (this.initGeneration === generation) console.error('Could not reload the local snapshot', err);
+    });
+  }
+
+  private requireGeneration(generation: number): void {
+    if (this.initGeneration !== generation) {
+      throw new Error('WasmEngineClient closed before the mutation could run');
+    }
   }
 
   private enqueueMutation<T>(
@@ -206,9 +264,7 @@ export class WasmEngineClient implements EngineClient {
     const pendingInit = this.initPromise;
     const run = async (): Promise<T> => {
       if (pendingInit) await pendingInit;
-      if (this.initGeneration !== generation) {
-        throw new Error('WasmEngineClient closed before the mutation could run');
-      }
+      this.requireGeneration(generation);
       return mutate(this.requireReady());
     };
     const next = this.mutationQueue.then(run, run);
@@ -235,6 +291,8 @@ export class WasmEngineClient implements EngineClient {
     this.closePromise = (async () => {
       if (pendingInit) await pendingInit.catch(() => undefined);
       await this.mutationQueue;
+      this.tabCoordinator?.dispose();
+      this.tabCoordinator = null;
       this.engine?.free?.();
       this.engine = null;
       this.storage?.close();
@@ -244,11 +302,11 @@ export class WasmEngineClient implements EngineClient {
     return this.closePromise;
   }
 
-  private requireReady(): { engine: WasmEngineInstance; storage: IndexedDbStorage } {
-    if (!this.initialized || !this.engine || !this.storage) {
+  private requireReady(): { engine: WasmEngineInstance; storage: IndexedDbStorage; coordinator: TabCoordinator } {
+    if (!this.initialized || !this.engine || !this.storage || !this.tabCoordinator) {
       throw new Error('WasmEngineClient has not been initialized; call init() first');
     }
-    return { engine: this.engine, storage: this.storage };
+    return { engine: this.engine, storage: this.storage, coordinator: this.tabCoordinator };
   }
 
   private emit(event: EngineEvent): void {

@@ -77,6 +77,34 @@ describe('SyncOutbox', () => {
     outbox2.close();
   });
 
+  it('allocates sequences atomically across connections and aborts a duplicate batch', async () => {
+    const indexedDB = new IDBFactory();
+    const a = new SyncOutbox({ indexedDB, generateId: () => 'device-a' });
+    const b = new SyncOutbox({ indexedDB, generateId: () => 'device-b' });
+    try {
+      await Promise.all([a.init(), b.init()]);
+      expect(a.getDeviceId()).toBe(b.getDeviceId());
+      await Promise.all([
+        a.enqueueBatch([makeCreateTaskInput(1), makeCreateTaskInput(2)]),
+        b.enqueueBatch([makeCreateTaskInput(3), makeCreateTaskInput(4)]),
+      ]);
+      const ops = await a.getAll();
+      expect(ops.map((op) => op.client_seq)).toEqual([1, 2, 3, 4]);
+      expect(ops.map((op) => op.op_id).sort()).toEqual([1, 2, 3, 4].map((id) => makeCreateTaskInput(id).op_id));
+      await expect(b.enqueueBatch([makeCreateTaskInput(5), makeCreateTaskInput(1)])).rejects.toBeTruthy();
+      expect(await a.getAll()).toEqual(ops);
+      await a.clearPending();
+      await expect(b.enqueue(makeCreateTaskInput(6))).resolves.toMatchObject({ client_seq: 5 });
+
+      await a.setCursor(10);
+      await b.setCursor(4);
+      expect(b.getCursor()).toBe(10);
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+
   it('caps peekBatch at 200 ops and preserves monotonic order', async () => {
     const idb = new IDBFactory();
     const outbox = new SyncOutbox({ dbName: 'sync_test_batch_cap', indexedDB: idb });

@@ -23,6 +23,7 @@ import {
 
 export const DEFAULT_DB_NAME = 'opending_v1';
 export const DB_VERSION = 1;
+const SNAPSHOT_REVISION = 'snapshot_revision';
 
 export const STORES = {
   ENTITIES: 'entities',
@@ -75,6 +76,13 @@ export class StorageError extends Error {
     super(message);
     this.name = 'StorageError';
     this.causeError = causeError;
+  }
+}
+
+export class StorageSnapshotConflictError extends StorageError {
+  constructor() {
+    super('Another tab changed the snapshot before this write committed');
+    this.name = 'StorageSnapshotConflictError';
   }
 }
 
@@ -450,8 +458,16 @@ export class IndexedDbStorage {
   }
 
   async setMeta(key: string, value: unknown): Promise<void> {
+    await this.writeMeta(key, value, false);
+  }
+
+  getOrSetMeta<T>(key: string, value: T): Promise<T> {
+    return this.writeMeta(key, value, true);
+  }
+
+  private async writeMeta<T>(key: string, value: T, onlyIfMissing: boolean): Promise<T> {
     const db = await this.open();
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       let tx: IDBTransaction;
       try {
         tx = db.transaction([STORES.META], 'readwrite');
@@ -470,16 +486,27 @@ export class IndexedDbStorage {
 
       tx.onerror = () => fail(tx.error);
       tx.onabort = () => fail(tx.error ?? new StorageError('Meta write transaction aborted'));
+      let result = value;
       tx.oncomplete = () => {
         if (!settled) {
           settled = true;
-          resolve();
+          resolve(result);
         }
       };
 
       try {
-        const req = tx.objectStore(STORES.META).put({ key, value } satisfies MetaRecord);
-        req.onerror = () => fail(req.error);
+        const meta = tx.objectStore(STORES.META);
+        if (onlyIfMissing) {
+          const read = meta.get(key) as IDBRequest<MetaRecord | undefined>;
+          read.onsuccess = () => {
+            if (read.result) result = read.result.value as T;
+            else meta.add({ key, value } satisfies MetaRecord);
+          };
+          read.onerror = () => fail(read.error);
+        } else {
+          const req = meta.put({ key, value } satisfies MetaRecord);
+          req.onerror = () => fail(req.error);
+        }
       } catch (err) {
         try {
           tx.abort();
@@ -492,11 +519,17 @@ export class IndexedDbStorage {
   }
 
   async loadSnapshot(): Promise<Snapshot> {
+    return (await this.loadSnapshotState()).snapshot;
+  }
+
+  loadSnapshotState(): Promise<{ revision: number; snapshot: Snapshot }>;
+  loadSnapshotState(knownRevision: number): Promise<{ revision: number; snapshot: Snapshot | null }>;
+  async loadSnapshotState(knownRevision?: number): Promise<{ revision: number; snapshot: Snapshot | null }> {
     const db = await this.open();
-    return new Promise<Snapshot>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       let tx: IDBTransaction;
       try {
-        tx = db.transaction([STORES.ENTITIES, STORES.USER_PLANS, STORES.ORDERS], 'readonly');
+        tx = db.transaction([STORES.ENTITIES, STORES.USER_PLANS, STORES.ORDERS, STORES.META], 'readonly');
       } catch (err) {
         reject(classifyStorageError(err));
         return;
@@ -505,6 +538,7 @@ export class IndexedDbStorage {
       let entities: EntityRecord[] = [];
       let userPlans: UserTaskPlan[] = [];
       let orders: OrderContextRecord[] = [];
+      let revision = 0;
       let settled = false;
 
       const fail = (err: unknown) => {
@@ -519,11 +553,14 @@ export class IndexedDbStorage {
       tx.oncomplete = () => {
         if (!settled) {
           settled = true;
-          resolve(recordsToSnapshot(entities, userPlans, orders));
+          resolve({
+            revision,
+            snapshot: knownRevision === revision ? null : recordsToSnapshot(entities, userPlans, orders),
+          });
         }
       };
 
-      try {
+      const readSnapshot = () => {
         const entitiesReq = tx.objectStore(STORES.ENTITIES).getAll() as IDBRequest<EntityRecord[]>;
         entitiesReq.onsuccess = () => {
           entities = entitiesReq.result ?? [];
@@ -543,17 +580,61 @@ export class IndexedDbStorage {
           orders = ordersReq.result ?? [];
         };
         ordersReq.onerror = () => fail(ordersReq.error);
+      };
+
+      try {
+        const req = tx.objectStore(STORES.META).get(SNAPSHOT_REVISION) as IDBRequest<MetaRecord | undefined>;
+        req.onsuccess = () => {
+          revision = Number(req.result?.value ?? 0);
+          if (knownRevision === revision) return;
+          try {
+            readSnapshot();
+          } catch (err) {
+            fail(err);
+          }
+        };
+        req.onerror = () => fail(req.error);
       } catch (err) {
         fail(err);
       }
     });
   }
 
+  private writeSnapshotRevision(
+    tx: IDBTransaction,
+    expectedRevision: number | undefined,
+    write: () => void,
+    fail: (err: unknown) => void,
+  ): void {
+    try {
+      const meta = tx.objectStore(STORES.META);
+      const req = meta.get(SNAPSHOT_REVISION) as IDBRequest<MetaRecord | undefined>;
+      req.onerror = () => fail(req.error);
+      req.onsuccess = () => {
+        const revision = Number(req.result?.value ?? 0);
+        if (expectedRevision !== undefined && expectedRevision !== revision) {
+          fail(new StorageSnapshotConflictError());
+          tx.abort();
+          return;
+        }
+        try {
+          meta.put({ key: SNAPSHOT_REVISION, value: revision + 1 } satisfies MetaRecord);
+          write();
+        } catch (err) {
+          fail(err);
+          tx.abort();
+        }
+      };
+    } catch (err) {
+      fail(err);
+    }
+  }
+
   /**
    * Atomically commits entity deltas, op-log outbox entry, and metadata in a single
    * `readwrite` IndexedDB transaction. Resolves ONLY inside `tx.oncomplete`.
    */
-  async commitMutation(commit: MutationCommit): Promise<CommitReceipt> {
+  async commitMutation(commit: MutationCommit, expectedRevision?: number): Promise<CommitReceipt> {
     const db = await this.open();
     return new Promise<CommitReceipt>((resolve, reject) => {
       let tx: IDBTransaction;
@@ -582,7 +663,7 @@ export class IndexedDbStorage {
         }
       };
 
-      try {
+      const write = () => {
         const entitiesStore = tx.objectStore(STORES.ENTITIES);
         const plansStore = tx.objectStore(STORES.USER_PLANS);
         const ordersStore = tx.objectStore(STORES.ORDERS);
@@ -660,14 +741,8 @@ export class IndexedDbStorage {
           value: commit.op.meta.timestamp_ms,
         } satisfies MetaRecord);
         metaTsReq.onerror = () => fail(metaTsReq.error);
-      } catch (err) {
-        try {
-          tx.abort();
-        } catch {
-          // ignore abort errors if transaction already finished
-        }
-        fail(err);
-      }
+      };
+      this.writeSnapshotRevision(tx, expectedRevision, write, fail);
     });
   }
 
@@ -675,7 +750,7 @@ export class IndexedDbStorage {
    * Atomically replaces all entity, personal-plan, and order stores with `snapshot`.
    * Resolves ONLY inside `tx.oncomplete`.
    */
-  async replaceSnapshot(snapshot: Snapshot): Promise<void> {
+  async replaceSnapshot(snapshot: Snapshot, expectedRevision?: number): Promise<void> {
     const db = await this.open();
     const { entities, userPlans, orders } = snapshotToRecords(snapshot);
 
@@ -708,7 +783,7 @@ export class IndexedDbStorage {
         }
       };
 
-      try {
+      const write = () => {
         const entitiesStore = tx.objectStore(STORES.ENTITIES);
         const plansStore = tx.objectStore(STORES.USER_PLANS);
         const ordersStore = tx.objectStore(STORES.ORDERS);
@@ -736,14 +811,8 @@ export class IndexedDbStorage {
           value: Date.now(),
         } satisfies MetaRecord);
         metaReq.onerror = () => fail(metaReq.error);
-      } catch (err) {
-        try {
-          tx.abort();
-        } catch {
-          // ignore
-        }
-        fail(err);
-      }
+      };
+      this.writeSnapshotRevision(tx, expectedRevision, write, fail);
     });
   }
 
