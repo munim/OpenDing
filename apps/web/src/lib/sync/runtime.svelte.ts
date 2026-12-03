@@ -105,6 +105,7 @@ export class SyncRuntime {
   private forceSnapshot = false;
   private suppressEngineNotifications = false;
   private syncInFlight: Promise<void> | null = null;
+  private syncLockTail = Promise.resolve();
   private tabCoordinator: TabCoordinator | null = null;
   private syncAgainRequested = false;
   private pushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -419,7 +420,6 @@ export class SyncRuntime {
     this.tabCoordinator ??= new TabCoordinator(this.outbox.dbName, (message) => {
       if (message.type === 'sync_completed') void this.handleSiblingSync();
     });
-    const coordinator = this.tabCoordinator;
     this.bootstrapped = false;
     try {
       // Explicitly reopen if this config reactivates a disposed runtime.
@@ -441,8 +441,7 @@ export class SyncRuntime {
       this.rawEngine
     ) {
       try {
-        await coordinator.withLock('sync', async () => {
-          if (this.isStale(gen, config)) return;
+        await this.withSyncLock(config, gen, async () => {
           await this.refreshSharedSyncState(config, gen);
           if (this.isStale(gen, config) || this.cursor > 0 || this.pendingOps > 0 || !this.rawEngine) return;
           const localJson = await this.rawEngine.exportJson();
@@ -530,22 +529,40 @@ export class SyncRuntime {
     }
   }
 
+  private withSyncLock(
+    config: RemoteSyncConfig,
+    gen: number,
+    work: () => Promise<void>,
+    { ifAvailable = false }: { ifAvailable?: boolean } = {},
+  ): Promise<void | null> {
+    // Wait for this runtime's work to release the lock before trying it. Only a sibling
+    // should cause a nonblocking pass to skip. Work under the lock must not enqueue itself.
+    const run = this.syncLockTail.then(() => {
+      const coordinator = this.tabCoordinator;
+      if (!coordinator || this.isStale(gen, config)) return;
+      const apply = async () => {
+        if (!this.isStale(gen, config)) await work();
+      };
+      return ifAvailable ? coordinator.withSyncLock('sync', apply) : coordinator.withLock('sync', apply);
+    });
+    this.syncLockTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   private async performSyncPass(): Promise<void> {
     const config = this.remoteConfig;
     const gen = this.configGeneration;
-    const coordinator = this.tabCoordinator;
-    if (!config || this.disposed || !coordinator) return;
+    if (!config || this.disposed) return;
 
     this.clearRetryTimer();
     this.clearPushDebounceTimer();
 
     try {
-      const completed = await coordinator.withSyncLock('sync', async () => {
-        if (this.isStale(gen, config)) return;
+      const completed = await this.withSyncLock(config, gen, async () => {
         await this.refreshSharedSyncState(config, gen);
         if (this.isStale(gen, config)) return;
         await this.syncWhileLocked(config, gen);
-      });
+      }, { ifAvailable: true });
       // A sibling may release without syncing newly enqueued work (or on failure).
       if (completed === null && !this.isStale(gen, config)) this.scheduleRetry();
     } catch (err) {
@@ -878,8 +895,7 @@ export class SyncRuntime {
     apply: () => Promise<void>,
   ): Promise<void> {
     try {
-      await this.tabCoordinator?.withLock('sync', async () => {
-        if (this.isStale(gen, config)) return;
+      await this.withSyncLock(config, gen, async () => {
         await this.refreshSharedSyncState(config, gen);
         if (this.isStale(gen, config)) return;
         const before = this.cursor;
@@ -943,6 +959,7 @@ export class SyncRuntime {
    * Flushes any remote updates that were deferred to protect active typing focus/keystrokes.
    */
   async flushDeferredRemoteUpdates(): Promise<void> {
+    this.clearFlushFocusTimer();
     const config = this.remoteConfig;
     const gen = this.configGeneration;
     if (this.disposed || !this.rawEngine || !config || this.deferredRemoteCount === 0) return;
@@ -1153,13 +1170,17 @@ export class SyncRuntime {
     }
   }
 
-  private clearTimers(): void {
-    this.clearPushDebounceTimer();
-    this.clearRetryTimer();
+  private clearFlushFocusTimer(): void {
     if (this.flushFocusTimer !== null) {
       clearTimeout(this.flushFocusTimer);
       this.flushFocusTimer = null;
     }
+  }
+
+  private clearTimers(): void {
+    this.clearPushDebounceTimer();
+    this.clearRetryTimer();
+    this.clearFlushFocusTimer();
   }
 
   private async refreshSharedSyncState(config: RemoteSyncConfig, gen: number): Promise<void> {
@@ -1184,12 +1205,10 @@ export class SyncRuntime {
   private async handleSiblingSync(): Promise<void> {
     const config = this.remoteConfig;
     const gen = this.configGeneration;
-    const coordinator = this.tabCoordinator;
-    if (!config || this.disposed || !coordinator) return;
+    if (!config || this.disposed) return;
     try {
       // Wait until the writer has released the sync lock; message fields are only a hint.
-      await coordinator.withLock('sync', async () => {
-        if (this.isStale(gen, config)) return;
+      await this.withSyncLock(config, gen, async () => {
         await this.withLocalWriteLock(async () => {
           await this.refreshSharedSyncState(config, gen);
           if (this.isStale(gen, config) || this.status.kind === 'auth_expired') return;
@@ -1273,13 +1292,11 @@ export class SyncRuntime {
 
   private readonly handleFocusOut = (): void => {
     if (this.deferredRemoteCount === 0) return;
-    if (this.flushFocusTimer !== null) {
-      clearTimeout(this.flushFocusTimer);
-    }
+    this.clearFlushFocusTimer();
     // Wait one macrotask so focus moving directly to another input stays deferred.
     this.flushFocusTimer = setTimeout(() => {
       this.flushFocusTimer = null;
-      void this.flushDeferredRemoteUpdates();
+      if (!isActivelyTyping(this.getDoc())) void this.flushDeferredRemoteUpdates();
     }, 0);
   };
 

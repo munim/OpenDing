@@ -1320,6 +1320,52 @@ describe('SyncRuntime', () => {
     runtime.dispose();
   });
 
+  it.each([true, false])('awaits catch-up while its own focusout flush is running (Web Locks=%s)', async (locks) => {
+    const apis = installTabApis({ locks, broadcast: false });
+    const applying = deferred<void>();
+    const finishApply = deferred<void>();
+    const outbox = new SyncOutbox({ dbName: 'rt_focus_sync_collision', indexedDB: new IDBFactory() });
+    let pullCalls = 0;
+    const runtime = new SyncRuntime({
+      outbox,
+      WebSocket: null,
+      EventSource: null,
+      fetch: async (request) => {
+        if (String(request).endsWith('/snapshot')) return jsonResponse(emptyServerSnapshot(1));
+        return emptyPull(++pullCalls);
+      },
+    });
+    const raw = new InMemoryEngineClient();
+    const importJson = raw.importJson.bind(raw);
+    vi.spyOn(raw, 'importJson').mockImplementationOnce(async (payload) => {
+      applying.resolve();
+      await finishApply.promise;
+      return importJson(payload);
+    });
+    const engine = runtime.wrapEngine(raw);
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    try {
+      await engine.init();
+      await runtime.configureRemote({ baseUrl: 'http://sync.local' });
+      expect(runtime.getSyncStatus().deferredRemoteCount).toBe(1);
+
+      input.blur();
+      await applying.promise;
+      const sync = runtime.triggerSync();
+      finishApply.resolve();
+      await sync;
+
+      expect(pullCalls).toBe(2);
+      expect(outbox.getCursor()).toBe(2);
+    } finally {
+      finishApply.resolve();
+      await engine.close();
+      apis.restore();
+    }
+  });
+
   it('aligns wrapped dispatch actor_id and getUserId with remoteConfig.userId', async () => {
     const LOCAL_ANON_ID = '99999999-9999-4999-8999-999999999999';
     const AUTH_USER_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
