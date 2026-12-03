@@ -389,7 +389,8 @@ describe('TaskRow (v54 spine-aligned)', () => {
 
     // Clickable inline checklist badge toggles checklistPeek slot
     const chkBtn = screen.getByTestId('inline-chk-btn-t-row');
-    expect(chkBtn).toHaveTextContent('☑ 1/2');
+    expect(chkBtn).toHaveTextContent('1/2');
+    expect(chkBtn.querySelector('svg')).toHaveAttribute('data-icon', 'checklist');
     expect(screen.queryByTestId('mounted-checklist-peek')).not.toBeInTheDocument();
     await fireEvent.click(chkBtn);
     expect(screen.getByTestId('mounted-checklist-peek')).toHaveTextContent('Verify build');

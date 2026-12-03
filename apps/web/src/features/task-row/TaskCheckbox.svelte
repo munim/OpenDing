@@ -23,6 +23,7 @@
 <button
   type="button"
   class="chk"
+  class:te-chk={model.variant === 'editor'}
   class:mob-chk={model.variant === 'mobile'}
   class:mob-select-chk={isSelection}
   class:checked

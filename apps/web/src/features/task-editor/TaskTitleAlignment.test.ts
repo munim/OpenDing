@@ -1,10 +1,15 @@
-import { describe, expect, it } from 'vitest';
-import taskRowWithPeek from '../checklists/TaskRowWithPeek.svelte?raw';
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import TaskRowWithPeek from '../checklists/TaskRowWithPeek.svelte';
 import mobileEditor from '../mobile-interactions/MobileTaskEditor.svelte?raw';
+import MobileTaskRow from '../mobile-interactions/MobileTaskRow.svelte';
 import mobileRow from '../mobile-interactions/MobileTaskRow.svelte?raw';
-import viewRow from '../views/TaskRow.svelte?raw';
+import { plan, context as rowContext, today, yesterday } from '../task-row/__tests__/fixtures';
+import titleInline from '../task-row/TaskTitleInline.svelte?raw';
 import desktopEditor from './TaskEditorCard.svelte?raw';
-import desktopRow from './TaskRow.svelte?raw';
+import TaskRow from './TaskRow.svelte';
+
+afterEach(cleanup);
 
 const nodeProcess = (globalThis as typeof globalThis & {
   process: {
@@ -24,14 +29,16 @@ function declarations(source: string, selector: string): string {
 
 describe('first-line checkbox alignment', () => {
   it.each([
-    ['desktop row', desktopRow, layout, '.spine-row'],
-    ['view row', viewRow, layout, '.spine-row'],
-    ['mobile row', mobileRow, mobileRow, '.mob-row-surface'],
-    ['desktop editor', desktopEditor, desktopEditor, '.te-card-head'],
-    ['mobile editor', mobileEditor, mobileEditor, '.mob-ed-top'],
-  ])('puts the %s checkbox in the shared first-line box', (_name, source, styles, selector) => {
-    expect(source).toMatch(/class="task-title-check">\s*(?:\{#if selectMode\}\s*)?<button/);
-    expect(declarations(styles, selector)).toMatch(/--task-title-line-height: \d+px;/);
+    ['desktop editor', desktopEditor, '.te-card-head'],
+    ['mobile editor', mobileEditor, '.mob-ed-top'],
+  ])('puts the %s checkbox in the shared first-line box', (_name, source, selector) => {
+    expect(source).toMatch(/class="task-title-check">\s*<button/);
+    expect(declarations(source, selector)).toMatch(/--task-title-line-height: \d+px;/);
+  });
+
+  it('sets the first-line box height in desktop and mobile rows', () => {
+    expect(declarations(layout, '.spine-row')).toMatch(/--task-title-line-height: \d+px;/);
+    expect(declarations(mobileRow, '.mob-row-surface')).toMatch(/--task-title-line-height: \d+px;/);
     const check = declarations(layout, '.task-title-check');
     expect(check).toContain('align-items: center;');
     expect(check).toContain(
@@ -46,56 +53,65 @@ describe('first-line checkbox alignment', () => {
     expect(spineTitleLine).toContain('align-items: flex-start;');
     expect(spineTitleLine).toContain('line-height: var(--task-title-line-height);');
     expect(declarations(mobileRow, '.mob-row-surface')).toContain('align-items: start;');
-    const mobTitleLine = declarations(mobileRow, '.mob-title-line');
+    const mobTitleLine = declarations(titleInline, '.mob-title-line');
     expect(mobTitleLine).toContain('display: block;');
+    expect(mobTitleLine).not.toContain('display: flex;');
     expect(mobTitleLine).toContain('line-height: var(--task-title-line-height);');
-    expect(declarations(mobileRow, '.mob-title')).toContain('line-height: var(--task-title-line-height);');
+    expect(declarations(titleInline, '.mob-title')).toContain('line-height: var(--task-title-line-height);');
   });
 
-  it('flows notes, checklist badges, and trailing chips inline after wrapped titles on desktop and mobile', () => {
+  it('keeps title markers and inline chips within the row title line height', () => {
     const spineTitleFlow = declarations(layout, '.spine-title-flow');
     expect(spineTitleFlow).toContain('display: block;');
     expect(spineTitleFlow).not.toContain('display: flex;');
-
-    const teTitleLine = declarations(desktopRow, '.te-title-line');
-    expect(teTitleLine).toContain('display: block;');
-    expect(teTitleLine).not.toContain('display: flex;');
-
     const inlineChip = declarations(layout, '.spine-title-flow > .spine-title-chip');
     expect(inlineChip).toContain('margin-block: 0;');
     expect(inlineChip).toContain('vertical-align: middle;');
-
-    expect(desktopRow).toContain('class="spine-title-flow te-title-line"');
-    expect(viewRow).toContain('class="spine-title-flow"');
-    expect(viewRow).toContain('class="spine-title-chip views-notes-glyph"');
-    expect(viewRow).toContain('{@render titleInline(context)}');
-    expect(taskRowWithPeek).toContain('{#snippet titleInline(ctx)}');
-    expect(taskRowWithPeek).toContain('class="spine-title-chip chk-badge-btn"');
-
-    const mobTitleLine = declarations(mobileRow, '.mob-title-line');
-    expect(mobTitleLine).toContain('display: block;');
-    expect(mobTitleLine).not.toContain('display: flex;');
-    const mobTitleChip = declarations(mobileRow, '.mob-title-chip');
-    expect(mobTitleChip).toContain('block-size: 19px;');
-    expect(mobTitleChip).toContain('vertical-align: middle;');
-    expect(mobileRow).toMatch(
-      /class="mob-title-line">[\s\S]*data-testid="mob-notes-glyph"[\s\S]*data-testid="mob-checklist-peek-btn"[\s\S]*<\/div>\s*\{#if hasMetaLine\}/,
-    );
-  });
-
-  it('keeps title markers and chips within the row title line height', () => {
-    expect(desktopRow).toContain('class="spine-title-chip te-chk-badge"');
-    expect(viewRow).toContain('class="spine-title-chip start-prefix"');
     const chip = declarations(layout, '.spine-title-chip');
     expect(chip).toContain('block-size: 18px;');
     expect(chip).toContain('line-height: 1;');
     expect(chip).toContain('margin-block-start: calc((var(--task-title-line-height) - 18px) / 2);');
-    expect(desktopRow).not.toContain('te-overdue-pill');
-    expect(viewRow).not.toContain('views-overdue-pill');
-    expect(mobileRow).not.toContain('mob-overdue-pill');
-    expect(mobileRow).toContain('class="mob-overdue-age"');
-    expect(mobileRow).toContain('class="mob-overdue-subline"');
-    expect(mobileRow).not.toMatch(/class="mob-title-line"[\s\S]*mob-overdue-dot[\s\S]*class="mob-meta-line"/);
+    expect(declarations(titleInline, '.mob-title-line > .spine-title-chip')).toContain('block-size: 19px;');
+  });
+
+  it.each([
+    ['desktop', 'notes-glyph-t1', 'inline-chk-btn-t1'],
+    ['views', 'notes-glyph-t1', 'checklist-badge-t1'],
+    ['mobile', 'mob-notes-glyph', 'mob-checklist-peek-btn'],
+  ])('keeps the %s checkbox aligned while notes and checklist follow a wrapped title', async (variant, notesId, checklistId) => {
+    const title = 'A long title that wraps across multiple lines on a narrow phone viewport';
+    const context = rowContext({ title, notes: 'Notes' }, {
+      plan: plan({ scheduled: yesterday }), showStartPrefix: true,
+    });
+    const checklistItems = [{
+      id: 'step', task_id: 't1', text: 'Step 1', completed: true, created_at: 1, updated_at: 1,
+    }];
+    const onExpand = vi.fn();
+    const props = { context, checklistItems };
+    if (variant === 'desktop') render(TaskRow, { props: { ...props, todayIso: today, onExpand } });
+    else if (variant === 'mobile') {
+      render(MobileTaskRow, { props: { ...props, todayIso: today, onOpenEditor: onExpand } });
+    } else render(TaskRowWithPeek, { props });
+
+    const row = screen.getByTestId('engine-task-row');
+    const titleText = screen.getByText(title);
+    const flow = titleText.parentElement!;
+    const notes = screen.getByTestId(notesId);
+    const checklist = screen.getByTestId(checklistId);
+    expect(row.querySelector('.task-title-check > button.chk')).not.toBeNull();
+    expect(flow).toHaveClass('spine-title-flow');
+    expect([...flow.children].slice(0, 3)).toEqual([titleText, notes, checklist]);
+    expect(notes).toHaveClass('spine-title-chip');
+    expect(checklist).toHaveClass('spine-title-chip');
+    expect(checklist).toHaveTextContent('1/1');
+    expect(flow.querySelector('[data-kind^="overdue-"]')).toBeNull();
+    expect(row.querySelector('[data-kind^="overdue-"]')).not.toBeNull();
+    if (variant !== 'mobile') expect(flow.previousElementSibling).toHaveClass('start-prefix');
+
+    await fireEvent.keyDown(checklist, { key: 'Enter' });
+    expect(onExpand).not.toHaveBeenCalled();
+    await fireEvent.click(checklist);
+    expect(checklist).toHaveAttribute('aria-expanded', 'true');
   });
 
   it.each([
