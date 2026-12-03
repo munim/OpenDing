@@ -197,6 +197,17 @@ test.describe('Milestone 1 Exit Gate', () => {
     expect(manifestMeta.json.display).toBe('standalone');
     expect(manifestMeta.iconChecks.every((item) => item.ok)).toBe(true);
 
+    const precache = await page.request.get('/sw-precache.json');
+    expect(precache.ok()).toBe(true);
+    const { urls } = (await precache.json()) as { urls: string[] };
+    for (const chunk of ['FirstRunWelcomeModal', 'TaskEditorCard', 'MobileTaskEditor', 'TagPicker']) {
+      expect(urls).toEqual(expect.arrayContaining([
+        expect.stringMatching(new RegExp(`^/assets/${chunk}-[^/]+\\.js$`)),
+        expect.stringMatching(new RegExp(`^/assets/${chunk}-[^/]+\\.css$`)),
+      ]));
+    }
+    expect(urls.filter((url) => /^\/assets\/(PreferencesView|AuthScreen|ImportWizard)-/.test(url))).toEqual([]);
+
     // Wait for SW precache + active controller
     await waitForServiceWorkerReady(page);
 
@@ -233,11 +244,24 @@ test.describe('Milestone 1 Exit Gate', () => {
       await navigateBuiltIn(page, isPhone, 'inbox');
       await expect(page.getByTestId('inbox-view')).toContainText('Offline resilient task');
 
-      // Complete offline task and verify persistence
       const offlineRow = page
         .getByTestId('engine-task-row')
         .filter({ hasText: 'Offline resilient task' })
         .first();
+
+      // The first task editor open must work without having loaded it online.
+      if (isPhone) {
+        const taskTitle = offlineRow.getByText('Offline resilient task');
+        await taskTitle.click();
+        await taskTitle.click();
+        await expect(page.getByTestId('inline-task-editor')).toBeVisible();
+        await page.getByTestId('inline-task-editor-done').click();
+      } else {
+        await offlineRow.dblclick();
+        await expect(page.getByTestId('task-editor-card')).toBeVisible();
+        await page.keyboard.press('Escape');
+      }
+
       await offlineRow.locator('button.chk, button.mob-chk').first().click();
 
       // Verify /quick-entry also boots and commits completely offline

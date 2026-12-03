@@ -121,6 +121,14 @@ const STATIC_PRECACHE_URLS = [
   '/icons/icon-512.png',
 ];
 
+// First launch and everyday task editing must work before any online lazy load.
+// Quick Entry is already part of the static entry; rare surfaces stay on demand.
+const OFFLINE_CORE_MODULES = [
+  '/src/features/auth/FirstRunWelcomeModal.svelte',
+  '/src/features/task-editor/TaskEditorCard.svelte',
+  '/src/features/mobile-interactions/MobileTaskEditor.svelte',
+];
+
 function stableVersionHash(input: string): string {
   let h1 = 0xdeadbeef;
   let h2 = 0x41c6ce57;
@@ -163,23 +171,25 @@ function opendingPwaPrecachePlugin(): Plugin {
       handler(_options, bundle) {
         const urls = new Set(STATIC_PRECACHE_URLS);
         const visited = new Set<string>();
-        function visitShellChunk(name: string): void {
+        function visitPrecacheChunk(name: string): void {
           const chunk = bundle[name];
           if (visited.has(name) || chunk?.type !== 'chunk') return;
           visited.add(name);
           urls.add(`/${name}`);
           for (const css of chunk.viteMetadata?.importedCss ?? []) urls.add(`/${css}`);
-          for (const dependency of chunk.imports) visitShellChunk(dependency);
+          for (const dependency of chunk.imports) visitPrecacheChunk(dependency);
         }
 
         for (const output of Object.values(bundle)) {
           if (output.fileName.endsWith('.wasm')) urls.add(`/${output.fileName}`);
-          // The dynamically imported WASM glue is required for offline boot, unlike UI chunks.
           if (output.type !== 'chunk') continue;
           const hasWasm = [...(output.viteMetadata?.importedAssets ?? [])].some((name) =>
             name.endsWith('.wasm'),
           );
-          if (output.isEntry || hasWasm) visitShellChunk(output.fileName);
+          const isOfflineCore = OFFLINE_CORE_MODULES.some((path) =>
+            output.facadeModuleId?.endsWith(path),
+          );
+          if (output.isEntry || hasWasm || isOfflineCore) visitPrecacheChunk(output.fileName);
         }
 
         const precache = [...urls].sort();

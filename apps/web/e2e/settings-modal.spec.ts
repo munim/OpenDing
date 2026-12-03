@@ -271,15 +271,14 @@ test.describe('Issue #57 Categorized Settings Modal', () => {
         route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
 
       if (path === '/api/v1/auth/providers' && method === 'GET') {
+        // Keep the legacy response without signup_policy to cover the fallback on sign-in.
         return json({ password: true, oidc: false, passkeys: false });
       }
       if (path === '/api/v1/auth/login' && method === 'POST') {
         return json({
-          access_token: 'tok-e2e-settings',
-          token_type: 'Bearer',
-          expires_in: 3600,
+          expires_at_ms: Date.now() + 3_600_000,
           user: {
-            id: 'user-alice',
+            id: '11111111-1111-4111-8111-111111111111',
             email: 'alice@example.com',
             username: 'alice',
             display_name: 'Alice',
@@ -294,7 +293,7 @@ test.describe('Issue #57 Categorized Settings Modal', () => {
       }
       if (path === '/api/v1/auth/me' && method === 'GET') {
         return json({
-          id: 'user-alice',
+          id: '11111111-1111-4111-8111-111111111111',
           email: 'alice@example.com',
           username: 'alice',
           display_name: 'Alice',
@@ -306,7 +305,7 @@ test.describe('Issue #57 Categorized Settings Modal', () => {
           passkey_count: 0,
         });
       }
-      if (path === '/api/v1/tokens' && method === 'GET') return json({ tokens: [] });
+      if (path === '/api/v1/tokens' && method === 'GET') return json({ items: [] });
       if (path === '/api/v1/sync/snapshot' && method === 'GET') {
         return json({
           latest_seq: 0,
