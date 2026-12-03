@@ -146,6 +146,9 @@ describe('indexed snapshot deltas', () => {
     const state = createIndexedSnapshot({ ...createEmptySnapshot(), heading_trash_links: undefined });
     const before = projectSnapshot(state);
     expect(applyEntityDeltas(state, { ...delta(), version: 1 })).toBe(true);
+    expect(applyEntityDeltas(state, delta({
+      upserted_heading_trash_links: undefined, deleted_heading_trash_link_ids: undefined,
+    }))).toBe(true);
     const after = projectSnapshot(state);
     expect(after).toEqual(createEmptySnapshot());
     expect(after.tasks).toBe(before.tasks);
@@ -289,5 +292,49 @@ describe('indexed snapshot deltas', () => {
     const after = projectSnapshot(state);
     expect(after).toEqual(initial);
     expect(after.tasks).toBe(before.tasks);
+  });
+
+  it.each<[string, Partial<Record<keyof EntityDeltas, unknown>>]>([
+    ['missing required list', { upserted_orders: undefined }],
+    ['non-array required list', { deleted_user_plans: {} }],
+    ['non-array optional list', { upserted_heading_trash_links: null }],
+    ['null entity record', { upserted_entities: [record('tag', 'keep', { id: 'keep' }), null] }],
+    ['array entity data', { upserted_entities: [{ kind: 'task', id: 'keep', data: [] }] }],
+    ['null heading entity data', {
+      upserted_entities: [record('tag', 'keep', { id: 'keep' }), { kind: 'heading_trash_link', id: 'keep', data: null }],
+    }],
+    ['non-string entity kind', { deleted_entities: [{ kind: ['task'], id: 'keep' }] }],
+    ['missing entity id', { deleted_entities: [{ kind: 'task' }] }],
+    ['missing user plan key', { upserted_user_plans: [plan('user', 'keep', 2), { task_id: 'keep' }] }],
+    ['non-string user plan key', { deleted_user_plans: [{ user_id: 'user', task_id: 1 }] }],
+    ['missing order key', { upserted_orders: [{ entries: [] }] }],
+    ['non-array order entries', { upserted_orders: [{ context_key: 'project:keep', entries: null }] }],
+    ['non-string deleted order key', { deleted_order_keys: ['project:remove', null] }],
+    ['non-string heading link key', { upserted_heading_trash_links: [{ heading_id: 1, task_ids: [] }] }],
+    ['non-array heading link task ids', { upserted_heading_trash_links: [{ heading_id: 'keep', task_ids: null }] }],
+    ['non-string deleted heading link key', { deleted_heading_trash_link_ids: ['remove', 1] }],
+    ['sparse delete list', { deleted_heading_trash_link_ids: new Array<string>(1) }],
+  ])('returns false for %s without changing any index', (_name, invalidFields) => {
+    const removed = rows('remove');
+    const initial = completeSnapshot(rows('keep'), removed);
+    const state = createIndexedSnapshot(initial);
+    const before = projectSnapshot(state);
+    const updated = rows('keep', 2);
+    const valid = delta({
+      upserted_entities: entityRecords(updated),
+      deleted_entities: entityRecords(removed).map(({ kind, id }) => ({ kind, id })),
+      upserted_user_plans: [updated.plan],
+      deleted_user_plans: [removed.plan],
+      upserted_orders: [{ context_key: 'project:keep', context: updated.order.context, entries: [updated.order] }],
+      deleted_order_keys: ['project:remove'],
+      upserted_heading_trash_links: [{ heading_id: 'keep', task_ids: updated.links }],
+      deleted_heading_trash_link_ids: ['remove'],
+    });
+
+    expect(applyEntityDeltas(state, Object.assign(valid, invalidFields))).toBe(false);
+    const after = projectSnapshot(state);
+    expect(after).toEqual(initial);
+    const projections = Object.values(after);
+    for (const [i, projection] of Object.values(before).entries()) expect(projections[i]).toBe(projection);
   });
 });

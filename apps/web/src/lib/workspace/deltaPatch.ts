@@ -1,5 +1,6 @@
 import type {
   EntityDeltas,
+  EntityKey,
   EntityRecord,
   HeadingTrashLinkRecord,
   OrderContext,
@@ -63,8 +64,27 @@ function isEntityKind(kind: string): kind is EntityKind {
   return Object.hasOwn(entityFields, kind);
 }
 
-function isSupportedKind(kind: string): boolean {
-  return kind === 'heading_trash_link' || isEntityKind(kind);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === 'string';
+}
+
+function isListOf(value: unknown, isValid: (entry: unknown) => boolean): boolean {
+  if (!Array.isArray(value)) return false;
+  for (const entry of value) if (!isValid(entry)) return false;
+  return true;
+}
+
+function hasEntityKey(value: unknown): value is EntityKey & Record<string, unknown> {
+  return isRecord(value) && isString(value.kind) && isString(value.id) &&
+    (value.kind === 'heading_trash_link' || isEntityKind(value.kind));
+}
+
+function hasUserPlanKey(value: unknown): boolean {
+  return isRecord(value) && isString(value.user_id) && isString(value.task_id);
 }
 
 function indexRows<T>(rows: readonly T[], keyOf: (row: T) => string): IndexedCollection<T, T[]> {
@@ -164,17 +184,28 @@ function putEntity(state: IndexedSnapshot, field: EntityField, id: string, data:
 /**
  * Patch the caller-owned index in O(Δ), without projecting arrays or running engine queries.
  * Like IndexedDB, last upsert wins, then deletes win within each pair of delta lists.
- * Missing/unsupported deltas return false without writes so the caller can rehydrate.
+ * Missing, unsupported, or malformed deltas return false without writes so the caller can rehydrate.
  */
 export function applyEntityDeltas(
   state: IndexedSnapshot,
   deltas?: EntityDeltas & { version?: number },
 ): boolean {
   // The current wire format is unversioned. Treat it as v1; future versions need a full refresh.
-  if (!deltas || (deltas.version !== undefined && deltas.version !== 1)) return false;
+  if (!isRecord(deltas) || (deltas.version !== undefined && deltas.version !== 1)) return false;
+  // Check list/record shapes and index keys before mutating any collection. Payloads are engine-owned.
   if (
-    deltas.upserted_entities.some(({ kind }) => !isSupportedKind(kind)) ||
-    deltas.deleted_entities.some(({ kind }) => !isSupportedKind(kind))
+    !isListOf(deltas.upserted_entities, (entity) => hasEntityKey(entity) && isRecord(entity.data)) ||
+    !isListOf(deltas.deleted_entities, hasEntityKey) ||
+    !isListOf(deltas.upserted_user_plans, hasUserPlanKey) ||
+    !isListOf(deltas.deleted_user_plans, hasUserPlanKey) ||
+    !isListOf(deltas.upserted_orders, (order) =>
+      isRecord(order) && isString(order.context_key) && Array.isArray(order.entries)) ||
+    !isListOf(deltas.deleted_order_keys, isString) ||
+    (deltas.upserted_heading_trash_links !== undefined &&
+      !isListOf(deltas.upserted_heading_trash_links, (link) =>
+        isRecord(link) && isString(link.heading_id) && Array.isArray(link.task_ids))) ||
+    (deltas.deleted_heading_trash_link_ids !== undefined &&
+      !isListOf(deltas.deleted_heading_trash_link_ids, isString))
   ) return false;
 
   for (const { kind, id, data } of deltas.upserted_entities) {
