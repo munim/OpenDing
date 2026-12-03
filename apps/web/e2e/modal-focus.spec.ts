@@ -43,6 +43,47 @@ test('Quick Entry wraps focus, yields to its When picker, and restores the opene
   await expect(opener).toBeFocused();
 });
 
+test('Quick Entry sheet still dismisses by dragging its handle', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'phone', 'Quick Entry sheet only');
+  const opener = page.getByTestId('mtab-add');
+  await opener.press('Enter');
+  const card = page.getByTestId('qe-card');
+  const handle = card.locator('.qe-sheet-handle');
+  await handle.hover();
+  const { x, y, width, height } = (await handle.boundingBox())!;
+  await page.mouse.move(x + width / 2, y + height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x + width / 2, y + height / 2 + 95, { steps: 5 });
+  await page.mouse.up();
+  await expect(card).toBeHidden();
+  await expect(opener).toBeFocused();
+});
+
+test('Preferences keeps search and focus across responsive sizes', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop', 'Resize across the breakpoint from desktop');
+  await page.getByTestId('shortcuts-trigger').focus();
+  await page.keyboard.press('ControlOrMeta+Comma');
+  const preferences = page.getByTestId('preferences-view');
+  const search = page.getByTestId('preferences-search');
+  await expect(preferences).toHaveAttribute('data-surface-mode', 'dialog');
+  await expect(preferences).toHaveCSS('width', '920px');
+  await search.fill('theme');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(preferences).toHaveAttribute('data-surface-mode', 'sheet');
+  await expect(preferences).toHaveCSS('height', '844px');
+  await expect(search).toHaveValue('theme');
+  await expect(search).toBeFocused();
+  await page.setViewportSize({ width: 1360, height: 880 });
+  await expect(preferences).toHaveAttribute('data-surface-mode', 'dialog');
+  await expect(search).toBeFocused();
+
+  await page.keyboard.press('Escape');
+  await expect(search).toHaveValue('');
+  await page.keyboard.press('Escape');
+  await expect(preferences).toBeHidden();
+});
+
 test('Preferences yields to Sign In and Escape restores both focus levels', async ({ page }, testInfo) => {
   const opener = page.getByTestId(testInfo.project.name === 'phone' ? 'mtab-lists' : 'shortcuts-trigger');
   await opener.focus();

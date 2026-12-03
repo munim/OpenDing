@@ -4,12 +4,24 @@
   import { getSurfaceStackSize, registerSurfaceLayer, wasSurfaceJustDismissed } from './surfaceStack';
   import { viewport } from './viewport.svelte';
 
+  type CloseReason = 'escape' | 'backdrop';
+
+  interface SurfaceAttributes {
+    class?: string;
+    'data-testid'?: string;
+  }
+
   interface Props {
     open?: boolean;
     label: string;
     onClose?: () => void;
+    /** For a caller that owns dismissal, or needs to consume Escape before closing. */
+    onRequestClose?: (reason: CloseReason) => void;
     initialFocus?: FocusTrapOptions['initialFocus'];
+    focusPanelOnOpen?: boolean;
     returnFocusTo?: FocusTrapOptions['returnFocusTo'];
+    backdropAttributes?: SurfaceAttributes;
+    panelAttributes?: SurfaceAttributes & { 'data-presentation'?: string };
     header?: Snippet;
     children: Snippet;
     footer?: Snippet;
@@ -19,8 +31,12 @@
     open = $bindable(false),
     label,
     onClose,
+    onRequestClose,
     initialFocus,
+    focusPanelOnOpen = false,
     returnFocusTo,
+    backdropAttributes,
+    panelAttributes,
     header,
     children,
     footer,
@@ -38,22 +54,33 @@
     return registration !== undefined && registration.getDepth() === getSurfaceStackSize() - 1;
   }
 
-  function close(): void {
+  function requestClose(reason: CloseReason): void {
     if (!open || !isTopLayer()) return;
+    if (onRequestClose) {
+      onRequestClose(reason);
+      return;
+    }
     afterClose = onClose;
     open = false;
   }
 
   function closeFromBackdrop(): void {
     // A pointerdown may have just dismissed a floating surface above this dialog.
-    if (!wasSurfaceJustDismissed()) close();
+    if (!wasSurfaceJustDismissed()) requestClose('backdrop');
+  }
+
+  function onWindowKeydown(event: KeyboardEvent): void {
+    // Actual dialog events are handled by the stack on document capture.
+    if (event.key !== 'Escape' || event.defaultPrevented || !isTopLayer()) return;
+    event.preventDefault();
+    requestClose('escape');
   }
 
   function focusTrap(node: HTMLElement, options: FocusTrapOptions) {
     // Register before focusing so any underlying modal is already suspended.
     const layer = registerSurfaceLayer({
       id: Symbol('Modal'),
-      close,
+      close: () => requestClose('escape'),
       containsTarget: () => true, // Dismiss only via the backdrop click, not document pointerdown.
       containsAnchor: () => false,
     });
@@ -61,7 +88,10 @@
     layerDepth = layer.getDepth();
 
     let restoreOnDestroy = false;
-    const trap = createFocusTrap(() => isTopLayer() || restoreOnDestroy)(node, options);
+    const trap = createFocusTrap(() => isTopLayer() || restoreOnDestroy)(
+      node,
+      focusPanelOnOpen ? { ...options, initialFocus: node } : options,
+    );
     return {
       update: trap.update,
       destroy() {
@@ -77,14 +107,27 @@
   }
 </script>
 
+<svelte:window onkeydown={onWindowKeydown} />
+
 {#if open}
-  <div class="modal-layer" class:sheet={viewport.isMobile} style:z-index={layerZIndex}>
+  <div
+    {...backdropAttributes}
+    class={['modal-layer', backdropAttributes?.class]}
+    class:sheet={viewport.isMobile}
+    style:z-index={layerZIndex}
+    role="presentation"
+    onclick={(event) => {
+      if (event.target === event.currentTarget) closeFromBackdrop();
+    }}
+  >
     <div class="modal-backdrop" role="presentation" aria-hidden="true" onclick={closeFromBackdrop}></div>
     <div
-      class="modal-panel"
+      {...panelAttributes}
+      class={['modal-panel', panelAttributes?.class]}
       role="dialog"
       aria-modal="true"
       aria-label={label}
+      tabindex={focusPanelOnOpen ? -1 : undefined}
       data-surface-mode={viewport.isMobile ? 'sheet' : 'dialog'}
       use:focusTrap={{ active: true, returnFocusTo, initialFocus }}
     >

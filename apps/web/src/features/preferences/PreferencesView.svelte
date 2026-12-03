@@ -2,14 +2,15 @@
   import type { EngineClient } from '../../lib/engine/client';
   import { localTodayIso } from '../../lib/engine/client';
   import { isTauriRuntime } from '../../lib/engine/factory';
-  import { createSurfaceFocusTrap, isTopSurfaceLayer } from '../../lib/ui/focusTrap';
+  import Button from '../../lib/ui/Button.svelte';
+  import EmptyState from '../../lib/ui/EmptyState.svelte';
+  import Modal from '../../lib/ui/Modal.svelte';
   import {
     OVERDUE_STYLE_LABELS,
     overdueStyle,
     type OverdueStyle,
   } from '../../lib/ui/overdueStyle.svelte';
   import { theme, type ThemeMode } from '../../lib/ui/theme.svelte';
-  import { registerSurfaceLayer, wasSurfaceJustDismissed } from '../../lib/ui/surfaceStack';
   import { toast } from '../../lib/ui/toastStore.svelte';
   import { viewport } from '../../lib/ui/viewport.svelte';
   import type { LogMode } from '../views/model';
@@ -179,8 +180,6 @@
 
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
-  let modalLayer: ReturnType<typeof registerSurfaceLayer> | undefined;
-  let layerDepth = $state(0);
   let exportBusy = $state(false);
   let importBusy = $state(false);
   let importError = $state<string | null>(null);
@@ -238,17 +237,12 @@
     }
   }
 
-  function handleModalEscape(): void {
-    if (searchQuery.trim().length > 0) {
+  function requestModalClose(reason: 'escape' | 'backdrop'): void {
+    if (reason === 'escape' && searchQuery.trim().length > 0) {
       searchQuery = '';
       return;
     }
     handleClose();
-  }
-
-  function handleBackdropClick(event: MouseEvent): void {
-    if (event.target !== event.currentTarget || wasSurfaceJustDismissed()) return;
-    if (modalLayer && isTopSurfaceLayer(modalLayer)) handleClose();
   }
 
   function selectCategory(category: PreferenceCategory): void {
@@ -317,31 +311,6 @@
     }
 
     return { label: 'Not configured', tone: 'neutral' };
-  }
-
-  const trapPreferences = createSurfaceFocusTrap((node) => {
-    modalLayer = registerSurfaceLayer({
-      id: Symbol('PreferencesModal'),
-      close: handleClose,
-      onEscape: handleModalEscape,
-      containsTarget: (target) => target instanceof Node && node.contains(target),
-      containsAnchor: () => false,
-    });
-    layerDepth = modalLayer.getDepth();
-    return modalLayer;
-  });
-
-  function focusPreferences(node: HTMLElement) {
-    return trapPreferences(node, { active: true, initialFocus: node });
-  }
-
-  // Fallback for Escape events dispatched directly on window.
-  function onWindowKeydown(event: KeyboardEvent): void {
-    if (event.key !== 'Escape' || event.defaultPrevented || !isModal) return;
-    if (modalLayer && isTopSurfaceLayer(modalLayer)) {
-      event.preventDefault();
-      handleModalEscape();
-    }
   }
 
   async function handleExportJson(): Promise<void> {
@@ -629,8 +598,9 @@
       </div>
 
       <div class="data-actions">
-        <button
-          type="button"
+        <Button
+          variant="primary"
+          size="sm"
           class="pref-primary-btn"
           data-testid="pref-export-json"
           disabled={!engineClient || exportBusy}
@@ -638,10 +608,10 @@
         >
           <SettingsIcon name="archive-box" size={15} />
           <span>Export JSON Backup</span>
-        </button>
+        </Button>
 
-        <button
-          type="button"
+        <Button
+          size="sm"
           class="pref-secondary-btn"
           data-testid="pref-export-md"
           disabled={!engineClient || exportBusy}
@@ -649,10 +619,10 @@
         >
           <SettingsIcon name="notes" size={15} />
           <span>Export Markdown (.md)</span>
-        </button>
+        </Button>
 
-        <button
-          type="button"
+        <Button
+          size="sm"
           class="pref-secondary-btn"
           data-testid="pref-import-btn"
           disabled={!engineClient || importBusy}
@@ -660,7 +630,7 @@
         >
           <SettingsIcon name="share" size={15} />
           <span>Import JSON Backup…</span>
-        </button>
+        </Button>
 
         <input
           bind:this={fileInputEl}
@@ -692,24 +662,25 @@
             Confirming will atomically replace your current local workspace snapshot in IndexedDB.
           </p>
           <div class="preview-actions">
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              size="sm"
               class="pref-primary-btn"
               data-testid="pref-import-confirm"
               disabled={importBusy}
               onclick={() => void handleConfirmRestore()}
             >
               {importBusy ? 'Restoring…' : 'Confirm Restore'}
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
+              size="sm"
               class="pref-secondary-btn"
               data-testid="pref-import-cancel"
               disabled={importBusy}
               onclick={handleCancelRestore}
             >
               Cancel
-            </button>
+            </Button>
           </div>
         </div>
       {/if}
@@ -736,14 +707,15 @@
       {#if updateAvailable && onApplyUpdate}
         <div class="update-row">
           <span>A newer version of OpenDing is ready.</span>
-          <button
-            type="button"
+          <Button
+            variant="primary"
+            size="sm"
             class="pref-primary-btn"
             data-testid="pref-reload-update"
             onclick={onApplyUpdate}
           >
             Reload to Update
-          </button>
+          </Button>
         </div>
       {/if}
     </div>
@@ -757,7 +729,7 @@
 {#snippet failedSettings(_error: unknown, retry: () => void)}
   <div class="loading-settings" role="alert">
     <p>Could not load this settings section.</p>
-    <button type="button" class="pref-secondary-btn" onclick={retry}>Retry</button>
+    <Button size="sm" class="pref-secondary-btn" onclick={retry}>Retry</Button>
   </div>
 {/snippet}
 
@@ -1018,21 +990,22 @@
       {#if isSearching}
         {#if searchGroups.length === 0}
           <div class="search-empty" data-testid="preferences-search-empty">
-            <span class="search-empty-ico" aria-hidden="true">
-              <SettingsIcon name="search" size={22} />
-            </span>
-            <p class="search-empty-title">No settings match "{searchQuery.trim()}"</p>
-            <p class="search-empty-hint">
-              Try searching for theme, logging, 2FA, passkey, calendar, webhook, import, or backup.
-            </p>
-            <button
-              type="button"
-              class="pref-secondary-btn"
-              data-testid="preferences-search-reset"
-              onclick={clearSearch}
+            <EmptyState
+              icon="search"
+              title={`No settings match "${searchQuery.trim()}"`}
+              hint="Try searching for theme, logging, 2FA, passkey, calendar, webhook, import, or backup."
             >
-              Clear search
-            </button>
+              {#snippet action()}
+                <Button
+                  size="sm"
+                  class="pref-secondary-btn"
+                  data-testid="preferences-search-reset"
+                  onclick={clearSearch}
+                >
+                  Clear search
+                </Button>
+              {/snippet}
+            </EmptyState>
           </div>
         {:else}
           <div class="search-results-stack" data-testid="preferences-search-results">
@@ -1110,29 +1083,21 @@
   </div>
 {/snippet}
 
-<svelte:window onkeydown={onWindowKeydown} />
-
 {#if isModal}
-  <div
-    class="prefs-backdrop"
-    style:z-index={layerDepth > 0 ? `calc(var(--z-surface) + ${layerDepth} * 2)` : undefined}
-    data-testid="preferences-backdrop"
-    role="presentation"
-    onclick={handleBackdropClick}
+  <Modal
+    open
+    label="Preferences"
+    focusPanelOnOpen
+    onRequestClose={requestModalClose}
+    backdropAttributes={{ class: 'prefs-backdrop', 'data-testid': 'preferences-backdrop' }}
+    panelAttributes={{
+      class: 'prefs-shell prefs-modal',
+      'data-testid': 'preferences-view',
+      'data-presentation': 'modal',
+    }}
   >
-    <div
-      use:focusPreferences
-      class="prefs-shell prefs-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Preferences"
-      data-testid="preferences-view"
-      data-presentation="modal"
-      tabindex="-1"
-    >
-      {@render shellContent()}
-    </div>
-  </div>
+    {@render shellContent()}
+  </Modal>
 {:else}
   <section
     class="prefs-shell prefs-inline"
@@ -1152,37 +1117,33 @@
     font-size: 13px;
   }
 
-  .prefs-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--z-modal);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 24px;
-    background: var(--scrim);
+  :global(.prefs-backdrop) {
     backdrop-filter: blur(4px);
   }
 
-  .prefs-shell {
+  .prefs-inline,
+  :global(.prefs-backdrop > .prefs-shell.prefs-modal) {
     display: flex;
     min-height: 0;
     background: var(--paper);
-    color: var(--ink);
-    border: 1px solid var(--card-border);
     border-radius: 14px;
     overflow: hidden;
   }
 
-  .prefs-modal {
+  :global(.prefs-backdrop > .prefs-shell.prefs-modal) {
     width: min(920px, calc(100vw - 48px));
     height: min(680px, calc(100vh - 64px));
+    max-height: none;
+    gap: 0;
+    padding: 0;
     box-shadow: var(--popover-shadow);
   }
 
   .prefs-inline {
     width: 100%;
     min-height: 560px;
+    color: var(--ink);
+    border: 1px solid var(--card-border);
   }
 
   /* Left Category Sidebar */
@@ -1236,7 +1197,8 @@
     gap: 8px;
   }
 
-  .head-ico {
+  .head-ico,
+  .pane-title-ico {
     display: inline-flex;
     align-items: center;
     color: var(--accent);
@@ -1250,18 +1212,23 @@
     color: var(--ink);
   }
 
-  .close-btn {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
+  .close-btn,
+  .search-clear {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     color: var(--muted);
+  }
+
+  .close-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
     flex: none;
   }
 
-  .close-btn:hover {
+  .close-btn:hover,
+  .search-clear:hover {
     background: var(--row-hover);
     color: var(--ink);
   }
@@ -1308,15 +1275,6 @@
     width: 22px;
     height: 22px;
     border-radius: 6px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--muted);
-  }
-
-  .search-clear:hover {
-    background: var(--row-hover);
-    color: var(--ink);
   }
 
   .category-nav {
@@ -1459,12 +1417,6 @@
     font-weight: 680;
     letter-spacing: -0.015em;
     color: var(--ink);
-  }
-
-  .pane-title-ico {
-    display: inline-flex;
-    align-items: center;
-    color: var(--accent);
   }
 
   .pane-sub {
@@ -1810,24 +1762,17 @@
     align-items: center;
   }
 
-  .pref-primary-btn {
-    display: inline-flex;
-    align-items: center;
+  :global(.prefs-shell :is(.pref-primary-btn.primary, .pref-secondary-btn.secondary)) {
     gap: 7px;
-    padding: 8px 13px;
     border-radius: 9px;
-    background: var(--accent);
-    color: var(--accent-ink);
-    font-size: 13px;
+  }
+
+  :global(.prefs-shell .pref-primary-btn.primary) {
+    padding: 7px 12px;
     font-weight: 620;
   }
 
-  .pref-primary-btn:hover:not(:disabled) {
-    filter: brightness(0.95);
-    background: var(--accent);
-  }
-
-  .prefs-shell :global(
+  :global(.prefs-shell:is(.prefs-modal, .prefs-inline)) :global(
       :is(
           .acct-primary-btn,
           .pat-primary-btn,
@@ -1844,7 +1789,7 @@
     filter: brightness(0.95);
   }
 
-  .prefs-shell :global(
+  :global(.prefs-shell:is(.prefs-modal, .prefs-inline)) :global(
       :is(
         .acct-primary-btn,
         .pat-primary-btn,
@@ -1859,21 +1804,11 @@
     color: var(--accent-ink);
   }
 
-  .pref-secondary-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
+  :global(.prefs-shell .pref-secondary-btn.secondary) {
+    --button-hover: var(--row-hover);
     padding: 8px 13px;
-    border-radius: 9px;
-    border: 1px solid var(--card-border);
     background: var(--input);
-    color: var(--ink);
-    font-size: 13px;
     font-weight: 560;
-  }
-
-  .pref-secondary-btn:hover:not(:disabled) {
-    background: var(--row-hover);
   }
 
   .sr-file-input {
@@ -1995,60 +1930,23 @@
   }
 
   .search-empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: 8px;
-    padding: 40px 20px;
+    padding: 16px 4px;
     border: 1px dashed var(--line);
     border-radius: 12px;
-    color: var(--muted);
-  }
-
-  .search-empty-ico {
-    width: 40px;
-    height: 40px;
-    border-radius: 999px;
-    background: var(--input);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--muted);
-  }
-
-  .search-empty-title {
-    margin: 0;
-    font-size: 14px;
-    font-weight: 620;
-    color: var(--ink);
-  }
-
-  .search-empty-hint {
-    margin: 0;
-    max-width: 340px;
-    font-size: 12.5px;
-    line-height: 1.45;
-    color: var(--muted);
   }
 
   /* Responsive Full-Screen Sheet (<= 780px per ADR 0002) */
   @media (max-width: 780px) {
-    .prefs-backdrop {
-      padding: 0;
-      align-items: stretch;
-      justify-content: stretch;
-    }
-
-    .prefs-shell {
+    .prefs-inline,
+    :global(.prefs-backdrop > .prefs-shell.prefs-modal) {
       flex-direction: column;
     }
 
-    .prefs-modal {
+    :global(.prefs-backdrop > .prefs-shell.prefs-modal[data-surface-mode='sheet']) {
       width: 100vw;
       height: 100dvh;
-      max-width: none;
       max-height: none;
+      padding: 0;
       border-radius: 0;
       border: none;
     }
