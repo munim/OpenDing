@@ -86,19 +86,17 @@
     }
   }
 
-  const canSignUp = $derived.by(() => {
-    const p = store.providers;
-    if (!p) return true;
-    if (p.bootstrap_required) return true;
-    return p.signup_policy !== 'closed';
+  const signupPolicy = $derived.by(() => {
+    const policy = store.providers?.signup_policy;
+    return policy === 'open' || policy === 'invite_only' ? policy : 'closed';
   });
 
+  const canSignUp = $derived(
+    !store.providers || store.providers.bootstrap_required || signupPolicy !== 'closed',
+  );
+
   const needsInviteToken = $derived(
-    Boolean(
-      store.providers &&
-        !store.providers.bootstrap_required &&
-        store.providers.signup_policy === 'invite_only',
-    ),
+    !store.providers?.bootstrap_required && signupPolicy === 'invite_only',
   );
 
   const oidcEnabled = $derived(Boolean(store.providers?.oidc.enabled));
@@ -411,7 +409,7 @@
       <span class="server-hint is-ok" data-testid="auth-server-status">
         Connected · {store.providers.bootstrap_required
           ? 'First user becomes admin'
-          : `Signup: ${store.providers.signup_policy.replace('_', ' ')}`}
+          : `Signup: ${signupPolicy.replace('_', ' ')}`}
       </span>
     {:else if serverChecked && store.providersError}
       <div class="server-error-row">

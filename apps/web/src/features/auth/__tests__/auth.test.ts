@@ -52,6 +52,32 @@ afterEach(() => {
 });
 
 describe('AuthScreen', () => {
+  it('keeps sign-in available and closes signup when discovery omits signup_policy', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ password: true, oidc: false, passkeys: false }),
+    );
+    const store = new AuthStore(fetchMock as typeof fetch);
+    store.reset('https://tasks.example.com');
+
+    render(AuthScreen, { props: { store, initialTab: 'signup' } });
+
+    expect(await screen.findByTestId('auth-server-status')).toHaveTextContent('Signup: closed');
+    expect(screen.queryByTestId('auth-tab-signup')).not.toBeInTheDocument();
+    expect(screen.getByTestId('auth-submit-btn')).toHaveTextContent('Sign In');
+  });
+
+  it('shows invite-only signup with a required token for a complete discovery response', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(makeProviders({ signup_policy: 'invite_only' })));
+    const store = new AuthStore(fetchMock as typeof fetch);
+    store.reset('https://tasks.example.com');
+
+    render(AuthScreen, { props: { store } });
+
+    expect(await screen.findByTestId('auth-server-status')).toHaveTextContent('Signup: invite only');
+    await fireEvent.click(screen.getByTestId('auth-tab-signup'));
+    expect(screen.getByTestId('auth-invite-token')).toBeRequired();
+  });
+
   it('discovers OIDC provider dynamically and triggers SSO authorization URL', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
