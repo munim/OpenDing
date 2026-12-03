@@ -81,16 +81,17 @@
     dispatchRestoreHeading,
     dispatchSetItemTags,
     dispatchTrashHeading,
-    dispatchTrashProject,
     dispatchUnarchiveHeading,
     dispatchUpdateProject,
     formatProjectPlanLabel,
     generateUuid,
+    PROJECT_TRASH_UNAVAILABLE,
   } from './actions';
 
   interface Props {
     project: Project | undefined;
     tasks: readonly Task[];
+    projectTasksForMutation?: readonly Task[];
     plans: readonly UserTaskPlan[];
     projects: readonly Project[];
     areas: readonly Area[];
@@ -137,6 +138,7 @@
   let {
     project,
     tasks,
+    projectTasksForMutation,
     plans,
     projects,
     areas,
@@ -1749,52 +1751,43 @@
   }
 
   async function executeCompleteProject(): Promise<void> {
-    if (!activeProject) return;
     confirmCompleteOpen = false;
-    const projectTitle = activeProject.title;
+    const target = activeProject;
+    if (!target || isReadOnly || canEditProject?.(target.id) === false) return;
+    if (target.lifecycle.status !== 'open' || target.trashed_at !== null) return;
+    const client = engineClient;
     const openCount = openChildTasks.length;
     try {
-      const { dispatched, previousSnapshotJson } = await dispatchCompleteProject(
-        engineClient,
-        activeProject.id,
-        logMode,
-      );
-      if (dispatched) {
-        await onMutated?.();
-        toast.show(
-          openCount > 0
-            ? `Completed "${projectTitle}" and ${openCount} open ${openCount === 1 ? 'task' : 'tasks'}`
-            : `Completed "${projectTitle}"`,
-          previousSnapshotJson
-            ? {
-                duration: 6000,
-                action: {
-                  label: 'Undo',
-                  onClick: () => {
-                    if (!engineClient) return;
-                    void engineClient.importJson(previousSnapshotJson).then(() => onMutated?.());
-                  },
-                },
-              }
-            : undefined,
+      if (client) {
+        const result = await dispatchCompleteProject(
+          client,
+          target,
+          projectTasksForMutation ?? tasks,
+          logMode,
         );
+        if (!result.dispatched || engineClient !== client) return;
+        await onMutated?.();
+        const message = openCount > 0
+          ? `Completed "${target.title}" and ${openCount} open ${openCount === 1 ? 'task' : 'tasks'}`
+          : `Completed "${target.title}"`;
+        toast.show(result.logError === undefined ? message : `${message}, but logging failed: ${result.logError}`);
       } else {
         const now = Date.now();
+        const completedIds = openChildTasks.map((t) => t.id);
         localProjectOverride = {
-          ...activeProject,
+          ...target,
           lifecycle: { status: 'completed', at: now },
         };
-        localCompletedTaskIds = new Set([
-          ...localCompletedTaskIds,
-          ...openChildTasks.map((t) => t.id),
-        ]);
-        toast.show(`Completed "${projectTitle}"`, {
+        localCompletedTaskIds = new Set([...localCompletedTaskIds, ...completedIds]);
+        toast.show(`Completed "${target.title}"`, {
           duration: 6000,
           action: {
             label: 'Undo',
             onClick: () => {
-              localProjectOverride = null;
-              localCompletedTaskIds = new Set();
+              if (engineClient || localProjectOverride?.id !== target.id ||
+                  localProjectOverride.lifecycle.status !== 'completed' || localProjectOverride.lifecycle.at !== now) return;
+              localProjectOverride = { ...localProjectOverride, lifecycle: target.lifecycle };
+              localCompletedTaskIds = new Set([...localCompletedTaskIds].filter((id) => !completedIds.includes(id)));
             },
           },
         });
@@ -1804,41 +1797,17 @@
     }
   }
 
-  async function handleTrashProject(): Promise<void> {
-    if (!activeProject) return;
+  function handleTrashProject(): void {
     moreMenuOpen = false;
-    const title = activeProject.title;
-    try {
-      const { dispatched, previousSnapshotJson } = await dispatchTrashProject(
-        engineClient,
-        activeProject.id,
-      );
-      if (dispatched) {
-        await onMutated?.();
-        onNavigateAfterTrash?.();
-        toast.show(
-          `Moved "${title}" to Trash`,
-          previousSnapshotJson
-            ? {
-                duration: 6000,
-                action: {
-                  label: 'Undo',
-                  onClick: () => {
-                    if (!engineClient) return;
-                    void engineClient.importJson(previousSnapshotJson).then(() => onMutated?.());
-                  },
-                },
-              }
-            : undefined,
-        );
-      } else {
-        localProjectOverride = { ...activeProject, trashed_at: Date.now() };
-        onNavigateAfterTrash?.();
-        toast.show(`Moved "${title}" to Trash`);
-      }
-    } catch (err) {
-      toast.show(`Trash project failed: ${err instanceof Error ? err.message : String(err)}`);
+    if (!activeProject || isReadOnly || canEditProject?.(activeProject.id) === false) return;
+    if (engineClient) {
+      toast.show(PROJECT_TRASH_UNAVAILABLE);
+      return;
     }
+    const title = activeProject.title;
+    localProjectOverride = { ...activeProject, trashed_at: Date.now() };
+    onNavigateAfterTrash?.();
+    toast.show(`Moved "${title}" to Trash`);
   }
 </script>
 
@@ -2803,7 +2772,7 @@
       type="button"
       class="surface-action-row accent-row"
       data-testid="proj-menu-complete"
-      disabled={isCompletedProject}
+      disabled={activeProject?.lifecycle.status !== 'open'}
       onclick={requestCompleteProject}
     >
       <span class="surface-action-lead">
@@ -2820,7 +2789,7 @@
       type="button"
       class="surface-action-row danger-row"
       data-testid="proj-menu-trash"
-      onclick={() => void handleTrashProject()}
+      onclick={handleTrashProject}
     >
       <span class="surface-action-lead">
         <Icon name="trash" size={15} />

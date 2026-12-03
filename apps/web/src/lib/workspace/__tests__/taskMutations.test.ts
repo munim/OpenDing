@@ -142,41 +142,70 @@ describe('workspace mutations', () => {
     expect(exitMobileSelectMode).not.toHaveBeenCalled();
   });
 
-  it('trashes a mobile project and its tasks before navigating, and restores both on Undo', async () => {
-    const { mutations, state, workspace, notify, navigateTo } = await setup({
-      projects: [project], tasks: [task('child', { parent: projectParent() }), task('other')],
+  it('does not fake recoverable mobile project Trash by rewriting the snapshot or trashing children', async () => {
+    const { mutations, state, engine, actions, sharing, notify, navigateTo } = await setup({
+      projects: [project], areas: [area], tasks: [task('child', { parent: projectParent() })],
     });
     state.route = { kind: 'project', id: project.id };
-    navigateTo.mockImplementationOnce(() => {
-      expect(workspace.snapshot.projectById[project.id].trashed_at).toEqual(expect.any(Number));
-      expect(workspace.snapshot.allTasks.find(({ id }) => id === 'child')?.trashed_at).toEqual(expect.any(Number));
-      expect(workspace.snapshot.allTasks.find(({ id }) => id === 'other')?.trashed_at).toBeNull();
-    });
+    const imported = vi.spyOn(engine, 'importJson');
     await mutations.handleMobileProjectAction('trash-project');
-    expect(navigateTo).toHaveBeenCalledWith({ kind: 'today' });
-    expect(notify).toHaveBeenLastCalledWith('Moved "Project" to Trash', expect.any(Object));
-    const undo = notify.mock.lastCall?.[1]?.action;
-    expect(undo?.label).toBe('Undo');
-    undo?.onClick();
-    await vi.waitFor(() => {
-      expect(workspace.snapshot.projectById[project.id].trashed_at).toBeNull();
-      expect(workspace.snapshot.allTasks.find(({ id }) => id === 'child')?.trashed_at).toBeNull();
-    });
-  });
-
-  it('does not navigate on a rejected or read-only mobile project trash', async () => {
-    const { mutations, state, engine, sharing, notify, navigateTo } = await setup({
-      projects: [project], areas: [area],
-    });
-    state.route = { kind: 'project', id: project.id };
-    const imported = vi.spyOn(engine, 'importJson').mockRejectedValueOnce(new Error('offline'));
-    await mutations.handleMobileProjectAction('trash-project');
-    expect(notify).toHaveBeenLastCalledWith('Action failed: offline');
+    expect(notify).toHaveBeenLastCalledWith('Project Trash is not supported by this engine');
     seedAreaViewer(sharing);
     await mutations.handleMobileProjectAction('trash-project');
-    expect(notify).toHaveBeenLastCalledWith(viewerToast);
-    expect(imported).toHaveBeenCalledOnce();
+    await mutations.handleMobileProjectAction('complete-project');
+    expect(notify.mock.calls.slice(1)).toEqual([[viewerToast], [viewerToast]]);
+    expect(actions()).toEqual([]);
+    expect(imported).not.toHaveBeenCalled();
     expect(navigateTo).not.toHaveBeenCalled();
+    expect(mutations.canUndo).toBe(false);
+  });
+
+  it('logs only eligible project tasks and does not advertise an incomplete Undo', async () => {
+    const { mutations, state, engine, actions, notify, selection, cancelEditingTask } = await setup({
+      projects: [project],
+      tasks: [
+        task('canceled', { parent: projectParent('archived'), lifecycle: { status: 'canceled', at: 50 } }),
+        task('already-logged', { parent: projectParent(), lifecycle: { status: 'completed', at: 60 }, logged_at: 70 }),
+        task('other', { lifecycle: { status: 'canceled', at: 80 } }),
+      ],
+    });
+    const imported = vi.spyOn(engine, 'importJson');
+    state.route = { kind: 'project', id: project.id };
+    state.editingTaskId = 'canceled';
+    selection.selectAll(['canceled', 'other']);
+    await mutations.handleMobileProjectAction('complete-project');
+    expect(actions()).toEqual([
+      { type: 'complete_project', project_id: project.id },
+      { type: 'log_completed', task_ids: ['canceled'], project_ids: [project.id] },
+    ]);
+    expect(notify).toHaveBeenLastCalledWith('Completed "Project"');
+    expect(cancelEditingTask).toHaveBeenCalledOnce();
+    expect(selection.ids).toEqual(['other']);
+    expect(mutations.canUndo).toBe(false);
+    expect(imported).not.toHaveBeenCalled();
+  });
+
+  it('reports a logging failure after completion commits without running a partial rollback', async () => {
+    const { mutations, state, engine, actions, notify } = await setup({ projects: [project] });
+    state.route = { kind: 'project', id: project.id };
+    const dispatch = engine.dispatch;
+    vi.spyOn(engine, 'dispatch').mockImplementationOnce(dispatch).mockRejectedValueOnce(new Error('offline'));
+    const imported = vi.spyOn(engine, 'importJson');
+    await mutations.handleMobileProjectAction('complete-project');
+    expect(actions()).toEqual([{ type: 'complete_project', project_id: project.id }]);
+    expect(notify).toHaveBeenLastCalledWith('Completed "Project", but logging failed: offline');
+    expect(mutations.canUndo).toBe(false);
+    expect(imported).not.toHaveBeenCalled();
+  });
+
+  it('never overwrites a terminal mobile project status in response to Reopen', async () => {
+    const { mutations, state, actions, notify } = await setup({
+      projects: [{ ...project, lifecycle: { status: 'canceled', at: 100 }, logged_at: 200 }],
+    });
+    state.route = { kind: 'project', id: project.id };
+    await mutations.handleMobileProjectAction('complete-project');
+    expect(actions()).toEqual([]);
+    expect(notify).toHaveBeenLastCalledWith('Reopening projects is not supported by this engine');
   });
 
   it.each(['editor', 'mobile batch', 'desktop batch'] as const)('refreshes a partial %s Create & Move without claiming success', async (source) => {

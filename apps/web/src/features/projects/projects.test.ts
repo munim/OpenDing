@@ -14,6 +14,7 @@ import type {
 } from '../../lib/engine/client';
 import type { HeadingEntity, TagEntity } from '../views/model';
 import { TaskUndoStack, type UndoEntry } from '../task-editor/undo';
+import { dispatchCompleteProject } from './actions';
 import AreaView from './AreaView.svelte';
 import ProjectView from './ProjectView.svelte';
 
@@ -270,8 +271,11 @@ describe('ProjectView (v57)', () => {
     expect(screen.getByTestId('proj-menu-add-heading')).toBeInTheDocument();
     expect(screen.getByTestId('proj-menu-someday')).toBeInTheDocument();
     expect(screen.getByTestId('proj-menu-duplicate')).toBeInTheDocument();
-    expect(screen.getByTestId('proj-menu-trash')).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId('proj-menu-trash'));
+    expect(toast.current?.text).toBe('Project Trash is not supported by this engine');
+    expect(dispatched).toEqual([]);
 
+    await fireEvent.click(screen.getByTestId('proj-more-btn'));
     await fireEvent.click(screen.getByTestId('proj-menu-complete'));
     expect(screen.getByTestId('proj-complete-confirm')).toHaveTextContent('1 open task');
 
@@ -280,153 +284,61 @@ describe('ProjectView (v57)', () => {
       type: 'complete_project',
       project_id: 'p1',
     });
+    await waitFor(() => expect(toast.current?.text).toBe('Completed "Q4 Audit" and 1 open task'));
+    expect(toast.current?.action).toBeUndefined();
+    expect(client.exportJson).not.toHaveBeenCalled();
+    expect(client.importJson).not.toHaveBeenCalled();
   });
 
-  it('cascades complete_task for remaining open child tasks when WASM only completes the project, and Undo restores both', async () => {
+  it.each(['immediate', 'manual'] as const)('uses the core cascade and applies %s logging without a snapshot', async (logMode) => {
+    const { client, dispatched } = makeMockEngine();
     const project = makeProject({ id: 'p1', title: 'Cascade Release' });
-    const openTask1 = makeTask({
-      id: 't1',
-      title: 'Step one',
-      parent: { project: { project_id: 'p1', heading_id: null } },
+    const parent = { project: { project_id: project.id, heading_id: 'archived' } };
+    const open = makeTask({ id: 'open', title: 'Open', parent });
+    const canceled = makeTask({ id: 'canceled', title: 'Canceled', parent, lifecycle: { status: 'canceled', at: 20 } });
+    const logged = makeTask({ id: 'logged', title: 'Logged', parent, lifecycle: { status: 'completed', at: 10 }, logged_at: 20 });
+    const trashed = { ...canceled, id: 'trashed', trashed_at: 30 };
+    const areaTask = { ...canceled, id: 'area', parent: { area: 'a1' } };
+    const completed = { status: 'completed', at: 500 } as const;
+    const originalDispatch = client.dispatch;
+    vi.mocked(client.dispatch).mockImplementationOnce(async (action) => {
+      const result = await originalDispatch(action);
+      result.entity_deltas.upserted_entities = [
+        { kind: 'project', id: project.id, data: { ...project, lifecycle: completed } },
+        { kind: 'task', id: open.id, data: { ...open, lifecycle: completed, completed_by: 'u1' } },
+      ];
+      return result;
     });
-    const openTask2 = makeTask({
-      id: 't2',
-      title: 'Step two',
-      parent: { project: { project_id: 'p1', heading_id: null } },
+
+    expect(await dispatchCompleteProject(client, project, [open, canceled, logged, trashed, areaTask], logMode))
+      .toEqual({ dispatched: true, loggedTaskIds: logMode === 'immediate' ? ['canceled', 'open'] : [] });
+    expect(dispatched).toEqual([
+      { type: 'complete_project', project_id: 'p1' },
+      ...(logMode === 'immediate'
+        ? [{ type: 'log_completed', task_ids: ['canceled', 'open'], project_ids: ['p1'] }]
+        : []),
+    ]);
+    expect(client.exportJson).not.toHaveBeenCalled();
+    expect(client.importJson).not.toHaveBeenCalled();
+  });
+
+  it('does not re-log entities that the core already logged', async () => {
+    const { client, dispatched } = makeMockEngine();
+    const project = makeProject({ id: 'p1', title: 'Cascade Release' });
+    const closed = makeTask({ id: 'closed', title: 'Closed', parent: { project: { project_id: 'p1', heading_id: null } }, lifecycle: { status: 'canceled', at: 20 } });
+    const originalDispatch = client.dispatch;
+    vi.mocked(client.dispatch).mockImplementationOnce(async (action) => {
+      const result = await originalDispatch(action);
+      result.entity_deltas.upserted_entities = [
+        { kind: 'project', id: project.id, data: { ...project, lifecycle: { status: 'completed', at: 500 }, logged_at: 500 } },
+        { kind: 'task', id: closed.id, data: { ...closed, logged_at: 500 } },
+      ];
+      return result;
     });
-    const trashedTask = makeTask({
-      id: 't3',
-      title: 'Trashed step',
-      trashed_at: 123,
-      parent: { project: { project_id: 'p1', heading_id: null } },
-    });
 
-    let currentSnap = {
-      tasks: [openTask1, openTask2, trashedTask],
-      user_task_plans: [],
-      projects: [project],
-      areas: [],
-      headings: [],
-      checklist_items: [],
-      tags: [],
-      reminders: [],
-      repeat_templates: [],
-      order_entries: [],
-      external_refs: [],
-      share_grants: [],
-    };
-    const dispatched: DomainAction[] = [];
-    const client = {
-      init: vi.fn(),
-      dispatch: vi.fn(async (action: DomainAction) => {
-        dispatched.push(action);
-        if (action.type === 'complete_project') {
-          // Simulate opending-wasm M0 behavior: only completes the project, not child tasks
-          currentSnap = {
-            ...currentSnap,
-            projects: currentSnap.projects.map((p) =>
-              p.id === action.project_id ? { ...p, lifecycle: { status: 'completed', at: 500 } } : p,
-            ),
-          };
-        } else if (action.type === 'complete_task') {
-          currentSnap = {
-            ...currentSnap,
-            tasks: currentSnap.tasks.map((t) =>
-              t.id === action.task_id ? { ...t, lifecycle: { status: 'completed', at: 500 } } : t,
-            ),
-          };
-        } else if (action.type === 'log_completed') {
-          const taskIds = new Set(action.task_ids);
-          const projectIds = new Set(action.project_ids);
-          currentSnap = {
-            ...currentSnap,
-            projects: currentSnap.projects.map((p) =>
-              projectIds.has(p.id) && p.logged_at === null ? { ...p, logged_at: 600 } : p,
-            ),
-            tasks: currentSnap.tasks.map((t) =>
-              taskIds.has(t.id) && t.logged_at === null ? { ...t, logged_at: 600 } : t,
-            ),
-          };
-        }
-        return {
-          op: { meta: { op_id: 'op', actor_id: 'u1', actor_type: 'human', timestamp_ms: 500 }, action, synced: false },
-          affected_ids: [],
-          snapshot_json: JSON.stringify(currentSnap),
-          entity_deltas: {
-            upserted_entities: [],
-            deleted_entities: [],
-            upserted_user_plans: [],
-            deleted_user_plans: [],
-            upserted_orders: [],
-            deleted_order_keys: [],
-          },
-        };
-      }),
-      exportJson: vi.fn(async () => JSON.stringify(currentSnap)),
-      importJson: vi.fn(async (payload: string) => {
-        currentSnap = JSON.parse(payload);
-        return {
-          tasks: currentSnap.tasks.length,
-          user_task_plans: 0,
-          projects: currentSnap.projects.length,
-          areas: 0,
-          headings: 0,
-          checklist_items: 0,
-          tags: 0,
-          reminders: 0,
-          repeat_templates: 0,
-          order_entries: 0,
-          external_refs: 0,
-          share_grants: 0,
-        };
-      }),
-      queryView: vi.fn(),
-      subscribe: vi.fn(() => () => {}),
-      parseQuickEntry: vi.fn(),
-      getUserId: vi.fn(() => 'u1'),
-      close: vi.fn(),
-    } as unknown as EngineClient;
-
-    const { dispatchCompleteProject } = await import('./actions');
-    const result = await dispatchCompleteProject(client, 'p1');
-
-    expect(result.dispatched).toBe(true);
-    expect(result.cascadedTaskIds).toEqual(['t1', 't2']);
-    expect(dispatched).toContainEqual({ type: 'complete_project', project_id: 'p1' });
-    expect(dispatched).toContainEqual({ type: 'complete_task', task_id: 't1', completed_by: 'u1' });
-    expect(dispatched).toContainEqual({ type: 'complete_task', task_id: 't2', completed_by: 'u1' });
-    expect(dispatched).toContainEqual({
-      type: 'log_completed',
-      task_ids: ['t1', 't2'],
-      project_ids: ['p1'],
-    });
-    expect(dispatched.some((a) => a.type === 'complete_task' && a.task_id === 't3')).toBe(false);
-    expect(currentSnap.projects[0]?.lifecycle.status).toBe('completed');
-    expect(currentSnap.projects[0]?.logged_at).toBe(600);
-    expect(currentSnap.tasks[0]?.lifecycle.status).toBe('completed');
-    expect(currentSnap.tasks[0]?.logged_at).toBe(600);
-    expect(currentSnap.tasks[1]?.lifecycle.status).toBe('completed');
-    expect(currentSnap.tasks[1]?.logged_at).toBe(600);
-    expect(currentSnap.tasks[2]?.logged_at).toBeNull();
-
-    // Undo via saved pre-completion snapshot restores project AND cascaded child tasks (open & unlogged)
-    expect(result.previousSnapshotJson).not.toBeNull();
-    await client.importJson(result.previousSnapshotJson!);
-    expect(currentSnap.projects[0]?.lifecycle.status).toBe('open');
-    expect(currentSnap.projects[0]?.logged_at).toBeNull();
-    expect(currentSnap.tasks[0]?.lifecycle.status).toBe('open');
-    expect(currentSnap.tasks[0]?.logged_at).toBeNull();
-    expect(currentSnap.tasks[1]?.lifecycle.status).toBe('open');
-    expect(currentSnap.tasks[1]?.logged_at).toBeNull();
-
-    // Explicit manual logMode completes project and child tasks without dispatching log_completed
-    dispatched.length = 0;
-    const manualRes = await dispatchCompleteProject(client, 'p1', 'manual');
-    expect(manualRes.dispatched).toBe(true);
-    expect(dispatched.some((a) => a.type === 'log_completed')).toBe(false);
-    expect(currentSnap.projects[0]?.lifecycle.status).toBe('completed');
-    expect(currentSnap.projects[0]?.logged_at).toBeNull();
-    expect(currentSnap.tasks[0]?.logged_at).toBeNull();
+    expect(await dispatchCompleteProject(client, project, [closed]))
+      .toEqual({ dispatched: true, loggedTaskIds: ['closed'] });
+    expect(dispatched).toEqual([{ type: 'complete_project', project_id: 'p1' }]);
   });
 
   it('protects focused project title, notes, and heading rename from remote updates, recovers notes draft, and flushes on visibilitychange/pagehide & switch', async () => {
