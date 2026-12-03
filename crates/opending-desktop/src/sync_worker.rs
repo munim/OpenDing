@@ -30,7 +30,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use crate::storage::sqlite::now_timestamp;
+use crate::storage::sqlite::{now_timestamp, require_tag_delete_negotiation};
 use crate::storage::{CredentialStore, RejectedOpError, SYNC_TOKEN_ACCOUNT, SqliteStorage};
 
 /// Tauri event emitted whenever local or remote mutations update SQLite workspace state.
@@ -1060,6 +1060,11 @@ impl SyncWorkerRunner {
                 break;
             }
 
+            // Also guard already-persisted entries; replay support does not authorize v1 push.
+            for entry in &batch {
+                require_tag_delete_negotiation(&entry.envelope.action)
+                    .map_err(|e| SyncCycleError::Storage(e.to_string()))?;
+            }
             let ops: Vec<OpEnvelope> = batch.iter().map(|entry| entry.envelope.clone()).collect();
             let req_body = SyncPushRequest {
                 protocol_version: PROTOCOL_VERSION,

@@ -20,7 +20,7 @@ use opending_core::reducer::{
 };
 use opending_core::sync::{
     EntityKind, FieldKey, FieldStamp, HlcTimestamp, SyncApplyContext, SyncState, TombstoneRecord,
-    apply_remote_op,
+    apply_remote_op, order_entity_uuid,
 };
 use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION, PushOpStatus, ServerOpRecord};
 use opending_core::{
@@ -37,8 +37,14 @@ use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
-/// Current SQLite storage schema version (v3 adds `heading_trash_links`).
-pub const SCHEMA_VERSION: &str = "3";
+#[cfg(test)]
+mod tag_delete_tests;
+mod tag_metadata;
+
+use tag_metadata::{TagParentSources, tag_parent_sources};
+
+/// Current SQLite storage schema version (v4 adds `tag_parent_sources`).
+pub const SCHEMA_VERSION: &str = "4";
 
 const KIND_TASK: &str = "task";
 const KIND_PROJECT: &str = "project";
@@ -155,6 +161,15 @@ const MIGRATION_V3_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS heading_trash_links (
     heading_id TEXT PRIMARY KEY,
     task_ids_json TEXT NOT NULL
+);
+"#;
+
+// No FK to entities: deleted and not-yet-seen tags can occur on either side.
+// A NULL parent is an explicit root assignment, distinct from an absent source row.
+const MIGRATION_V4_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS tag_parent_sources (
+    tag_id TEXT PRIMARY KEY,
+    parent_id TEXT
 );
 "#;
 
@@ -590,7 +605,7 @@ impl SqliteStorage {
     }
 
     /// Opens (or creates) a file-backed SQLite database at `path` with WAL mode enabled
-    /// and migrates schema to v2.
+    /// and migrates it to the current storage schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DomainError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
@@ -807,9 +822,53 @@ impl SqliteStorage {
         meta: ActionMetadata,
         ctx: ActionContext,
     ) -> Result<DispatchResult, DomainError> {
-        ensure_durable_action(&action)?;
+        require_tag_delete_negotiation(&action)?;
+        self.commit_local_action(action, meta, ctx).await
+    }
+
+    // Callers must negotiate DeleteTag before reaching this path with a delete.
+    async fn commit_local_action(
+        &self,
+        action: DomainAction,
+        meta: ActionMetadata,
+        ctx: ActionContext,
+    ) -> Result<DispatchResult, DomainError> {
         let mut guard = self.inner.lock().await;
         guard.ensure_hydrated()?;
+
+        match &action {
+            // Local delete uses the reducer's live-tag patch. Only remote deletes may
+            // create a tombstone for a tag not yet seen by this replica.
+            DomainAction::DeleteTag { tag_id }
+                if !guard.sync_state.workspace.tags.contains_key(tag_id) =>
+            {
+                return Err(DomainError::NotFound {
+                    entity: "tag",
+                    id: tag_id.to_string(),
+                });
+            }
+            // A late remote upsert can update a tombstoned tag's parent source,
+            // but a local edit must not persist the reducer's attempted recreation.
+            DomainAction::UpsertTag { tag_id, .. }
+                if guard
+                    .sync_state
+                    .is_purged(EntityKind::Tag, tag_id.as_uuid()) =>
+            {
+                return Err(DomainError::InvalidTransition(
+                    "tag has been deleted".into(),
+                ));
+            }
+            DomainAction::ReorderItem {
+                context: OrderContext::Tags,
+                item_id,
+                ..
+            } if guard.sync_state.is_purged(EntityKind::Tag, *item_id) => {
+                return Err(DomainError::InvalidTransition(
+                    "tag has been deleted".into(),
+                ));
+            }
+            _ => {}
+        }
 
         if guard.sync_state.applied_ops.contains_key(&meta.op_id) {
             return Err(DomainError::InvalidTransition(format!(
@@ -885,8 +944,18 @@ impl SqliteStorage {
             for mutation in &sql_mutations {
                 apply_state_mutation_sql(conn, mutation)?;
             }
-            for ((kind, entity_id, field_key), field_stamp) in &touched_clocks {
-                upsert_field_clock(conn, *kind, *entity_id, *field_key, *field_stamp)?;
+            if let DomainAction::DeleteTag { tag_id } = entry.action {
+                replace_deleted_tag_clocks_sql(conn, tag_id, &guard.sync_state.field_clocks)?;
+            } else {
+                for ((kind, entity_id, field_key), field_stamp) in &touched_clocks {
+                    upsert_field_clock(conn, *kind, *entity_id, *field_key, *field_stamp)?;
+                }
+            }
+            if matches!(
+                entry.action,
+                DomainAction::DeleteTag { .. } | DomainAction::UpsertTag { .. }
+            ) {
+                replace_tag_parent_sources_sql(conn, &tag_parent_sources(&guard.sync_state)?)?;
             }
             for ((kind, entity_id), tombstone) in &touched_tombstones {
                 match tombstone {
@@ -940,10 +1009,19 @@ impl SqliteStorage {
         records: &[ServerOpRecord],
         new_cursor: Option<u64>,
     ) -> Result<RemoteApplySummary, DomainError> {
-        // Reject the batch without advancing its cursor past an unsupported operation.
+        // Reject the legacy batch without advancing its cursor past an unsupported operation.
         for record in records {
-            ensure_durable_action(&record.envelope.action)?;
+            require_tag_delete_negotiation(&record.envelope.action)?;
         }
+        self.merge_remote_records(records, new_cursor).await
+    }
+
+    // A future negotiated transport can call this without the legacy action gate.
+    async fn merge_remote_records(
+        &self,
+        records: &[ServerOpRecord],
+        new_cursor: Option<u64>,
+    ) -> Result<RemoteApplySummary, DomainError> {
         let mut guard = self.inner.lock().await;
         guard.ensure_hydrated()?;
 
@@ -989,10 +1067,7 @@ impl SqliteStorage {
 
         let tx_result = run_sqlite_tx(&guard.conn, |conn| {
             if applied_count > 0 {
-                write_full_snapshot_sql(conn, &next_state.workspace.to_snapshot())?;
-                replace_heading_trash_links_sql(conn, &next_state.workspace.heading_trash_links)?;
-                replace_field_clocks_sql(conn, &next_state.field_clocks)?;
-                replace_tombstones_sql(conn, &next_state.tombstones)?;
+                write_sync_snapshot_sql(conn, &next_state)?;
             }
             if !echoed_op_ids.is_empty() {
                 mark_oplog_entries_synced(conn, &echoed_op_ids)?;
@@ -1060,30 +1135,71 @@ impl SqliteStorage {
         new_cursor: u64,
         synced_at: Timestamp,
     ) -> Result<usize, DomainError> {
-        let mut guard = self.inner.lock().await;
-        let pending = query_outbox_by_status(&guard.conn, OutboxStatus::Pending, None)?;
-        for entry in &pending {
-            ensure_durable_action(&entry.envelope.action)?;
-        }
-        let preserved_count = pending.len();
-
         let mut workspace = WorkspaceState::from_snapshot(snapshot);
         workspace.heading_trash_links = heading_trash_links
             .into_iter()
             .filter(|(_, ids)| !ids.is_empty())
             .collect();
-        let mut merged_state = SyncState::from_workspace(workspace).with_server_cursor(new_cursor);
+        self.install_sync_snapshot_preserving_outbox(
+            SyncState::from_workspace(workspace),
+            new_cursor,
+            synced_at,
+            false,
+        )
+        .await
+    }
+
+    // The negotiated caller must assemble this replica's SyncState from one server
+    // snapshot cursor: materialized entities, deleted-tag tombstones, winning direct
+    // parent sources, and the original field stamps (including surviving references
+    // and order). Do not reconstruct these stamps from entity updated_at values.
+    async fn install_sync_snapshot_preserving_outbox(
+        &self,
+        mut merged_state: SyncState,
+        new_cursor: u64,
+        synced_at: Timestamp,
+        tag_metadata_negotiated: bool,
+    ) -> Result<usize, DomainError> {
+        let mut guard = self.inner.lock().await;
+        guard.ensure_hydrated()?;
+        let pending = query_outbox_by_status(&guard.conn, OutboxStatus::Pending, None)?;
+        if !tag_metadata_negotiated {
+            require_metadata_free_replacement(&guard.conn)?;
+            for entry in &pending {
+                require_tag_delete_negotiation(&entry.envelope.action)?;
+            }
+        }
+        let preserved_count = pending.len();
+
+        merged_state.server_cursor = new_cursor;
         let ctx = SyncApplyContext::default();
         for entry in &pending {
-            let _ = apply_remote_op(&mut merged_state, &entry.envelope, ctx);
+            let result = apply_remote_op(&mut merged_state, &entry.envelope, ctx);
+            if matches!(entry.envelope.action, DomainAction::DeleteTag { .. })
+                && result.status == PushOpStatus::Rejected
+            {
+                return Err(DomainError::InvalidTransition(format!(
+                    "could not replay pending tag deletion {}",
+                    entry.envelope.op_id
+                )));
+            }
         }
         merged_state.server_cursor = new_cursor;
+        if guard
+            .sync_state
+            .tombstones
+            .iter()
+            .any(|(&(kind, id), record)| {
+                kind == EntityKind::Tag && record.is_purged() && !merged_state.is_purged(kind, id)
+            })
+        {
+            return Err(DomainError::InvalidTransition(
+                "sync snapshot omits a known tag tombstone".into(),
+            ));
+        }
 
         let tx_result = run_sqlite_tx(&guard.conn, |conn| {
-            write_full_snapshot_sql(conn, &merged_state.workspace.to_snapshot())?;
-            replace_heading_trash_links_sql(conn, &merged_state.workspace.heading_trash_links)?;
-            replace_field_clocks_sql(conn, &merged_state.field_clocks)?;
-            replace_tombstones_sql(conn, &merged_state.tombstones)?;
+            write_sync_snapshot_sql(conn, &merged_state)?;
             upsert_sync_meta(conn, META_CURSOR, &new_cursor.to_string())?;
             upsert_sync_meta(
                 conn,
@@ -1229,16 +1345,13 @@ impl SqliteStorage {
         let summary = ImportSummary::from_snapshot(&snapshot);
         let mut guard = self.inner.lock().await;
         let current_cursor = read_sync_meta(&guard.conn)?.cursor;
-        let mut workspace = WorkspaceState::from_snapshot(snapshot.clone());
+        let mut workspace = WorkspaceState::from_snapshot(snapshot);
         workspace.heading_trash_links = heading_trash_links;
         let new_state = SyncState::from_workspace(workspace).with_server_cursor(current_cursor);
 
         let tx_result = run_sqlite_tx(&guard.conn, |conn| {
-            write_full_snapshot_sql(conn, &snapshot)?;
-            replace_heading_trash_links_sql(conn, &new_state.workspace.heading_trash_links)?;
-            replace_field_clocks_sql(conn, &new_state.field_clocks)?;
-            replace_tombstones_sql(conn, &new_state.tombstones)?;
-            Ok(())
+            require_metadata_free_replacement(conn)?;
+            write_sync_snapshot_sql(conn, &new_state)
         });
 
         if let Err(err) = tx_result {
@@ -1367,7 +1480,10 @@ impl StorageTransaction for SqliteTransaction<'_> {
     }
 
     async fn replace_snapshot(&mut self, snapshot: Snapshot) -> Result<(), DomainError> {
-        self.with_conn(|conn| write_full_snapshot_sql(conn, &snapshot))
+        self.with_conn(|conn| {
+            require_metadata_free_replacement(conn)?;
+            write_full_snapshot_sql(conn, &snapshot)
+        })
     }
 
     async fn get_task(&self, id: TaskId) -> Result<Option<Task>, DomainError> {
@@ -1802,46 +1918,36 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), DomainError> {
         .optional()
         .map_err(map_sql_err)?;
 
-    match current_version.as_deref() {
-        None | Some("1") => {
-            run_sqlite_tx(conn, |tx_conn| {
-                tx_conn
-                    .execute_batch(MIGRATION_V2_SCHEMA)
-                    .map_err(map_sql_err)?;
-                tx_conn
-                    .execute_batch(MIGRATION_V3_SCHEMA)
-                    .map_err(map_sql_err)?;
-                tx_conn
-                    .execute(
-                        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![SCHEMA_VERSION],
-                    )
-                    .map_err(map_sql_err)?;
-                Ok(())
-            })?;
-        }
-        Some("2") => {
-            run_sqlite_tx(conn, |tx_conn| {
-                tx_conn
-                    .execute_batch(MIGRATION_V3_SCHEMA)
-                    .map_err(map_sql_err)?;
-                tx_conn
-                    .execute(
-                        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![SCHEMA_VERSION],
-                    )
-                    .map_err(map_sql_err)?;
-                Ok(())
-            })?;
-        }
-        Some("3") => {}
+    let migrations = [
+        MIGRATION_V2_SCHEMA,
+        MIGRATION_V3_SCHEMA,
+        MIGRATION_V4_SCHEMA,
+    ];
+    let pending = match current_version.as_deref() {
+        None | Some("1") => &migrations[..],
+        Some("2") => &migrations[1..],
+        Some("3") => &migrations[2..],
+        Some(SCHEMA_VERSION) => &[],
         Some(other) => {
             return Err(DomainError::Storage(format!(
                 "unsupported SQLite schema version: {other}"
             )));
         }
+    };
+    if !pending.is_empty() {
+        run_sqlite_tx(conn, |tx_conn| {
+            for migration in pending {
+                tx_conn.execute_batch(migration).map_err(map_sql_err)?;
+            }
+            tx_conn
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![SCHEMA_VERSION],
+                )
+                .map_err(map_sql_err)?;
+            Ok(())
+        })?;
     }
 
     // Ensure baseline sync_meta keys exist.
@@ -1890,7 +1996,9 @@ fn hydrate_sync_state(conn: &Connection) -> Result<SyncState, DomainError> {
     let sync_meta = read_sync_meta(conn)?;
     let mut workspace = WorkspaceState::from_snapshot(snapshot);
     workspace.heading_trash_links = load_heading_trash_links_from_conn(conn)?;
-    let mut state = SyncState::from_workspace(workspace).with_server_cursor(sync_meta.cursor);
+    let sources = load_tag_parent_sources_from_conn(conn)?;
+    let mut state =
+        tag_metadata::hydrate_workspace(workspace, sources)?.with_server_cursor(sync_meta.cursor);
 
     let persisted_clocks = load_field_clocks_from_conn(conn)?;
     for (key, stamp) in persisted_clocks {
@@ -2391,6 +2499,72 @@ fn load_heading_trash_links_from_conn(
     Ok(out)
 }
 
+fn replace_tag_parent_sources_sql(
+    conn: &Connection,
+    sources: &TagParentSources,
+) -> Result<(), DomainError> {
+    conn.execute("DELETE FROM tag_parent_sources", [])
+        .map_err(map_sql_err)?;
+    let mut insert = conn
+        .prepare("INSERT INTO tag_parent_sources (tag_id, parent_id) VALUES (?1, ?2)")
+        .map_err(map_sql_err)?;
+    for (tag, parent) in sources {
+        insert
+            .execute(params![tag.to_string(), parent.map(|id| id.to_string())])
+            .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+fn load_tag_parent_sources_from_conn(conn: &Connection) -> Result<TagParentSources, DomainError> {
+    let mut stmt = conn
+        .prepare("SELECT tag_id, parent_id FROM tag_parent_sources")
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(map_sql_err)?;
+    let parse_id = |id: &str| {
+        TagId::from_str(id)
+            .map_err(|err| DomainError::Storage(format!("invalid tag_parent_sources ID: {err}")))
+    };
+    let mut sources = BTreeMap::new();
+    for row in rows {
+        let (tag, parent) = row.map_err(map_sql_err)?;
+        sources.insert(
+            parse_id(&tag)?,
+            parent.as_deref().map(parse_id).transpose()?,
+        );
+    }
+    Ok(sources)
+}
+
+fn require_metadata_free_replacement(conn: &Connection) -> Result<(), DomainError> {
+    let has_tag_tombstone: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM tombstones WHERE entity_kind = ?1 AND purged_at IS NOT NULL)",
+            params![serde_json::to_string(&EntityKind::Tag)?],
+            |row| row.get(0),
+        )
+        .map_err(map_sql_err)?;
+    if has_tag_tombstone {
+        return Err(DomainError::InvalidTransition(
+            "snapshot replacement requires tag deletion metadata".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_sync_snapshot_sql(conn: &Connection, state: &SyncState) -> Result<(), DomainError> {
+    write_full_snapshot_sql(conn, &state.workspace.to_snapshot())?;
+    replace_heading_trash_links_sql(conn, &state.workspace.heading_trash_links)?;
+    replace_field_clocks_sql(conn, &state.field_clocks)?;
+    replace_tombstones_sql(conn, &state.tombstones)?;
+    replace_tag_parent_sources_sql(conn, &tag_parent_sources(state)?)?;
+    Ok(())
+}
+
 fn upsert_field_clock(
     conn: &Connection,
     kind: EntityKind,
@@ -2422,6 +2596,36 @@ fn upsert_field_clock(
         ],
     )
     .map_err(map_sql_err)?;
+    Ok(())
+}
+
+// DeleteTag can evict clocks as well as stamp Deleted. Reconcile only the two
+// affected clock scopes; association/child projection must leave their clocks alone.
+fn replace_deleted_tag_clocks_sql(
+    conn: &Connection,
+    tag_id: TagId,
+    clocks: &BTreeMap<(EntityKind, Uuid, FieldKey), FieldStamp>,
+) -> Result<(), DomainError> {
+    let tag_id = tag_id.as_uuid();
+    let scopes = [
+        (EntityKind::Tag, tag_id),
+        (
+            EntityKind::OrderEntry,
+            order_entity_uuid(OrderContext::Tags, tag_id),
+        ),
+    ];
+    for (kind, id) in scopes {
+        conn.execute(
+            "DELETE FROM field_clocks WHERE entity_kind = ?1 AND entity_id = ?2",
+            params![serde_json::to_string(&kind)?, id.to_string()],
+        )
+        .map_err(map_sql_err)?;
+    }
+    for (&(kind, id, key), &stamp) in clocks {
+        if scopes.contains(&(kind, id)) {
+            upsert_field_clock(conn, kind, id, key, stamp)?;
+        }
+    }
     Ok(())
 }
 
@@ -2799,6 +3003,7 @@ fn collect_deltas_and_clocks(
                     id: id_str.clone(),
                 });
                 push_affected(id_str);
+                track_tombstone(EntityKind::Tag, id.as_uuid());
                 sql_mutations.push(StateMutation::DeleteTag(*id));
             }
             StateMutation::UpsertReminder(reducer_rem) => {
@@ -2955,11 +3160,12 @@ fn collect_deltas_and_clocks(
     Ok((deltas, affected_ids, sql_mutations, clocks, tombstones))
 }
 
-fn ensure_durable_action(action: &DomainAction) -> Result<(), DomainError> {
-    // SQLite does not yet persist the direct parent sources used by tag-deletion replay (#75b3).
+pub(crate) fn require_tag_delete_negotiation(action: &DomainAction) -> Result<(), DomainError> {
+    // Protocol v1 cannot safely send DeleteTag to all existing peers. #75b3b must
+    // negotiate delete operations and causal snapshot metadata before enabling it.
     if matches!(action, DomainAction::DeleteTag { .. }) {
         return Err(DomainError::InvalidTransition(
-            "delete_tag is not yet supported by desktop storage".to_string(),
+            "delete_tag requires negotiated sync support".into(),
         ));
     }
     Ok(())
