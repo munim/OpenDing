@@ -509,13 +509,13 @@
     padding: 7px 12px;
     border-radius: 8px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     font-size: 12.5px;
     font-weight: 620;
   }
 
-  :global([data-theme='graphite']) .pref-primary-btn {
-    color: #0b1220;
+  .pref-primary-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 88%, #000000);
   }
 
   .pref-secondary-btn {

@@ -130,11 +130,11 @@
     font-size: 12.5px;
     font-weight: 620;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
   }
 
-  :global([data-theme='graphite']) .quota-export-btn {
-    color: #0b1220;
+  .quota-export-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 88%, #000000);
   }
 
   .quota-dismiss-btn {

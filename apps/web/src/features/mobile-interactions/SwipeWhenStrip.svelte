@@ -161,7 +161,7 @@
   .sws-btn:active {
     background: var(--accent);
     border-color: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
   }
 
   .sws-nl-form {
@@ -189,11 +189,15 @@
     padding: 4px 10px;
     border-radius: 999px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     font-size: 12px;
     font-weight: 640;
     white-space: nowrap;
     flex: none;
+  }
+
+  .sws-apply:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 88%, #000000);
   }
 
   .sws-close {
