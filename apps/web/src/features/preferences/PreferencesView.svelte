@@ -16,24 +16,13 @@
   import { toast } from '../../lib/ui/toastStore.svelte';
   import { viewport } from '../../lib/ui/viewport.svelte';
   import type { LogMode } from '../views/model';
-  import {
-    AccountSettingsSection,
-    PatManagerSection,
-    authStore as defaultAuthStore,
-    type AuthStore,
-  } from '../auth';
-  import { ImportWizard } from '../import-export';
-  import CalendarSettings from '../integrations/CalendarSettings.svelte';
-  import EmailSettings from '../integrations/EmailSettings.svelte';
-  import McpSettings from '../integrations/McpSettings.svelte';
-  import WebhooksSettings from '../integrations/WebhooksSettings.svelte';
-  import { PushNotificationsSettings } from '../push';
+  import AccountSettingsSection from '../auth/AccountSettingsSection.svelte';
+  import { authStore as defaultAuthStore, type AuthStore } from '../auth/authStore.svelte';
+  import PatManagerSection from '../auth/PatManagerSection.svelte';
   import {
     validateBackupJson,
     type BackupPreviewCounts,
   } from './backupValidation';
-  import DesktopHotkeySettings from './DesktopHotkeySettings.svelte';
-  import DesktopUpdaterSettings from './DesktopUpdaterSettings.svelte';
   import {
     formatBackupFilename,
     formatMarkdownFilename,
@@ -54,6 +43,17 @@
     type PreferenceCategory,
     type PreferenceSectionId,
   } from './settingsCatalog';
+
+  const integrationModules = {
+    calendar: () => import('../integrations/CalendarSettings.svelte'),
+    mcp: () => import('../integrations/McpSettings.svelte'),
+    webhooks: () => import('../integrations/WebhooksSettings.svelte'),
+    email: () => import('../integrations/EmailSettings.svelte'),
+  } satisfies Record<IntegrationKey, () => Promise<unknown>>;
+
+  function reportSettingsError(error: unknown): void {
+    console.error('OpenDing settings section failed to render', error);
+  }
 
   export interface IntegrationStatusOverride {
     label: string;
@@ -774,6 +774,17 @@
   </div>
 {/snippet}
 
+{#snippet loadingSettings()}
+  <p class="loading-settings" role="status">Loading settings…</p>
+{/snippet}
+
+{#snippet failedSettings(_error: unknown, retry: () => void)}
+  <div class="loading-settings" role="alert">
+    <p>Could not load this settings section.</p>
+    <button type="button" class="pref-secondary-btn" onclick={retry}>Retry</button>
+  </div>
+{/snippet}
+
 {#snippet integrationItem(key: IntegrationKey)}
   {@const meta = INTEGRATION_BY_KEY[key]}
   {@const status = getIntegrationStatus(key)}
@@ -787,15 +798,13 @@
     expanded={expandedIntegrations[key]}
     onToggle={() => toggleIntegration(key)}
   >
-    {#if key === 'calendar'}
-      <CalendarSettings store={authStore} />
-    {:else if key === 'mcp'}
-      <McpSettings store={authStore} />
-    {:else if key === 'webhooks'}
-      <WebhooksSettings store={authStore} />
-    {:else if key === 'email'}
-      <EmailSettings store={authStore} />
-    {/if}
+    <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+      {#await integrationModules[key]()}
+        {@render loadingSettings()}
+      {:then { default: IntegrationSettings }}
+        <IntegrationSettings store={authStore} />
+      {/await}
+    </svelte:boundary>
   </IntegrationRow>
 {/snippet}
 
@@ -822,7 +831,13 @@
     </div>
   {:else if sectionId === 'push'}
     <div class="pref-group embedded-section">
-      <PushNotificationsSettings store={authStore} />
+      <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+        {#await import('../push/PushNotificationsSettings.svelte')}
+          {@render loadingSettings()}
+        {:then { default: PushNotificationsSettings }}
+          <PushNotificationsSettings store={authStore} />
+        {/await}
+      </svelte:boundary>
     </div>
   {:else if sectionId === 'calendar'}
     <div class="pref-group">
@@ -844,17 +859,35 @@
     {@render backupsGroup()}
   {:else if sectionId === 'import'}
     <div class="pref-group embedded-section">
-      <ImportWizard {engineClient} {todayIso} {onImported} />
+      <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+        {#await import('../import-export/ImportWizard.svelte')}
+          {@render loadingSettings()}
+        {:then { default: ImportWizard }}
+          <ImportWizard {engineClient} {todayIso} {onImported} />
+        {/await}
+      </svelte:boundary>
     </div>
   {:else if sectionId === 'offline'}
     {@render offlineGroup()}
   {:else if sectionId === 'desktop-hotkeys' && showHotkeysSection}
     <div class="pref-group embedded-section">
-      <DesktopHotkeySettings forceVisible={showHotkeysSection} />
+      <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+        {#await import('./DesktopHotkeySettings.svelte')}
+          {@render loadingSettings()}
+        {:then { default: DesktopHotkeySettings }}
+          <DesktopHotkeySettings forceVisible={showHotkeysSection} />
+        {/await}
+      </svelte:boundary>
     </div>
   {:else if sectionId === 'desktop-updater' && showUpdaterSection}
     <div class="pref-group embedded-section">
-      <DesktopUpdaterSettings forceVisible={showUpdaterSection} />
+      <svelte:boundary failed={failedSettings} onerror={reportSettingsError}>
+        {#await import('./DesktopUpdaterSettings.svelte')}
+          {@render loadingSettings()}
+        {:then { default: DesktopUpdaterSettings }}
+          <DesktopUpdaterSettings forceVisible={showUpdaterSection} />
+        {/await}
+      </svelte:boundary>
     </div>
   {/if}
 {/snippet}
@@ -1075,9 +1108,7 @@
         </div>
       {:else if activeCategory === 'notifications'}
         <div class="section-stack" data-testid="pref-panel-notifications">
-          <div class="pref-group embedded-section">
-            <PushNotificationsSettings store={authStore} />
-          </div>
+          {@render renderSingleSection('push')}
         </div>
       {:else if activeCategory === 'integrations'}
         <div class="section-stack" data-testid="pref-panel-integrations">
@@ -1090,23 +1121,13 @@
       {:else if activeCategory === 'data'}
         <div class="section-stack" data-testid="pref-panel-data">
           {@render backupsGroup()}
-          <div class="pref-group embedded-section">
-            <ImportWizard {engineClient} {todayIso} {onImported} />
-          </div>
+          {@render renderSingleSection('import')}
           {@render offlineGroup()}
         </div>
       {:else if activeCategory === 'desktop' && isDesktopRuntime}
         <div class="section-stack" data-testid="pref-panel-desktop">
-          {#if showHotkeysSection}
-            <div class="pref-group embedded-section">
-              <DesktopHotkeySettings forceVisible={showHotkeysSection} />
-            </div>
-          {/if}
-          {#if showUpdaterSection}
-            <div class="pref-group embedded-section">
-              <DesktopUpdaterSettings forceVisible={showUpdaterSection} />
-            </div>
-          {/if}
+          {@render renderSingleSection('desktop-hotkeys')}
+          {@render renderSingleSection('desktop-updater')}
         </div>
       {/if}
     </div>
@@ -1146,6 +1167,13 @@
 {/if}
 
 <style>
+  .loading-settings {
+    margin: 0;
+    padding: 14px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
   .prefs-backdrop {
     position: fixed;
     inset: 0;
@@ -1426,6 +1454,7 @@
   .pane-header {
     position: sticky;
     top: 0;
+    /* Keep the header above scrolling settings, below the global surface layers. */
     z-index: 2;
     display: flex;
     align-items: flex-start;

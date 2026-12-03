@@ -32,17 +32,14 @@
     sortChecklistItems,
     type ChecklistItemEntity,
   } from './features/checklists';
-  import {
-    MobileBatchDock,
-    MobileQuickEntryHost,
-    MobileSearchSheet,
-    MobileSelectBanner,
-    MobileTaskEditor,
-    MobileTaskRow,
-    MobileUpcomingStrip,
-    type DragDropTarget,
-    type MobileSearchCommand,
-  } from './features/mobile-interactions';
+  import type { DragDropTarget } from './features/mobile-interactions/gestures';
+  import MobileBatchDock from './features/mobile-interactions/MobileBatchDock.svelte';
+  import MobileQuickEntryHost from './features/mobile-interactions/MobileQuickEntryHost.svelte';
+  import MobileSearchSheet, { type MobileSearchCommand } from './features/mobile-interactions/MobileSearchSheet.svelte';
+  import MobileSelectBanner from './features/mobile-interactions/MobileSelectBanner.svelte';
+  import MobileTaskRow from './features/mobile-interactions/MobileTaskRow.svelte';
+  import MobileUpcomingStrip from './features/mobile-interactions/MobileUpcomingStrip.svelte';
+  import './features/mobile-interactions/mobile-pickers.css';
   import {
     MobileCompactHeader,
     MobileListsDrawer,
@@ -67,14 +64,9 @@
     type QuickEntryTagOption,
   } from './features/quick-entry';
   import { MarkdownNotes } from './features/notes';
-  import {
-    formatBackupFilename,
-    PreferencesView,
-    triggerFileDownload,
-    validateBackupJson,
-    type PreferenceCategory,
-  } from './features/preferences';
-  import { AreaView, dispatchCompleteProject, ProjectView } from './features/projects';
+  import { formatBackupFilename, triggerFileDownload } from './features/preferences/download';
+  import type { PreferenceCategory } from './features/preferences/settingsCatalog';
+  import { dispatchCompleteProject } from './features/projects/actions';
   import {
     OfflineStatusBadge,
     pwaStore,
@@ -92,21 +84,19 @@
     extractReminders,
     getLocalTimezone,
     indexRemindersByTask,
-    TagManagerView,
-    TaskEditorCard,
-    TaskRow as EditorTaskRow,
-    TaskUndoStack,
-    type ChecklistPeekSlotProps,
-    type ChecklistSlotProps,
     type ExtendedDomainAction,
-    type NotesSlotProps,
     type ReminderEntity,
     type RepeatCadencePreset,
     type RepeatModeOption,
-    type UndoEntry,
-  } from './features/task-editor';
+  } from './features/task-editor/model';
+  import type { ChecklistSlotProps, NotesSlotProps } from './features/task-editor/TaskEditorCard.svelte';
+  import EditorTaskRow, { type ChecklistPeekSlotProps } from './features/task-editor/TaskRow.svelte';
+  import { TaskUndoStack, type UndoEntry } from './features/task-editor/undo';
+  import InboxView, { type ProcessedInboxItem } from './features/views/InboxView.svelte';
+  import AnytimeView from './features/views/AnytimeView.svelte';
+  import TodayView from './features/views/TodayView.svelte';
+  import UpcomingView from './features/views/UpcomingView.svelte';
   import {
-    AnytimeView,
     buildArchivedHeadingIdSet,
     buildPlanMap,
     computeProjectProgress,
@@ -116,32 +106,21 @@
     extractTags,
     getTaskHeadingId,
     getTaskProjectId,
-    InboxView,
     isTaskClosed,
     isTaskEvening,
     isTaskInArchivedHeading,
     isTaskInToday,
     isTaskOpen,
     isTaskOverdue,
-    LogbookView,
     offsetIsoDate,
-    routeLabel,
-    SomedayView,
-    SpecialViews,
-    TodayView,
-    TrashView,
-    UpcomingView,
-    viewRouter,
-    type AppRoute,
-    type BuiltInViewKind,
     type CalendarEvent,
     type HeadingEntity,
     type LogMode,
-    type ProcessedInboxItem,
     type RepeatTemplateEntity,
     type TagEntity,
     type TaskRowContext,
-  } from './features/views';
+  } from './features/views/model';
+  import { routeLabel, viewRouter, type AppRoute, type BuiltInViewKind } from './features/views/router.svelte';
   import {
     BatchDock,
     executeBatchComplete,
@@ -152,13 +131,10 @@
     executeBatchWhen,
     selectionStore,
   } from './features/batch-dock';
-  import {
-    CommandPalette,
-    resolveTaskRoute,
-    ShortcutsHub,
-    shouldTriggerTypeToSearch,
-    type PaletteCommandId,
-  } from './features/command-palette';
+  import CommandPalette from './features/command-palette/CommandPalette.svelte';
+  import { resolveTaskRoute } from './features/command-palette/search';
+  import { shouldTriggerTypeToSearch } from './features/command-palette/typeToSearch';
+  import type { PaletteCommandId } from './features/command-palette/types';
   import {
     buildOrderMapForContext,
     computeReorderInversePositions,
@@ -172,18 +148,13 @@
     type RowReorderPayload,
     type TodayDropZone,
   } from './features/dnd';
-  import { AuthScreen, authStore, FirstRunWelcomeModal } from './features/auth';
+  import { authStore } from './features/auth/authStore.svelte';
   import {
     CALENDAR_UPDATED_EVENT,
     fetchCalendarAgendaEvents,
   } from './features/integrations/calendarApi';
-  import {
-    InviteAcceptView,
-    parseInviteTokenFromPath,
-    ShareSheet,
-    sharingStore,
-    type ResourceType,
-  } from './features/sharing';
+  import { sharingStore } from './features/sharing/sharingStore.svelte';
+  import { parseInviteTokenFromPath, type ResourceType } from './features/sharing/types';
   import {
     createEmptySnapshot,
     localTodayIso,
@@ -325,7 +296,7 @@
   let initialHydrated = $state(false);
   let showBootSkeleton = $state(false);
   let snapshotUserId = '';
-  let snapshotRequest = 0;
+  let snapshotGeneration = 0;
   let engineError = $state<string | null>(null);
   let engineUserId = $state('');
   let hasBootstrapSyncOverride = $state(false);
@@ -379,6 +350,10 @@
 
   const todayIso = $derived(localTodayIso());
   const activeRoute = $derived(viewRouter.current);
+  const workspaceViewKey = $derived(
+    inviteToken ? `invite:${inviteToken}` : shortcutsHubOpen ? 'shortcuts'
+      : initialHydrated && tagManagerOpen ? 'tags' : viewRouter.currentKey,
+  );
 
   const projectById = $derived(
     Object.fromEntries(allProjects.map((p) => [p.id, p])) as Record<string, Project>,
@@ -1380,13 +1355,14 @@
   }
 
   async function updateSnapshot(client: EngineClient, countsOnly = false): Promise<void> {
-    const request = ++snapshotRequest;
+    const generation = ++snapshotGeneration;
     const uid = activeUserId;
     const [viewSnap, exportedJson] = await Promise.all([
       client.queryView({ view: 'all', today: todayIso, user_id: uid || undefined }),
       countsOnly ? null : client.exportJson(),
     ]);
-    if (request !== snapshotRequest) return;
+    // A newer refresh (or teardown) supersedes both halves of this read.
+    if (generation !== snapshotGeneration) return;
     if (exportedJson !== null) applySnapshot(JSON.parse(exportedJson) as Snapshot);
     engineCounts = viewSnap.counts;
     snapshotUserId = uid;
@@ -3486,11 +3462,55 @@
     preferencesOpen = false;
   }
 
+  function dismissTaskEditorOnEscape(_node: HTMLLIElement) {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && getSurfaceStackSize() === 0) {
+        event.preventDefault();
+        cancelEditingTask();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return { destroy: () => window.removeEventListener('keydown', onKeyDown) };
+  }
+
+  // Only watch navigation while the workspace fallback is mounted, so healthy views keep their state.
+  function resetFailedWorkspaceOnNavigation(
+    _node: HTMLElement,
+    initial: { key: string; reset: () => void },
+  ) {
+    return {
+      update(next: typeof initial) {
+        if (next.key !== initial.key) next.reset();
+      },
+    };
+  }
+
+  function reportRenderError(error: unknown): void {
+    console.error('OpenDing view failed to render', error);
+  }
+
+  function dismissFailedOverlays(reset: () => void): void {
+    if (showFirstRunWelcome) authStore.dismissFirstRun();
+    quickFindOpen = false;
+    closeQuickEntryModal();
+    mobileShell.quickEntryOpen = false;
+    closeOptions();
+    scheduleOpen = false;
+    tagsSurfaceOpen = false;
+    shareSheetOpen = false;
+    closePreferencesView();
+    if (authStore.authSheetOpen) authStore.closeAuthSheet();
+    reset();
+  }
+
   async function handleEmergencyBackupExport(): Promise<void> {
     if (!engineClient || quotaExportBusy) return;
     quotaExportBusy = true;
     try {
-      const raw = await engineClient.exportJson();
+      const [raw, { validateBackupJson }] = await Promise.all([
+        engineClient.exportJson(),
+        import('./features/preferences/backupValidation'),
+      ]);
       const validated = validateBackupJson(raw);
       if (!validated.ok) {
         throw new Error(validated.error);
@@ -4662,7 +4682,7 @@
 
     return () => {
       disposed = true;
-      snapshotRequest += 1;
+      snapshotGeneration += 1;
       window.clearTimeout(skeletonTimer);
       window.removeEventListener('opending:deeplink', handleDeepLinkDomEvent);
       unlistenTauriDeepLink?.();
@@ -4678,6 +4698,46 @@
     };
   });
 </script>
+
+{#snippet renderFailure(error: unknown, reset: () => void, dismiss?: () => void)}
+  <div class="render-recovery" role="alert" data-testid="render-recovery">
+    <strong>Something went wrong rendering this view</strong>
+    <textarea readonly aria-label="Error detail" value={formatError(error)}></textarea>
+    <p>If this keeps happening, reconnect and reload OpenDing.</p>
+    <div class="render-recovery-actions">
+      <button type="button" onclick={reset}>Reload view</button>
+      {#if dismiss}
+        <button type="button" onclick={dismiss}>Close</button>
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
+{#snippet loadingWorkspaceView()}
+  <p class="chunk-loading" role="status">Loading view…</p>
+{/snippet}
+
+{#snippet loadingTaskEditor()}
+  <li class="chunk-loading" use:dismissTaskEditorOnEscape>
+    <span role="status">Loading editor…</span>
+    <button type="button" onclick={cancelEditingTask}>Cancel</button>
+  </li>
+{/snippet}
+
+{#snippet failedTaskEditor(error: unknown, reset: () => void)}
+  <li class="chunk-loading" use:dismissTaskEditorOnEscape>
+    {@render renderFailure(error, reset, cancelEditingTask)}
+  </li>
+{/snippet}
+
+{#snippet loadingSurface(label: string, close: () => void, anchor: HTMLElement | null = null)}
+  <FloatingSurface open={true} {anchor} align={anchor ? 'end' : 'center'} {label} onClose={close}>
+    <div class="surface-stack">
+      <p class="chunk-loading" role="status">Loading…</p>
+      <button type="button" class="surface-action-row" onclick={close}>Cancel</button>
+    </div>
+  </FloatingSurface>
+{/snippet}
 
 {#snippet defaultChecklistPeek(slot: ChecklistPeekSlotProps)}
   <InlineChecklistPeek
@@ -4728,6 +4788,10 @@
     : null}
   {#if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
     {@const capturedTaskId = ctx.task.id}
+    <svelte:boundary failed={failedTaskEditor} onerror={reportRenderError}>
+    {#await import('./features/task-editor/TaskEditorCard.svelte')}
+      {@render loadingTaskEditor()}
+    {:then { default: TaskEditorCard }}
     <TaskEditorCard
       task={ctx.task}
       plan={ctx.plan}
@@ -4775,6 +4839,8 @@
       notesSlot={notesSlot ?? defaultNotesSlot}
       checklistSlot={checklistSlot ?? defaultChecklistSlot}
     />
+    {/await}
+    </svelte:boundary>
   {:else}
     <EditorTaskRow
       context={ctx}
@@ -4822,6 +4888,10 @@
     {@render defaultTaskRow(ctx)}
   {:else if editingTaskId === ctx.task.id && ctx.task.trashed_at === null}
     {@const capturedTaskId = ctx.task.id}
+    <svelte:boundary failed={failedTaskEditor} onerror={reportRenderError}>
+    {#await import('./features/mobile-interactions/MobileTaskEditor.svelte')}
+      {@render loadingTaskEditor()}
+    {:then { default: MobileTaskEditor }}
     <MobileTaskEditor
       task={ctx.task}
       plan={ctx.plan}
@@ -4859,6 +4929,8 @@
       notesSlot={notesSlot ?? defaultNotesSlot}
       checklistSlot={checklistSlot ?? defaultChecklistSlot}
     />
+    {/await}
+    </svelte:boundary>
   {:else}
     <MobileTaskRow
       context={ctx}
@@ -5047,6 +5119,7 @@
           <p class="engine-error" role="alert" data-testid="engine-error">{engineError}</p>
         {/if}
 
+        <svelte:boundary onerror={reportRenderError}>
         {#if viewport.isMobile}
           {@const mobileProjId = activeMobileProject?.id ?? null}
           <MobileCompactHeader
@@ -5143,16 +5216,25 @@
         {/if}
 
         {#if inviteToken}
-          <InviteAcceptView
-            token={inviteToken}
-            onAccepted={handleInviteAccepted}
-            onDismiss={dismissInviteView}
-          />
+          {#await import('./features/sharing/InviteAcceptView.svelte')}
+            <p class="chunk-loading" role="status">Loading invitation…</p>
+            <button type="button" onclick={dismissInviteView}>Return to Workspace</button>
+          {:then { default: InviteAcceptView }}
+            <InviteAcceptView
+              token={inviteToken}
+              onAccepted={handleInviteAccepted}
+              onDismiss={dismissInviteView}
+            />
+          {/await}
         {:else if shortcutsHubOpen}
-          <ShortcutsHub
-            backLabel={`Back to ${activeTitle}`}
-            onBack={() => (shortcutsHubOpen = false)}
-          />
+          {#await import('./features/command-palette/ShortcutsHub.svelte')}
+            <p class="chunk-loading" role="status">Loading shortcuts…</p>
+          {:then { default: ShortcutsHub }}
+            <ShortcutsHub
+              backLabel={`Back to ${activeTitle}`}
+              onBack={() => (shortcutsHubOpen = false)}
+            />
+          {/await}
         {:else if !initialHydrated}
           {#if showBootSkeleton && !engineError}
             <div class="boot-skeleton" role="status">
@@ -5160,18 +5242,22 @@
             </div>
           {/if}
         {:else if tagManagerOpen}
-          <TagManagerView
-            tags={allTags}
-            {tagUsageCounts}
-            onBack={() => (tagManagerOpen = false)}
-            onCreateTag={handleTagManagerCreate}
-            onUpdateTag={handleTagManagerUpdate}
-            onDeleteTag={handleTagManagerDelete}
-            onOpenTag={(tagName) => {
-              tagManagerOpen = false;
-              viewRouter.openTag(tagName);
-            }}
-          />
+          {#await import('./features/task-editor/TagManagerView.svelte')}
+            <p class="chunk-loading" role="status">Loading tags…</p>
+          {:then { default: TagManagerView }}
+            <TagManagerView
+              tags={allTags}
+              {tagUsageCounts}
+              onBack={() => (tagManagerOpen = false)}
+              onCreateTag={handleTagManagerCreate}
+              onUpdateTag={handleTagManagerUpdate}
+              onDeleteTag={handleTagManagerDelete}
+              onOpenTag={(tagName) => {
+                tagManagerOpen = false;
+                viewRouter.openTag(tagName);
+              }}
+            />
+          {/await}
         {:else if activeRoute.kind === 'inbox'}
           <InboxView
             tasks={activeViewTasks}
@@ -5254,6 +5340,9 @@
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
         {:else if activeRoute.kind === 'someday'}
+          {#await import('./features/views/SomedayView.svelte')}
+            {@render loadingWorkspaceView()}
+          {:then { default: SomedayView }}
           <SomedayView
             tasks={activeViewTasks}
             plans={allPlans}
@@ -5268,7 +5357,11 @@
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
+          {/await}
         {:else if activeRoute.kind === 'logbook'}
+          {#await import('./features/views/LogbookView.svelte')}
+            {@render loadingWorkspaceView()}
+          {:then { default: LogbookView }}
           <LogbookView
             tasks={viewTasks}
             plans={allPlans}
@@ -5283,7 +5376,11 @@
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
+          {/await}
         {:else if activeRoute.kind === 'trash'}
+          {#await import('./features/views/TrashView.svelte')}
+            {@render loadingWorkspaceView()}
+          {:then { default: TrashView }}
           <TrashView
             tasks={viewTasks}
             plans={allPlans}
@@ -5304,9 +5401,13 @@
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
+          {/await}
         {:else if activeRoute.kind === 'project'}
           {@const activeProj = projectById[activeRoute.id]}
           {@const activeProjId = activeProj?.id ?? null}
+          {#await import('./features/projects/ProjectView.svelte')}
+            {@render loadingWorkspaceView()}
+          {:then { default: ProjectView }}
           <ProjectView
             project={activeProj}
             tasks={viewTasks}
@@ -5356,8 +5457,12 @@
               : undefined}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
+          {/await}
         {:else if activeRoute.kind === 'area'}
           {@const activeAreaObj = areaById[activeRoute.id]}
+          {#await import('./features/projects/AreaView.svelte')}
+            {@render loadingWorkspaceView()}
+          {:then { default: AreaView }}
           <AreaView
             area={activeAreaObj}
             tasks={activeViewTasks}
@@ -5385,7 +5490,11 @@
               : undefined}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
+          {/await}
         {:else}
+          {#await import('./features/views/SpecialViews.svelte')}
+            {@render loadingWorkspaceView()}
+          {:then { default: SpecialViews }}
           <SpecialViews
             route={activeRoute}
             tasks={viewTasks}
@@ -5408,7 +5517,18 @@
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
           />
+          {/await}
         {/if}
+        {#snippet failed(error, reset)}
+          <div use:resetFailedWorkspaceOnNavigation={{ key: workspaceViewKey, reset }}>
+            {@render renderFailure(
+              error, reset,
+              inviteToken ? dismissInviteView : shortcutsHubOpen ? () => (shortcutsHubOpen = false)
+                : tagManagerOpen ? () => (tagManagerOpen = false) : undefined,
+            )}
+          </div>
+        {/snippet}
+        </svelte:boundary>
       </div>
     </div>
 
@@ -5480,6 +5600,7 @@
   </main>
 </div>
 
+<svelte:boundary onerror={reportRenderError}>
 {#if viewport.isMobile}
   <MobileSearchSheet
     bind:open={quickFindOpen}
@@ -5835,20 +5956,24 @@
   </div>
 </FloatingSurface>
 
-{#if shareSheetTarget}
-  <ShareSheet
-    bind:open={shareSheetOpen}
-    anchor={shareSheetAnchor}
-    resourceType={shareSheetTarget.resourceType}
-    resourceId={shareSheetTarget.resourceId}
-    resourceName={shareSheetTarget.resourceName}
-    parentAreaId={shareSheetTarget.parentAreaId}
-    onRequireAuth={() => authStore.openAuthSheet()}
-    onLeftResource={() => {
-      shareSheetOpen = false;
-      selectBuiltIn('today');
-    }}
-  />
+{#if shareSheetOpen && shareSheetTarget}
+  {#await import('./features/sharing/ShareSheet.svelte')}
+    {@render loadingSurface(`Share ${shareSheetTarget.resourceName}`, () => (shareSheetOpen = false), shareSheetAnchor)}
+  {:then { default: ShareSheet }}
+    <ShareSheet
+      bind:open={shareSheetOpen}
+      anchor={shareSheetAnchor}
+      resourceType={shareSheetTarget.resourceType}
+      resourceId={shareSheetTarget.resourceId}
+      resourceName={shareSheetTarget.resourceName}
+      parentAreaId={shareSheetTarget.parentAreaId}
+      onRequireAuth={() => authStore.openAuthSheet()}
+      onLeftResource={() => {
+        shareSheetOpen = false;
+        selectBuiltIn('today');
+      }}
+    />
+  {/await}
 {/if}
 
 {#if !viewport.isMobile && quickEntryOpen && engineClient}
@@ -5869,28 +5994,32 @@
 {/if}
 
 {#if preferencesOpen}
-  <PreferencesView
-    presentation="modal"
-    initialCategory={preferencesInitialCategory}
-    backLabel={`Back to ${activeTitle}`}
-    {engineClient}
-    {todayIso}
-    {logMode}
-    taskCount={allTasks.filter((t) => !t.trashed_at).length}
-    projectCount={allProjects.filter((p) => !p.trashed_at).length}
-    areaCount={allAreas.length}
-    tagCount={allTags.length}
-    isOffline={pwaStore.isOffline}
-    offlineReady={pwaStore.offlineReady}
-    updateAvailable={pwaStore.updateAvailable}
-    onBack={closePreferencesView}
-    onClose={closePreferencesView}
-    onChangeLogMode={(next) => setLogMode(next)}
-    onImported={refreshSnapshot}
-    onApplyUpdate={() => pwaStore.applyUpdate()}
-    onOpenAuth={(tab) => authStore.openAuthSheet(tab)}
-    onWipeLocalCache={handleWipeLocalCache}
-  />
+  {#await import('./features/preferences/PreferencesView.svelte')}
+    {@render loadingSurface('Preferences', closePreferencesView)}
+  {:then { default: PreferencesView }}
+    <PreferencesView
+      presentation="modal"
+      initialCategory={preferencesInitialCategory}
+      backLabel={`Back to ${activeTitle}`}
+      {engineClient}
+      {todayIso}
+      {logMode}
+      taskCount={allTasks.filter((t) => !t.trashed_at).length}
+      projectCount={allProjects.filter((p) => !p.trashed_at).length}
+      areaCount={allAreas.length}
+      tagCount={allTags.length}
+      isOffline={pwaStore.isOffline}
+      offlineReady={pwaStore.offlineReady}
+      updateAvailable={pwaStore.updateAvailable}
+      onBack={closePreferencesView}
+      onClose={closePreferencesView}
+      onChangeLogMode={(next) => setLogMode(next)}
+      onImported={refreshSnapshot}
+      onApplyUpdate={() => pwaStore.applyUpdate()}
+      onOpenAuth={(tab) => authStore.openAuthSheet(tab)}
+      onWipeLocalCache={handleWipeLocalCache}
+    />
+  {/await}
 {/if}
 
 <FloatingSurface
@@ -5905,40 +6034,56 @@
   testId="auth-sheet-surface"
   onClose={() => authStore.closeAuthSheet()}
 >
-  <AuthScreen
-    reason={authStore.authSheetReason}
-    onAuthenticated={(user) => {
-      const wasExpired = syncRuntime.status.kind === 'auth_expired';
-      toast.show(
-        wasExpired
-          ? `Signed in as ${user.display_name} — resuming sync`
-          : `Signed in as ${user.display_name}`,
-      );
-      if (
-        !hasBootstrapSyncOverride &&
-        syncRuntime.remoteConfigured &&
-        wiredAuthSyncKey === `${user.id}@${authStore.serverUrl}`
-      ) {
-        void syncRuntime.triggerSync();
-      }
-      void refreshSnapshot();
-    }}
-    onContinueOffline={() => {
-      toast.show('Continuing offline (local-only)');
-    }}
-  />
+  {#await import('./features/auth/AuthScreen.svelte')}
+    <p class="chunk-loading" role="status">Loading sign-in…</p>
+  {:then { default: AuthScreen }}
+    <AuthScreen
+      reason={authStore.authSheetReason}
+      onAuthenticated={(user) => {
+        const wasExpired = syncRuntime.status.kind === 'auth_expired';
+        toast.show(
+          wasExpired
+            ? `Signed in as ${user.display_name} — resuming sync`
+            : `Signed in as ${user.display_name}`,
+        );
+        if (
+          !hasBootstrapSyncOverride &&
+          syncRuntime.remoteConfigured &&
+          wiredAuthSyncKey === `${user.id}@${authStore.serverUrl}`
+        ) {
+          void syncRuntime.triggerSync();
+        }
+        void refreshSnapshot();
+      }}
+      onContinueOffline={() => {
+        toast.show('Continuing offline (local-only)');
+      }}
+    />
+  {/await}
 </FloatingSurface>
 
-<FirstRunWelcomeModal
-  open={showFirstRunWelcome}
-  onSignIn={() => {
-    authStore.dismissFirstRun();
-    openAuthFromEntry('signin');
-  }}
-  onContinueLocally={() => {
-    authStore.dismissFirstRun();
-  }}
-/>
+{#if showFirstRunWelcome}
+  {#await import('./features/auth/FirstRunWelcomeModal.svelte') then { default: FirstRunWelcomeModal }}
+    <FirstRunWelcomeModal
+      open={true}
+      onSignIn={() => {
+        authStore.dismissFirstRun();
+        openAuthFromEntry('signin');
+      }}
+      onContinueLocally={() => {
+        authStore.dismissFirstRun();
+      }}
+    />
+  {/await}
+{/if}
+
+{#snippet failed(error, reset)}
+  {@const dismiss = () => dismissFailedOverlays(reset)}
+  <FloatingSurface open={true} align="center" label="View recovery" onClose={dismiss}>
+    {@render renderFailure(error, reset, dismiss)}
+  </FloatingSurface>
+{/snippet}
+</svelte:boundary>
 
 <Toast />
 
@@ -5998,6 +6143,34 @@
   .boot-skeleton span {
     position: absolute;
     clip-path: inset(50%);
+  }
+
+  .chunk-loading {
+    margin: 12px 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .render-recovery {
+    width: min(100%, 28rem);
+    padding: 16px;
+    border: 1px solid var(--card-border);
+    border-radius: 12px;
+    background: var(--card);
+    color: var(--ink);
+  }
+
+  .render-recovery textarea {
+    width: 100%;
+    min-height: 3.5rem;
+    margin: 8px 0;
+    color: var(--muted);
+    background: var(--card);
+  }
+
+  .render-recovery-actions {
+    display: flex;
+    gap: 8px;
   }
 
   .engine-error {
@@ -6073,7 +6246,7 @@
     padding: 0 14px;
     border-radius: 9px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     font-size: 13px;
     font-weight: 640;
     flex: none;

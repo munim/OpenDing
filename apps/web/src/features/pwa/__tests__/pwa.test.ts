@@ -96,6 +96,113 @@ function createFakeSwEnv(options?: {
   };
 }
 
+function runWorker(
+  version: string,
+  urls: string[],
+  entries = new Map<string, Map<string, Response>>(),
+) {
+  const listeners = new Map<string, (event: unknown) => void>();
+  const network = vi.fn<(request: Request | string) => Promise<Response>>();
+  const navigator = { onLine: true };
+  const self = {
+    location: { origin: 'https://opending.test' },
+    navigator,
+    addEventListener: (type: string, handler: (event: unknown) => void) => listeners.set(type, handler),
+    clients: { claim: vi.fn() },
+  };
+  const caches = {
+    async open(name: string) {
+      const cache = entries.get(name) ?? new Map<string, Response>();
+      entries.set(name, cache);
+      return {
+        match: async (key: string) => cache.get(key)?.clone(),
+        put: async (key: string, response: Response) => { cache.set(key, response); },
+      };
+    },
+    keys: async () => [...entries.keys()],
+    delete: async (key: string) => entries.delete(key),
+  };
+  new Function('self', 'caches', 'fetch', buildServiceWorkerSource(version, urls))(self, caches, network);
+  return {
+    navigator,
+    network,
+    entries,
+    async lifecycle(type: 'install' | 'activate') {
+      const lifetime: Promise<unknown>[] = [];
+      listeners.get(type)!({ waitUntil: (promise: Promise<unknown>) => lifetime.push(promise) });
+      await Promise.all(lifetime);
+    },
+    async request(path: string, mode = 'same-origin') {
+      const request = { url: self.location.origin + path, method: 'GET', mode, headers: new Headers() };
+      const lifetime: Promise<unknown>[] = [];
+      let response: Promise<Response> | undefined;
+      listeners.get('fetch')!({
+        request,
+        respondWith: (promise: Promise<Response>) => { response = promise; },
+        waitUntil: (promise: Promise<unknown>) => lifetime.push(promise),
+      });
+      const result = await response;
+      await Promise.all(lifetime);
+      return result;
+    },
+  };
+}
+
+function basicResponse(body: string, mime: string): Response {
+  const response = new Response(body, { headers: { 'Content-Type': mime } });
+  return Object.defineProperty(response, 'type', { value: 'basic' });
+}
+
+describe('production service worker asset caching', () => {
+  const entry = '/assets/index-AbCd1234.js';
+  const lazyJs = '/assets/PreferencesView-AbCd1234.js';
+  const lazyCss = '/assets/PreferencesView-AbCd1234.css';
+  const coldChunk = '/assets/ImportWizard-abcdefgh.js';
+
+  it('installs only the shell and caches first-use hashed chunks for offline reopening', async () => {
+    const worker = runWorker('v1', ['/index.html', entry]);
+    worker.network.mockImplementation(async (request) => {
+      const path = new URL(typeof request === 'string' ? request : request.url).pathname;
+      if (path === '/index.html') return basicResponse('installed shell', 'text/html');
+      if (path.endsWith('.css')) return basicResponse('/* stylesheet */', 'text/css');
+      return basicResponse('/* script */', 'text/javascript');
+    });
+    await worker.lifecycle('install');
+    expect([...worker.entries.get('opending-shell-v1')!.keys()].sort()).toEqual([entry, '/index.html']);
+    expect(worker.network).toHaveBeenCalledTimes(2);
+    await worker.request(lazyJs);
+    await worker.request(lazyCss);
+    worker.navigator.onLine = false;
+    expect(await (await worker.request(lazyJs))?.text()).toBe('/* script */');
+    expect(await (await worker.request(lazyCss))?.text()).toBe('/* stylesheet */');
+    expect((await worker.request(coldChunk))?.status).toBe(503);
+    expect(worker.network).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not store fallback HTML as a chunk or mix offline shells during updates', async () => {
+    const old = runWorker('v1', ['/index.html', entry]);
+    old.network.mockImplementation(async () => basicResponse('old build', 'text/html'));
+    await old.lifecycle('install');
+    old.network.mockImplementation(async () => basicResponse('new build', 'text/html'));
+    expect(await (await old.request('/#/inbox', 'navigate'))?.text()).toBe('new build');
+    expect(await (await old.request(lazyJs))?.text()).toBe('new build');
+    expect(await old.request('/api/tasks')).toBeUndefined();
+    expect(await old.request('/assets/unversioned.js')).toBeUndefined();
+    old.navigator.onLine = false;
+    expect((await old.request(lazyJs))?.status).toBe(503);
+    expect(await (await old.request('/invite/token', 'navigate'))?.text()).toBe('old build');
+
+    const next = runWorker('v2', ['/index.html'], old.entries);
+    next.network.mockImplementation(async () => basicResponse('new build', 'text/html'));
+    await next.lifecycle('install');
+    expect(old.entries.has('opending-shell-v1')).toBe(true);
+    await next.lifecycle('activate');
+    expect([...old.entries.keys()]).toEqual(['opending-shell-v2']);
+    next.navigator.onLine = false;
+    expect(await (await next.request('/invite/token', 'navigate'))?.text()).toBe('new build');
+  });
+});
+
 describe('PWA Service Worker lifecycle & QuotaExceeded recovery', () => {
   afterEach(() => {
     cleanup();

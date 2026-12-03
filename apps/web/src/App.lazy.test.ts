@@ -1,0 +1,361 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { createRawSnippet, tick } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import App from './App.svelte';
+import { viewRouter } from './features/views/router.svelte';
+import { createEmptySnapshot, type EngineClient, type Task, type ViewSnapshot } from './lib/engine/client';
+import { viewport } from './lib/ui/viewport.svelte';
+
+const faults = vi.hoisted(() => ({ sharing: false, invite: false, editor: false, importWizard: false }));
+vi.mock(import('./features/sharing/ShareSheet.svelte'), async (importOriginal) => {
+  const { default: ShareSheet } = await importOriginal();
+  return {
+    default: (...args: Parameters<typeof ShareSheet>) => {
+      if (faults.sharing) throw new Error('share render failed');
+      return ShareSheet(...args);
+    },
+  };
+});
+
+vi.mock(import('./features/sharing/InviteAcceptView.svelte'), async (importOriginal) => {
+  const { default: InviteAcceptView } = await importOriginal();
+  return {
+    default: (...args: Parameters<typeof InviteAcceptView>) => {
+      if (faults.invite) throw new Error('invite render failed');
+      return InviteAcceptView(...args);
+    },
+  };
+});
+
+vi.mock(import('./features/task-editor/TaskEditorCard.svelte'), async (importOriginal) => {
+  const { default: TaskEditorCard } = await importOriginal();
+  return {
+    default: (...args: Parameters<typeof TaskEditorCard>) => {
+      if (faults.editor) throw new Error('editor render failed');
+      return TaskEditorCard(...args);
+    },
+  };
+});
+
+vi.mock(import('./features/mobile-interactions/MobileTaskEditor.svelte'), async (importOriginal) => {
+  const { default: MobileTaskEditor } = await importOriginal();
+  return {
+    default: (...args: Parameters<typeof MobileTaskEditor>) => {
+      if (faults.editor) throw new Error('editor render failed');
+      return MobileTaskEditor(...args);
+    },
+  };
+});
+
+vi.mock(import('./features/import-export/ImportWizard.svelte'), async (importOriginal) => {
+  const { default: ImportWizard } = await importOriginal();
+  return {
+    default: (...args: Parameters<typeof ImportWizard>) => {
+      if (faults.importWizard) throw new Error('import render failed');
+      return ImportWizard(...args);
+    },
+  };
+});
+
+function snapshotWithTitle(title: string) {
+  const task: Task = {
+    id: 'todo-1', title, notes: '', processing: 'inbox', parent: null,
+    deadline: null, effort_minutes: null, lifecycle: { status: 'open' }, logged_at: null,
+    trashed_at: null, assignee_id: null, created_by: 'local-user', updated_by: 'local-user',
+    completed_by: null, repeat_occurrence: null, source_url: null, tag_ids: [],
+    created_at: 1, updated_at: 1,
+  };
+  return {
+    ...createEmptySnapshot(),
+    tasks: [task],
+    projects: [{
+      id: 'p1', title: 'Weekend', notes: '', area_id: null, planning: 'active' as const,
+      deadline: null, evening_intent: false, lifecycle: { status: 'open' as const },
+      logged_at: null, trashed_at: null, tag_ids: [], created_by: 'local-user',
+      updated_by: 'local-user', created_at: 1, updated_at: 1,
+    }],
+  };
+}
+
+const counts = { inbox: 1, today: 0, upcoming: 0, anytime: 0, someday: 0, logbook: 0, trash: 0 };
+const view: ViewSnapshot = {
+  view: 'all', tasks: [], user_task_plans: [], projects: [], areas: [], counts,
+};
+
+function fakeBoot() {
+  let notify: Parameters<EngineClient['subscribe']>[0] | undefined;
+  const exportJson = vi.fn<EngineClient['exportJson']>()
+    .mockResolvedValue(JSON.stringify(snapshotWithTitle('Initial todo')));
+  const queryView = vi.fn<EngineClient['queryView']>().mockResolvedValue(view);
+  const client: EngineClient = {
+    init: async () => {},
+    subscribe: (listener) => {
+      notify = listener;
+      return () => { notify = undefined; };
+    },
+    queryView,
+    exportJson,
+    dispatch: vi.fn(),
+    importJson: vi.fn(),
+    parseQuickEntry: vi.fn(),
+    getUserId: () => 'local-user',
+    close: async () => {},
+  };
+  return {
+    takeBrowserBoot: () => ({ client, bootstrapSync: null, preview: Promise.resolve(null), ready: Promise.resolve() }),
+    exportJson,
+    queryView,
+    changed: () => notify?.({ type: 'initialized' }),
+  };
+}
+
+const escape = () => fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
+
+afterEach(() => {
+  cleanup();
+  viewport.setForTest(1360);
+  window.history.replaceState({}, '', '/');
+  viewRouter.reset();
+  faults.sharing = false;
+  faults.invite = false;
+  faults.editor = false;
+  faults.importWizard = false;
+  vi.restoreAllMocks();
+});
+
+describe('lazy workspace surfaces', () => {
+  it('renders the hydrated preview before engine readiness without exporting it again', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    const { takeBrowserBoot, exportJson } = fakeBoot();
+    const ready = deferred<void>();
+    render(App, { props: {
+      takeBrowserBoot: () => ({
+        ...takeBrowserBoot(),
+        ready: ready.promise,
+        preview: Promise.resolve({ snapshot: snapshotWithTitle('Hydrated todo'), userId: 'local-user' }),
+      }),
+    } });
+    expect(await screen.findByText('Hydrated todo')).toBeVisible();
+    expect(screen.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'false');
+    ready.resolve();
+    await waitFor(() => expect(screen.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true'));
+    expect(exportJson).not.toHaveBeenCalled();
+  });
+
+  it('loads the invitation and its sign-in screen on a direct link', async () => {
+    window.history.replaceState({}, '', '/invite/sample-token');
+    render(App, { props: fakeBoot() });
+    expect(await screen.findByTestId('invite-accept-view')).toBeVisible();
+    expect(screen.getByTestId('invite-token-preview')).toHaveTextContent('sample-token');
+    expect(screen.getByTestId('auth-screen')).toBeVisible();
+  });
+
+  it('dismisses a failed invitation and returns to the workspace', async () => {
+    window.history.replaceState({}, '', '/invite/sample-token');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    faults.invite = true;
+    render(App, { props: fakeBoot() });
+    const recovery = await screen.findByTestId('render-recovery');
+    expect(within(recovery).getByRole('textbox', { name: 'Error detail' })).toHaveValue('invite render failed');
+    await fireEvent.click(within(recovery).getByRole('button', { name: 'Close' }));
+    expect(await screen.findByTestId('today-view')).toBeVisible();
+    expect(window.location.pathname).toBe('/');
+  });
+
+  it('only applies the newest overlapping subscribed refresh, including view counts', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    const { takeBrowserBoot, exportJson, queryView, changed } = fakeBoot();
+    render(App, { props: { takeBrowserBoot } });
+    expect(await screen.findByText('Initial todo')).toBeVisible();
+    await waitFor(() => expect(screen.getByTestId('shell')).toHaveAttribute('data-engine-ready', 'true'));
+
+    const slow = deferred<string>();
+    const fast = deferred<ViewSnapshot>();
+    exportJson.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(JSON.stringify(snapshotWithTitle('Newest todo')));
+    queryView.mockResolvedValueOnce({ ...view, counts: { ...counts, inbox: 9 } }).mockReturnValueOnce(fast.promise);
+    changed();
+    changed();
+    fast.resolve({ ...view, counts: { ...counts, inbox: 2 } });
+    expect(await screen.findByText('Newest todo')).toBeVisible();
+    slow.resolve(JSON.stringify(snapshotWithTitle('Stale todo')));
+    await Promise.all([slow.promise, fast.promise]);
+    await tick();
+    expect(screen.queryByText('Stale todo')).not.toBeInTheDocument();
+    expect(screen.getByText('Newest todo')).toBeVisible();
+    expect(screen.getByTestId('nav-count-inbox')).toHaveTextContent(/^2$/);
+  });
+
+  it('isolates a broken workspace view and remounts it on demand', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let fail = true;
+    const taskRow = createRawSnippet(() => ({ render: () => {
+      if (fail) throw new Error('<b>view render failed</b>');
+      return '<li>Recovered row</li>';
+    } }));
+    render(App, { props: { ...fakeBoot(), taskRow } });
+    expect(await screen.findByTestId('render-recovery')).toHaveTextContent('Something went wrong rendering this view');
+    expect(screen.getByRole('textbox', { name: 'Error detail' })).toHaveValue('<b>view render failed</b>');
+    expect(screen.getByTestId('sidebar')).toBeVisible();
+    expect(log).toHaveBeenCalled();
+    fail = false;
+    await fireEvent.click(screen.getByRole('button', { name: 'Reload view' }));
+    expect(await screen.findByText('Recovered row')).toBeVisible();
+  });
+
+  it('leaves a failed view via Shortcuts, Tags, or a different route without reloading', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const taskRow = createRawSnippet(() => ({ render: () => { throw new Error('inbox render failed'); } }));
+    render(App, { props: { ...fakeBoot(), taskRow } });
+    expect(await screen.findByTestId('render-recovery')).toBeVisible();
+
+    await fireEvent.keyDown(window, { key: '?' });
+    expect(await screen.findByTestId('shortcuts-hub')).toBeVisible();
+    await escape();
+    expect(await screen.findByTestId('render-recovery')).toBeVisible();
+
+    await fireEvent.click(screen.getByTestId('manage-tags-trigger'));
+    expect(await screen.findByTestId('tag-manager-view')).toBeVisible();
+    await escape();
+    expect(await screen.findByTestId('render-recovery')).toBeVisible();
+
+    await fireEvent.click(screen.getByTestId('nav-today'));
+    expect(await screen.findByTestId('today-view')).toBeVisible();
+    expect(screen.queryByTestId('render-recovery')).not.toBeInTheDocument();
+  });
+
+  it.each([1360, 390])('dismisses a failed editor without remounting the view at width %i', async (width) => {
+    viewport.setForTest(width);
+    viewRouter.reset({ kind: 'inbox' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    faults.editor = true;
+    render(App, { props: fakeBoot() });
+    const inbox = await screen.findByTestId('inbox-view');
+    if (width === 390) {
+      await fireEvent.keyDown(await screen.findByTestId('mobile-edit-task'), { key: 'Enter' });
+    } else {
+      await fireEvent.dblClick(await screen.findByTestId('engine-task-row'));
+    }
+    const recovery = await screen.findByTestId('render-recovery');
+    expect(inbox).toContainElement(recovery);
+    await fireEvent.click(within(recovery).getByRole('button', { name: 'Close' }));
+    expect(await screen.findByText('Initial todo')).toBeVisible();
+    expect(screen.getByTestId('inbox-view')).toBe(inbox);
+    expect(screen.queryByTestId('render-recovery')).not.toBeInTheDocument();
+  });
+
+  it('retries a failed Preferences section without losing search, category, or backup preview', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    render(App, { props: fakeBoot() });
+    const isMac = /mac|iphone|ipad|ipod/i.test(navigator.platform);
+    await fireEvent.keyDown(window, { key: ',', metaKey: isMac, ctrlKey: !isMac });
+    const dialog = await screen.findByTestId('preferences-view');
+    await fireEvent.click(screen.getByTestId('pref-cat-data'));
+    expect(await screen.findByTestId('import-wizard')).toBeVisible();
+
+    const content = JSON.stringify(snapshotWithTitle('Backup task'));
+    const file = new File([content], 'backup.json', { type: 'application/json' });
+    Object.defineProperty(file, 'text', { value: async () => content });
+    await fireEvent.change(screen.getByTestId('pref-import-input'), { target: { files: [file] } });
+    expect(await screen.findByTestId('pref-import-preview')).toHaveTextContent('backup.json');
+
+    faults.importWizard = true;
+    const search = screen.getByRole('searchbox', { name: 'Search settings' });
+    await fireEvent.input(search, { target: { value: 'import' } });
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    const backupPreview = screen.getByTestId('pref-import-preview');
+    expect(dialog).toContainElement(retry);
+    expect(search).toHaveValue('import');
+    expect(backupPreview).toBeVisible();
+
+    faults.importWizard = false;
+    await fireEvent.click(retry);
+    expect(await screen.findByTestId('import-wizard')).toBeVisible();
+    expect(screen.getByTestId('preferences-view')).toBe(dialog);
+    expect(screen.getByTestId('pref-import-preview')).toBe(backupPreview);
+    expect(search).toHaveValue('import');
+    await fireEvent.click(screen.getByTestId('preferences-search-clear'));
+    expect(screen.getByTestId('pref-cat-data')).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('isolates a broken lazy overlay and retries it without remounting the workspace', async () => {
+    viewRouter.reset({ kind: 'project', id: 'p1' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    faults.sharing = true;
+    render(App, { props: fakeBoot() });
+    const trigger = await screen.findByTestId('project-share-btn');
+    await fireEvent.click(trigger);
+    expect(await screen.findByRole('textbox', { name: 'Error detail' })).toHaveValue('share render failed');
+    expect(screen.getByTestId('project-share-btn')).toBe(trigger);
+    faults.sharing = false;
+    await fireEvent.click(screen.getByRole('button', { name: 'Reload view' }));
+    expect(await screen.findByTestId('share-sheet')).toBeVisible();
+    await escape();
+    expect(screen.queryByTestId('share-sheet')).not.toBeInTheDocument();
+  });
+
+  it.each([1360, 390])('opens and dismisses lazy surfaces at width %i', async (width) => {
+    const phone = width === 390;
+    viewport.setForTest(width);
+    viewRouter.reset({ kind: 'project', id: 'p1' });
+    render(App, { props: fakeBoot() });
+    await fireEvent.click(await screen.findByTestId('project-share-btn'));
+    expect(await screen.findByTestId('share-sheet')).toBeVisible();
+    await fireEvent.click(screen.getByTestId('share-open-auth-btn'));
+    expect(await screen.findByTestId('auth-screen')).toBeVisible();
+    await escape();
+    expect(screen.queryByTestId('auth-screen')).not.toBeInTheDocument();
+
+    if (phone) {
+      await fireEvent.click(screen.getByTestId('mobile-menu'));
+      await fireEvent.click(screen.getByTestId('drawer-prefs-btn'));
+    } else {
+      const isMac = /mac|iphone|ipad|ipod/i.test(navigator.platform);
+      await fireEvent.keyDown(window, { key: ',', metaKey: isMac, ctrlKey: !isMac });
+    }
+    expect(await screen.findByTestId('preferences-view')).toBeVisible();
+    await fireEvent.click(screen.getByTestId('pref-cat-data'));
+    expect(await screen.findByTestId('import-wizard')).toBeVisible();
+    await escape();
+    expect(screen.queryByTestId('preferences-view')).not.toBeInTheDocument();
+
+    if (phone) {
+      await fireEvent.click(screen.getByTestId('mobile-menu'));
+      await fireEvent.click(screen.getByTestId('drawer-shortcuts-btn'));
+    } else {
+      await fireEvent.keyDown(window, { key: '?' });
+    }
+    expect(await screen.findByTestId('shortcuts-hub')).toBeVisible();
+    await escape();
+    expect(screen.queryByTestId('shortcuts-hub')).not.toBeInTheDocument();
+
+    if (phone) {
+      await fireEvent.click(screen.getByTestId('mobile-menu'));
+      await fireEvent.click(screen.getByTestId('drawer-tags-btn'));
+    } else {
+      await fireEvent.click(screen.getByTestId('manage-tags-trigger'));
+    }
+    const tags = phone ? 'manage-tags-surface' : 'tag-manager-view';
+    expect(await screen.findByTestId(tags)).toBeVisible();
+    await escape();
+    expect(screen.queryByTestId(tags)).not.toBeInTheDocument();
+
+    viewRouter.navigate({ kind: 'inbox' });
+    if (phone) {
+      await fireEvent.keyDown(await screen.findByTestId('mobile-edit-task'), { key: 'Enter' });
+    } else {
+      await fireEvent.dblClick(await screen.findByTestId('engine-task-row'));
+    }
+    const title = await screen.findByRole('textbox', { name: /task title/i });
+    expect(title).toHaveValue('Initial todo');
+    await fireEvent.keyDown(title, { key: 'Escape' });
+    expect(await screen.findByTestId('engine-task-row')).toBeVisible();
+  });
+});
