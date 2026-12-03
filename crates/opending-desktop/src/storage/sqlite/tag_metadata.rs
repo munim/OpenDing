@@ -4,7 +4,87 @@
 
 use std::collections::BTreeMap;
 
-use opending_core::{DomainError, TagId, reducer::WorkspaceState, sync::SyncState};
+use opending_core::{
+    DomainError, ShareRole, ShareScope, TagId, TaskParent, UserId,
+    reducer::WorkspaceState,
+    sync::{EntityKind, FieldKey, SyncState, TombstoneRecord},
+    wire::TagSyncMetadata,
+};
+
+pub(super) fn restore_snapshot_tags(mut state: SyncState, metadata: TagSyncMetadata) -> SyncState {
+    for (tag, stamp) in metadata.deletion_clocks {
+        let key = (EntityKind::Tag, tag.as_uuid());
+        state
+            .field_clocks
+            .insert((key.0, key.1, FieldKey::Deleted), stamp);
+        state.tombstones.insert(
+            key,
+            TombstoneRecord {
+                trashed_at: None,
+                purged_at: Some(stamp.timestamp_ms),
+                tombstone_hlc: stamp.hlc(),
+            },
+        );
+    }
+    for (tag, stamp) in metadata.parent_clocks {
+        state
+            .field_clocks
+            .insert((EntityKind::Tag, tag.as_uuid(), FieldKey::ParentId), stamp);
+    }
+    state.with_tag_parent_sources(metadata.parent_sources)
+}
+
+// Best-effort local guard, not an ACL: only the server knows all reverse references and owners.
+pub(super) fn require_private_delete(
+    workspace: &WorkspaceState,
+    tag: TagId,
+    local_user: Option<UserId>,
+    server_user: Option<UserId>,
+) -> Result<(), DomainError> {
+    let foreign =
+        |user| server_user.is_some() && server_user != Some(user) && local_user != Some(user);
+    let shared = |scope| {
+        workspace.share_grants.values().any(|grant| {
+            grant.scope == scope && (grant.role != ShareRole::Owner || foreign(grant.user_id))
+        })
+    };
+    let shared_area = |id| {
+        shared(ShareScope::Area(id))
+            || workspace
+                .areas
+                .get(&id)
+                .is_some_and(|a| foreign(a.created_by))
+    };
+    let shared_project = |id| {
+        shared(ShareScope::Project(id))
+            || workspace
+                .projects
+                .get(&id)
+                .is_some_and(|p| foreign(p.created_by) || p.area_id.is_some_and(shared_area))
+    };
+    if workspace
+        .areas
+        .values()
+        .any(|a| a.tag_ids.contains(&tag) && shared_area(a.id))
+        || workspace
+            .projects
+            .values()
+            .any(|p| p.tag_ids.contains(&tag) && shared_project(p.id))
+        || workspace.tasks.values().any(|t| {
+            t.tag_ids.contains(&tag)
+                && match t.parent {
+                    Some(TaskParent::Area(id)) => shared_area(id),
+                    Some(TaskParent::Project { project_id, .. }) => shared_project(project_id),
+                    None => foreign(t.created_by),
+                }
+        })
+    {
+        return Err(DomainError::InvalidTransition(
+            "cannot delete a tag used in a shared scope".into(),
+        ));
+    }
+    Ok(())
+}
 use serde::ser::{Error as _, Impossible, Serialize, SerializeStruct, Serializer};
 
 pub(super) type TagParentSources = BTreeMap<TagId, Option<TagId>>;
