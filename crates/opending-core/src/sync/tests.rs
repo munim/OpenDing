@@ -82,6 +82,237 @@ fn make_envelope(
     }
 }
 
+fn merge_tag_ops_in_both_orders(base: &SyncState, ops: &[OpEnvelope]) -> SyncState {
+    let replay = |ops: &[OpEnvelope]| {
+        let mut state = base.clone();
+        for op in ops {
+            let result = apply_remote_op(&mut state, op, SyncApplyContext::default());
+            assert_eq!(result.status, PushOpStatus::Applied, "{result:?}");
+        }
+        state
+    };
+    let forward = replay(ops);
+    let mut reordered = ops.to_vec();
+    reordered.reverse();
+    let mut rng = Rng::new(0x75b2);
+    for _ in 0..16 {
+        let mut state = replay(&reordered);
+        // Per-replica receipt order is not part of CRDT state.
+        state.applied_ops.clone_from(&forward.applied_ops);
+        assert_eq!(state, forward);
+        rng.shuffle(&mut reordered);
+    }
+    forward
+}
+
+#[test]
+fn delete_tag_projects_create_and_set_tags_without_overwriting_direct_clocks() {
+    let actor = ActorId::new();
+    let op = |seq, ts, action| make_envelope(OpId::new(), actor, ActorType::Human, ts, seq, action);
+    let deleted = TagId::new();
+    let first = TagId::new();
+    let unseen = TagId::new();
+    let task_id = TaskId::new();
+    let project_id = ProjectId::new();
+    let area_id = AreaId::new();
+    let initial_tags = vec![first, deleted, unseen];
+    let creates = [
+        op(
+            1,
+            100,
+            DomainAction::CreateTask {
+                task_id,
+                title: "Task".to_string(),
+                notes: String::new(),
+                processing: ProcessingState::Processed,
+                parent: None,
+                deadline: None,
+                effort_minutes: None,
+                assignee_id: None,
+                source_url: None,
+                tag_ids: initial_tags.clone(),
+            },
+        ),
+        op(
+            2,
+            100,
+            DomainAction::CreateProject {
+                project_id,
+                title: "Project".to_string(),
+                notes: String::new(),
+                area_id: None,
+                planning: PlanningBucket::Active,
+                deadline: None,
+                tag_ids: initial_tags.clone(),
+            },
+        ),
+        op(
+            3,
+            100,
+            DomainAction::CreateArea {
+                area_id,
+                name: "Area".to_string(),
+                tag_ids: initial_tags,
+            },
+        ),
+    ];
+    let delete = op(7, 300, DomainAction::DeleteTag { tag_id: deleted });
+    let mut create_and_delete = creates.to_vec();
+    create_and_delete.push(delete.clone());
+    let projected = merge_tag_ops_in_both_orders(&SyncState::new(), &create_and_delete);
+    assert_eq!(
+        projected.workspace.tasks[&task_id].tag_ids,
+        vec![first, unseen]
+    );
+    assert_eq!(
+        projected.workspace.projects[&project_id].tag_ids,
+        vec![first, unseen]
+    );
+    assert_eq!(
+        projected.workspace.areas[&area_id].tag_ids,
+        vec![first, unseen]
+    );
+
+    let ctx = SyncApplyContext::default();
+    let mut base = SyncState::new();
+    assert!(
+        apply_remote_ops(&mut base, &creates, ctx)
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+    let targets = [
+        TagTarget::Task(task_id),
+        TagTarget::Project(project_id),
+        TagTarget::Area(area_id),
+    ];
+    let set = |seq, target| {
+        op(
+            seq,
+            200,
+            DomainAction::SetItemTags {
+                target,
+                tag_ids: vec![unseen, deleted, first, unseen],
+            },
+        )
+    };
+    let mut merged = merge_tag_ops_in_both_orders(
+        &base,
+        &[
+            delete.clone(),
+            set(4, targets[0]),
+            set(5, targets[1]),
+            set(6, targets[2]),
+        ],
+    );
+    assert_eq!(
+        merged.workspace.tasks[&task_id].tag_ids,
+        vec![unseen, first]
+    );
+    assert_eq!(
+        merged.workspace.projects[&project_id].tag_ids,
+        vec![unseen, first]
+    );
+    assert_eq!(
+        merged.workspace.areas[&area_id].tag_ids,
+        vec![unseen, first]
+    );
+    for (kind, id) in [
+        (EntityKind::Task, task_id.as_uuid()),
+        (EntityKind::Project, project_id.as_uuid()),
+        (EntityKind::Area, area_id.as_uuid()),
+    ] {
+        for field in [FieldKey::TagIds, FieldKey::UpdatedMeta] {
+            assert_eq!(
+                merged.field_clocks[&(kind, id, field)].timestamp_ms,
+                Timestamp::from_millis(200)
+            );
+        }
+    }
+    let before_retry = merged.clone();
+    assert_eq!(
+        apply_remote_op(&mut merged, &delete, ctx).status,
+        PushOpStatus::Duplicate
+    );
+    assert_eq!(merged, before_retry);
+}
+
+#[test]
+fn delete_tag_projects_ancestry_and_order_while_preserving_independent_moves() {
+    let actor = ActorId::new();
+    let op = |seq, ts, action| make_envelope(OpId::new(), actor, ActorType::Human, ts, seq, action);
+    let [root, unseen, outer, inner, child, moving, following] = [(); 7].map(|()| TagId::new());
+    let tag = |seq, ts, tag_id, parent_id| {
+        op(
+            seq,
+            ts,
+            DomainAction::UpsertTag {
+                tag_id,
+                name: format!("Tag {seq}"),
+                parent_id,
+                shortcut_slot: None,
+            },
+        )
+    };
+    let reorder = |seq, ts, tag_id: TagId, key| {
+        op(
+            seq,
+            ts,
+            DomainAction::ReorderItem {
+                context: OrderContext::Tags,
+                item_id: tag_id.as_uuid(),
+                position: OrderKey::new(key).unwrap(),
+            },
+        )
+    };
+    let setup = [
+        tag(1, 100, outer, Some(root)),
+        tag(2, 100, child, Some(inner)),
+        tag(3, 100, moving, Some(inner)),
+        tag(4, 100, following, Some(unseen)),
+        reorder(5, 100, moving, "G1"),
+        reorder(6, 100, outer, "G2"),
+    ];
+    let mut setup_state = SyncState::new();
+    assert!(
+        apply_remote_ops(&mut setup_state, &setup, SyncApplyContext::default())
+            .iter()
+            .all(|r| r.status == PushOpStatus::Applied)
+    );
+    assert_eq!(setup_state.workspace.tags[&child].parent_id, Some(inner));
+    let base = SyncState::from_workspace(setup_state.workspace);
+    let ops = [
+        tag(7, 150, inner, Some(outer)),
+        tag(8, 200, moving, Some(root)),
+        op(9, 300, DomainAction::DeleteTag { tag_id: inner }),
+        op(10, 300, DomainAction::DeleteTag { tag_id: outer }),
+        op(11, 350, DomainAction::DeleteTag { tag_id: outer }),
+        tag(12, 400, outer, Some(unseen)),
+        reorder(13, 400, outer, "A1"),
+    ];
+    let mut state = merge_tag_ops_in_both_orders(&base, &ops);
+    assert_eq!(state.compact_tombstones(Timestamp::from_millis(500), 0), 0);
+    assert_eq!(state.workspace.tags[&child].parent_id, Some(unseen));
+    assert_eq!(state.workspace.tags[&moving].parent_id, Some(root));
+    assert_eq!(
+        state.workspace.tags[&following],
+        base.workspace.tags[&following]
+    );
+    assert!(!state.workspace.tags.contains_key(&outer));
+    assert!(!state.workspace.tags.contains_key(&inner));
+    for field in [FieldKey::ParentId, FieldKey::UpdatedMeta] {
+        let clock = (EntityKind::Tag, child.as_uuid(), field);
+        assert_eq!(state.field_clocks[&clock], base.field_clocks[&clock]);
+    }
+    assert_eq!(
+        state.ordered_entries(OrderContext::Tags),
+        vec![base.workspace.order_entries[&(OrderContext::Tags, moving.as_uuid())].clone()]
+    );
+    assert_eq!(
+        state.tombstones[&(EntityKind::Tag, outer.as_uuid())].purged_at,
+        Some(Timestamp::from_millis(350))
+    );
+}
+
 // ============================================================================
 // 1. Hybrid Logical Clock & FieldStamp tests
 // ============================================================================

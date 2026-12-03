@@ -163,6 +163,56 @@ fn create_task_action(task_id: TaskId, title: &str, parent: Option<TaskParent>) 
 }
 
 #[tokio::test]
+async fn sync_push_keeps_delete_tag_disabled() {
+    let h = TestHarness::new().await;
+    let (owner, pat) = h.create_user_with_pat("tag-owner", &["sync"]).await;
+    let tag_id = opending_core::TagId::new();
+    let upsert = make_envelope(
+        owner,
+        1_764_201_600_000,
+        1,
+        DomainAction::UpsertTag {
+            tag_id,
+            name: "Context".to_string(),
+            parent_id: None,
+            shortcut_slot: None,
+        },
+    );
+    let delete = make_envelope(
+        owner,
+        1_764_201_600_001,
+        2,
+        DomainAction::DeleteTag { tag_id },
+    );
+    let op_id = upsert.op_id;
+    let (status, body, _) = h
+        .send_json(
+            Method::POST,
+            "/api/v1/sync/push",
+            Some(&pat),
+            Some(
+                serde_json::to_value(PushRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    device_id: "tag-client".to_string(),
+                    ops: vec![upsert, delete],
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let response: PushResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(response.accepted_op_ids, vec![op_id]);
+    assert_eq!(response.latest_seq, 1);
+    assert_eq!(response.acks[1].status, PushOpStatus::Rejected);
+    assert_eq!(
+        response.acks[1].error.as_ref().unwrap().code,
+        "unsupported_action"
+    );
+    assert!(h.repo.get_tag(tag_id).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn push_idempotent_retry_deduplicates_without_error_or_seq_bump() {
     let h = TestHarness::new().await;
     let (alice, alice_pat) = h.create_user_with_pat("alice", &["sync"]).await;

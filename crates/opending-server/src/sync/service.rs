@@ -51,6 +51,9 @@ pub const GLOBAL_WATERMARK_SCOPE: &str = "global";
 /// Synthetic `sync_ops.entity_type` value recorded when a user's scope access is revoked.
 pub const SCOPE_REVOKED_ENTITY_TYPE: &str = "scope_revoked";
 
+// DeleteTag remains a core-only action until atomic persistence and authorization land (#75b3).
+const DELETE_TAG_DISABLED: &str = "delete_tag is not supported by server sync";
+
 /// Sentinel field name stored in `entity_field_clocks` to persist permanent purge tombstones.
 const PURGED_AT_FIELD_NAME: &str = "__purged_at";
 
@@ -745,6 +748,12 @@ impl SyncService {
                         envelope.protocol_version
                     ),
                 );
+                push_rejection(&mut rejected, &mut acks, op_id, err);
+                continue;
+            }
+
+            if matches!(envelope.action, DomainAction::DeleteTag { .. }) {
+                let err = ApiError::new("unsupported_action", DELETE_TAG_DISABLED);
                 push_rejection(&mut rejected, &mut acks, op_id, err);
                 continue;
             }
@@ -1893,6 +1902,12 @@ impl SyncService {
                 }
             }
 
+            DomainAction::DeleteTag { .. } => {
+                return Ok(Err(ApiError::new(
+                    "unsupported_action",
+                    DELETE_TAG_DISABLED,
+                )));
+            }
             DomainAction::UpsertTag { tag_id, .. } => {
                 if self.repo.get_tag(*tag_id).await?.is_some() {
                     let owned = self
@@ -2594,6 +2609,12 @@ impl SyncService {
                     self.load_task_with_ancestors(&mut ws, &mut clock_targets, task_id)
                         .await?;
                 }
+            }
+            DomainAction::DeleteTag { .. } => {
+                return Err(SyncError::bad_request(
+                    "unsupported_action",
+                    DELETE_TAG_DISABLED,
+                ));
             }
             DomainAction::UpsertTag {
                 tag_id, parent_id, ..
@@ -3453,6 +3474,10 @@ impl SyncService {
                     None,
                 ))
             }
+            DomainAction::DeleteTag { .. } => Err(SyncError::bad_request(
+                "unsupported_action",
+                DELETE_TAG_DISABLED,
+            )),
             DomainAction::UpsertTag { tag_id, .. } => Ok(OpRouting {
                 scope_key: user_scope.clone(),
                 entity_type: EntityKind::Tag.as_str().to_string(),

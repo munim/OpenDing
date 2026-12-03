@@ -961,6 +961,63 @@ mod tests {
     }
 
     #[test]
+    fn delete_tag_emits_targeted_entity_and_order_deltas() {
+        let mut engine = EngineCore::from_snapshot_json(None).unwrap();
+        let tag_id = opending_core::TagId::new();
+        let child = opending_core::TagId::new();
+        for (id, parent_id) in [(tag_id, None), (child, Some(tag_id))] {
+            engine
+                .apply_action(
+                    DomainAction::UpsertTag {
+                        tag_id: id,
+                        name: "Context".to_string(),
+                        parent_id,
+                        shortcut_slot: None,
+                    },
+                    meta(100),
+                    ActorCapabilities::default(),
+                    None,
+                )
+                .unwrap();
+        }
+        engine
+            .apply_action(
+                DomainAction::ReorderItem {
+                    context: OrderContext::Tags,
+                    item_id: tag_id.as_uuid(),
+                    position: OrderKey::new("G1").unwrap(),
+                },
+                meta(200),
+                ActorCapabilities::default(),
+                None,
+            )
+            .unwrap();
+
+        let input = serde_json::json!({"type": "delete_tag", "tag_id": tag_id});
+        let result = engine.apply_action_json(&input.to_string()).unwrap();
+        assert_eq!(result.op.action, DomainAction::DeleteTag { tag_id });
+        assert_eq!(
+            result.entity_deltas.deleted_entities,
+            vec![EntityKey {
+                kind: "tag".to_string(),
+                id: tag_id.to_string(),
+            }]
+        );
+        assert_eq!(result.entity_deltas.upserted_entities.len(), 1);
+        let promoted = &result.entity_deltas.upserted_entities[0];
+        assert_eq!(promoted.id, child.to_string());
+        assert!(promoted.data["parent_id"].is_null());
+        assert_eq!(result.entity_deltas.deleted_order_keys, ["tags"]);
+        assert_eq!(
+            engine
+                .apply_action_json(&input.to_string())
+                .unwrap()
+                .entity_deltas,
+            EntityDeltas::default()
+        );
+    }
+
+    #[test]
     fn task_lifecycle_planning_and_views_work_end_to_end() {
         let mut engine = EngineCore::from_snapshot_json(None).unwrap();
         let user_id = UserId::new();
