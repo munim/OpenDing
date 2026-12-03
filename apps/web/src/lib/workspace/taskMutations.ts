@@ -1493,7 +1493,6 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
     }
 
     const name = cleanTagName(targetTag.name);
-    if (!window.confirm(`Delete #${name}? Tasks, projects, and areas will be kept.`)) return;
     try {
       // The workspace subscription refreshes the read model after a commit.
       const result = await engineClient.dispatch({ type: 'delete_tag', tag_id: tagId });

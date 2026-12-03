@@ -426,14 +426,14 @@ describe('Tag Manager deletion', () => {
   it.each([
     [false, 'Deleted #Remove (tasks preserved)'],
     [true, 'Tag deletion for #Remove is not confirmed by the server. Sync requires a server that supports tag deletion.'],
-  ])('dispatches once without snapshot I/O (remote configured: %s)', async (remoteConfigured, message) => {
+  ])('dispatches once without a confirmation dialog or snapshot I/O (remote configured: %s)', async (remoteConfigured, message) => {
     const { engine, mutations, actions, workspace, notify } = await setup({
       tags,
       tasks: [task('a', { tag_ids: ['remove', 'keep'] })],
       projects: [{ ...project, tag_ids: ['remove'] }],
       areas: [{ ...area, tag_ids: ['remove'] }],
     });
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     vi.spyOn(syncRuntime, 'remoteConfigured', 'get').mockReturnValue(remoteConfigured);
     const dispatch = engine.dispatch.bind(engine);
     vi.spyOn(engine, 'dispatch').mockImplementationOnce(async (...args) => {
@@ -448,20 +448,12 @@ describe('Tag Manager deletion', () => {
 
     await mutations.handleTagManagerDelete('remove');
 
+    expect(confirm).not.toHaveBeenCalled();
     expect(actions()).toEqual([deleteAction]);
     expect(refresh).toHaveBeenCalledOnce(); // Commit subscriber only.
     expect(exported).not.toHaveBeenCalled();
     expect(imported).not.toHaveBeenCalled();
     expect(notify.mock.calls).toEqual([[message]]);
-  });
-
-  it('does not dispatch when confirmation is cancelled', async () => {
-    const { mutations, actions, notify } = await setup({ tags });
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
-    await mutations.handleTagManagerDelete('remove');
-    expect(confirm).toHaveBeenCalledWith('Delete #Remove? Tasks, projects, and areas will be kept.');
-    expect(actions()).toEqual([]);
-    expect(notify).not.toHaveBeenCalled();
   });
 
   it('blocks deletion when the tag is linked to a read-only task', async () => {
@@ -470,16 +462,13 @@ describe('Tag Manager deletion', () => {
       tasks: [task('viewer', { parent: projectParent(), tag_ids: ['remove'] })],
     });
     seedAreaViewer(sharing);
-    const confirm = vi.spyOn(window, 'confirm');
     await mutations.handleTagManagerDelete('remove');
-    expect(confirm).not.toHaveBeenCalled();
     expect(actions()).toEqual([]);
     expect(notify.mock.calls).toEqual([[viewerToast]]);
   });
 
   it('warns without claiming success when dispatch rejects', async () => {
     const { engine, mutations, notify } = await setup({ tags });
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
     const dispatch = vi.spyOn(engine, 'dispatch').mockRejectedValueOnce(new Error('permission denied'));
     await mutations.handleTagManagerDelete('remove');
     expect(dispatch.mock.calls).toEqual([[deleteAction]]);
@@ -488,7 +477,6 @@ describe('Tag Manager deletion', () => {
 
   it('does not announce success when the engine reports no deletion', async () => {
     const { mutations, actions, notify } = await setup({ tags });
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
     await mutations.handleTagManagerDelete('remove');
     expect(actions()).toEqual([deleteAction]);
     expect(notify.mock.calls).toEqual([['Tag #Remove was not deleted']]);
