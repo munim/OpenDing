@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from '../../lib/icons/Icon.svelte';
+  import { createFocusTrap } from '../../lib/ui/focusTrap';
   import { getSurfaceStackSize } from '../../lib/ui/surfaceStack';
 
   interface Props {
@@ -35,10 +36,20 @@
     onContinueLocally();
   }
 
+  function isForeground(): boolean {
+    // The drawer, inline editors and Shortcuts are not registered surfaces.
+    return getSurfaceStackSize() === 0 && !document.querySelector(
+      '[data-testid="mobile-lists-drawer"], [data-testid="inline-task-editor"], ' +
+      '[data-testid="task-editor-card"], [data-testid="shortcuts-hub"]',
+    );
+  }
+
+  const trapWelcome = createFocusTrap(isForeground);
+
   $effect(() => {
     if (!open || typeof window === 'undefined') return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented && getSurfaceStackSize() === 0) {
+      if (event.key === 'Escape' && !event.defaultPrevented && isForeground()) {
         event.preventDefault();
         handleDismiss();
       }
@@ -58,6 +69,7 @@
     aria-labelledby="first-run-welcome-title"
     aria-describedby="first-run-welcome-desc"
     data-testid="first-run-welcome-modal"
+    use:trapWelcome={{ active: true, tabOnly: true, focusOnOpen: false }}
   >
     <div class="welcome-head">
       <div class="welcome-head-row">

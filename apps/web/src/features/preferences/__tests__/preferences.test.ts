@@ -768,6 +768,40 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
       expect(onClose).toHaveBeenCalledTimes(3);
     });
 
+    it('contains modal focus and restores the opener on unmount', async () => {
+      const opener = document.body.appendChild(document.createElement('button'));
+      opener.focus();
+      try {
+        const { unmount } = render(PreferencesView, {
+          props: {
+            presentation: 'modal',
+            engineClient: null,
+            logMode: 'manual',
+            taskCount: 0,
+            projectCount: 0,
+            areaCount: 0,
+            tagCount: 0,
+            onBack: vi.fn(),
+            onChangeLogMode: vi.fn(),
+            onImported: vi.fn(),
+          },
+        });
+        const dialog = screen.getByRole('dialog', { name: 'Preferences' });
+        expect(dialog).toHaveFocus();
+        await fireEvent.keyDown(dialog, { key: 'Tab' });
+        const first = document.activeElement!;
+        await fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
+        expect(dialog.contains(document.activeElement)).toBe(true);
+        expect(first).not.toHaveFocus();
+        await fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
+        expect(first).toHaveFocus();
+        unmount();
+        expect(opener).toHaveFocus();
+      } finally {
+        opener.remove();
+      }
+    });
+
     it('clears active search on first Escape when search input is focused and closes modal on second Escape', async () => {
       const onClose = vi.fn();
 

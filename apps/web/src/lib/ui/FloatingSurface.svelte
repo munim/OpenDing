@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { createSurfaceFocusTrap } from './focusTrap';
   import { registerSurfaceLayer } from './surfaceStack';
   import { viewport } from './viewport.svelte';
 
@@ -52,6 +53,9 @@
   const isSheet = $derived(
     forceMode === 'sheet' || (forceMode === 'auto' && viewport.isMobile),
   );
+
+  // Anchored desktop popovers stay non-modal, including when a ghost anchor is swapped out.
+  const isDialog = $derived(isSheet || (forceMode === 'auto' && !anchor && !retainedAnchor));
 
   // Reserve two slots per depth so the next Modal sits above both the scrim and panel.
   const scrimZIndex = $derived(`calc(var(--z-surface) + ${layerDepth} * 2)`);
@@ -154,32 +158,21 @@
     posLeft = Math.round(nextLeft);
   }
 
-  $effect(() => {
-    if (!open) {
-      dragOffsetY = 0;
-      dragging = false;
-      return;
-    }
-
-    const id = Symbol('FloatingSurface');
+  const trapSurface = createSurfaceFocusTrap((node) => {
     const registration = registerSurfaceLayer({
-      id,
+      id: Symbol('FloatingSurface'),
       close: closeSurface,
-      containsTarget: (target) =>
-        target instanceof Node && surfaceEl !== null && surfaceEl.contains(target),
-      containsAnchor: (target) =>
-        target instanceof Node && anchor !== null && anchor.contains(target),
+      containsTarget: (target) => target instanceof Node && node.contains(target),
+      containsAnchor: (target) => target instanceof Node && anchor !== null && anchor.contains(target),
     });
-
     layerDepth = registration.getDepth();
-
-    return () => {
-      registration.unregister();
-    };
+    return registration;
   });
 
   $effect(() => {
     if (!open) {
+      dragOffsetY = 0;
+      dragging = false;
       retainedAnchor = null;
       return;
     }
@@ -265,7 +258,8 @@
       ? `transform: translateY(${dragOffsetY}px);${dragging ? ' transition: none;' : ''}`
       : `top: ${posTop}px; left: ${posLeft}px;`}
     role="dialog"
-    aria-modal={isSheet ? 'true' : undefined}
+    aria-modal={isDialog ? 'true' : undefined}
+    use:trapSurface={{ active: isDialog, returnFocusTo: anchor ?? undefined }}
     aria-label={label}
     data-surface-mode={isSheet ? 'sheet' : 'popover'}
     data-placement={isSheet ? 'bottom' : placement}

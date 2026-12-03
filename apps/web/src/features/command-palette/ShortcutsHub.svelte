@@ -5,6 +5,8 @@
     getActiveShortcutMap,
     isDesktopRuntime,
   } from '../../lib/keyboard/desktop-map';
+  import { createFocusTrap } from '../../lib/ui/focusTrap';
+  import { getSurfaceStackSize } from '../../lib/ui/surfaceStack';
 
   interface Props {
     backLabel?: string;
@@ -20,6 +22,11 @@
   const activeDesktop = $derived(isDesktopRuntime(isDesktop));
   const activeMap = $derived(getActiveShortcutMap(activeDesktop));
   const shortcutGroups = $derived(buildShortcutHubGroups(activeDesktop, isMac));
+
+  // This is an inline view: keep pointer navigation available and let overlays take focus.
+  const trapShortcuts = createFocusTrap(() =>
+    getSurfaceStackSize() === 0 && !document.querySelector('[data-testid="mobile-lists-drawer"]'),
+  );
 </script>
 
 <section
@@ -27,6 +34,7 @@
   data-testid="shortcuts-hub"
   data-shortcut-mode={activeMap.mode}
   aria-label="Keyboard Shortcuts"
+  use:trapShortcuts={{ active: true, tabOnly: true }}
 >
   <div class="hub-top">
     <button
