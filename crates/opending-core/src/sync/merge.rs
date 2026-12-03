@@ -27,6 +27,12 @@ use crate::wire::{
     ApiError, OpEnvelope, PROTOCOL_VERSION, PushOpStatus, SyncPushAck, TagSyncMetadata,
 };
 
+#[path = "project_completion.rs"]
+mod project_completion;
+pub use project_completion::{
+    CompletionChange, ProjectLifecycle, TaskLifecycle, UndoProjectCompletion,
+};
+
 /// Default tombstone retention window in days before compaction may drop purged tombstones.
 pub const DEFAULT_TOMBSTONE_RETENTION_DAYS: u32 = 90;
 
