@@ -658,7 +658,7 @@
     padding: 4px 12px;
     border-radius: 7px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
   }
 
   .rr-done-btn:hover {

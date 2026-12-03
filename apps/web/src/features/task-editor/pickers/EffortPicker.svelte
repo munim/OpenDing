@@ -165,7 +165,7 @@
 
   .seg-btn.is-on {
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
   }
 
   .effort-step-row {
