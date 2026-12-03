@@ -1,10 +1,10 @@
 //! Server persistence models complementing [`opending_core`] domain entities.
 
-use std::str::FromStr;
+use std::{collections::BTreeMap, str::FromStr};
 
 use opending_core::{
-    ActorId, ActorType, AreaId, OpId, OrderEntry, ProjectId, ShareRole, ShareScope, TagId, Task,
-    TaskId, Timestamp, UserId,
+    ActorId, ActorType, AreaId, OpId, OrderEntry, ProjectId, ShareRole, ShareScope, Tag, TagId,
+    Task, TaskId, Timestamp, UserId,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -245,6 +245,93 @@ pub struct NewSyncOp {
     pub payload_json: String,
     /// Server receipt timestamp (UTC epoch ms).
     pub received_at: Timestamp,
+}
+
+/// Change to a tag's declared parent when it differs from the materialized projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagParentSourceChange {
+    /// Retain the declared parent, including an explicit root (`None`).
+    Set(Option<TagId>),
+    /// Drop the override because a live tag's materialized parent is its declared parent again.
+    Clear,
+}
+
+/// The already-authorized materialized and causal changes for one tag sync operation.
+#[derive(Debug, Default)]
+pub struct TagSyncPatch {
+    /// Optional complete projection of the op's live tag. Absent for a late upsert to a deleted tag.
+    pub upsert_tag: Option<Tag>,
+    /// For a live deletion, the exact reverse references observed during authorization.
+    /// Only these live associations may be removed; other tag links and fields are untouched.
+    pub delete_tag: Option<TagReverseReferences>,
+    /// Changed materialized parents of surviving tags; does not change their clocks or audit fields.
+    pub projected_parents: BTreeMap<TagId, Option<TagId>>,
+    /// Changes to sparse declared-parent overrides, for both live and deleted tags.
+    pub parent_sources: BTreeMap<TagId, TagParentSourceChange>,
+    /// Changed field clocks for the op's tag. `deleted` is the durable deletion stamp;
+    /// do not duplicate it with a `__purged_at` clock.
+    pub field_clocks: Vec<FieldClock>,
+    /// Authorized scopes that must re-snapshot, using the op's assigned sequence as their watermark.
+    /// Include the op's scope when its envelope must not be replayed (e.g. any DeleteTag).
+    pub resync_scopes: Vec<String>,
+}
+
+impl TagSyncPatch {
+    pub(super) fn target(owner_id: UserId, op: &NewSyncOp) -> Result<TagId, DbError> {
+        if op.entity_type != "tag"
+            || op.scope_key != format!("user:{owner_id}")
+            || op.actor_id.as_uuid() != owner_id.as_uuid()
+        {
+            return Err(DbError::InvalidInput(
+                "expected an owner-scoped tag op".into(),
+            ));
+        }
+        op.entity_id
+            .parse()
+            .map_err(|_| DbError::InvalidInput("invalid tag op entity_id".into()))
+    }
+
+    pub(super) fn validate(&self, op: &NewSyncOp, tag_id: TagId) -> Result<(), DbError> {
+        let id = tag_id.to_string();
+        if self.upsert_tag.as_ref().is_some_and(|tag| tag.id != tag_id)
+            || self.field_clocks.iter().any(|clock| {
+                clock.entity_type != "tag"
+                    || clock.entity_id != id
+                    || clock.field_name == "__purged_at"
+            })
+            || self.resync_scopes.iter().any(|scope| {
+                !matches!(scope.split_once(':'), Some(("user" | "project" | "area", id)) if Uuid::parse_str(id).is_ok())
+            })
+        {
+            return Err(DbError::InvalidInput("invalid tag sync patch".into()));
+        }
+        if let Some(references) = &self.delete_tag
+            && (self.upsert_tag.is_some()
+                || !matches!(
+                    self.parent_sources.get(&tag_id),
+                    Some(TagParentSourceChange::Set(_))
+                )
+                || !self
+                    .field_clocks
+                    .iter()
+                    .any(|clock| clock.field_name == "deleted")
+                || !self.resync_scopes.contains(&op.scope_key)
+                || self.projected_parents.contains_key(&tag_id)
+                || self
+                    .projected_parents
+                    .values()
+                    .any(|parent| *parent == Some(tag_id))
+                || references
+                    .child_tag_ids
+                    .iter()
+                    .any(|child| *child != tag_id && !self.projected_parents.contains_key(child)))
+        {
+            return Err(DbError::InvalidInput(
+                "incomplete tag delete projection".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Persisted sync operation with server-assigned monotonic sequence number.

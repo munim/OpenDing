@@ -1,10 +1,11 @@
 //! SQLite WAL storage adapter with split writer (`max=1`) and concurrent reader pools.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use opending_core::sync::order_entity_uuid;
 use opending_core::{
     ActorId, Area, AreaId, CalendarDate, ChecklistItem, ChecklistItemId, ExternalRef,
     ExternalRefId, Heading, HeadingId, OccurrenceMeta, OpId, OrderContext, OrderEntry, Project,
@@ -14,7 +15,7 @@ use opending_core::{
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
 };
-use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Executor, QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use crate::config::{ensure_sqlite_parent_dir, is_sqlite_in_memory};
@@ -33,8 +34,8 @@ use crate::db::error::{DbError, DbResult};
 use crate::db::models::{
     AppendSyncOpResult, CalendarFeed, CalendarFeedDirection, CompactionWatermark, EmailInbox,
     FieldClock, NewSyncOp, OidcIdentity, PersonalAccessToken, ShareInvite, SyncOpRecord,
-    SyncOpStatus, TagReverseReferences, TaggedItemType, TaskSearchHit, User, UserRole, UserSession,
-    Webhook, WebhookDelivery, WebhookDeliveryStatus,
+    SyncOpStatus, TagParentSourceChange, TagReverseReferences, TagSyncPatch, TaggedItemType,
+    TaskSearchHit, User, UserRole, UserSession, Webhook, WebhookDelivery, WebhookDeliveryStatus,
 };
 use crate::db::repository::{
     IntegrationRepo, Repository, ShareRepo, SyncOpRepo, UserRepo, WorkspaceRepo,
@@ -1547,60 +1548,7 @@ impl WorkspaceRepo for SqliteRepository {
     }
 
     async fn list_tag_references(&self, tag_id: TagId) -> DbResult<TagReverseReferences> {
-        // Read one snapshot and ignore dangling links from the polymorphic item_tags table.
-        let rows = sqlx::query(
-            "SELECT slot.context_kind AS kind, slot.item_id, slot.position, slot.updated_at
-             FROM tags AS tag JOIN order_entries AS slot
-                 ON slot.context_kind = 'tags' AND slot.context_id = tag.owner_id
-                 AND slot.item_id = tag.id
-             WHERE tag.id = ?1
-             UNION ALL
-             SELECT 'child', id, NULL, NULL FROM tags WHERE parent_id = ?1
-             UNION ALL
-             SELECT item_type, item_id, NULL, NULL
-             FROM item_tags AS link WHERE tag_id = ?1 AND CASE item_type
-                 WHEN 'area' THEN EXISTS (SELECT 1 FROM areas WHERE id = link.item_id)
-                 WHEN 'project' THEN EXISTS (SELECT 1 FROM projects WHERE id = link.item_id)
-                 WHEN 'task' THEN EXISTS (SELECT 1 FROM tasks WHERE id = link.item_id)
-                 ELSE FALSE END",
-        )
-        .bind(tag_id.to_string())
-        .fetch_all(&self.reader)
-        .await?;
-
-        let mut references = TagReverseReferences::default();
-        for row in rows {
-            let item_id: String = row.try_get("item_id")?;
-            match row.try_get::<&str, _>("kind")? {
-                "child" => references
-                    .child_tag_ids
-                    .push(parse_id(&item_id, "item_id")?),
-                "area" => references.area_ids.push(parse_id(&item_id, "item_id")?),
-                "project" => references.project_ids.push(parse_id(&item_id, "item_id")?),
-                "task" => references.task_ids.push(parse_id(&item_id, "item_id")?),
-                "tags" => {
-                    references.order_entry = Some(OrderEntry {
-                        context: OrderContext::Tags,
-                        item_id: tag_id.as_uuid(),
-                        position: parse_order_key(
-                            &row.try_get::<String, _>("position")?,
-                            "position",
-                        )?,
-                        updated_at: Timestamp::from_millis(row.try_get("updated_at")?),
-                    });
-                }
-                kind => {
-                    return Err(DbError::Query(format!(
-                        "invalid tag reference kind '{kind}'"
-                    )));
-                }
-            }
-        }
-        references.child_tag_ids.sort_unstable();
-        references.area_ids.sort_unstable();
-        references.project_ids.sort_unstable();
-        references.task_ids.sort_unstable();
-        Ok(references)
+        read_tag_references(&self.reader, tag_id).await
     }
 
     async fn delete_tag(&self, tag_id: TagId) -> DbResult<bool> {
@@ -2239,6 +2187,162 @@ impl ShareRepo for SqliteRepository {
 // SyncOpRepo
 // ============================================================================
 
+async fn read_tag_references<'e>(
+    executor: impl Executor<'e, Database = Sqlite>,
+    tag_id: TagId,
+) -> DbResult<TagReverseReferences> {
+    // Read one snapshot and ignore dangling links from the polymorphic item_tags table.
+    let rows = sqlx::query(
+        "SELECT slot.context_kind AS kind, slot.item_id, slot.position, slot.updated_at
+         FROM tags AS tag JOIN order_entries AS slot
+             ON slot.context_kind = 'tags' AND slot.context_id = tag.owner_id
+             AND slot.item_id = tag.id
+         WHERE tag.id = ?1
+         UNION ALL
+         SELECT 'child', id, NULL, NULL FROM tags WHERE parent_id = ?1
+         UNION ALL
+         SELECT item_type, item_id, NULL, NULL
+         FROM item_tags AS link WHERE tag_id = ?1 AND CASE item_type
+             WHEN 'area' THEN EXISTS (SELECT 1 FROM areas WHERE id = link.item_id)
+             WHEN 'project' THEN EXISTS (SELECT 1 FROM projects WHERE id = link.item_id)
+             WHEN 'task' THEN EXISTS (SELECT 1 FROM tasks WHERE id = link.item_id)
+             ELSE FALSE END",
+    )
+    .bind(tag_id.to_string())
+    .fetch_all(executor)
+    .await?;
+
+    let mut references = TagReverseReferences::default();
+    for row in rows {
+        let item_id: String = row.try_get("item_id")?;
+        match row.try_get::<&str, _>("kind")? {
+            "child" => references
+                .child_tag_ids
+                .push(parse_id(&item_id, "item_id")?),
+            "area" => references.area_ids.push(parse_id(&item_id, "item_id")?),
+            "project" => references.project_ids.push(parse_id(&item_id, "item_id")?),
+            "task" => references.task_ids.push(parse_id(&item_id, "item_id")?),
+            "tags" => {
+                references.order_entry = Some(OrderEntry {
+                    context: OrderContext::Tags,
+                    item_id: tag_id.as_uuid(),
+                    position: parse_order_key(&row.try_get::<String, _>("position")?, "position")?,
+                    updated_at: Timestamp::from_millis(row.try_get("updated_at")?),
+                });
+            }
+            kind => {
+                return Err(DbError::Query(format!(
+                    "invalid tag reference kind '{kind}'"
+                )));
+            }
+        }
+    }
+    references.child_tag_ids.sort_unstable();
+    references.area_ids.sort_unstable();
+    references.project_ids.sort_unstable();
+    references.task_ids.sort_unstable();
+    Ok(references)
+}
+
+async fn append_sync_op(
+    conn: &mut SqliteConnection,
+    op: &NewSyncOp,
+) -> DbResult<AppendSyncOpResult> {
+    if op.scope_key.trim().is_empty()
+        || op.entity_type.trim().is_empty()
+        || op.entity_id.trim().is_empty()
+    {
+        return Err(DbError::InvalidInput(
+            "sync op scope_key, entity_type, and entity_id must be non-empty".to_string(),
+        ));
+    }
+
+    let op_id_str = op.op_id.to_string();
+    let inserted = sqlx::query_scalar(
+        "INSERT INTO sync_ops (
+             op_id, scope_key, entity_type, entity_id,
+             actor_id, actor_type, client_timestamp, payload_json, received_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(op_id) DO NOTHING
+         RETURNING server_seq",
+    )
+    .bind(&op_id_str)
+    .bind(&op.scope_key)
+    .bind(&op.entity_type)
+    .bind(&op.entity_id)
+    .bind(op.actor_id.to_string())
+    .bind(encode_actor_type(op.actor_type))
+    .bind(op.client_timestamp.as_millis())
+    .bind(&op.payload_json)
+    .bind(op.received_at.as_millis())
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let (server_seq, status) = if let Some(seq) = inserted {
+        (seq, SyncOpStatus::Applied)
+    } else {
+        let seq = sqlx::query_scalar("SELECT server_seq FROM sync_ops WHERE op_id = ?")
+            .bind(&op_id_str)
+            .fetch_one(conn)
+            .await?;
+        (seq, SyncOpStatus::Duplicate)
+    };
+    Ok(AppendSyncOpResult {
+        op_id: op.op_id,
+        server_seq,
+        status,
+    })
+}
+
+async fn write_field_clocks(conn: &mut SqliteConnection, clocks: &[FieldClock]) -> DbResult<()> {
+    for clock in clocks {
+        sqlx::query(
+            "INSERT INTO entity_field_clocks (entity_type, entity_id, field_name, hlc_timestamp, actor_id, op_id)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
+                 hlc_timestamp = excluded.hlc_timestamp,
+                 actor_id = excluded.actor_id,
+                 op_id = excluded.op_id
+             WHERE excluded.hlc_timestamp > entity_field_clocks.hlc_timestamp
+                OR (excluded.hlc_timestamp = entity_field_clocks.hlc_timestamp
+                    AND (excluded.actor_id > entity_field_clocks.actor_id
+                         OR (excluded.actor_id = entity_field_clocks.actor_id
+                             AND excluded.op_id > entity_field_clocks.op_id)))",
+        )
+        .bind(&clock.entity_type)
+        .bind(&clock.entity_id)
+        .bind(&clock.field_name)
+        .bind(clock.hlc_timestamp.as_millis())
+        .bind(clock.actor_id.to_string())
+        .bind(clock.op_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn write_watermark<'e>(
+    executor: impl Executor<'e, Database = Sqlite>,
+    scope_key: &str,
+    compacted_before_seq: i64,
+    updated_at: Timestamp,
+) -> DbResult<()> {
+    sqlx::query(
+        "INSERT INTO sync_watermarks (scope_key, compacted_before_seq, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(scope_key) DO UPDATE SET
+             compacted_before_seq = MAX(sync_watermarks.compacted_before_seq, excluded.compacted_before_seq),
+             updated_at = excluded.updated_at",
+    )
+    .bind(scope_key)
+    .bind(compacted_before_seq)
+    .bind(updated_at.as_millis())
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl SyncOpRepo for SqliteRepository {
     async fn append_sync_ops(&self, ops: &[NewSyncOp]) -> DbResult<Vec<AppendSyncOpResult>> {
@@ -2250,59 +2354,158 @@ impl SyncOpRepo for SqliteRepository {
         let mut results = Vec::with_capacity(ops.len());
 
         for op in ops {
-            if op.scope_key.trim().is_empty()
-                || op.entity_type.trim().is_empty()
-                || op.entity_id.trim().is_empty()
-            {
-                return Err(DbError::InvalidInput(
-                    "sync op scope_key, entity_type, and entity_id must be non-empty".to_string(),
-                ));
-            }
-
-            let op_id_str = op.op_id.to_string();
-            let inserted: Option<(i64,)> = sqlx::query_as(
-                "INSERT INTO sync_ops (
-                     op_id, scope_key, entity_type, entity_id,
-                     actor_id, actor_type, client_timestamp, payload_json, received_at
-                 )
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(op_id) DO NOTHING
-                 RETURNING server_seq",
-            )
-            .bind(&op_id_str)
-            .bind(&op.scope_key)
-            .bind(&op.entity_type)
-            .bind(&op.entity_id)
-            .bind(op.actor_id.to_string())
-            .bind(encode_actor_type(op.actor_type))
-            .bind(op.client_timestamp.as_millis())
-            .bind(&op.payload_json)
-            .bind(op.received_at.as_millis())
-            .fetch_optional(&mut *tx)
-            .await?;
-
-            if let Some((server_seq,)) = inserted {
-                results.push(AppendSyncOpResult {
-                    op_id: op.op_id,
-                    server_seq,
-                    status: SyncOpStatus::Applied,
-                });
-            } else {
-                let (existing_seq,): (i64,) =
-                    sqlx::query_as("SELECT server_seq FROM sync_ops WHERE op_id = ?")
-                        .bind(&op_id_str)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                results.push(AppendSyncOpResult {
-                    op_id: op.op_id,
-                    server_seq: existing_seq,
-                    status: SyncOpStatus::Duplicate,
-                });
-            }
+            results.push(append_sync_op(&mut tx, op).await?);
         }
 
         tx.commit().await?;
         Ok(results)
+    }
+
+    async fn list_tag_parent_sources(
+        &self,
+        owner_id: UserId,
+    ) -> DbResult<BTreeMap<TagId, Option<TagId>>> {
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT tag_id, parent_id FROM tag_parent_sources WHERE owner_id = ?")
+                .bind(owner_id.to_string())
+                .fetch_all(&self.reader)
+                .await?;
+        rows.into_iter()
+            .map(|(tag, parent)| {
+                Ok((
+                    parse_id(&tag, "tag_id")?,
+                    parse_opt_id(parent, "parent_id")?,
+                ))
+            })
+            .collect()
+    }
+
+    async fn commit_tag_sync_op(
+        &self,
+        owner_id: UserId,
+        op: &NewSyncOp,
+        patch: &TagSyncPatch,
+    ) -> DbResult<AppendSyncOpResult> {
+        let tag_id = TagSyncPatch::target(owner_id, op)?;
+        let owner = owner_id.to_string();
+        let id = tag_id.to_string();
+        let mut tx = self.writer.begin().await?;
+        let result = append_sync_op(&mut tx, op).await?;
+        if result.status == SyncOpStatus::Duplicate {
+            tx.rollback().await?;
+            return Ok(result);
+        }
+        patch.validate(op, tag_id)?;
+
+        if let Some(expected) = &patch.delete_tag {
+            // Appending acquired the SQLite write lock; no new references can appear now.
+            let current_owner =
+                sqlx::query_scalar::<_, String>("SELECT owner_id FROM tags WHERE id = ?")
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if current_owner.as_deref() != Some(owner.as_str())
+                || &read_tag_references(&mut *tx, tag_id).await? != expected
+            {
+                return Err(DbError::Conflict(
+                    "tag delete references or ownership changed".into(),
+                ));
+            }
+        } else if let Some(tag) = &patch.upsert_tag {
+            let result = sqlx::query(
+                "INSERT INTO tags (id, owner_id, name, parent_id, shortcut_slot, created_at, updated_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                 WHERE NOT EXISTS (SELECT 1 FROM entity_field_clocks
+                                   WHERE entity_type = 'tag' AND entity_id = ?1 AND field_name = 'deleted')
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, parent_id = excluded.parent_id,
+                     shortcut_slot = excluded.shortcut_slot, created_at = excluded.created_at,
+                     updated_at = excluded.updated_at
+                 WHERE tags.owner_id = excluded.owner_id",
+            ).bind(&id).bind(&owner).bind(&tag.name).bind(tag.parent_id.map(|p| p.to_string()))
+                .bind(tag.shortcut_slot.map(i64::from)).bind(tag.created_at.as_millis())
+                .bind(tag.updated_at.as_millis()).execute(&mut *tx).await?;
+            if result.rows_affected() != 1 {
+                return Err(DbError::Conflict(
+                    "tag is deleted or not owned by actor".into(),
+                ));
+            }
+        } else {
+            let owned: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM tags WHERE id = ?1 AND owner_id = ?2
+                                UNION ALL
+                                SELECT 1 FROM tag_parent_sources WHERE tag_id = ?1 AND owner_id = ?2)",
+            ).bind(&id).bind(&owner).fetch_one(&mut *tx).await?;
+            if !owned {
+                return Err(DbError::Conflict("tag ownership changed".into()));
+            }
+        }
+
+        for (&tag, change) in &patch.parent_sources {
+            let tag = tag.to_string();
+            match change {
+                TagParentSourceChange::Set(parent) => {
+                    let result = sqlx::query(
+                        "INSERT INTO tag_parent_sources (tag_id, owner_id, parent_id)
+                         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM tags WHERE id = ?1 AND owner_id = ?2
+                                                        UNION ALL SELECT 1 FROM tag_parent_sources
+                                                        WHERE tag_id = ?1 AND owner_id = ?2)
+                         ON CONFLICT(tag_id) DO UPDATE SET parent_id = excluded.parent_id
+                         WHERE tag_parent_sources.owner_id = excluded.owner_id",
+                    ).bind(&tag).bind(&owner).bind(parent.map(|p| p.to_string()))
+                        .execute(&mut *tx).await?;
+                    if result.rows_affected() != 1 {
+                        return Err(DbError::Conflict(
+                            "tag parent source ownership changed".into(),
+                        ));
+                    }
+                }
+                TagParentSourceChange::Clear => {
+                    sqlx::query(
+                        "DELETE FROM tag_parent_sources WHERE tag_id = ?1 AND owner_id = ?2
+                         AND EXISTS (SELECT 1 FROM tags WHERE id = ?1 AND owner_id = ?2)",
+                    )
+                    .bind(&tag)
+                    .bind(&owner)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+        for (child, parent) in &patch.projected_parents {
+            let result = sqlx::query("UPDATE tags SET parent_id = ? WHERE id = ? AND owner_id = ?")
+                .bind(parent.map(|p| p.to_string()))
+                .bind(child.to_string())
+                .bind(&owner)
+                .execute(&mut *tx)
+                .await?;
+            if result.rows_affected() != 1 {
+                return Err(DbError::Conflict("tag projection target changed".into()));
+            }
+        }
+        if patch.delete_tag.is_some() {
+            // Only the owner Tags slot is affected, not other contexts reusing this UUID.
+            sqlx::query("DELETE FROM order_entries WHERE context_kind = 'tags' AND context_id = ? AND item_id = ?")
+                .bind(&owner).bind(&id).execute(&mut *tx).await?;
+            sqlx::query(
+                "DELETE FROM entity_field_clocks
+                 WHERE (entity_type = 'tag' AND entity_id = ? AND field_name IN ('name', 'shortcut_slot', 'created_meta', 'updated_meta'))
+                    OR (entity_type = 'order_entry' AND entity_id = ? AND field_name IN ('position', 'updated_meta'))",
+            ).bind(&id).bind(order_entity_uuid(OrderContext::Tags, tag_id.as_uuid()).to_string())
+                .execute(&mut *tx).await?;
+            // After checking the authorized references and reparenting children, cascade only
+            // removes links to this tag. It does not update surviving entities or their clocks.
+            sqlx::query("DELETE FROM tags WHERE id = ? AND owner_id = ?")
+                .bind(&id)
+                .bind(&owner)
+                .execute(&mut *tx)
+                .await?;
+        }
+        write_field_clocks(&mut tx, &patch.field_clocks).await?;
+        for scope in &patch.resync_scopes {
+            write_watermark(&mut *tx, scope, result.server_seq, op.received_at).await?;
+        }
+        tx.commit().await?;
+        Ok(result)
     }
 
     async fn pull_sync_ops(
@@ -2352,29 +2555,7 @@ impl SyncOpRepo for SqliteRepository {
             return Ok(());
         }
         let mut tx = self.writer.begin().await?;
-        for clock in clocks {
-            sqlx::query(
-                "INSERT INTO entity_field_clocks (entity_type, entity_id, field_name, hlc_timestamp, actor_id, op_id)
-                 VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
-                     hlc_timestamp = excluded.hlc_timestamp,
-                     actor_id = excluded.actor_id,
-                     op_id = excluded.op_id
-                 WHERE excluded.hlc_timestamp > entity_field_clocks.hlc_timestamp
-                    OR (excluded.hlc_timestamp = entity_field_clocks.hlc_timestamp
-                        AND (excluded.actor_id > entity_field_clocks.actor_id
-                             OR (excluded.actor_id = entity_field_clocks.actor_id
-                                 AND excluded.op_id > entity_field_clocks.op_id)))",
-            )
-            .bind(&clock.entity_type)
-            .bind(&clock.entity_id)
-            .bind(&clock.field_name)
-            .bind(clock.hlc_timestamp.as_millis())
-            .bind(clock.actor_id.to_string())
-            .bind(clock.op_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        }
+        write_field_clocks(&mut tx, clocks).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2410,19 +2591,7 @@ impl SyncOpRepo for SqliteRepository {
         compacted_before_seq: i64,
         updated_at: Timestamp,
     ) -> DbResult<()> {
-        sqlx::query(
-            "INSERT INTO sync_watermarks (scope_key, compacted_before_seq, updated_at)
-             VALUES (?, ?, ?)
-             ON CONFLICT(scope_key) DO UPDATE SET
-                 compacted_before_seq = MAX(sync_watermarks.compacted_before_seq, excluded.compacted_before_seq),
-                 updated_at = excluded.updated_at",
-        )
-        .bind(scope_key)
-        .bind(compacted_before_seq)
-        .bind(updated_at.as_millis())
-        .execute(&self.writer)
-        .await?;
-        Ok(())
+        write_watermark(&self.writer, scope_key, compacted_before_seq, updated_at).await
     }
 }
 
