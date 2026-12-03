@@ -40,6 +40,7 @@ WORKDIR /src
 
 # Install JS dependencies first for optimal layer caching
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/clipper/package.json apps/clipper/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY packages/date-shorthand/package.json packages/date-shorthand/package.json
 RUN pnpm install --frozen-lockfile

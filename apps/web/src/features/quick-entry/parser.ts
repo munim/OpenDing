@@ -89,7 +89,7 @@ function absorbWithMode(
     let payload: AbsorbedTokenPayload | null | undefined;
     if (!live || terminatedByWhitespace) {
       if (kind === 'quoted-destination') {
-        payload = findDestination(text.slice(2, -1));
+        payload = findDestination(text.slice(2, -1).replace(/\\(["\\])/g, '$1'));
       } else if (kind === 'word') {
         if (marker === '#') {
           const name = parseTagToken(text);

@@ -107,6 +107,25 @@ describe('Quick Entry token parser & paste splitter', () => {
     expect(finalized.deadline).toBe('2027-12-02');
   });
 
+  it('unescapes quoted destinations without changing quoted literals', () => {
+    const project = { id: 'proj-escaped', title: 'Client "North"\\Ops' };
+    const destination = String.raw`@"Client \"North\"\\Ops"`;
+    const literal = String.raw`"keep \"quoted\" and \\slashes"`;
+    const title = `Ship ${literal} ${destination}`;
+
+    expect(absorbCaptureTokens(title, TODAY, [project])).toMatchObject({
+      cleanTitle: title,
+      extractedTokens: [],
+    });
+    const live = absorbCaptureTokens(`${title} `, TODAY, [project]);
+    expect(live).toMatchObject({
+      cleanTitle: `Ship ${literal}`,
+      dest: { projectId: project.id },
+      extractedTokens: [{ raw: destination }],
+    });
+    expect(finalizeCaptureTokens(title, TODAY, [project])).toEqual(live);
+  });
+
   it('preserves URLs with #anchors and quoted literals verbatim', () => {
     const urlInput =
       'Check https://example.com/docs#anchor and http://docs.rs/foo?x=1#section #docs ';
