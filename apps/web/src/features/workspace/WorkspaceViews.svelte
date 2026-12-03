@@ -46,9 +46,7 @@
   import { onMount, untrack, type Snippet } from 'svelte';
   import { countTagUsage } from '../../features/task-editor/model';
   import InboxView, { type ProcessedInboxItem } from '../../features/views/InboxView.svelte';
-  import AnytimeView from '../../features/views/AnytimeView.svelte';
   import TodayView from '../../features/views/TodayView.svelte';
-  import UpcomingView from '../../features/views/UpcomingView.svelte';
   import { isTaskInArchivedHeading, type CalendarEvent, type LogMode, type TaskRowContext } from '../../features/views/model';
   import { viewRouter } from '../views/router.svelte';
   import { authStore } from '../../features/auth/authStore.svelte';
@@ -274,32 +272,40 @@
     {taskRow}
   />
 {:else if activeRoute.kind === 'upcoming'}
-  <UpcomingView
-    tasks={activeViewTasks}
-    {...taskCollections}
-    repeatTemplates={allRepeatTemplates}
-    calendarEvents={effectiveCalendarEvents}
-    {calendarVisible}
-    {todayIso}
-    onToggleComplete={toggleComplete}
-    onPlanOnDate={mutations.handlePlanOnDate}
-    onDropOnDate={(dateIso, ids) => void mutations.handleDropOnDate(dateIso, ids)}
-    onSelectTag={openTag}
-    onOpenProject={openProject}
-    onOpenArea={openArea}
-    {taskRow}
-  />
+  {#await import('../../features/views/UpcomingView.svelte')}
+    {@render loadingWorkspaceView()}
+  {:then { default: UpcomingView }}
+    <UpcomingView
+      tasks={activeViewTasks}
+      {...taskCollections}
+      repeatTemplates={allRepeatTemplates}
+      calendarEvents={effectiveCalendarEvents}
+      {calendarVisible}
+      {todayIso}
+      onToggleComplete={toggleComplete}
+      onPlanOnDate={mutations.handlePlanOnDate}
+      onDropOnDate={(dateIso, ids) => void mutations.handleDropOnDate(dateIso, ids)}
+      onSelectTag={openTag}
+      onOpenProject={openProject}
+      onOpenArea={openArea}
+      {taskRow}
+    />
+  {/await}
 {:else if activeRoute.kind === 'anytime'}
-  <AnytimeView
-    tasks={activeViewTasks}
-    {...taskCollections}
-    {todayIso}
-    onToggleComplete={toggleComplete}
-    onSelectTag={openTag}
-    onOpenProject={openProject}
-    onOpenArea={openArea}
-    {taskRow}
-  />
+  {#await import('../../features/views/AnytimeView.svelte')}
+    {@render loadingWorkspaceView()}
+  {:then { default: AnytimeView }}
+    <AnytimeView
+      tasks={activeViewTasks}
+      {...taskCollections}
+      {todayIso}
+      onToggleComplete={toggleComplete}
+      onSelectTag={openTag}
+      onOpenProject={openProject}
+      onOpenArea={openArea}
+      {taskRow}
+    />
+  {/await}
 {:else if activeRoute.kind === 'someday'}
   {#await import('../../features/views/SomedayView.svelte')}
     {@render loadingWorkspaceView()}

@@ -516,6 +516,7 @@ test.describe('M1-11 Mobile Task Ergonomics & Touch Interactions', () => {
     await page.getByTestId('rc-name').fill('Mobile QA Project');
     await page.getByTestId('rc-save').click();
     await expect(page.getByTestId('mob-proj-status-strip')).toBeVisible();
+    await expect(page.getByTestId('mob-proj-notes-wrap')).toBeVisible();
     await assertZeroOverflow(page, 'Project view');
 
     await page.getByTestId('mtab-lists').click();

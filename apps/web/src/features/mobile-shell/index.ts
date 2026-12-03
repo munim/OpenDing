@@ -1,6 +1,5 @@
 export { default as MobileCompactHeader } from './MobileCompactHeader.svelte';
 export { default as MobileListsDrawer } from './MobileListsDrawer.svelte';
-export { default as MobileProjectNotesPreview } from './MobileProjectNotesPreview.svelte';
 export { default as MobileQuickEntrySheet } from './MobileQuickEntrySheet.svelte';
 export { default as MobileTabBar } from './MobileTabBar.svelte';
 export { default as MobileTopBar } from './MobileTopBar.svelte';

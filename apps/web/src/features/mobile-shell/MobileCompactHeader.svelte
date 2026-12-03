@@ -2,7 +2,6 @@
   import Icon from '../../lib/icons/Icon.svelte';
   import type { IconName } from '../../lib/icons/icons';
   import ProgressPie from '../../lib/ui/ProgressPie.svelte';
-  import MobileProjectNotesPreview from './MobileProjectNotesPreview.svelte';
   import type { MobileProjectItem, MobileTagItem } from './types';
 
   interface Props {
@@ -121,17 +120,19 @@
       </span>
     </div>
 
-    <MobileProjectNotesPreview
-      projectId={project.id}
-      notes={project.notes ?? ''}
-      readOnly={projectReadOnly}
-      editingNotice={projectEditingNotice}
-      onBeginEditing={onProjectBeginEditing}
-      onEndEditing={onProjectEndEditing}
-      {draftScope}
-      onNotesChange={onProjectNotesChange}
-      {onEditingChange}
-    />
+    {#await import('./MobileProjectNotesPreview.svelte') then { default: MobileProjectNotesPreview }}
+      <MobileProjectNotesPreview
+        projectId={project.id}
+        notes={project.notes ?? ''}
+        readOnly={projectReadOnly}
+        editingNotice={projectEditingNotice}
+        onBeginEditing={onProjectBeginEditing}
+        onEndEditing={onProjectEndEditing}
+        {draftScope}
+        onNotesChange={onProjectNotesChange}
+        {onEditingChange}
+      />
+    {/await}
   {:else}
     <div class="mob-today-bar">
       <button
