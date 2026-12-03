@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFakeEngineClient } from '../../../test-utils/fakeEngine';
 import type { Project, Snapshot, Task, TaskParent } from '../../engine/client';
+import { syncRuntime } from '../../sync/runtime.svelte';
 import { createWorkspaceContext } from '../context';
 import type { TaskMutations } from '../taskMutations';
 import { mutationFixture, today } from './mutationFixture';
@@ -395,31 +396,6 @@ describe('workspace mutations', () => {
     ]);
   });
 
-  it('preserves the base wire for tag deletion, including detach and child reparent actions', async () => {
-    const { engine, mutations, actions, workspace } = await setup({
-      tasks: [task('a', { tag_ids: ['remove', 'keep'] })],
-      projects: [{ ...project, tag_ids: ['remove'] }],
-      areas: [{ ...area, tag_ids: ['remove'] }],
-      tags: [
-        { id: 'keep', name: 'Keep', parent_id: null, shortcut_slot: null },
-        { id: 'remove', name: 'Remove', parent_id: 'keep', shortcut_slot: null },
-        { id: 'child', name: 'Child', parent_id: 'remove', shortcut_slot: 3 },
-      ],
-    });
-    const imported = vi.spyOn(engine, 'importJson');
-    await mutations.handleTagManagerDelete('remove');
-    expect(actions()).toEqual([
-      { type: 'set_item_tags', target: { task: 'a' }, tag_ids: ['keep'] },
-      { type: 'set_item_tags', target: { project: 'project' }, tag_ids: [] },
-      { type: 'set_item_tags', target: { area: 'area' }, tag_ids: [] },
-      { type: 'upsert_tag', tag_id: 'child', name: 'Child', parent_id: 'keep', shortcut_slot: 3 },
-    ]);
-    // The fake records dispatches without a reducer, but does apply the legacy snapshot import.
-    expect(imported).toHaveBeenCalledOnce();
-    expect(workspace.snapshot.allTags.map(({ id }) => id)).toEqual(['keep', 'child']);
-    expect(workspace.snapshot.allTasks.map(({ id }) => id)).toEqual(['a']);
-  });
-
   it('creates areas and projects through the same engine, then invokes shell navigation', async () => {
     const { actions, mutations, openArea, openProject, cancelEditingTask } = await setup({ areas: [area] });
     await mutations.handleCreateArea({ name: 'New area' });
@@ -434,5 +410,75 @@ describe('workspace mutations', () => {
     expect(openArea).toHaveBeenCalledWith(expect.any(String));
     expect(openProject).toHaveBeenCalledWith(expect.any(String));
     expect(cancelEditingTask).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Tag Manager deletion', () => {
+  const tags = [
+    { id: 'keep', name: 'Keep', parent_id: null, shortcut_slot: null },
+    { id: 'remove', name: 'Remove', parent_id: 'keep', shortcut_slot: null },
+    { id: 'child', name: 'Child', parent_id: 'remove', shortcut_slot: 3 },
+  ];
+  const deleteAction = { type: 'delete_tag', tag_id: 'remove' };
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    [false, 'Deleted #Remove (tasks preserved)'],
+    [true, 'Tag deletion for #Remove is not confirmed by the server. Sync requires a server that supports tag deletion.'],
+  ])('dispatches once without a confirmation dialog or snapshot I/O (remote configured: %s)', async (remoteConfigured, message) => {
+    const { engine, mutations, actions, workspace, notify } = await setup({
+      tags,
+      tasks: [task('a', { tag_ids: ['remove', 'keep'] })],
+      projects: [{ ...project, tag_ids: ['remove'] }],
+      areas: [{ ...area, tag_ids: ['remove'] }],
+    });
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    vi.spyOn(syncRuntime, 'remoteConfigured', 'get').mockReturnValue(remoteConfigured);
+    const dispatch = engine.dispatch.bind(engine);
+    vi.spyOn(engine, 'dispatch').mockImplementationOnce(async (...args) => {
+      const result = await dispatch(...args);
+      result.entity_deltas.deleted_entities.push({ kind: 'tag', id: 'remove' });
+      return result;
+    });
+    // Isolate command I/O from the normal subscriber's read-model refresh.
+    const refresh = vi.spyOn(workspace, 'refreshSnapshot').mockResolvedValue();
+    const exported = vi.spyOn(engine, 'exportJson');
+    const imported = vi.spyOn(engine, 'importJson');
+
+    await mutations.handleTagManagerDelete('remove');
+
+    expect(confirm).not.toHaveBeenCalled();
+    expect(actions()).toEqual([deleteAction]);
+    expect(refresh).toHaveBeenCalledOnce(); // Commit subscriber only.
+    expect(exported).not.toHaveBeenCalled();
+    expect(imported).not.toHaveBeenCalled();
+    expect(notify.mock.calls).toEqual([[message]]);
+  });
+
+  it('blocks deletion when the tag is linked to a read-only task', async () => {
+    const { mutations, actions, sharing, notify } = await setup({
+      tags, areas: [area], projects: [project],
+      tasks: [task('viewer', { parent: projectParent(), tag_ids: ['remove'] })],
+    });
+    seedAreaViewer(sharing);
+    await mutations.handleTagManagerDelete('remove');
+    expect(actions()).toEqual([]);
+    expect(notify.mock.calls).toEqual([[viewerToast]]);
+  });
+
+  it('warns without claiming success when dispatch rejects', async () => {
+    const { engine, mutations, notify } = await setup({ tags });
+    const dispatch = vi.spyOn(engine, 'dispatch').mockRejectedValueOnce(new Error('permission denied'));
+    await mutations.handleTagManagerDelete('remove');
+    expect(dispatch.mock.calls).toEqual([[deleteAction]]);
+    expect(notify.mock.calls).toEqual([['Delete tag failed: permission denied']]);
+  });
+
+  it('does not announce success when the engine reports no deletion', async () => {
+    const { mutations, actions, notify } = await setup({ tags });
+    await mutations.handleTagManagerDelete('remove');
+    expect(actions()).toEqual([deleteAction]);
+    expect(notify.mock.calls).toEqual([['Tag #Remove was not deleted']]);
   });
 });
