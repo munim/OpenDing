@@ -40,13 +40,16 @@ WORKDIR /src
 
 # Install JS dependencies first for optimal layer caching
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/clipper/package.json apps/clipper/package.json
 COPY apps/web/package.json apps/web/package.json
+COPY packages/date-shorthand/package.json packages/date-shorthand/package.json
 RUN pnpm install --frozen-lockfile
 
 # Copy workspace sources required for opending-wasm and apps/web
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY apps/web/ apps/web/
+COPY packages/date-shorthand/src/ packages/date-shorthand/src/
 
 RUN pnpm --filter web build:wasm \
     && pnpm --filter web build

@@ -1,3 +1,10 @@
+import {
+  addDaysIso,
+  diffIsoDateDays as diffCalendarDays,
+  formatIsoDate,
+  parseIsoDateParts,
+  parseNaturalDate,
+} from '@opending/date-shorthand';
 import type {
   Area,
   PlanningBucket,
@@ -108,19 +115,23 @@ export interface GroupedTaskSection {
 }
 
 export function parseIsoDate(iso: string): Date {
-  const [y, m, d] = iso.split('-').map((n) => Number.parseInt(n, 10));
+  const parts = parseIsoDateParts(iso);
+  // Views expose a local-noon Date, including the legacy fallback for partial dates.
+  const [y, m, d] = parts
+    ? [parts.year, parts.month, parts.day]
+    : iso.split('-').map((n) => Number.parseInt(n, 10));
   return new Date(y || 2026, (m || 1) - 1, d || 1, 12, 0, 0, 0);
 }
 
 export function toIsoDate(date: Date): string {
-  const year = date.getFullYear().toString().padStart(4, '0');
-  const month = (date.getMonth() + 1).toString().padStart(2, '0');
-  const day = date.getDate().toString().padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return formatIsoDate({ year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate() });
 }
 
 export function offsetIsoDate(baseIso: string, deltaDays: number): string {
   const d = parseIsoDate(baseIso);
+  const offset = addDaysIso(toIsoDate(d), deltaDays);
+  if (offset && offset >= '0100') return toIsoDate(parseIsoDate(offset));
+  // Preserve native Date behavior outside the shared calendar's normal range.
   d.setDate(d.getDate() + deltaDays);
   return toIsoDate(d);
 }
@@ -181,123 +192,51 @@ export function formatEffort(minutes: number): string {
   return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
 }
 
-const WEEKDAY_MAP: Record<string, number> = {
-  sun: 0,
-  sunday: 0,
-  mon: 1,
-  monday: 1,
-  tue: 2,
-  tues: 2,
-  tuesday: 2,
-  wed: 3,
-  wednesday: 3,
-  thu: 4,
-  thur: 4,
-  thurs: 4,
-  thursday: 4,
-  fri: 5,
-  friday: 5,
-  sat: 6,
-  saturday: 6,
-};
+const PICKER_DATE_ALIASES = new Map([
+  ['tod', 'today'], ['eve', 'tonight'], ['evening', 'tonight'], ['this evening', 'tonight'],
+  ['tmr', 'tomorrow'], ['tom', 'tomorrow'], ['later', 'someday'], ['active', 'anytime'],
+]);
+// The picker accepts only these weekday spellings, and "next Fri" means the
+// nearest Friday strictly after today (not necessarily in the next ISO week).
+const PICKER_WEEKDAY = /^(?:next\s+)?(mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)$/;
+
+function scheduledHint(scheduled: string, prefix?: string, evening = false): NaturalDateResult {
+  const date = formatShortDate(scheduled);
+  return { planning: { scheduled }, evening, label: prefix ? `${prefix} · ${date}` : date };
+}
 
 export function parseNaturalDateHint(
   rawInput: string,
   todayIso: string,
 ): NaturalDateResult | null {
   const s = rawInput.trim().toLowerCase();
-  if (!s) return null;
-
-  if (s === 'today' || s === 'tod') {
-    return {
-      planning: { scheduled: todayIso },
-      evening: false,
-      label: `Today · ${formatShortDate(todayIso)}`,
-    };
+  const text = PICKER_DATE_ALIASES.get(s) ?? s;
+  switch (text) {
+    case 'today': return scheduledHint(todayIso, 'Today');
+    case 'tonight': return scheduledHint(todayIso, 'This Evening', true);
+    case 'tomorrow': return scheduledHint(offsetIsoDate(todayIso, 1), 'Tomorrow');
+    case 'someday': return { planning: 'someday', evening: false, label: 'Someday' };
+    case 'anytime': return { planning: 'active', evening: false, label: 'Anytime' };
+    case 'next week': return scheduledHint(offsetIsoDate(todayIso, 7));
   }
 
-  if (s === 'tonight' || s === 'evening' || s === 'this evening' || s === 'eve') {
-    return {
-      planning: { scheduled: todayIso },
-      evening: true,
-      label: `This Evening · ${formatShortDate(todayIso)}`,
-    };
+  const inDays = /^in\s+(\d+)\s*d(?:ays?)?$/.exec(s);
+  if (inDays && Number(inDays[1]) <= 3650) {
+    return scheduledHint(offsetIsoDate(todayIso, Number(inDays[1])));
   }
 
-  if (s === 'tomorrow' || s === 'tmr' || s === 'tom') {
-    const d = offsetIsoDate(todayIso, 1);
-    return {
-      planning: { scheduled: d },
-      evening: false,
-      label: `Tomorrow · ${formatShortDate(d)}`,
-    };
-  }
-
-  if (s === 'someday' || s === 'later') {
-    return {
-      planning: 'someday',
-      evening: false,
-      label: 'Someday',
-    };
-  }
-
-  if (s === 'anytime' || s === 'active') {
-    return {
-      planning: 'active',
-      evening: false,
-      label: 'Anytime',
-    };
-  }
-
-  if (s === 'next week') {
-    const d = offsetIsoDate(todayIso, 7);
-    return {
-      planning: { scheduled: d },
-      evening: false,
-      label: formatShortDate(d),
-    };
-  }
-
-  const inDaysMatch = /^in\s+(\d+)\s*d(?:ays?)?$/.exec(s);
-  if (inDaysMatch) {
-    const days = Number.parseInt(inDaysMatch[1] ?? '0', 10);
-    if (days >= 0 && days <= 3650) {
-      const d = offsetIsoDate(todayIso, days);
-      return {
-        planning: { scheduled: d },
-        evening: false,
-        label: formatShortDate(d),
-      };
+  const weekday = PICKER_WEEKDAY.exec(s)?.[1];
+  if (weekday) {
+    const today = toIsoDate(parseIsoDate(todayIso));
+    const parsed = parseNaturalDate(weekday, today);
+    if (parsed && typeof parsed.planning === 'object') {
+      const date = toIsoDate(parseIsoDate(parsed.planning.scheduled));
+      return scheduledHint(date, formatWeekdayShort(date));
     }
   }
 
-  const nextWdMatch = /^(?:next\s+)?([a-z]+)$/.exec(s);
-  if (nextWdMatch) {
-    const wdKey = nextWdMatch[1] ?? '';
-    const targetDay = WEEKDAY_MAP[wdKey];
-    if (targetDay !== undefined) {
-      const base = parseIsoDate(todayIso);
-      const currentDay = base.getDay();
-      let delta = (targetDay - currentDay + 7) % 7;
-      if (delta === 0) delta = 7;
-      const d = offsetIsoDate(todayIso, delta);
-      return {
-        planning: { scheduled: d },
-        evening: false,
-        label: `${formatWeekdayShort(d)} · ${formatShortDate(d)}`,
-      };
-    }
-  }
-
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    return {
-      planning: { scheduled: s },
-      evening: false,
-      label: formatShortDate(s),
-    };
-  }
-
-  return null;
+  // A shaped ISO string is displayed as entered; the domain validates on save.
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? scheduledHint(s) : null;
 }
 
 export function buildPlanMap(
@@ -399,37 +338,15 @@ export function isTaskInToday(
   return scheduled !== null && scheduled <= todayIso;
 }
 
-const STRICT_ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-
-function parseStrictIsoDayNumber(iso: string | null | undefined): number | null {
-  if (!iso) return null;
-  const match = STRICT_ISO_DATE_RE.exec(iso.trim());
-  if (!match) return null;
-  const year = Number.parseInt(match[1]!, 10);
-  const month = Number.parseInt(match[2]!, 10);
-  const day = Number.parseInt(match[3]!, 10);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-  const utcMs = Date.UTC(year, month - 1, day);
-  const check = new Date(utcMs);
-  if (
-    check.getUTCFullYear() !== year ||
-    check.getUTCMonth() !== month - 1 ||
-    check.getUTCDate() !== day
-  ) {
-    return null;
-  }
-  return Math.floor(utcMs / 86_400_000);
-}
-
 /**
  * Timezone- and DST-safe calendar day difference (`targetIso - baseIso`) for
  * strict `YYYY-MM-DD` strings. Returns `null` if either date is invalid.
  */
 export function diffIsoDateDays(targetIso: string, baseIso: string): number | null {
-  const targetDay = parseStrictIsoDayNumber(targetIso);
-  const baseDay = parseStrictIsoDayNumber(baseIso);
-  if (targetDay === null || baseDay === null) return null;
-  return targetDay - baseDay;
+  const target = targetIso?.trim();
+  const base = baseIso?.trim();
+  if (!target || !base || target.startsWith('00') || base.startsWith('00')) return null;
+  return diffCalendarDays(target, base);
 }
 
 export function formatOverdueCompactAge(days: number): string {

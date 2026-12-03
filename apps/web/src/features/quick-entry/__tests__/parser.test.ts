@@ -89,6 +89,43 @@ describe('Quick Entry token parser & paste splitter', () => {
     expect(fin.when).toEqual({ planning: { scheduled: '2026-11-30' }, evening_intent: false });
   });
 
+  it('uses the longest completed live phrase, reserving @ for destinations', () => {
+    const projects = [...PROJECTS, { id: 'proj-short', title: 'OpenDing' }];
+    const live = absorbCaptureTokens('Ship @tomorrow ~1hrs20mins ~1.5h @OpenDing Core', TODAY, projects);
+    expect(live.cleanTitle).toBe('Ship @tomorrow ~1.5h Core');
+    expect(live.when).toBeNull();
+    expect(live.effortMinutes).toBe(80);
+    expect(live.dest).toEqual({ projectId: 'proj-short' });
+    expect(live.extractedTokens.map((token) => token.raw)).toEqual(['~1hrs20mins', '@OpenDing']);
+    expect(absorbCaptureTokens('Ship !dec 2 2027', TODAY)).toMatchObject({
+      cleanTitle: 'Ship 2027', deadline: '2026-12-02',
+    });
+
+    const finalized = finalizeCaptureTokens('Ship @"OpenDing Core" !dec 2 2027', TODAY, projects);
+    expect(finalized.cleanTitle).toBe('Ship');
+    expect(finalized.dest).toEqual({ projectId: 'proj-core' });
+    expect(finalized.deadline).toBe('2027-12-02');
+  });
+
+  it('unescapes quoted destinations without changing quoted literals', () => {
+    const project = { id: 'proj-escaped', title: 'Client "North"\\Ops' };
+    const destination = String.raw`@"Client \"North\"\\Ops"`;
+    const literal = String.raw`"keep \"quoted\" and \\slashes"`;
+    const title = `Ship ${literal} ${destination}`;
+
+    expect(absorbCaptureTokens(title, TODAY, [project])).toMatchObject({
+      cleanTitle: title,
+      extractedTokens: [],
+    });
+    const live = absorbCaptureTokens(`${title} `, TODAY, [project]);
+    expect(live).toMatchObject({
+      cleanTitle: `Ship ${literal}`,
+      dest: { projectId: project.id },
+      extractedTokens: [{ raw: destination }],
+    });
+    expect(finalizeCaptureTokens(title, TODAY, [project])).toEqual(live);
+  });
+
   it('preserves URLs with #anchors and quoted literals verbatim', () => {
     const urlInput =
       'Check https://example.com/docs#anchor and http://docs.rs/foo?x=1#section #docs ';
