@@ -5,6 +5,7 @@ import { computeProjectProgress } from '../../../features/views/model';
 import { createFakeEngineClient } from '../../../test-utils/fakeEngine';
 import type { Project, Task, UserTaskPlan } from '../../engine/client';
 import { createWorkspaceContext, WorkspaceStore } from '..';
+import { mutationFixture } from './mutationFixture';
 import WorkspaceProbe from './WorkspaceProbe.svelte';
 
 const project: Project = {
@@ -243,16 +244,24 @@ describe('WorkspaceStore', () => {
 });
 
 it('reacts to store updates through typed context without mounting App', async () => {
-  const context = createWorkspaceContext();
-  const another = createWorkspaceContext();
+  const context = createWorkspaceContext(mutationFixture());
+  const another = createWorkspaceContext(mutationFixture());
   const { getByTestId } = render(WorkspaceProbe, { stores: context });
   const status = getByTestId('workspace-probe');
-  expect(status.textContent?.trim()).toBe('0:closed');
+  expect(status.textContent?.trim()).toBe('0:closed:false');
 
   await context.workspace.onEngineReady(createFakeEngineClient({ tasks: [task('open')] }));
   context.modals.openModal({ kind: 'quick-find', initialQuery: 'Agenda' });
   flushSync();
-  expect(status.textContent?.trim()).toBe('1:Agenda');
+  expect(status.textContent?.trim()).toBe('1:Agenda:false');
+
+  await context.mutations.handleSaveTaskContent('open', { title: 'Edited' });
+  flushSync();
+  expect(status.textContent?.trim()).toBe('1:Agenda:true');
+  expect(another.mutations.canUndo).toBe(false);
+  await context.mutations.handleUndo();
+  flushSync();
+  expect(status.textContent?.trim()).toBe('1:Agenda:false');
   expect(another.workspace.snapshot.allTasks).toEqual([]);
   expect(another.modals.isOpen('quick-find')).toBe(false);
 });

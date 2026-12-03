@@ -4,7 +4,7 @@
 
   let { stores }: { stores: WorkspaceContext } = $props();
   setWorkspaceContext(untrack(() => stores));
-  const { workspace, modals } = getWorkspaceContext();
+  const { workspace, modals, mutations } = getWorkspaceContext();
 </script>
 
-<p data-testid="workspace-probe">{workspace.snapshot.openCountByProject.get('project') ?? 0}:{modals.getModal('quick-find')?.initialQuery ?? 'closed'}</p>
+<p data-testid="workspace-probe">{workspace.snapshot.openCountByProject.get('project') ?? 0}:{modals.getModal('quick-find')?.initialQuery ?? 'closed'}:{String(mutations.canUndo)}</p>

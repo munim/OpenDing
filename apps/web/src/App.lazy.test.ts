@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import { authStore } from './features/auth/authStore.svelte';
 import { selectionStore } from './features/batch-dock';
+import { LOG_MODE_STORAGE_KEY, mobileShell } from './features/mobile-shell/mobileShellStore.svelte';
 import { offsetIsoDate } from './features/views/model';
 import { viewRouter } from './features/views/router.svelte';
 import { createEmptySnapshot, localTodayIso, type EngineClient, type PlanningBucket, type Snapshot, type Task, type ViewSnapshot } from './lib/engine/client';
@@ -274,6 +275,106 @@ describe('workspace keyboard row order', () => {
     selectionStore.clear();
     await selectAll();
     expect(selectionStore.ids).toEqual([]);
+  });
+});
+
+describe('workspace command wiring', () => {
+  function useImmediateLogMode(): () => void {
+    const storage = window.localStorage;
+    const previous = storage.getItem?.(LOG_MODE_STORAGE_KEY);
+    storage.setItem?.(LOG_MODE_STORAGE_KEY, 'immediate');
+    return () => {
+      if (previous == null) storage.removeItem?.(LOG_MODE_STORAGE_KEY);
+      else storage.setItem?.(LOG_MODE_STORAGE_KEY, previous);
+    };
+  }
+
+  it.each(['web dock', 'native shortcut'])('shares batch Done and Undo between %s and the keyboard', async (trigger) => {
+    const restoreLogMode = useImmediateLogMode();
+    if (trigger === 'native shortcut') vi.stubGlobal('__TAURI_INTERNALS__', {});
+    try {
+      viewRouter.reset({ kind: 'inbox' });
+      const snapshot = snapshotWithTitle('Initial todo');
+      snapshot.tasks.push({ ...snapshot.tasks[0]!, id: 'todo-2', title: 'Second todo' });
+      const { takeBrowserBoot, dispatch } = fakeBoot(snapshot);
+      render(App, { props: { takeBrowserBoot } });
+      await screen.findByText('Second todo');
+      selectionStore.selectAll(['todo-1', 'todo-2']);
+      await tick();
+      const isMac = /mac|iphone|ipad|ipod/i.test(navigator.platform);
+      const mod = { metaKey: isMac, ctrlKey: !isMac };
+      if (trigger === 'native shortcut') await fireEvent.keyDown(window, { key: 'k', ...mod });
+      else await fireEvent.click(screen.getByTestId('dock-done'));
+      const undo = screen.getByTestId('dock-undo');
+      await waitFor(() => expect(undo).toBeEnabled());
+      expect(dispatch.mock.calls.map(([action]) => action)).toEqual([
+        { type: 'complete_task', task_id: 'todo-1', completed_by: 'local-user' },
+        { type: 'complete_task', task_id: 'todo-2', completed_by: 'local-user' },
+        { type: 'log_completed', task_ids: ['todo-1', 'todo-2'], project_ids: [] },
+      ]);
+      expect(selectionStore.ids).toEqual([]);
+
+      await fireEvent.keyDown(window, { key: 'z', ...mod });
+      await waitFor(() => expect(undo).toBeDisabled());
+      expect(dispatch.mock.calls.slice(3).map(([action]) => action)).toEqual([
+        { type: 'reopen_task', task_id: 'todo-2' },
+        { type: 'reopen_task', task_id: 'todo-1' },
+      ]);
+    } finally {
+      cleanup();
+      selectionStore.clear();
+      vi.unstubAllGlobals();
+      restoreLogMode();
+    }
+  });
+
+  it('clears both the phone editor and task selection when completion immediately logs the task', async () => {
+    const restoreLogMode = useImmediateLogMode();
+    try {
+      viewport.setForTest(390);
+      viewRouter.reset({ kind: 'inbox' });
+      const { takeBrowserBoot, dispatch } = fakeBoot();
+      render(App, { props: { takeBrowserBoot } });
+      await fireEvent.keyDown(await screen.findByTestId('mobile-edit-task'), { key: 'Enter' });
+      const editor = await screen.findByTestId('inline-task-editor');
+      expect(mobileShell.isEditingTask).toBe(true);
+      selectionStore.selectOnly('todo-1');
+      await fireEvent.click(within(editor).getByRole('button', { name: 'Toggle "Initial todo"' }));
+      await waitFor(() => expect(editor).not.toBeInTheDocument());
+      expect(mobileShell.isEditingTask).toBe(false);
+      expect(selectionStore.ids).toEqual([]);
+      expect(dispatch.mock.calls.map(([action]) => action)).toEqual([
+        { type: 'complete_task', task_id: 'todo-1', completed_by: 'local-user' },
+        { type: 'log_completed', task_ids: ['todo-1'], project_ids: [] },
+      ]);
+    } finally {
+      cleanup();
+      selectionStore.clear();
+      restoreLogMode();
+    }
+  });
+
+  it('routes unconfirmed deep-link capture through tags, task, plan and checklist commands in order', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    const { takeBrowserBoot, dispatch } = fakeBoot();
+    render(App, { props: { takeBrowserBoot } });
+    await screen.findByText('Initial todo');
+    window.dispatchEvent(new CustomEvent('opending:deeplink', { detail: {
+      action: 'add', title: '  Via link  ', list: 'Weekend', when: 'tonight',
+      tags: ['#Focus', 'focus'], checklist: ['Step'], requires_confirmation: false,
+    } }));
+    await waitFor(() => expect(dispatch).toHaveBeenCalledTimes(4));
+    const calls = dispatch.mock.calls.map(([action]) => action);
+    expect(calls.map(({ type }) => type)).toEqual([
+      'upsert_tag', 'create_task', 'assign_personal_plan', 'upsert_checklist_item',
+    ]);
+    const [tag, task, plan, step] = calls;
+    if (tag?.type !== 'upsert_tag' || task?.type !== 'create_task') throw new Error('Missing capture actions');
+    expect(task).toMatchObject({
+      title: 'Via link', parent: { project: { project_id: 'p1', heading_id: null } }, tag_ids: [tag.tag_id],
+    });
+    expect(plan).toMatchObject({ task_id: task.task_id, planning: { scheduled: localTodayIso() }, evening_intent: true });
+    expect(step).toMatchObject({ task_id: task.task_id, text: 'Step' });
   });
 });
 
