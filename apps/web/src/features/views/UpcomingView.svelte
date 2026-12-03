@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { registerVisibleTaskSections } from '../../lib/workspace/visibleTaskRows.svelte';
   import type { Snippet } from 'svelte';
   import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
@@ -191,6 +192,11 @@
       items: grouped[key]!.items,
     }));
   });
+
+  registerVisibleTaskSections(() => [
+    ...sevenDays.map((day) => day.items),
+    ...horizonMonths.map((month) => month.items),
+  ]);
 
   function buildContext(task: Task, showStartPrefix = false): TaskRowContext {
     const plan = planByTask.get(task.id);

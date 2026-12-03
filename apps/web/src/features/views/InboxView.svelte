@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { registerVisibleTaskSections } from '../../lib/workspace/visibleTaskRows.svelte';
   import type { Snippet } from 'svelte';
   import type {
     Area,
@@ -89,6 +90,8 @@
   const filteredTasks = $derived(
     inboxScope.filter((task) => matchesAllTags(task, selectedTagIds, projectById, areaById)),
   );
+
+  registerVisibleTaskSections(() => [filteredTasks]);
 
   const parsedHint = $derived(parseNaturalDateHint(naturalInput, todayIso));
 

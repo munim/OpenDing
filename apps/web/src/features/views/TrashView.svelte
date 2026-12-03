@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { registerVisibleTaskSections } from '../../lib/workspace/visibleTaskRows.svelte';
   import type { Snippet } from 'svelte';
   import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
@@ -68,6 +69,8 @@
       .filter((h) => h.trashed_at != null && projectById.has(h.project_id))
       .sort((a, b) => (b.trashed_at ?? 0) - (a.trashed_at ?? 0)),
   );
+
+  registerVisibleTaskSections(() => [trashedTasks]);
 
   const totalTrashedCount = $derived(trashedTasks.length + trashedHeadings.length);
   const editableTrashedTasks = $derived(
