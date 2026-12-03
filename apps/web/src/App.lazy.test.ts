@@ -397,6 +397,25 @@ describe('lazy workspace surfaces', () => {
     expect(exportJson).not.toHaveBeenCalled();
   });
 
+  it('reloads a browser preview invalidated by an engine event before mount finished', async () => {
+    viewRouter.reset({ kind: 'inbox' });
+    const { takeBrowserBoot, exportJson } = fakeBoot();
+    const ready = deferred<void>();
+    render(App, { props: {
+      takeBrowserBoot: () => ({
+        ...takeBrowserBoot(),
+        ready: ready.promise,
+        preview: Promise.resolve({ snapshot: snapshotWithTitle('Old preview'), userId: 'local-user' }),
+        takePreviewInvalidation: () => true,
+      }),
+    } });
+    expect(await screen.findByText('Old preview')).toBeVisible();
+    ready.resolve();
+    expect(await screen.findByText('Initial todo')).toBeVisible();
+    expect(screen.queryByText('Old preview')).not.toBeInTheDocument();
+    expect(exportJson).toHaveBeenCalledOnce();
+  });
+
   it('closes a pending boot and removes late native listeners after unmount', async () => {
     const ready = deferred<void>();
     const listen = deferred<number>();

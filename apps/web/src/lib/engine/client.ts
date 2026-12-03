@@ -563,7 +563,9 @@ export interface DispatchOptions {
 
 export type EngineEvent =
   | { type: 'initialized' }
-  | { type: 'mutation_committed'; result: DispatchResult }
+  // Only adapters with complete, ordered deltas advertise them here. The dispatch
+  // result alone is not a promise that an adapter can update a read model in place.
+  | { type: 'mutation_committed'; result: DispatchResult; deltas?: EntityDeltas; revision?: number }
   | { type: 'snapshot_imported'; summary: ImportSummary };
 
 export interface EngineClient {

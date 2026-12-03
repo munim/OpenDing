@@ -1,6 +1,6 @@
 import { onMount, untrack } from 'svelte';
 import { setDraftScope } from '../drafts';
-import { createEngineClient, type Snapshot } from '../engine';
+import { createEngineClient, type EngineClient, type Snapshot } from '../engine';
 import { isDesktopRuntime } from '../keyboard/desktop-map';
 import { readBootstrapRemoteSyncConfig, syncRuntime, type SyncState } from '../sync';
 import { toast } from '../ui/toastStore.svelte';
@@ -17,9 +17,27 @@ import { viewRouter, type AppRoute } from '../../features/views/router.svelte';
 
 type EnginePreview = { snapshot: Snapshot; userId: string };
 
-export function startEngineBoot() {
+export interface EngineBoot {
+  client: EngineClient;
+  bootstrapSync: ReturnType<typeof readBootstrapRemoteSyncConfig>;
+  preview: Promise<EnginePreview | null>;
+  ready: Promise<void>;
+  takePreviewInvalidation?: () => boolean;
+}
+
+export function startEngineBoot(): EngineBoot {
   const client = syncRuntime.wrapEngine(wrapEngineWithQuotaMonitor(createEngineClient()));
   const bootstrapSync = readBootstrapRemoteSyncConfig();
+  // The engine can reload from a sibling tab between IDB preview and workspace mount.
+  // A preview that missed any changes is not a valid baseline for live deltas.
+  let previewInvalidated = false;
+  const stopWatching = client.subscribe((event) => {
+    if (event.type !== 'initialized') previewInvalidated = true;
+  });
+  const takePreviewInvalidation = () => {
+    stopWatching();
+    return previewInvalidated;
+  };
   let resolvePreview!: (value: EnginePreview | null) => void;
   const preview = new Promise<EnginePreview | null>((resolve) => {
     resolvePreview = resolve;
@@ -30,10 +48,8 @@ export function startEngineBoot() {
   });
   // Tauri has no IDB preview. Also observe failures before the app mounts.
   void ready.then(() => resolvePreview(null), () => resolvePreview(null));
-  return { client, bootstrapSync, preview, ready };
+  return { client, bootstrapSync, preview, ready, takePreviewInvalidation };
 }
-
-export type EngineBoot = ReturnType<typeof startEngineBoot>;
 
 export function invokeTauriCommand<T = unknown>(
   cmd: string,
@@ -414,7 +430,7 @@ export function createWorkspaceLifetime({
         }
       },
     );
-    const { client, bootstrapSync, preview, ready } = takeBrowserBoot() ?? startEngineBoot();
+    const { client, bootstrapSync, preview, ready, takePreviewInvalidation } = takeBrowserBoot() ?? startEngineBoot();
     hasBootstrapSyncOverride = bootstrapSync !== null;
     const skeletonTimer = window.setTimeout(() => {
       showBootSkeleton = !initialHydrated && !engineError;
@@ -435,7 +451,7 @@ export function createWorkspaceLifetime({
           await client.close();
           return;
         }
-        await workspace.onEngineReady(client);
+        await workspace.onEngineReady(client, takePreviewInvalidation?.());
         if (disposed) return;
         if (desktopRuntime) {
           await tauriDeepLinkListenReady;
@@ -459,12 +475,14 @@ export function createWorkspaceLifetime({
       } catch (err) {
         if (!disposed) workspace.setEngineError(err);
       } finally {
+        takePreviewInvalidation?.();
         window.clearTimeout(skeletonTimer);
       }
     })();
 
     return () => {
       disposed = true;
+      takePreviewInvalidation?.();
       wiredAuthSyncKey = null;
       queuedDeepLinksBeforeReady.length = 0;
       window.clearTimeout(skeletonTimer);

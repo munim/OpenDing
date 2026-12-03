@@ -1,28 +1,15 @@
 import {
-  extractChecklistItems,
-  sortChecklistItems,
-  type ChecklistItemEntity,
-} from '../../features/checklists/model';
-import { extractReminders, indexRemindersByTask } from '../../features/task-editor/model';
-import {
-  buildArchivedHeadingIdSet,
-  extractHeadings,
-  extractRepeatTemplates,
-  extractTags,
-  getTaskProjectId,
-  isTaskInArchivedHeading,
-  isTaskOpen,
-} from '../../features/views/model';
-import {
   createEmptySnapshot,
   localTodayIso,
   type EngineClient,
-  type OrderEntry,
+  type EngineEvent,
   type Snapshot,
-  type Task,
   type UserTaskPlan,
   type ViewCounts,
 } from '../engine/client';
+import { WorkspaceIndex, type WorkspaceSnapshot } from './workspaceIndex.svelte';
+
+export type { WorkspaceSnapshot } from './workspaceIndex.svelte';
 
 const emptyCounts: Readonly<ViewCounts> = {
   inbox: 0,
@@ -34,114 +21,19 @@ const emptyCounts: Readonly<ViewCounts> = {
   trash: 0,
 };
 
-function append<T>(map: Map<string, T[]>, id: string, value: T): void {
-  const bucket = map.get(id);
-  if (bucket) bucket.push(value);
-  else map.set(id, [value]);
-}
-
-function indexChecklists(
-  items: ChecklistItemEntity[],
-  orders: OrderEntry[],
-): Readonly<Record<string, ChecklistItemEntity[]>> {
-  const byTask = new Map<string, ChecklistItemEntity[]>();
-  const ordersByTask = new Map<string, OrderEntry[]>();
-  for (const item of items) append(byTask, item.task_id, item);
-  for (const order of orders) {
-    if (order.context !== null && typeof order.context === 'object' && 'checklist' in order.context) {
-      append(ordersByTask, order.context.checklist, order);
-    }
-  }
-  return Object.fromEntries(
-    Array.from(byTask, ([id, bucket]) => [id, sortChecklistItems(id, bucket, ordersByTask.get(id))]),
-  );
-}
-
-function indexSnapshot(full: Snapshot) {
-  const allTasks = [...full.tasks].sort(
-    (a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-  );
-  const allHeadings = extractHeadings(full.headings);
-  const archivedHeadingIds = buildArchivedHeadingIdSet(allHeadings);
-  const activeAllTasks: Task[] = [];
-  /* eslint-disable svelte/prefer-svelte-reactivity -- Build plain indexes off-state; $state.raw publishes them as a unit. */
-  const tasksByProject = new Map<string, Task[]>();
-  const openCountByProject = new Map<string, number>();
-  const tagCountById = new Map<string, number>();
-  /* eslint-enable svelte/prefer-svelte-reactivity */
-  for (const task of allTasks) {
-    const projectId = getTaskProjectId(task);
-    // Keep every project task in the bucket: progress and open counts use different rules.
-    if (projectId !== null) append(tasksByProject, projectId, task);
-    if (!isTaskInArchivedHeading(task, archivedHeadingIds)) {
-      activeAllTasks.push(task);
-      if (projectId !== null && isTaskOpen(task)) {
-        openCountByProject.set(projectId, (openCountByProject.get(projectId) ?? 0) + 1);
-      }
-    }
-    // The mobile tag strip counted Direct Tags once per non-trashed task, even in history.
-    if (!task.trashed_at) {
-      for (const tagId of new Set(task.tag_ids)) {
-        tagCountById.set(tagId, (tagCountById.get(tagId) ?? 0) + 1);
-      }
-    }
-  }
-
-  const allChecklistItems = extractChecklistItems(full.checklist_items);
-  const allOrderEntries = full.order_entries ?? [];
-  const allReminders = extractReminders(full.reminders);
-  /* eslint-disable svelte/prefer-svelte-reactivity -- User changes select an existing index without mutating it. */
-  const unscopedPlans = new Map<string, UserTaskPlan>();
-  const plansByUser = new Map<string, Map<string, UserTaskPlan>>();
-  /* eslint-enable svelte/prefer-svelte-reactivity */
-  for (const plan of full.user_task_plans) {
-    unscopedPlans.set(plan.task_id, plan);
-    const userPlans = plansByUser.get(plan.user_id);
-    if (userPlans) userPlans.set(plan.task_id, plan);
-    else plansByUser.set(plan.user_id, new Map([[plan.task_id, plan]]));
-  }
-
-  return {
-    snapshot: {
-      allTasks,
-      allPlans: full.user_task_plans,
-      allProjects: full.projects,
-      allAreas: full.areas,
-      allTags: extractTags(full.tags),
-      allHeadings,
-      allChecklistItems,
-      allOrderEntries,
-      allReminders,
-      allRepeatTemplates: extractRepeatTemplates(full.repeat_templates),
-      archivedHeadingIds,
-      activeAllTasks,
-      projectById: Object.fromEntries(full.projects.map((project) => [project.id, project])),
-      areaById: Object.fromEntries(full.areas.map((area) => [area.id, area])),
-      checklistByTask: indexChecklists(allChecklistItems, allOrderEntries),
-      reminderByTask: indexRemindersByTask(allReminders),
-      tasksByProject: tasksByProject as ReadonlyMap<string, readonly Task[]>,
-      openCountByProject: openCountByProject as ReadonlyMap<string, number>,
-      tagCountById: tagCountById as ReadonlyMap<string, number>,
-    },
-    plansByUser,
-    unscopedPlans,
-  };
-}
-
-export type WorkspaceSnapshot = Readonly<ReturnType<typeof indexSnapshot>['snapshot']>;
-
 interface EngineConnection {
   client: EngineClient;
   generation: number;
+  revision?: number;
+  counted?: { generation: number; today: string };
+  needsSnapshot: boolean;
   pending: Promise<void> | null;
   unsubscribe?: () => void;
 }
 
-const noPlans: ReadonlyMap<string, UserTaskPlan> = new Map();
-
 /** Owns the engine's read model, not routing, viewport, or auth/sync policy. */
 export class WorkspaceStore {
-  #indexed = $state.raw(indexSnapshot(createEmptySnapshot()));
+  #indexed = $state.raw(new WorkspaceIndex(createEmptySnapshot()));
   #engineCounts = $state.raw<Readonly<ViewCounts>>(emptyCounts);
   #engineClient = $state.raw<EngineClient | null>(null);
   #initialHydrated = $state(false);
@@ -155,9 +47,7 @@ export class WorkspaceStore {
   }
 
   get planByTask(): ReadonlyMap<string, UserTaskPlan> {
-    return this.activeUserId
-      ? this.#indexed.plansByUser.get(this.activeUserId) ?? noPlans
-      : this.#indexed.unscopedPlans;
+    return this.#indexed.plansFor(this.activeUserId);
   }
 
   get engineCounts(): Readonly<ViewCounts> {
@@ -191,38 +81,42 @@ export class WorkspaceStore {
   /** Apply the browser's read-only preview before attaching the initialized engine. */
   hydratePreview(snapshot: Snapshot, userId: string): void {
     if (this.#connection) return;
-    this.#indexed = indexSnapshot(snapshot);
+    this.#indexed = new WorkspaceIndex(snapshot);
     this.#engineUserId = userId;
     this.#initialHydrated = true;
   }
 
   /** The shell owns engine creation/closure; the store owns its snapshot subscription. */
-  onEngineReady(client: EngineClient): Promise<void> {
+  onEngineReady(client: EngineClient, previewInvalidated = false): Promise<void> {
     if (this.#connection?.client === client) return this.refreshSnapshot();
     if (this.#connection) this.detachEngine();
     this.#engineUserId = client.getUserId();
-    const connection: EngineConnection = { client, generation: 0, pending: null };
+    const connection: EngineConnection = {
+      client, generation: 0, pending: null, needsSnapshot: previewInvalidated || !this.#initialHydrated,
+    };
     this.#connection = connection;
-    const initialRefresh = this.#requestRefresh(connection, this.#initialHydrated);
-    connection.unsubscribe = client.subscribe(() => {
-      if (this.#connection === connection) {
-        // Refresh errors are already exposed through engineError.
-        void this.refreshSnapshot().catch(() => {});
-      }
-    });
-    return initialRefresh;
+    connection.unsubscribe = client.subscribe((event) => this.#onEngineEvent(connection, event));
+    return this.refreshSnapshot();
   }
 
   /** Pass the effective auth identity (including a retained expired session), or null for local. */
   onAuthUserChanged(userId: string | null): Promise<void> {
     const previous = this.activeUserId;
     this.#authUserId = userId;
-    return this.activeUserId !== previous ? this.refreshSnapshot() : Promise.resolve();
+    const connection = this.#connection;
+    if (!connection || this.activeUserId === previous) return Promise.resolve();
+    this.#invalidateRead(connection, true);
+    return this.refreshSnapshot();
   }
 
+  /** Mutation callbacks join the event's refresh rather than invalidating its read. */
   refreshSnapshot(): Promise<void> {
     const connection = this.#connection;
-    return connection ? this.#requestRefresh(connection, false) : Promise.resolve();
+    if (!connection) return Promise.resolve();
+    if (connection.pending) return connection.pending;
+    if (connection.revision !== undefined && connection.counted?.generation === connection.generation &&
+      connection.counted.today === localTodayIso() && this.#engineError === null) return Promise.resolve();
+    return (connection.pending = Promise.resolve().then(() => this.#drainRefreshes(connection)));
   }
 
   setEngineError(error: unknown): void {
@@ -238,32 +132,53 @@ export class WorkspaceStore {
     this.#initialHydrated = false;
     this.#engineError = null;
     this.#engineCounts = emptyCounts;
-    this.#indexed = indexSnapshot(createEmptySnapshot());
+    this.#indexed = new WorkspaceIndex(createEmptySnapshot());
   }
 
-  #requestRefresh(connection: EngineConnection, preview: boolean): Promise<void> {
+  #onEngineEvent(connection: EngineConnection, event: EngineEvent): void {
+    if (this.#connection !== connection) return;
+    // Only a contiguous committed delta can advance this baseline. Every replacement
+    // (including resync and tab reload) invalidates any pending full or counts read.
+    const patched = !connection.needsSnapshot && event.type === 'mutation_committed' &&
+      (connection.revision === undefined || event.revision === connection.revision + 1) &&
+      this.#indexed.apply(event.deltas);
+    if (patched && event.type === 'mutation_committed') connection.revision = event.revision;
+    // The delta is visible synchronously, before dispatch resolves to legacy callbacks.
+    this.#invalidateRead(connection, !patched);
+    void this.refreshSnapshot().catch(() => {
+      // Refresh errors are already exposed through engineError.
+    });
+  }
+
+  #invalidateRead(connection: EngineConnection, full: boolean): void {
     connection.generation += 1;
-    // Coalesce bursts while a read is in flight. Never publish superseded halves of a read.
-    connection.pending ??= Promise.resolve().then(() => this.#drainRefreshes(connection, preview));
-    return connection.pending;
+    if (full) {
+      connection.needsSnapshot = true;
+      connection.revision = undefined;
+    }
   }
 
-  async #drainRefreshes(connection: EngineConnection, preview: boolean): Promise<void> {
+  async #drainRefreshes(connection: EngineConnection): Promise<void> {
     const { client } = connection;
     try {
       while (this.#connection === connection) {
         const generation = connection.generation;
-        const countsOnly = preview && generation === 1;
+        const today = localTodayIso();
         const [view, exported] = await Promise.allSettled([
-          client.queryView({ view: 'all', today: localTodayIso(), user_id: this.activeUserId || undefined }),
-          countsOnly ? null : client.exportJson(),
+          // Counts don't depend on the queried view. Avoid materializing the full task list.
+          client.queryView({ view: 'trash', today, user_id: this.activeUserId || undefined }),
+          connection.needsSnapshot ? client.exportJson() : null,
         ]);
         if (this.#connection !== connection) return;
         if (generation !== connection.generation) continue;
         if (view.status === 'rejected') throw view.reason;
         if (exported.status === 'rejected') throw exported.reason;
 
-        if (exported.value !== null) this.#indexed = indexSnapshot(JSON.parse(exported.value) as Snapshot);
+        if (exported.value !== null) {
+          this.#indexed = new WorkspaceIndex(JSON.parse(exported.value) as Snapshot);
+          connection.needsSnapshot = false;
+        }
+        connection.counted = { generation, today };
         this.#engineCounts = view.value.counts;
         this.#initialHydrated = true;
         this.#engineError = null;
