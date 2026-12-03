@@ -389,6 +389,19 @@ impl SyncState {
         state
     }
 
+    /// Restores the persisted direct parent assignments of deleted and projected live tags.
+    #[must_use]
+    pub fn with_tag_parent_sources(mut self, sources: BTreeMap<TagId, Option<TagId>>) -> Self {
+        self.tag_parent_sources = sources;
+        self
+    }
+
+    /// Direct parent assignments that cannot be recovered from materialized tags.
+    #[must_use]
+    pub fn tag_parent_sources(&self) -> &BTreeMap<TagId, Option<TagId>> {
+        &self.tag_parent_sources
+    }
+
     /// Sets the starting `server_cursor` (useful for continuing a cursor sequence across batches).
     #[must_use]
     pub const fn with_server_cursor(mut self, server_cursor: u64) -> Self {

@@ -1,8 +1,7 @@
 //! Authoritative `/api/v1/*` REST API handlers.
 //!
-//! Every mutation constructs canonical [`OpEnvelope`]s (`DomainAction`) and routes them
-//! through [`crate::sync::SyncService::push`] so ACLs, attribution, `OpLogEntry` persistence,
-//! and live WebSocket/SSE fan-out are uniformly enforced.
+//! Syncable mutations construct canonical [`OpEnvelope`]s (`DomainAction`) and route them
+//! through the sync service for ACLs, attribution, op-log persistence, and live notifications.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -1739,6 +1738,7 @@ async fn delete_area_handler(
         let _ = push_actions(&state, &auth, detach_actions).await?;
     }
 
+    let _guard = state.sync.write_guard().await;
     state.repo.delete_area(area_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1925,7 +1925,13 @@ async fn patch_tag_handler(
 
     let name = req.name.unwrap_or(existing.name);
     let parent_id = match req.parent_id {
-        None => existing.parent_id,
+        None => state
+            .repo
+            .list_tag_parent_sources(auth.user_id)
+            .await?
+            .get(&tag_id)
+            .copied()
+            .unwrap_or(existing.parent_id),
         Some(v) => v,
     };
     let shortcut_slot = match req.shortcut_slot {
@@ -1958,83 +1964,24 @@ async fn delete_tag_handler(
     auth: AuthContext,
     Path(tag_id): Path<TagId>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require_scope(Scope::WriteTasks)?;
-    let owned_tags = state.repo.list_tags_by_owner(auth.user_id).await?;
-    let Some(deleted_tag) = owned_tags.iter().find(|t| t.id == tag_id).cloned() else {
-        return Err(ApiError::not_found("not_found", "tag not found"));
-    };
+    use crate::db::DbError;
+    use crate::sharing::ShareError;
+    use crate::sync::SyncError;
 
-    // Strip direct tag associations & reparent child tags via SyncService::push.
-    let mut read_auth = auth.clone();
-    read_auth.scopes.insert(Scope::Read);
-    let snap = state.sync.snapshot(&read_auth).await?;
-
-    let mut actions = Vec::new();
-    for task in snap.entities.tasks {
-        if !task.is_trashed()
-            && task.tag_ids.contains(&tag_id)
-            && state
-                .sync
-                .acl()
-                .can_write_shared(auth.user_id, EntityRef::Task(task.id))
-                .await?
-        {
-            let mut next_tags = task.tag_ids;
-            next_tags.retain(|id| *id != tag_id);
-            actions.push(DomainAction::SetItemTags {
-                target: TagTarget::Task(task.id),
-                tag_ids: next_tags,
-            });
-        }
-    }
-    for project in snap.entities.projects {
-        if project.trashed_at.is_none()
-            && project.tag_ids.contains(&tag_id)
-            && state
-                .sync
-                .acl()
-                .can_write_shared(auth.user_id, EntityRef::Project(project.id))
-                .await?
-        {
-            let mut next_tags = project.tag_ids;
-            next_tags.retain(|id| *id != tag_id);
-            actions.push(DomainAction::SetItemTags {
-                target: TagTarget::Project(project.id),
-                tag_ids: next_tags,
-            });
-        }
-    }
-    for area in snap.entities.areas {
-        if area.tag_ids.contains(&tag_id)
-            && state
-                .sync
-                .acl()
-                .can_write_shared(auth.user_id, EntityRef::Area(area.id))
-                .await?
-        {
-            let mut next_tags = area.tag_ids;
-            next_tags.retain(|id| *id != tag_id);
-            actions.push(DomainAction::SetItemTags {
-                target: TagTarget::Area(area.id),
-                tag_ids: next_tags,
-            });
-        }
-    }
-    for child in owned_tags {
-        if child.parent_id == Some(tag_id) {
-            actions.push(DomainAction::UpsertTag {
-                tag_id: child.id,
-                name: child.name,
-                parent_id: deleted_tag.parent_id,
-                shortcut_slot: child.shortcut_slot,
-            });
-        }
-    }
-    if !actions.is_empty() {
-        let _ = push_actions(&state, &auth, actions).await?;
-    }
-
-    state.repo.delete_tag(tag_id).await?;
+    state
+        .sync
+        .delete_tag(&auth, tag_id)
+        .await
+        .map_err(|err| match err {
+            SyncError::Share(ShareError::NotFound(message)) => {
+                ApiError::not_found("not_found", message)
+            }
+            SyncError::Share(ShareError::Forbidden(message)) => {
+                ApiError::forbidden("permission_denied", message)
+            }
+            SyncError::Db(DbError::Conflict(message)) => ApiError::conflict("conflict", message),
+            other => other.into(),
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 

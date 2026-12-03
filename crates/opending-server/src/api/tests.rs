@@ -1,6 +1,8 @@
 //! Comprehensive unit and integration tests for `/api/v1/*` REST API, PAT scope matrix,
 //! rate limiting, `Idempotency-Key` caching, OpenAPI contract parity, and live WS fan-out.
 
+mod tag_delete;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -55,7 +57,14 @@ impl TestHarness {
         let sqlite = SqliteRepository::connect("sqlite::memory:", 1)
             .await
             .expect("in-memory sqlite");
-        let repo: Arc<dyn Repository> = Arc::new(sqlite);
+        Self::with_repo(Arc::new(sqlite), rate_limit, enable_docs)
+    }
+
+    fn with_repo(
+        repo: Arc<dyn Repository>,
+        rate_limit: ApiRateLimitConfig,
+        enable_docs: bool,
+    ) -> Self {
         let config = ServerConfig::with_database_url("sqlite::memory:").unwrap();
         let auth_config = AuthConfig::from_server_config(&config);
         let state = AppState::new(
@@ -1022,121 +1031,6 @@ async fn viewer_can_put_personal_plan_on_shared_task_but_cannot_mutate_shared_fi
             .await
             .unwrap()
             .is_none()
-    );
-}
-
-#[tokio::test]
-async fn viewer_can_delete_own_tag_attached_to_shared_task_without_403() {
-    let h = TestHarness::new().await;
-    let owner = h.create_user("tag-owner").await;
-    let collab = h.create_user("tag-viewer").await;
-    let (_, owner_pat) = h.create_pat(owner, "owner", &["read", "write_tasks"]).await;
-    let (_, collab_pat) = h
-        .create_pat(collab, "collab", &["read", "write_tasks"])
-        .await;
-
-    // Collaborator creates their own tag
-    let (status, _, bytes) = h
-        .send(
-            Method::POST,
-            "/api/v1/tags",
-            Some(&collab_pat),
-            Some(json!({ "name": "collab-tag" })),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let tag: Tag = json_body(&bytes);
-
-    // Owner creates shared project + task and attaches collaborator's tag while collaborator is Editor
-    let (_, _, bytes) = h
-        .send(
-            Method::POST,
-            "/api/v1/projects",
-            Some(&owner_pat),
-            Some(json!({ "title": "Shared Tag Project" })),
-            &[],
-            None,
-        )
-        .await;
-    let project: Project = json_body(&bytes);
-
-    let (_, _, bytes) = h
-        .send(
-            Method::POST,
-            "/api/v1/tasks",
-            Some(&owner_pat),
-            Some(json!({
-                "title": "Shared tagged task",
-                "parent": { "project": { "project_id": project.id, "heading_id": null } },
-                "tag_ids": [tag.id]
-            })),
-            &[],
-            None,
-        )
-        .await;
-    let shared_task: Task = json_body(&bytes);
-    assert_eq!(shared_task.tag_ids, vec![tag.id]);
-
-    // Collaborator also attaches their tag to one of their own personal tasks
-    let (_, _, bytes) = h
-        .send(
-            Method::POST,
-            "/api/v1/tasks",
-            Some(&collab_pat),
-            Some(json!({ "title": "Personal tagged task", "tag_ids": [tag.id] })),
-            &[],
-            None,
-        )
-        .await;
-    let own_task: Task = json_body(&bytes);
-
-    // Grant Collaborator read-only Viewer access to the shared project
-    let now = now_timestamp();
-    h.repo
-        .upsert_share(&ShareGrant {
-            scope: ShareScope::Project(project.id),
-            user_id: collab,
-            role: ShareRole::Viewer,
-            granted_by: owner,
-            created_at: now,
-            updated_at: now,
-        })
-        .await
-        .unwrap();
-
-    // Deleting collaborator's own tag must succeed (204), stripping writable items via sync
-    // and letting DB cascade clean up read-only shared item_tags without 403!
-    let (status, _, _) = h
-        .send(
-            Method::DELETE,
-            &format!("/api/v1/tags/{}", tag.id),
-            Some(&collab_pat),
-            None,
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(h.repo.get_tag(tag.id).await.unwrap().is_none());
-    assert!(
-        h.repo
-            .get_task(own_task.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .tag_ids
-            .is_empty()
-    );
-    assert!(
-        h.repo
-            .get_task(shared_task.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .tag_ids
-            .is_empty()
     );
 }
 

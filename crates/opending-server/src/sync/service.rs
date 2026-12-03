@@ -1,6 +1,8 @@
 //! Authoritative sync engine bridging `opending_core::sync::apply_remote_op`,
 //! persistent storage (`Repository`), `AclService`, `SharingService`, and `RealtimeHub`.
 
+mod tag;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::str::FromStr;
@@ -16,7 +18,7 @@ use opending_core::wire::{
 use opending_core::{
     ActorCapabilities, ActorId, ActorType, Area, AreaId, ChecklistItem, DomainAction, ExternalRef,
     FieldPatch, Heading, HeadingId, OpId, OrderContext, OrderEntry, Project, ProjectId,
-    PurgeTarget, Reminder, RepeatTemplate, ShareGrant, ShareRole, ShareScope, Snapshot, Tag,
+    PurgeTarget, Reminder, RepeatTemplate, ShareGrant, ShareRole, ShareScope, Snapshot, Tag, TagId,
     TagTarget, Task, TaskId, TaskParent, Timestamp, UserId, UserTaskPlan, WorkspaceState,
 };
 use serde::{Deserialize, Serialize};
@@ -51,7 +53,7 @@ pub const GLOBAL_WATERMARK_SCOPE: &str = "global";
 /// Synthetic `sync_ops.entity_type` value recorded when a user's scope access is revoked.
 pub const SCOPE_REVOKED_ENTITY_TYPE: &str = "scope_revoked";
 
-// DeleteTag remains a core-only action until atomic persistence and authorization land (#75b3).
+// REST writes DeleteTag internally. Client submission requires a negotiated wire version.
 const DELETE_TAG_DISABLED: &str = "delete_tag is not supported by server sync";
 
 /// Sentinel field name stored in `entity_field_clocks` to persist permanent purge tombstones.
@@ -391,6 +393,8 @@ impl SyncService {
     /// Strictly includes `user_task_plans` and `PersonalToday` ordering ONLY for `auth.user_id`.
     pub async fn snapshot(&self, auth: &AuthContext) -> Result<SyncSnapshotResponse, SyncError> {
         auth.require_any_scope(&[Scope::Sync, Scope::Read])?;
+        // Do not return a cursor from after a snapshot barrier with rows read before it.
+        let _guard = self.write_guard().await;
         let user_id = auth.user_id;
 
         let authorized_scopes = self.acl.resolve_authorized_scopes(user_id).await?;
@@ -603,6 +607,7 @@ impl SyncService {
             ));
         }
         let effective_limit = limit.min(MAX_PULL_LIMIT);
+        let _guard = self.write_guard().await;
 
         let authorized_scopes = self.acl.resolve_authorized_scopes(auth.user_id).await?;
         let compaction_watermark = self
@@ -661,6 +666,10 @@ impl SyncService {
                     row.server_seq
                 ))
             })?;
+            // Defense in depth: the scoped snapshot barrier, not a v1 delta, conveys deletion.
+            if matches!(envelope.action, DomainAction::DeleteTag { .. }) {
+                continue;
+            }
             let record = ServerOpRecord {
                 server_seq: seq,
                 received_at_ms: row.received_at,
@@ -685,6 +694,10 @@ impl SyncService {
             latest_seq,
             server_time_ms: now_timestamp(),
         })
+    }
+
+    pub(crate) async fn write_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.push_lock.lock().await
     }
 
     /// Processes a batch of client [`OpEnvelope`]s deterministically, persisting valid
@@ -716,7 +729,7 @@ impl SyncService {
             ));
         }
 
-        let _push_guard = self.push_lock.lock().await;
+        let _push_guard = self.write_guard().await;
 
         let mut accepted_op_ids = Vec::new();
         let mut duplicate_op_ids = Vec::new();
@@ -725,7 +738,7 @@ impl SyncService {
         let mut fanout_items: Vec<(Vec<String>, ServerOpRecord)> = Vec::new();
         let mut cascade_trashed_task_ids: Vec<TaskId> = Vec::new();
 
-        for envelope in req.ops {
+        for mut envelope in req.ops {
             let op_id = envelope.op_id;
 
             // 1. Strict actor identity check (prevents spoofing or probing another user's op_ids).
@@ -788,6 +801,62 @@ impl SyncService {
                 continue;
             }
 
+            if let DomainAction::UpsertTag {
+                tag_id, parent_id, ..
+            } = envelope.action
+            {
+                let (committed, replay_received_at) = match self
+                    .apply_tag_upsert(auth.user_id, tag_id, parent_id, &envelope)
+                    .await?
+                {
+                    Ok(result) => result,
+                    Err(err) => {
+                        if let Some(seq) = self.find_persisted_op_seq(auth.user_id, op_id).await? {
+                            self.cache_op_seq(op_id, seq);
+                            duplicate_op_ids.push(op_id);
+                            acks.push(SyncPushAck {
+                                op_id,
+                                server_seq: seq,
+                                status: PushOpStatus::Duplicate,
+                                error: None,
+                            });
+                        } else {
+                            push_rejection(&mut rejected, &mut acks, op_id, err);
+                        }
+                        continue;
+                    }
+                };
+                let seq = committed.server_seq.max(0) as u64;
+                self.cache_op_seq(op_id, seq);
+                let status = match committed.status {
+                    SyncOpStatus::Duplicate => {
+                        duplicate_op_ids.push(op_id);
+                        PushOpStatus::Duplicate
+                    }
+                    SyncOpStatus::Applied => {
+                        accepted_op_ids.push(op_id);
+                        if let Some(received_at_ms) = replay_received_at {
+                            fanout_items.push((
+                                vec![user_scope_key(auth.user_id)],
+                                ServerOpRecord {
+                                    server_seq: seq,
+                                    received_at_ms,
+                                    envelope,
+                                },
+                            ));
+                        }
+                        PushOpStatus::Applied
+                    }
+                };
+                acks.push(SyncPushAck {
+                    op_id,
+                    server_seq: seq,
+                    status,
+                    error: None,
+                });
+                continue;
+            }
+
             // 6. Hydrate scoped SyncState + entity_field_clocks + purge tombstones.
             let old_project_area = match &envelope.action {
                 DomainAction::UpdateProject { project_id, .. } => self
@@ -843,7 +912,13 @@ impl SyncService {
 
             let apply_result = apply_remote_op(&mut sync_state, &envelope, apply_ctx);
 
-            if apply_result.status == PushOpStatus::Rejected {
+            // Do not replay a core no-op as a new order entry on v1 snapshot replicas,
+            // which do not have tombstones for deleted tags.
+            let stale_tag_order = matches!(envelope.action,
+                DomainAction::ReorderItem { context: OrderContext::Tags, item_id, .. }
+                if sync_state.is_purged(EntityKind::Tag, item_id)
+            );
+            if apply_result.status == PushOpStatus::Rejected || stale_tag_order {
                 // Fallback DB duplicate check handles server-restart retries of non-repeatable ops.
                 if let Some(existing_seq) = self.find_persisted_op_seq(auth.user_id, op_id).await? {
                     self.cache_op_seq(op_id, existing_seq);
@@ -858,7 +933,11 @@ impl SyncService {
                 }
 
                 let err = apply_result.error.unwrap_or_else(|| {
-                    ApiError::new("rejected", "operation rejected by sync engine")
+                    if stale_tag_order {
+                        ApiError::new("tag_deleted", "cannot reorder a deleted tag")
+                    } else {
+                        ApiError::new("rejected", "operation rejected by sync engine")
+                    }
                 });
                 push_rejection(&mut rejected, &mut acks, op_id, err);
                 continue;
@@ -875,6 +954,11 @@ impl SyncService {
                 )
                 .await?;
 
+            // Legacy replicas do not have snapshot tombstones. Replay the projected tag IDs,
+            // not references that the authoritative merge has already removed.
+            if let Some(tag_ids) = action_tag_ids_mut(&mut envelope.action) {
+                tag_ids.retain(|id| !sync_state.is_purged(EntityKind::Tag, id.as_uuid()));
+            }
             let received_at = now_timestamp();
             let payload_json = serde_json::to_string(&envelope).map_err(|err| {
                 SyncError::Internal(format!("failed to serialize op envelope: {err}"))
@@ -1908,22 +1992,8 @@ impl SyncService {
                     DELETE_TAG_DISABLED,
                 )));
             }
-            DomainAction::UpsertTag { tag_id, .. } => {
-                if self.repo.get_tag(*tag_id).await?.is_some() {
-                    let owned = self
-                        .repo
-                        .list_tags_by_owner(user_id)
-                        .await?
-                        .iter()
-                        .any(|t| t.id == *tag_id);
-                    if !owned {
-                        return Ok(Err(ApiError::new(
-                            "permission_denied",
-                            "not authorized to mutate another user's tag",
-                        )));
-                    }
-                }
-            }
+            // The atomic tag path checks live and tombstoned ownership in one hydration.
+            DomainAction::UpsertTag { .. } => {}
 
             DomainAction::SetItemTags { target, .. } => match target {
                 TagTarget::Task(tid) => {
@@ -2610,50 +2680,25 @@ impl SyncService {
                         .await?;
                 }
             }
-            DomainAction::DeleteTag { .. } => {
-                return Err(SyncError::bad_request(
-                    "unsupported_action",
-                    DELETE_TAG_DISABLED,
-                ));
+            DomainAction::DeleteTag { .. } | DomainAction::UpsertTag { .. } => {
+                unreachable!("tag writes use the atomic tag path");
             }
-            DomainAction::UpsertTag {
-                tag_id, parent_id, ..
-            } => {
-                clock_targets.insert((EntityKind::Tag, tag_id.as_uuid()));
-                for tag in self.repo.list_tags_by_owner(user_id).await? {
-                    clock_targets.insert((EntityKind::Tag, tag.id.as_uuid()));
-                    ws.tags.insert(tag.id, tag);
+            DomainAction::SetItemTags { target, .. } => match target {
+                TagTarget::Task(tid) => {
+                    clock_targets.insert((EntityKind::Task, tid.as_uuid()));
+                    self.load_task_with_ancestors(&mut ws, &mut clock_targets, *tid)
+                        .await?;
                 }
-                if let Some(pid) = parent_id
-                    && !ws.tags.contains_key(pid)
-                    && let Some(tag) = self.repo.get_tag(*pid).await?
-                {
-                    ws.tags.insert(tag.id, tag);
+                TagTarget::Project(pid) => {
+                    clock_targets.insert((EntityKind::Project, pid.as_uuid()));
+                    self.load_project_with_area(&mut ws, &mut clock_targets, *pid)
+                        .await?;
                 }
-            }
-            DomainAction::SetItemTags { target, tag_ids } => {
-                match target {
-                    TagTarget::Task(tid) => {
-                        clock_targets.insert((EntityKind::Task, tid.as_uuid()));
-                        self.load_task_with_ancestors(&mut ws, &mut clock_targets, *tid)
-                            .await?;
-                    }
-                    TagTarget::Project(pid) => {
-                        clock_targets.insert((EntityKind::Project, pid.as_uuid()));
-                        self.load_project_with_area(&mut ws, &mut clock_targets, *pid)
-                            .await?;
-                    }
-                    TagTarget::Area(aid) => {
-                        clock_targets.insert((EntityKind::Area, aid.as_uuid()));
-                        self.load_area(&mut ws, &mut clock_targets, *aid).await?;
-                    }
+                TagTarget::Area(aid) => {
+                    clock_targets.insert((EntityKind::Area, aid.as_uuid()));
+                    self.load_area(&mut ws, &mut clock_targets, *aid).await?;
                 }
-                for &tag_id in tag_ids {
-                    if let Some(tag) = self.repo.get_tag(tag_id).await? {
-                        ws.tags.insert(tag.id, tag);
-                    }
-                }
-            }
+            },
             DomainAction::ReorderItem {
                 context, item_id, ..
             } => {
@@ -2779,35 +2824,51 @@ impl SyncService {
             }
         }
 
+        if let Some(tag_ids) = action_tag_ids(action) {
+            clock_targets.extend(tag_ids.iter().map(|id| (EntityKind::Tag, id.as_uuid())));
+        }
         let mut sync_state = SyncState::from_workspace(ws);
-
-        // Overlay persisted per-field LWW clocks and permanent purge tombstones from DB.
         for (kind, entity_uuid) in clock_targets {
-            let db_clocks = self
-                .repo
-                .get_field_clocks(kind.as_str(), &entity_uuid.to_string())
+            self.load_entity_clocks(&mut sync_state, kind, entity_uuid)
                 .await?;
-            for clock in db_clocks {
-                if clock.field_name == PURGED_AT_FIELD_NAME {
-                    sync_state.tombstones.insert(
-                        (kind, entity_uuid),
-                        TombstoneRecord {
-                            trashed_at: None,
-                            purged_at: Some(clock.hlc_timestamp),
-                            tombstone_hlc: HlcTimestamp::from_timestamp(clock.hlc_timestamp, 0, 0),
+        }
+        Ok(sync_state)
+    }
+
+    async fn load_entity_clocks(
+        &self,
+        state: &mut SyncState,
+        kind: EntityKind,
+        id: Uuid,
+    ) -> Result<(), SyncError> {
+        for clock in self
+            .repo
+            .get_field_clocks(kind.as_str(), &id.to_string())
+            .await?
+        {
+            let stamp = FieldStamp::new(clock.hlc_timestamp, 0, clock.actor_id, clock.op_id);
+            let key = parse_field_key(&clock.field_name);
+            if clock.field_name == PURGED_AT_FIELD_NAME
+                || (kind == EntityKind::Tag && key == Some(FieldKey::Deleted))
+            {
+                state.tombstones.insert(
+                    (kind, id),
+                    TombstoneRecord {
+                        trashed_at: None,
+                        purged_at: Some(clock.hlc_timestamp),
+                        tombstone_hlc: if kind == EntityKind::Tag {
+                            stamp.hlc()
+                        } else {
+                            HlcTimestamp::from_timestamp(clock.hlc_timestamp, 0, 0)
                         },
-                    );
-                } else if let Some(field_key) = parse_field_key(&clock.field_name) {
-                    let stamp =
-                        FieldStamp::new(clock.hlc_timestamp, 0, clock.actor_id, clock.op_id);
-                    sync_state
-                        .field_clocks
-                        .insert((kind, entity_uuid, field_key), stamp);
-                }
+                    },
+                );
+            }
+            if let Some(field) = key {
+                state.field_clocks.insert((kind, id, field), stamp);
             }
         }
-
-        Ok(sync_state)
+        Ok(())
     }
 
     async fn load_area(
@@ -2999,13 +3060,6 @@ impl SyncService {
                     .resolve_container_owner(ShareScope::Area(*id), area.created_by)
                     .await?;
                 self.repo.upsert_area(owner_id, area).await?;
-            }
-        }
-
-        // Tags (must precede item_tags references).
-        for (id, tag) in &after.tags {
-            if before.tags.get(id) != Some(tag) {
-                self.repo.upsert_tag(actor_id, tag).await?;
             }
         }
 
@@ -3474,16 +3528,9 @@ impl SyncService {
                     None,
                 ))
             }
-            DomainAction::DeleteTag { .. } => Err(SyncError::bad_request(
-                "unsupported_action",
-                DELETE_TAG_DISABLED,
-            )),
-            DomainAction::UpsertTag { tag_id, .. } => Ok(OpRouting {
-                scope_key: user_scope.clone(),
-                entity_type: EntityKind::Tag.as_str().to_string(),
-                entity_id: tag_id.to_string(),
-                fanout_scopes: vec![user_scope],
-            }),
+            DomainAction::DeleteTag { .. } | DomainAction::UpsertTag { .. } => {
+                unreachable!("tag writes use the atomic tag path");
+            }
             DomainAction::SetItemTags { target, .. } => match target {
                 TagTarget::Task(tid) => {
                     let parent = after.tasks.get(tid).and_then(|t| t.parent);
@@ -3676,6 +3723,26 @@ fn task_parent_routing(
         entity_type: entity_kind.as_str().to_string(),
         entity_id: entity_uuid.to_string(),
         fanout_scopes: fanout,
+    }
+}
+
+fn action_tag_ids(action: &DomainAction) -> Option<&[TagId]> {
+    match action {
+        DomainAction::CreateArea { tag_ids, .. }
+        | DomainAction::CreateProject { tag_ids, .. }
+        | DomainAction::CreateTask { tag_ids, .. }
+        | DomainAction::SetItemTags { tag_ids, .. } => Some(tag_ids),
+        _ => None,
+    }
+}
+
+fn action_tag_ids_mut(action: &mut DomainAction) -> Option<&mut Vec<TagId>> {
+    match action {
+        DomainAction::CreateArea { tag_ids, .. }
+        | DomainAction::CreateProject { tag_ids, .. }
+        | DomainAction::CreateTask { tag_ids, .. }
+        | DomainAction::SetItemTags { tag_ids, .. } => Some(tag_ids),
+        _ => None,
     }
 }
 

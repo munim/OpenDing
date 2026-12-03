@@ -468,6 +468,21 @@ async fn filter_outgoing_event_for_user(
                 }
             }
         }
+        event @ LiveDeltaEvent::OpsAvailable { .. } => {
+            // V1 realtime has no client cursor. Once a user has a snapshot barrier, use
+            // pull notifications: otherwise a later live delta could advance a stale
+            // replica's cursor past the barrier, even on a newly opened connection.
+            match auth_state
+                .repo
+                .get_compaction_watermark(&user_scope_key(user_id))
+                .await
+            {
+                Ok(None) => Some(event),
+                _ => Some(LiveDeltaEvent::ResyncRequired {
+                    reason: "pull_required".into(),
+                }),
+            }
+        }
         other => Some(other),
     }
 }
