@@ -10,8 +10,8 @@ fn meta(actor: UserId, at: i64) -> ActionMetadata {
     }
 }
 
-fn submit(state: &mut SyncState, action: DomainAction, meta: ActionMetadata) {
-    let op = OpEnvelope {
+fn envelope(action: DomainAction, meta: ActionMetadata) -> OpEnvelope {
+    OpEnvelope {
         protocol_version: PROTOCOL_VERSION,
         op_id: meta.op_id,
         actor_id: meta.actor_id,
@@ -19,26 +19,14 @@ fn submit(state: &mut SyncState, action: DomainAction, meta: ActionMetadata) {
         timestamp_ms: meta.timestamp_ms,
         client_seq: 1,
         action,
-    };
-    let wire = serde_json::to_string(&op).unwrap();
+    }
+}
+
+fn submit(state: &mut SyncState, action: DomainAction, meta: ActionMetadata) {
+    let wire = serde_json::to_string(&envelope(action, meta)).unwrap();
     let decoded = serde_json::from_str(&wire).unwrap();
     let result = apply_remote_op(state, &decoded, SyncApplyContext::default());
     assert_eq!(result.status, PushOpStatus::Applied, "{result:?}");
-}
-
-fn change<T>(
-    state: &SyncState,
-    kind: EntityKind,
-    id: Uuid,
-    before: T,
-    after: T,
-) -> CompletionChange<T> {
-    CompletionChange {
-        before,
-        after,
-        lifecycle_revision: state.current_stamp(kind, id, FieldKey::Lifecycle).unwrap(),
-        log_revision: state.current_stamp(kind, id, FieldKey::LoggedAt).unwrap(),
-    }
 }
 
 struct CompletedProject {
@@ -47,6 +35,7 @@ struct CompletedProject {
     undo: UndoProjectCompletion,
     cascaded: TaskId,
     logged_only: TaskId,
+    earlier_completer: UserId,
     untouched: TaskId,
 }
 
@@ -83,8 +72,6 @@ fn completed_project() -> CompletedProject {
         },
         meta(owner, 12),
     );
-    let before_project = ProjectLifecycle::from(&state.workspace.projects[&project_id]);
-
     for task_id in [cascaded, logged_only, untouched] {
         submit(
             &mut state,
@@ -120,65 +107,39 @@ fn completed_project() -> CompletedProject {
         DomainAction::TrashTask { task_id: untouched },
         meta(owner, 15),
     );
-    let before_task = |id| TaskLifecycle::from(&state.workspace.tasks[&id]);
-    let before_tasks = [
-        (cascaded, before_task(cascaded)),
-        (logged_only, before_task(logged_only)),
-    ];
-
     // Model the current v1 multi-action workflow, including separate log writes.
-    submit(
-        &mut state,
-        DomainAction::CompleteProject { project_id },
-        meta(owner, 20),
-    );
-    submit(
-        &mut state,
-        DomainAction::CompleteTask {
-            task_id: cascaded,
-            completed_by: owner,
-        },
-        meta(owner, 21),
-    );
-    submit(
-        &mut state,
-        DomainAction::LogCompleted {
-            task_ids: vec![cascaded, logged_only],
-            project_ids: vec![project_id],
-        },
-        meta(owner, 22),
-    );
-    let undo = UndoProjectCompletion {
-        project_id,
-        project: change(
-            &state,
-            EntityKind::Project,
-            project_id.as_uuid(),
-            before_project,
-            ProjectLifecycle::from(&state.workspace.projects[&project_id]),
+    let ops = [
+        envelope(
+            DomainAction::CompleteProject { project_id },
+            meta(owner, 20),
         ),
-        tasks: before_tasks
-            .into_iter()
-            .map(|(id, before)| {
-                (
-                    id,
-                    change(
-                        &state,
-                        EntityKind::Task,
-                        id.as_uuid(),
-                        before,
-                        TaskLifecycle::from(&state.workspace.tasks[&id]),
-                    ),
-                )
-            })
-            .collect(),
-    };
+        envelope(
+            DomainAction::CompleteTask {
+                task_id: cascaded,
+                completed_by: owner,
+            },
+            meta(owner, 21),
+        ),
+        envelope(
+            DomainAction::LogCompleted {
+                task_ids: vec![cascaded, logged_only],
+                project_ids: vec![project_id],
+            },
+            meta(owner, 22),
+        ),
+    ];
+    let capture = ProjectCompletionCapture::begin(&state, &ops).unwrap();
+    for result in apply_remote_ops(&mut state, &ops, SyncApplyContext::default()) {
+        assert_eq!(result.status, PushOpStatus::Applied, "{result:?}");
+    }
+    let undo = capture.finish(&state).unwrap();
     CompletedProject {
         state,
         owner,
         undo,
         cascaded,
         logged_only,
+        earlier_completer,
         untouched,
     }
 }
@@ -191,6 +152,7 @@ fn exact_project_completion_undo_preserves_unrelated_changes_and_restores_prior_
         undo,
         cascaded,
         logged_only,
+        earlier_completer,
         untouched,
     } = completed_project();
     let project_id = undo.project_id;
@@ -237,6 +199,33 @@ fn exact_project_completion_undo_preserves_unrelated_changes_and_restores_prior_
     let undo_meta = meta(owner, 40);
     undo.apply_local(&mut state, undo_meta).unwrap();
     assert_eq!(state.workspace, expected);
+    assert_eq!(
+        state.workspace.projects[&project_id].lifecycle,
+        LifecycleState::Completed {
+            at: Timestamp::from_millis(11),
+        }
+    );
+    assert_eq!(
+        state.workspace.projects[&project_id].logged_at,
+        Some(Timestamp::from_millis(12))
+    );
+    assert_eq!(
+        state.workspace.tasks[&cascaded].lifecycle,
+        LifecycleState::Open
+    );
+    assert_eq!(state.workspace.tasks[&cascaded].completed_by, None);
+    assert_eq!(state.workspace.tasks[&cascaded].logged_at, None);
+    assert_eq!(
+        state.workspace.tasks[&logged_only].lifecycle,
+        LifecycleState::Completed {
+            at: Timestamp::from_millis(14),
+        }
+    );
+    assert_eq!(
+        state.workspace.tasks[&logged_only].completed_by,
+        Some(earlier_completer)
+    );
+    assert_eq!(state.workspace.tasks[&logged_only].logged_at, None);
     assert_eq!(state.server_cursor, previous_cursor);
     assert!(state.hlc.last() > previous_clock);
     assert!(!state.is_op_applied(undo_meta.op_id));
@@ -416,6 +405,95 @@ fn exact_project_completion_undo_checks_author_and_current_role() {
         .share_grants
         .insert((scope, owner), grant(owner, ShareRole::Editor));
     undo.apply_local(&mut state, meta(owner, 40)).unwrap();
+}
+
+#[test]
+fn project_completion_capture_rejects_unapplied_interleaved_and_replayed_batches() {
+    let CompletedProject {
+        mut state,
+        owner,
+        undo,
+        ..
+    } = completed_project();
+    let project_id = undo.project_id;
+    let ops = [envelope(
+        DomainAction::CompleteProject { project_id },
+        meta(owner, 32),
+    )];
+
+    let pending = ProjectCompletionCapture::begin(&state, &ops).unwrap();
+    assert_eq!(
+        pending.finish(&state).unwrap_err().code,
+        "invalid_transition"
+    );
+
+    let interleaved = ProjectCompletionCapture::begin(&state, &ops).unwrap();
+    submit(
+        &mut state,
+        DomainAction::LogCompleted {
+            task_ids: vec![],
+            project_ids: vec![project_id],
+        },
+        meta(owner, 30),
+    );
+    let result = apply_remote_op(&mut state, &ops[0], SyncApplyContext::default());
+    assert_eq!(result.status, PushOpStatus::Applied);
+    assert_eq!(
+        interleaved.finish(&state).unwrap_err().code,
+        "invalid_transition"
+    );
+    assert_eq!(
+        ProjectCompletionCapture::begin(&state, &ops)
+            .unwrap_err()
+            .code,
+        "invalid_input"
+    );
+
+    let older = [envelope(
+        DomainAction::CompleteProject { project_id },
+        meta(owner, 31),
+    )];
+    assert_eq!(
+        ProjectCompletionCapture::begin(&state, &older)
+            .unwrap_err()
+            .code,
+        "invalid_transition"
+    );
+}
+
+#[test]
+fn project_completion_capture_supports_immediate_logging() {
+    let CompletedProject {
+        mut state,
+        owner,
+        undo,
+        ..
+    } = completed_project();
+    let project_id = undo.project_id;
+    let before = ProjectLifecycle::from(&state.workspace.projects[&project_id]);
+    let ops = [envelope(
+        DomainAction::CompleteProject { project_id },
+        meta(owner, 32),
+    )];
+    let wrong_policy = ProjectCompletionCapture::begin(&state, &ops).unwrap();
+    state.workspace.logging_policy = LoggingPolicy::Immediate;
+    let pending = ProjectCompletionCapture::begin(&state, &ops).unwrap();
+    let result = apply_remote_op(&mut state, &ops[0], SyncApplyContext::default());
+    assert_eq!(result.status, PushOpStatus::Applied);
+    assert_eq!(
+        wrong_policy.finish(&state).unwrap_err().code,
+        "invalid_transition"
+    );
+    assert_eq!(
+        state.workspace.projects[&project_id].logged_at,
+        Some(Timestamp::from_millis(32))
+    );
+    let receipt = pending.finish(&state).unwrap();
+    receipt.apply_local(&mut state, meta(owner, 40)).unwrap();
+    assert_eq!(
+        ProjectLifecycle::from(&state.workspace.projects[&project_id]),
+        before
+    );
 }
 
 #[test]

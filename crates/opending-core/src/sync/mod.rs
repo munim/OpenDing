@@ -18,8 +18,8 @@ pub mod notes_merge;
 pub use hlc::{DEFAULT_MAX_DRIFT_MS, FieldStamp, HlcClock, HlcError, HlcTimestamp};
 pub use merge::{
     DEFAULT_TOMBSTONE_RETENTION_DAYS, EntityKind, FieldKey, MS_PER_DAY, OpApplyResult,
-    SyncApplyContext, SyncState, TombstoneRecord, apply_remote_op, apply_remote_ops,
-    compare_order_entries, order_entity_uuid, plan_entity_uuid,
+    ProjectCompletionCapture, SyncApplyContext, SyncState, TombstoneRecord, UndoProjectCompletion,
+    apply_remote_op, apply_remote_ops, compare_order_entries, order_entity_uuid, plan_entity_uuid,
 };
 pub use notes_merge::{
     CONFLICT_END_MARKER, CONFLICT_SEPARATOR_MARKER, CONFLICT_START_MARKER, NoteMergeResult,
