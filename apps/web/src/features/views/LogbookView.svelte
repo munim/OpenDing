@@ -17,6 +17,8 @@
   } from './model';
   import TaskRow from './TaskRow.svelte';
 
+  const PAGE_SIZE = 100;
+
   interface Props {
     tasks: readonly Task[];
     plans: readonly UserTaskPlan[];
@@ -48,6 +50,13 @@
     onOpenArea,
     taskRow,
   }: Props = $props();
+
+  let expandedWindow = $state.raw<{ filter: LogbookFilter; limit: number } | null>(null);
+  const limit = $derived(expandedWindow?.filter === filter ? expandedWindow.limit : PAGE_SIZE);
+
+  $effect.pre(() => {
+    if (expandedWindow && expandedWindow.filter !== filter) expandedWindow = null;
+  });
 
   const planByTask = $derived(buildPlanMap(plans, userId));
   const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
@@ -97,7 +106,20 @@
     }));
   });
 
-  registerVisibleTaskSections(() => groupedByMonth.map((month) => month.items));
+  const visibleCount = $derived(Math.min(limit, filteredLogged.length));
+  const visibleMonths = $derived.by(() => {
+    let remaining = visibleCount;
+    const months = [];
+    for (const month of groupedByMonth) {
+      if (remaining === 0) break;
+      const items = month.items.slice(0, remaining);
+      months.push({ ...month, items, count: month.items.length });
+      remaining -= items.length;
+    }
+    return months;
+  });
+
+  registerVisibleTaskSections(() => visibleMonths.map((month) => month.items));
 
   function buildContext(task: Task): TaskRowContext {
     const plan = planByTask.get(task.id);
@@ -185,11 +207,12 @@
         : `No ${filter} items in Logbook yet.`}
     </div>
   {:else}
-    {#each groupedByMonth as month (month.key)}
+    <p class="archive-count" role="status">Showing {visibleCount} of {filteredLogged.length} items</p>
+    {#each visibleMonths as month (month.key)}
       <div class="month-group" data-testid={`logbook-month-${month.key}`}>
         <div class="sec-head">
           <h2>{month.label}</h2>
-          <span class="month-count">{month.items.length}</span>
+          <span class="month-count">{month.count}</span>
         </div>
         <ul class="spine-list">
           {#each month.items as task (task.id)}
@@ -209,6 +232,15 @@
         </ul>
       </div>
     {/each}
+    {#if visibleCount < filteredLogged.length}
+      <button
+        type="button"
+        class="meta-pill load-more"
+        onclick={() => (expandedWindow = { filter, limit: limit + PAGE_SIZE })}
+      >
+        Load more ({filteredLogged.length - visibleCount} remaining)
+      </button>
+    {/if}
   {/if}
 </section>
 
@@ -232,6 +264,16 @@
 
   .sweep-pill {
     margin-left: auto;
+  }
+
+  .archive-count {
+    margin: 0 0 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .load-more {
+    margin-top: 12px;
   }
 
   .month-group {

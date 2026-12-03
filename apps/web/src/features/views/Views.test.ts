@@ -1,8 +1,17 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
-import { tick } from 'svelte';
+import { getAllContexts, tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
-import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
+import {
+  createEmptySnapshot,
+  type Area,
+  type Project,
+  type Snapshot,
+  type Task,
+  type UserTaskPlan,
+} from '../../lib/engine/client';
 import { overdueStyle } from '../../lib/ui/overdueStyle.svelte';
+import { provideVisibleTaskRows } from '../../lib/workspace/visibleTaskRows.svelte';
+import { WorkspaceStore } from '../../lib/workspace/workspaceStore.svelte';
 import AreaView from '../projects/AreaView.svelte';
 import AnytimeView from './AnytimeView.svelte';
 import InboxView from './InboxView.svelte';
@@ -319,6 +328,166 @@ describe('UpcomingView', () => {
     });
     await fireEvent.submit(screen.getByTestId('upcoming-plan-form-4'));
     expect(onPlanOnDate).toHaveBeenCalledWith('2026-12-01', 'Dentist follow-up');
+  });
+});
+
+describe('archive windows', () => {
+  function archiveFixture() {
+    const workspace = new WorkspaceStore();
+    const { component } = render(() => ({ rows: provideVisibleTaskRows(), context: getAllContexts() }));
+    return {
+      ...component,
+      seed(tasks: Task[], headings: Snapshot['headings'] = []) {
+        workspace.hydratePreview({ ...createEmptySnapshot(), tasks, headings, projects, areas }, 'u1');
+        const snapshot = workspace.snapshot;
+        return {
+          tasks: snapshot.allTasks,
+          headings: snapshot.allHeadings,
+          projects: snapshot.allProjects,
+          areas: snapshot.allAreas,
+          plans: snapshot.allPlans,
+          tags: snapshot.allTags,
+          userId: workspace.activeUserId,
+        };
+      },
+    };
+  }
+
+  function mountedTaskIds(container: HTMLElement) {
+    return within(container).queryAllByTestId('engine-task-row').map((row) => row.dataset.taskId);
+  }
+
+  it('windows 2,000 logged tasks across months and keeps the keyboard order live on filters, snapshots, and route changes', async () => {
+    const start = Date.UTC(2026, 11, 12, 12);
+    const tasks = Array.from({ length: 2000 }, (_, i) => makeTask({
+      id: `log-${i}`,
+      title: `Logged task ${i}`,
+      lifecycle: {
+        status: i % 2 === 0 ? 'completed' : 'canceled',
+        at: i >= 1925 ? start : Date.UTC(2026, 10, 12, 12),
+      },
+      logged_at: start + i,
+      parent: { project: { project_id: 'p-web', heading_id: 'h-archived' } },
+    }));
+    const hidden = makeTask({ id: 'trashed', title: 'Trashed log entry', logged_at: start, trashed_at: start });
+    const archivedHeadings = [
+      { id: 'h-archived', title: 'Archived project heading', project_id: 'p-web', archived_at: start },
+    ];
+    const { seed, rows, context } = archiveFixture();
+    const onToggleComplete = vi.fn();
+    const view = render(LogbookView, {
+      props: { ...seed([...tasks, hidden], archivedHeadings), onToggleComplete },
+      context,
+    });
+    const newestFirst = [...tasks].reverse();
+    const expectRows = (expected: Task[]) => {
+      expect(mountedTaskIds(view.container)).toEqual(expected.map((task) => task.id));
+      expect(rows.ids).toEqual(mountedTaskIds(view.container));
+    };
+
+    expectRows(newestFirst.slice(0, 100));
+    expect(screen.getByTestId('logbook-filter-all')).toHaveTextContent('All (2000)');
+    expect(screen.getByTestId('logbook-filter-completed')).toHaveTextContent('Completed (1000)');
+    expect(screen.getByTestId('logbook-filter-canceled')).toHaveTextContent('Canceled (1000)');
+    expect(screen.getByRole('status')).toHaveTextContent('Showing 100 of 2000 items');
+    const november = within(screen.getByTestId('logbook-month-2026-11'));
+    expect(november.getByText('1925', { exact: true })).toBeVisible();
+    expect(november.getAllByTestId('engine-task-row')).toHaveLength(25);
+    const first = screen.getAllByTestId('engine-task-row')[0];
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Load more (1900 remaining)' }));
+    expectRows(newestFirst.slice(0, 200));
+    expect(screen.getAllByTestId('engine-task-row')[0]).toBe(first);
+    expect(screen.getByRole('status')).toHaveTextContent('Showing 200 of 2000 items');
+    await fireEvent.click(screen.getByRole('button', { name: 'Mark "Logged task 1850" incomplete' }));
+    expect(onToggleComplete).toHaveBeenCalledWith('log-1850');
+
+    const nextTasks = newestFirst.slice(1);
+    await view.rerender(seed([...nextTasks, hidden], archivedHeadings));
+    expectRows(nextTasks.slice(0, 200));
+    await fireEvent.click(screen.getByTestId('logbook-filter-completed'));
+    const completed = nextTasks.filter((task) => task.lifecycle.status === 'completed');
+    expectRows(completed.slice(0, 100));
+    expect(screen.getByRole('status')).toHaveTextContent('Showing 100 of 1000 items');
+    await fireEvent.click(screen.getByRole('button', { name: 'Load more (900 remaining)' }));
+    expectRows(completed.slice(0, 200));
+    await view.rerender({ filter: 'canceled' });
+    expectRows(nextTasks.filter((task) => task.lifecycle.status === 'canceled').slice(0, 100));
+    await view.rerender({ filter: 'completed' });
+    expectRows(completed.slice(0, 100));
+
+    const trashProps = seed([hidden]);
+    await view.rerender(trashProps);
+    expect(screen.getByTestId('logbook-empty')).toHaveTextContent('No completed items');
+    expectRows([]);
+
+    await view.rerender(seed(completed.slice(0, 1), archivedHeadings));
+    expectRows(completed.slice(0, 1));
+    view.unmount();
+    expect(rows.ids).toEqual([]);
+    const trash = render(TrashView, { props: trashProps, context });
+    expect(rows.ids).toEqual(['trashed']);
+    expect(mountedTaskIds(trash.container)).toEqual(rows.ids);
+  });
+
+  it('shares one Trash window across 2,000 tasks and headings without limiting Restore or Empty Trash', async () => {
+    const tasks = Array.from({ length: 2000 }, (_, i) => makeTask({
+      id: `trash-${i}`, title: `Trashed task ${i}`, trashed_at: i + 1,
+    }));
+    const headings = Array.from({ length: 120 }, (_, i) => ({
+      id: `heading-${i}`, title: `Trashed heading ${i}`, project_id: 'p-web', trashed_at: i + 1,
+    }));
+    const { seed, rows, context } = archiveFixture();
+    const onRestoreTask = vi.fn();
+    const onRestoreHeading = vi.fn();
+    const onEmptyTrash = vi.fn();
+    const view = render(TrashView, {
+      props: {
+        ...seed(tasks, headings),
+        onRestoreTask, onRestoreHeading, onEmptyTrash,
+        isTaskReadOnly: (task) => task.id === 'trash-0',
+        isHeadingReadOnly: (heading) => heading.id === 'heading-0',
+      },
+      context,
+    });
+    const taskIds = tasks.map((task) => task.id).reverse();
+    const headingIds = headings.map((heading) => heading.id).reverse();
+    const mountedHeadingIds = () => within(screen.getByTestId('trash-heading-list')).getAllByRole('listitem')
+      .map((row) => row.dataset.testid?.replace('trashed-heading-', ''));
+
+    expect(screen.getByRole('status')).toHaveTextContent('Showing 100 of 2120 items');
+    expect(screen.getByRole('heading', { name: 'Headings (120)' })).toBeInTheDocument();
+    expect(mountedHeadingIds()).toEqual(headingIds.slice(0, 100));
+    expect(mountedTaskIds(view.container)).toEqual([]);
+    expect(rows.ids).toEqual([]);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Load more (2020 remaining)' }));
+    expect(screen.getByRole('status')).toHaveTextContent('Showing 200 of 2120 items');
+    expect(screen.getByRole('heading', { name: 'Tasks (2000)' })).toBeInTheDocument();
+    expect(mountedHeadingIds()).toEqual(headingIds);
+    expect(mountedTaskIds(view.container)).toEqual(taskIds.slice(0, 80));
+    expect(rows.ids).toEqual(mountedTaskIds(view.container));
+    await fireEvent.click(screen.getByTestId('restore-task-trash-1999'));
+    await fireEvent.click(screen.getByTestId('restore-heading-heading-19'));
+    expect(onRestoreTask).toHaveBeenCalledWith('trash-1999');
+    expect(onRestoreHeading).toHaveBeenCalledWith('heading-19');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Empty Trash (2118)' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete Permanently' }));
+    expect(onEmptyTrash).toHaveBeenCalledWith(taskIds.slice(0, -1), headingIds.slice(0, -1));
+
+    await view.rerender(seed(tasks.slice(-82, -1), headings));
+    expect(rows.ids).toEqual(taskIds.slice(1, 81));
+    expect(rows.ids).toEqual(mountedTaskIds(view.container));
+    await fireEvent.click(screen.getByRole('button', { name: 'Load more (1 remaining)' }));
+    expect(rows.ids).toEqual(taskIds.slice(1, 82));
+    expect(rows.ids).toEqual(mountedTaskIds(view.container));
+    expect(screen.getByRole('status')).toHaveTextContent('Showing 201 of 201 items');
+    expect(screen.queryByRole('button', { name: /Load more/ })).not.toBeInTheDocument();
+
+    await view.rerender(seed([]));
+    expect(screen.getByTestId('trash-empty')).toBeInTheDocument();
+    expect(rows.ids).toEqual([]);
   });
 });
 

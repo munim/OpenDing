@@ -14,6 +14,8 @@
   } from './model';
   import TaskRow from './TaskRow.svelte';
 
+  const PAGE_SIZE = 100;
+
   interface Props {
     tasks: readonly Task[];
     plans: readonly UserTaskPlan[];
@@ -52,6 +54,7 @@
 
   let confirmingEmpty = $state(false);
   let busy = $state(false);
+  let limit = $state(PAGE_SIZE);
 
   const planByTask = $derived(buildPlanMap(plans, userId));
   const projectById = $derived(new Map(projects.map((p) => [p.id, p])));
@@ -70,7 +73,11 @@
       .sort((a, b) => (b.trashed_at ?? 0) - (a.trashed_at ?? 0)),
   );
 
-  registerVisibleTaskSections(() => [trashedTasks]);
+  // Headings precede tasks in Trash and share the same row budget.
+  const visibleHeadings = $derived(trashedHeadings.slice(0, limit));
+  const visibleTasks = $derived(trashedTasks.slice(0, limit - visibleHeadings.length));
+  const visibleCount = $derived(visibleHeadings.length + visibleTasks.length);
+  registerVisibleTaskSections(() => [visibleTasks]);
 
   const totalTrashedCount = $derived(trashedTasks.length + trashedHeadings.length);
   const editableTrashedTasks = $derived(
@@ -132,6 +139,9 @@
       </h1>
     </div>
     <p class="head-sub">Restore items or permanently empty Trash.</p>
+    {#if totalTrashedCount > 0}
+      <p class="archive-count" role="status">Showing {visibleCount} of {totalTrashedCount} items</p>
+    {/if}
   </header>
 
   {#if totalTrashedCount > 0}
@@ -190,13 +200,13 @@
       {/if}
     </div>
 
-    {#if trashedHeadings.length > 0}
+    {#if visibleHeadings.length > 0}
       <div class="trash-group" data-testid="trash-headings-section">
         {#if trashedTasks.length > 0}
-          <h2 class="trash-group-title">Headings</h2>
+          <h2 class="trash-group-title">Headings ({trashedHeadings.length})</h2>
         {/if}
         <ul class="spine-list trash-heading-list" data-testid="trash-heading-list">
-          {#each trashedHeadings as heading (heading.id)}
+          {#each visibleHeadings as heading (heading.id)}
             {@const parentProject = projectById.get(heading.project_id)}
             {@const headingReadOnly = isHeadingReadOnly?.(heading) ?? false}
             {@const headingRestoreDisabled = Boolean(parentProject?.trashed_at) || headingReadOnly}
@@ -265,13 +275,13 @@
       </div>
     {/if}
 
-    {#if trashedTasks.length > 0}
+    {#if visibleTasks.length > 0}
       <div class="trash-group" data-testid="trash-tasks-section">
         {#if trashedHeadings.length > 0}
-          <h2 class="trash-group-title">Tasks</h2>
+          <h2 class="trash-group-title">Tasks ({trashedTasks.length})</h2>
         {/if}
         <ul class="spine-list" data-testid="trash-task-list">
-          {#each trashedTasks as task (task.id)}
+          {#each visibleTasks as task (task.id)}
             {@const ctx = buildContext(task)}
             {#if taskRow}
               {@render taskRow(ctx)}
@@ -311,6 +321,11 @@
         </ul>
       </div>
     {/if}
+    {#if visibleCount < totalTrashedCount}
+      <button type="button" class="meta-pill load-more" onclick={() => (limit += PAGE_SIZE)}>
+        Load more ({totalTrashedCount - visibleCount} remaining)
+      </button>
+    {/if}
   {:else}
     <div class="empty-state" data-testid="trash-empty">
       Trash is empty.
@@ -323,6 +338,16 @@
     display: inline-flex;
     align-items: center;
     color: var(--muted);
+  }
+
+  .archive-count {
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .load-more {
+    margin-top: 12px;
   }
 
   .trash-controls {
