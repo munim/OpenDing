@@ -4,6 +4,7 @@ import {
   type OpEnvelope,
   type RejectedOpRecord,
 } from './types';
+import { TabCoordinator } from './tabCoordinator';
 
 export const DEFAULT_SYNC_DB_NAME = 'opending_sync_v1';
 const SYNC_DB_VERSION = 1;
@@ -28,8 +29,8 @@ export interface SyncOutboxOptions {
 interface OutboxBackend {
   init(): Promise<void>;
   getMeta<T>(key: string): Promise<T | undefined>;
-  setMeta(key: string, value: unknown): Promise<void>;
-  putOps(ops: OpEnvelope[]): Promise<void>;
+  updateMeta<T>(key: string, update: (value: T | undefined) => T): Promise<T>;
+  enqueueOps(inputs: readonly EnqueueOpInput[]): Promise<OpEnvelope[]>;
   getAllOps(): Promise<OpEnvelope[]>;
   deleteByOpIds(opIds: readonly string[]): Promise<number>;
   clearOps(): Promise<void>;
@@ -45,6 +46,14 @@ function defaultGenerateUuid(): string {
     const v = c === 'x' ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
+}
+
+function createEnvelopes(inputs: readonly EnqueueOpInput[], lastSeq: number): OpEnvelope[] {
+  return inputs.map((input, index) => ({
+    ...input,
+    protocol_version: PROTOCOL_VERSION,
+    client_seq: lastSeq + index + 1,
+  }));
 }
 
 class IndexedDbOutboxBackend implements OutboxBackend {
@@ -119,29 +128,53 @@ class IndexedDbOutboxBackend implements OutboxBackend {
     });
   }
 
-  async setMeta(key: string, value: unknown): Promise<void> {
+  async updateMeta<T>(key: string, update: (value: T | undefined) => T): Promise<T> {
     const db = await this.open();
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       const tx = db.transaction([STORE_META], 'readwrite');
-      tx.oncomplete = () => resolve();
+      const meta = tx.objectStore(STORE_META);
+      let value: T;
+      tx.oncomplete = () => resolve(value);
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error ?? new Error('Sync meta write aborted'));
-      tx.objectStore(STORE_META).put({ key, value });
+      const req = meta.get(key) as IDBRequest<{ value: T } | undefined>;
+      req.onsuccess = () => {
+        try {
+          value = update(req.result?.value);
+          meta.put({ key, value });
+        } catch (err) {
+          reject(err);
+          tx.abort();
+        }
+      };
     });
   }
 
-  async putOps(ops: OpEnvelope[]): Promise<void> {
-    if (ops.length === 0) return;
+  async enqueueOps(inputs: readonly EnqueueOpInput[]): Promise<OpEnvelope[]> {
     const db = await this.open();
-    return new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_OUTBOX], 'readwrite');
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error ?? new Error('Sync outbox write aborted'));
+    return new Promise((resolve, reject) => {
+      // IndexedDB serializes overlapping read/write transactions across connections.
+      // Allocate the sequence and add the rows together (never overwrite a sibling's row).
+      const tx = db.transaction([STORE_OUTBOX, STORE_META], 'readwrite');
       const store = tx.objectStore(STORE_OUTBOX);
-      for (const op of ops) {
-        store.put(op);
-      }
+      const meta = tx.objectStore(STORE_META);
+      let envelopes: OpEnvelope[] = [];
+      tx.oncomplete = () => resolve(envelopes);
+      tx.onerror = (event) => reject((event.target as IDBRequest).error ?? tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('Sync outbox write aborted'));
+      const seq = meta.get(META_LAST_CLIENT_SEQ) as IDBRequest<{ value: number } | undefined>;
+      const newest = store.openKeyCursor(null, 'prev');
+      newest.onsuccess = () => {
+        const lastSeq = Math.max(seq.result?.value ?? 0, Number(newest.result?.key ?? 0));
+        envelopes = createEnvelopes(inputs, lastSeq);
+        try {
+          for (const op of envelopes) store.add(op);
+          meta.put({ key: META_LAST_CLIENT_SEQ, value: lastSeq + envelopes.length });
+        } catch (err) {
+          reject(err);
+          tx.abort();
+        }
+      };
     });
   }
 
@@ -206,96 +239,87 @@ class IndexedDbOutboxBackend implements OutboxBackend {
   }
 }
 
+interface FallbackState {
+  meta: Record<string, unknown>;
+  ops: OpEnvelope[];
+}
+
 class StorageFallbackOutboxBackend implements OutboxBackend {
   private readonly prefix: string;
-  private readonly storage: Storage | null;
-  private readonly memMeta = new Map<string, unknown>();
-  private memOps: OpEnvelope[] = [];
+  private readonly coordinator: TabCoordinator;
+  private state: FallbackState = { meta: {}, ops: [] };
 
-  constructor(dbName: string, storage: Storage | null) {
+  constructor(dbName: string, private readonly storage: Storage | null) {
     this.prefix = `opending_sync_fb:${dbName}:`;
-    this.storage = storage;
+    this.coordinator = new TabCoordinator(dbName);
   }
 
   async init(): Promise<void> {
-    if (!this.storage) return;
-    try {
-      const rawOps = this.storage.getItem(`${this.prefix}ops`);
-      if (rawOps) {
-        const parsed = JSON.parse(rawOps) as OpEnvelope[];
-        if (Array.isArray(parsed)) {
-          this.memOps = parsed.sort((a, b) => a.client_seq - b.client_seq);
-        }
-      }
-      const rawMeta = this.storage.getItem(`${this.prefix}meta`);
-      if (rawMeta) {
-        const parsed = JSON.parse(rawMeta) as Record<string, unknown>;
-        for (const [k, v] of Object.entries(parsed)) {
-          this.memMeta.set(k, v);
-        }
-      }
-    } catch {
-      // Ignore corrupt fallback data
-    }
+    // No database connection to open.
   }
 
-  private persistOps(): void {
-    if (!this.storage) return;
-    try {
-      this.storage.setItem(`${this.prefix}ops`, JSON.stringify(this.memOps));
-    } catch {
-      // Ignore storage quota or private mode failures
-    }
+  private read(): FallbackState {
+    if (!this.storage) return { meta: { ...this.state.meta }, ops: [...this.state.ops] };
+    const raw = this.storage.getItem(`${this.prefix}state`);
+    if (raw) return JSON.parse(raw) as FallbackState;
+    const ops = JSON.parse(this.storage.getItem(`${this.prefix}ops`) ?? '[]') as OpEnvelope[];
+    const meta = JSON.parse(this.storage.getItem(`${this.prefix}meta`) ?? '{}') as FallbackState['meta'];
+    return { ops: ops.sort((a, b) => a.client_seq - b.client_seq), meta };
   }
 
-  private persistMeta(): void {
-    if (!this.storage) return;
-    try {
-      const obj = Object.fromEntries(this.memMeta.entries());
-      this.storage.setItem(`${this.prefix}meta`, JSON.stringify(obj));
-    } catch {
-      // Ignore storage quota or private mode failures
-    }
+  private write<T>(update: (state: FallbackState) => T): Promise<T> {
+    return this.coordinator.withLock('outbox-fallback', async () => {
+      const state = this.read();
+      const result = update(state);
+      // Keep rows and sequence in one persisted value in the legacy fallback too.
+      this.storage?.setItem(`${this.prefix}state`, JSON.stringify(state));
+      this.state = state;
+      return result;
+    });
   }
 
   async getMeta<T>(key: string): Promise<T | undefined> {
-    return this.memMeta.get(key) as T | undefined;
+    return this.read().meta[key] as T | undefined;
   }
 
-  async setMeta(key: string, value: unknown): Promise<void> {
-    this.memMeta.set(key, value);
-    this.persistMeta();
+  updateMeta<T>(key: string, update: (value: T | undefined) => T): Promise<T> {
+    return this.write((state) => {
+      const value = update(state.meta[key] as T | undefined);
+      state.meta[key] = value;
+      return value;
+    });
   }
 
-  async putOps(ops: OpEnvelope[]): Promise<void> {
-    if (ops.length === 0) return;
-    const bySeq = new Map<number, OpEnvelope>(this.memOps.map((op) => [op.client_seq, op]));
-    for (const op of ops) {
-      bySeq.set(op.client_seq, op);
-    }
-    this.memOps = Array.from(bySeq.values()).sort((a, b) => a.client_seq - b.client_seq);
-    this.persistOps();
+  enqueueOps(inputs: readonly EnqueueOpInput[]): Promise<OpEnvelope[]> {
+    return this.write((state) => {
+      const lastSeq = Math.max(Number(state.meta[META_LAST_CLIENT_SEQ] ?? 0), state.ops.at(-1)?.client_seq ?? 0);
+      const envelopes = createEnvelopes(inputs, lastSeq);
+      const ids = new Set(state.ops.map((op) => op.op_id));
+      for (const op of envelopes) {
+        if (ids.has(op.op_id)) throw new Error('Duplicate sync outbox op_id');
+        ids.add(op.op_id);
+      }
+      state.ops.push(...envelopes);
+      state.meta[META_LAST_CLIENT_SEQ] = lastSeq + envelopes.length;
+      return envelopes;
+    });
   }
 
   async getAllOps(): Promise<OpEnvelope[]> {
-    return this.memOps.map((op) => ({ ...op }));
+    return this.read().ops.map((op) => ({ ...op }));
   }
 
-  async deleteByOpIds(opIds: readonly string[]): Promise<number> {
-    if (opIds.length === 0) return 0;
+  deleteByOpIds(opIds: readonly string[]): Promise<number> {
     const idSet = new Set(opIds);
-    const before = this.memOps.length;
-    this.memOps = this.memOps.filter((op) => !idSet.has(op.op_id));
-    const removed = before - this.memOps.length;
-    if (removed > 0) {
-      this.persistOps();
-    }
-    return removed;
+    return this.write((state) => {
+      const before = state.ops.length;
+      state.ops = state.ops.filter((op) => !idSet.has(op.op_id));
+      return before - state.ops.length;
+    });
   }
 
-  async clearOps(): Promise<void> {
-    this.memOps = [];
-    this.persistOps();
+  clearOps(): Promise<void> {
+    return this.write((state) => { state.ops = []; });
   }
 
   close(): void {
@@ -334,11 +358,10 @@ export class SyncOutbox {
   private readonly generateId: () => string;
 
   private initialized = false;
-  private initPromise: Promise<void> | null = null;
-  private writeQueue: Promise<unknown> = Promise.resolve();
+  private closed = false;
+  private operationQueue: Promise<void> = Promise.resolve();
 
   private deviceId = '';
-  private lastClientSeq = 0;
   private serverCursor = 0;
   private lastSyncedAt: number | null = null;
   private rejectedOps: RejectedOpRecord[] = [];
@@ -354,51 +377,58 @@ export class SyncOutbox {
       : new StorageFallbackOutboxBackend(this.dbName, this.fallbackStorage);
   }
 
+  /** Explicit initialization can reopen a closed outbox, after its queued close. */
   init(): Promise<void> {
-    if (this.initialized) return Promise.resolve();
-    if (this.initPromise) return this.initPromise;
-
-    this.initPromise = (async () => {
-      try {
-        await this.backend.init();
-      } catch {
-        // Gracefully degrade to localStorage/in-memory if IndexedDB is blocked.
-        this.backend = new StorageFallbackOutboxBackend(this.dbName, this.fallbackStorage);
-        await this.backend.init();
-      }
-
-      const storedDevice = await this.backend.getMeta<string>(META_DEVICE_ID);
-      if (storedDevice && storedDevice.trim().length > 0) {
-        this.deviceId = storedDevice;
-      } else {
-        this.deviceId = this.generateId();
-        await this.backend.setMeta(META_DEVICE_ID, this.deviceId);
-      }
-
-      const storedSeq = await this.backend.getMeta<number>(META_LAST_CLIENT_SEQ);
-      const existingOps = await this.backend.getAllOps();
-      const maxOpSeq = existingOps.reduce((max, op) => Math.max(max, op.client_seq), 0);
-      this.lastClientSeq = Math.max(typeof storedSeq === 'number' ? storedSeq : 0, maxOpSeq);
-
-      const storedCursor = await this.backend.getMeta<number>(META_SERVER_CURSOR);
-      this.serverCursor = typeof storedCursor === 'number' && storedCursor >= 0 ? storedCursor : 0;
-
-      const storedSyncedAt = await this.backend.getMeta<number | null>(META_LAST_SYNCED_AT);
-      this.lastSyncedAt = typeof storedSyncedAt === 'number' ? storedSyncedAt : null;
-
-      const storedRejected = await this.backend.getMeta<RejectedOpRecord[]>(META_REJECTED_OPS);
-      this.rejectedOps = Array.isArray(storedRejected) ? storedRejected : [];
-
-      this.initialized = true;
-      this.initPromise = null;
-    })();
-
-    return this.initPromise;
+    this.closed = false;
+    return this.run(async () => {});
   }
 
-  private enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.writeQueue.then(fn, fn);
-    this.writeQueue = next.then(
+  private async initializeBackend(): Promise<void> {
+    if (this.initialized) return;
+    try {
+      await this.backend.init();
+    } catch {
+      // Gracefully degrade to localStorage/in-memory if IndexedDB is blocked.
+      this.backend = new StorageFallbackOutboxBackend(this.dbName, this.fallbackStorage);
+      await this.backend.init();
+    }
+
+    this.deviceId = await this.backend.updateMeta<string>(META_DEVICE_ID, (stored) =>
+      stored?.trim() ? stored : this.generateId(),
+    );
+    await this.readSyncMetadata();
+    this.initialized = true;
+  }
+
+  private async readSyncMetadata(): Promise<void> {
+    const [cursor, syncedAt, rejected] = await Promise.all([
+      this.backend.getMeta<number>(META_SERVER_CURSOR),
+      this.backend.getMeta<number | null>(META_LAST_SYNCED_AT),
+      this.backend.getMeta<RejectedOpRecord[]>(META_REJECTED_OPS),
+    ]);
+    this.serverCursor = typeof cursor === 'number' && cursor >= 0 ? cursor : 0;
+    this.lastSyncedAt = typeof syncedAt === 'number' ? syncedAt : null;
+    this.rejectedOps = Array.isArray(rejected) ? rejected : [];
+  }
+
+  refresh(): Promise<number> {
+    return this.run(async () => {
+      await this.readSyncMetadata();
+      return (await this.backend.getAllOps()).length;
+    });
+  }
+
+  private run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(new Error('Sync outbox is closed'));
+    return this.enqueueOperation(async () => {
+      await this.initializeBackend();
+      return fn();
+    });
+  }
+
+  private enqueueOperation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.operationQueue.then(fn);
+    this.operationQueue = next.then(
       () => undefined,
       () => undefined,
     );
@@ -421,47 +451,41 @@ export class SyncOutbox {
     return [...this.rejectedOps];
   }
 
-  async setCursor(cursor: number): Promise<void> {
-    await this.init();
-    return this.enqueueWrite(async () => {
+  setCursor(cursor: number, replace = false): Promise<void> {
+    return this.run(async () => {
       const next = Math.max(0, Math.floor(cursor));
-      this.serverCursor = next;
-      await this.backend.setMeta(META_SERVER_CURSOR, next);
+      this.serverCursor = await this.backend.updateMeta<number>(META_SERVER_CURSOR, (value) =>
+        replace ? next : Math.max(value ?? 0, next),
+      );
     });
   }
 
-  async setLastSyncedAt(timestampMs: number | null): Promise<void> {
-    await this.init();
-    return this.enqueueWrite(async () => {
-      this.lastSyncedAt = timestampMs;
-      await this.backend.setMeta(META_LAST_SYNCED_AT, timestampMs);
+  setLastSyncedAt(timestampMs: number | null): Promise<void> {
+    return this.run(async () => {
+      this.lastSyncedAt = await this.backend.updateMeta<number | null>(META_LAST_SYNCED_AT, (value) =>
+        timestampMs === null ? null : Math.max(value ?? 0, timestampMs),
+      );
     });
   }
 
-  async addRejectedOps(records: readonly RejectedOpRecord[]): Promise<RejectedOpRecord[]> {
-    await this.init();
-    if (records.length === 0) return this.getRejectedOps();
-    return this.enqueueWrite(async () => {
-      const existingIds = new Set(this.rejectedOps.map((r) => r.opId));
-      const merged = [...this.rejectedOps];
-      for (const rec of records) {
-        if (!existingIds.has(rec.opId)) {
-          existingIds.add(rec.opId);
-          merged.push(rec);
+  addRejectedOps(records: readonly RejectedOpRecord[]): Promise<RejectedOpRecord[]> {
+    return this.run(async () => {
+      if (records.length === 0) return this.getRejectedOps();
+      this.rejectedOps = await this.backend.updateMeta<RejectedOpRecord[]>(META_REJECTED_OPS, (stored) => {
+        const merged = new Map((stored ?? []).map((r) => [r.opId, r]));
+        for (const rec of records) {
+          if (!merged.has(rec.opId)) merged.set(rec.opId, rec);
         }
-      }
-      // Keep the most recent 100 rejected diagnostics.
-      this.rejectedOps = merged.slice(-100);
-      await this.backend.setMeta(META_REJECTED_OPS, this.rejectedOps);
+        // Keep the most recent 100 rejected diagnostics.
+        return [...merged.values()].slice(-100);
+      });
       return [...this.rejectedOps];
     });
   }
 
-  async clearRejectedOps(): Promise<void> {
-    await this.init();
-    return this.enqueueWrite(async () => {
-      this.rejectedOps = [];
-      await this.backend.setMeta(META_REJECTED_OPS, []);
+  clearRejectedOps(): Promise<void> {
+    return this.run(async () => {
+      this.rejectedOps = await this.backend.updateMeta<RejectedOpRecord[]>(META_REJECTED_OPS, () => []);
     });
   }
 
@@ -470,62 +494,39 @@ export class SyncOutbox {
     return created;
   }
 
-  async enqueueBatch(inputs: readonly EnqueueOpInput[]): Promise<OpEnvelope[]> {
-    await this.init();
-    if (inputs.length === 0) return [];
-
-    return this.enqueueWrite(async () => {
-      const envelopes: OpEnvelope[] = [];
-      for (const input of inputs) {
-        this.lastClientSeq += 1;
-        envelopes.push({
-          protocol_version: PROTOCOL_VERSION,
-          op_id: input.op_id,
-          actor_id: input.actor_id,
-          actor_type: input.actor_type,
-          timestamp_ms: input.timestamp_ms,
-          client_seq: this.lastClientSeq,
-          action: input.action,
-        });
-      }
-      await this.backend.putOps(envelopes);
-      await this.backend.setMeta(META_LAST_CLIENT_SEQ, this.lastClientSeq);
-      return envelopes;
-    });
+  enqueueBatch(inputs: readonly EnqueueOpInput[]): Promise<OpEnvelope[]> {
+    return this.run(async () => inputs.length === 0 ? [] : this.backend.enqueueOps(inputs));
   }
 
   async peekBatch(limit: number = MAX_CLIENT_PUSH_BATCH): Promise<OpEnvelope[]> {
-    await this.init();
-    const all = await this.backend.getAllOps();
+    const all = await this.getAll();
     const safeLimit = Math.max(1, Math.min(limit, MAX_CLIENT_PUSH_BATCH));
     return all.slice(0, safeLimit);
   }
 
-  async getAll(): Promise<OpEnvelope[]> {
-    await this.init();
-    return this.backend.getAllOps();
+  getAll(): Promise<OpEnvelope[]> {
+    return this.run(() => this.backend.getAllOps());
   }
 
   async count(): Promise<number> {
-    await this.init();
-    const all = await this.backend.getAllOps();
-    return all.length;
+    return (await this.getAll()).length;
   }
 
-  async removeByOpIds(opIds: readonly string[]): Promise<number> {
-    await this.init();
-    if (opIds.length === 0) return 0;
-    return this.enqueueWrite(() => this.backend.deleteByOpIds(opIds));
+  removeByOpIds(opIds: readonly string[]): Promise<number> {
+    return this.run(() => this.backend.deleteByOpIds(opIds));
   }
 
-  async clearPending(): Promise<void> {
-    await this.init();
-    return this.enqueueWrite(() => this.backend.clearOps());
+  clearPending(): Promise<void> {
+    return this.run(() => this.backend.clearOps());
   }
 
-  close(): void {
-    this.backend.close();
-    this.initialized = false;
-    this.initPromise = null;
+  close(): Promise<void> {
+    if (this.closed) return this.operationQueue;
+    this.closed = true;
+    // Include pending init and reads as well as writes so none can reopen the backend.
+    return this.enqueueOperation(async () => {
+      this.initialized = false;
+      this.backend.close();
+    });
   }
 }

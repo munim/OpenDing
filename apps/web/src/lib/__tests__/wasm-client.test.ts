@@ -6,7 +6,10 @@ import {
   isTauriRuntime,
   TauriEngineClient,
   WasmEngineClient,
+  type DispatchResult,
+  type DomainAction,
   type EngineEvent,
+  type Snapshot,
   type WasmEngineInstance,
   type WasmRuntimeAdapter,
 } from '../engine';
@@ -17,7 +20,10 @@ import {
 } from '../storage/indexeddb';
 import { SyncOutbox } from '../sync/outbox';
 import { SyncRuntime } from '../sync/runtime.svelte';
+import { installTabApis } from '../sync/__tests__/tabCoordinator.fixtures';
+import { PROTOCOL_VERSION, type PullResponse, type PushRequest, type PushResponse } from '../sync/types';
 import { dispatchCreateHeading, dispatchRenameHeading, dispatchArchiveHeading } from '../../features/projects/actions';
+import { wrapEngineWithQuotaMonitor } from '../../features/pwa/pwaStore.svelte';
 
 let realWasmRuntime: WasmRuntimeAdapter;
 
@@ -57,6 +63,272 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+const SHARED_TASK = '01936c8a-0000-7000-8000-000000008001';
+
+function createTabTask(title: string, taskId = SHARED_TASK): DomainAction {
+  return {
+    type: 'create_task', task_id: taskId, title, notes: '', processing: 'inbox',
+    parent: null, deadline: null, effort_minutes: null, assignee_id: null, source_url: null, tag_ids: [],
+  };
+}
+
+function editTabTask(title: string | null, notes: string | null, taskId = SHARED_TASK): DomainAction {
+  return { type: 'update_task_content', task_id: taskId, title, notes, assignee_id: 'unchanged', source_url: 'unchanged' };
+}
+
+function browserTab(indexedDB: IDBFactory, dbName: string) {
+  const storage = new IndexedDbStorage({ indexedDB, dbName });
+  return { storage, client: new WasmEngineClient({ storage, wasmRuntime: realWasmRuntime }) };
+}
+
+async function exportSnapshot(client: WasmEngineClient): Promise<Snapshot> {
+  return JSON.parse(await client.exportJson()) as Snapshot;
+}
+
+describe('browser tabs with shared IndexedDB', () => {
+  it('converges offline across concurrent edits and an overlapping import without touching another database', async () => {
+    const apis = installTabApis();
+    const indexedDB = new IDBFactory();
+    const { client: a, storage } = browserTab(indexedDB, 'local');
+    const { client: b } = browserTab(indexedDB, 'local');
+    const { client: other } = browserTab(indexedDB, 'other');
+    const releaseImport = deferred<void>();
+    try {
+      await Promise.all([a.init(), b.init(), other.init()]);
+      expect(a.getUserId()).toBe(b.getUserId());
+      const aEvents = vi.fn();
+      const bEvents = vi.fn();
+      const otherEvents = vi.fn();
+      a.subscribe(aEvents);
+      b.subscribe(bEvents);
+      other.subscribe(otherEvents);
+      await a.dispatch(createTabTask('Original'));
+      await expect.poll(async () => (await exportSnapshot(b)).tasks[0]?.title).toBe('Original');
+      expect(aEvents.mock.calls.map(([event]) => event.type)).toEqual(['mutation_committed']);
+      expect(bEvents).toHaveBeenCalledOnce();
+
+      await Promise.all([
+        a.dispatch(editTabTask('Edited title', null)),
+        b.dispatch(editTabTask(null, 'Edited notes')),
+      ]);
+      await expect.poll(async () => (await exportSnapshot(a)).tasks[0]).toMatchObject({ title: 'Edited title', notes: 'Edited notes' });
+      expect((await storage.loadSnapshot()).tasks[0]).toMatchObject({ title: 'Edited title', notes: 'Edited notes' });
+
+      const payload = await storage.loadSnapshot();
+      const importedTask = '01936c8a-0000-7000-8000-000000008002';
+      payload.tasks[0] = { ...payload.tasks[0], id: importedTask, title: 'Imported' };
+      const importStarted = deferred<void>();
+      const replaceSnapshot = storage.replaceSnapshot.bind(storage);
+      vi.spyOn(storage, 'replaceSnapshot').mockImplementationOnce(async (...args) => {
+        importStarted.resolve();
+        await releaseImport.promise;
+        await replaceSnapshot(...args);
+      });
+      const importing = a.importJson(JSON.stringify(payload));
+      await importStarted.promise;
+      const overlappingEdit = b.dispatch(editTabTask(null, 'After import', importedTask));
+      releaseImport.resolve();
+      await Promise.all([importing, overlappingEdit]);
+      await expect.poll(async () => (await exportSnapshot(a)).tasks).toMatchObject([{ id: importedTask, notes: 'After import' }]);
+      expect((await exportSnapshot(b)).tasks).toMatchObject([{ id: importedTask, notes: 'After import' }]);
+      expect((await exportSnapshot(other)).tasks).toEqual([]);
+      expect(otherEvents).not.toHaveBeenCalled();
+    } finally {
+      releaseImport.resolve();
+      await Promise.all([a.close(), b.close(), other.close()]);
+      apis.restore();
+    }
+    expect(apis.channels.size).toBe(0);
+  });
+
+  it('retries a genuinely stale edit with neither BroadcastChannel nor Web Locks', async () => {
+    const apis = installTabApis({ broadcast: false, locks: false });
+    const indexedDB = new IDBFactory();
+    const { client: a, storage: storageA } = browserTab(indexedDB, 'fallback');
+    const storageB = new IndexedDbStorage({ indexedDB, dbName: 'fallback' });
+    try {
+      await a.init();
+      await a.dispatch(createTabTask('Original'));
+      const commit = storageA.commitMutation.bind(storageA);
+      const writes = vi.spyOn(storageA, 'commitMutation').mockImplementationOnce(async (...args) => {
+        // A tab in another JS realm does not share the fallback mutex.
+        const { snapshot, revision } = await storageB.loadSnapshotState();
+        const sibling = await realWasmRuntime.createEngine(JSON.stringify(snapshot));
+        try {
+          const result = sibling.apply_action(JSON.stringify({
+            action: editTabTask(null, 'Notes B'),
+            meta: { op_id: '01936c8a-0000-7000-8000-000000008002', actor_id: a.getUserId(), actor_type: 'human', timestamp_ms: Date.now() },
+            capabilities: { allow_permanent_purge: false },
+            today: '2026-11-28',
+          })) as DispatchResult;
+          await storageB.commitMutation({ op: result.op, deltas: result.entity_deltas }, revision);
+        } finally {
+          sibling.free?.();
+        }
+        return commit(...args);
+      });
+      await a.dispatch(editTabTask('Title A', null));
+      expect(writes).toHaveBeenCalledTimes(2);
+      expect((await storageA.loadSnapshot()).tasks).toMatchObject([{ title: 'Title A', notes: 'Notes B' }]);
+      expect(await storageB.listOutbox()).toHaveLength(3);
+    } finally {
+      storageB.close();
+      await a.close();
+      apis.restore();
+    }
+  });
+
+  it('retries scope eviction against a concurrent durable snapshot, preserving unrelated edits', async () => {
+    const apis = installTabApis({ broadcast: false, locks: false });
+    const indexedDB = new IDBFactory();
+    const { client, storage } = browserTab(indexedDB, 'eviction');
+    const sibling = new IndexedDbStorage({ indexedDB, dbName: storage.dbName });
+    const outbox = new SyncOutbox({ indexedDB, dbName: 'eviction-sync' });
+    const areaId = '01936c8a-0000-7000-8000-000000008004';
+    let online = false;
+    const runtime = new SyncRuntime({
+      outbox,
+      isOnline: () => online,
+      WebSocket: null,
+      EventSource: null,
+      fetch: async () => Response.json({
+        protocol_version: PROTOCOL_VERSION, ops: [],
+        revoked_scopes: [{ resource_type: 'area', resource_id: areaId }],
+        next_seq: 6, next_cursor: 6, latest_seq: 6, has_more: false, server_time_ms: 100,
+      }),
+    });
+    const engine = runtime.wrapEngine(wrapEngineWithQuotaMonitor(client));
+    try {
+      await engine.init();
+      await engine.dispatch(createTabTask('Original'));
+      await engine.dispatch({ type: 'create_area', area_id: areaId, name: 'Revoked', tag_ids: [] });
+      await outbox.setCursor(5);
+      await runtime.configureRemote({ baseUrl: 'https://sync.example.test' });
+      const replace = storage.replaceSnapshot.bind(storage);
+      const writes = vi.spyOn(storage, 'replaceSnapshot').mockImplementationOnce(async (...args) => {
+        const { snapshot, revision } = await sibling.loadSnapshotState();
+        snapshot.tasks[0].notes = 'Saved in a sibling during eviction';
+        await sibling.replaceSnapshot(snapshot, revision);
+        return replace(...args);
+      });
+      online = true;
+      await runtime.triggerSync();
+      expect(writes).toHaveBeenCalledTimes(2);
+      expect(runtime.getSyncStatus()).toMatchObject({ cursor: 6, state: { kind: 'synced' } });
+      expect(await sibling.loadSnapshot()).toMatchObject({
+        areas: [], tasks: [{ id: SHARED_TASK, notes: 'Saved in a sibling during eviction' }],
+      });
+    } finally {
+      sibling.close();
+      await engine.close();
+      apis.restore();
+    }
+  });
+
+  it('does not refresh or emit into a closed engine after a delayed sibling reload', async () => {
+    const apis = installTabApis();
+    const indexedDB = new IDBFactory();
+    const { client: a } = browserTab(indexedDB, 'closing');
+    const { client: b, storage } = browserTab(indexedDB, 'closing');
+    const readStarted = deferred<void>();
+    const release = deferred<void>();
+    try {
+      await Promise.all([a.init(), b.init()]);
+      const read = storage.loadSnapshotState.bind(storage);
+      vi.spyOn(storage, 'loadSnapshotState').mockImplementationOnce(async (knownRevision) => {
+        const result = await read(knownRevision);
+        readStarted.resolve();
+        await release.promise;
+        return result;
+      });
+      const beforeClose = vi.fn();
+      b.subscribe(beforeClose);
+      await a.dispatch(createTabTask('While closing'));
+      await readStarted.promise;
+      const close = b.close();
+      const afterClose = vi.fn();
+      b.subscribe(afterClose);
+      const reopen = b.init();
+      release.resolve();
+      await Promise.all([close, reopen]);
+      expect(beforeClose).not.toHaveBeenCalled();
+      expect(afterClose.mock.calls.map(([event]) => event.type)).toEqual(['initialized']);
+      expect((await exportSnapshot(b)).tasks[0]?.title).toBe('While closing');
+    } finally {
+      release.resolve();
+      await Promise.all([a.close(), b.close()]);
+      apis.restore();
+    }
+    expect(apis.channels.size).toBe(0);
+  });
+
+  it('pushes distinct sibling operations once and reconciles the durable cursor before the next tab syncs', async () => {
+    const apis = installTabApis();
+    const indexedDB = new IDBFactory();
+    const pushStarted = deferred<void>();
+    const finishPush = deferred<void>();
+    const batches: PushRequest[] = [];
+    const pulls: URL[] = [];
+    let online = false;
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/push')) {
+        const batch = JSON.parse(String(init?.body)) as PushRequest;
+        batches.push(batch);
+        pushStarted.resolve();
+        await finishPush.promise;
+        return Response.json({
+          protocol_version: PROTOCOL_VERSION, accepted_op_ids: batch.ops.map((op) => op.op_id),
+          duplicate_op_ids: [], rejected: [], acks: [], latest_seq: 9, server_cursor: 9, server_time_ms: 100,
+        } satisfies PushResponse);
+      }
+      if (url.pathname.endsWith('/pull')) {
+        pulls.push(url);
+        return Response.json({
+          protocol_version: PROTOCOL_VERSION, ops: [], revoked_scopes: [], next_seq: 9,
+          next_cursor: 9, latest_seq: 9, has_more: false, server_time_ms: 100,
+        } satisfies PullResponse);
+      }
+      return Response.json({}, { status: 500 });
+    };
+    const outboxA = new SyncOutbox({ indexedDB, dbName: 'shared-sync' });
+    const outboxB = new SyncOutbox({ indexedDB, dbName: 'shared-sync' });
+    const options = { fetch, isOnline: () => online, WebSocket: null, EventSource: null, now: () => 100 };
+    const runtimeA = new SyncRuntime({ ...options, outbox: outboxA });
+    const runtimeB = new SyncRuntime({ ...options, outbox: outboxB });
+    const a = runtimeA.wrapEngine(browserTab(indexedDB, 'shared-workspace').client);
+    const b = runtimeB.wrapEngine(browserTab(indexedDB, 'shared-workspace').client);
+    try {
+      await Promise.all([a.init(), b.init()]);
+      await outboxA.setCursor(5);
+      await Promise.all([runtimeA, runtimeB].map((runtime) => runtime.configureRemote({ baseUrl: 'https://sync.example.test' })));
+      const edits = await Promise.all([
+        a.dispatch(createTabTask('Tab A')),
+        b.dispatch(createTabTask('Tab B', '01936c8a-0000-7000-8000-000000008003')),
+      ]);
+      online = true;
+      const syncA = runtimeA.triggerSync();
+      await pushStarted.promise;
+      await runtimeB.triggerSync();
+      expect(batches).toHaveLength(1);
+      expect(pulls).toHaveLength(0);
+      finishPush.resolve();
+      await syncA;
+      await expect.poll(() => runtimeB.getSyncStatus()).toMatchObject({ cursor: 9, lastSyncedAt: 100, pendingOps: 0 });
+      expect(batches[0].ops.map((op) => op.client_seq)).toEqual([1, 2]);
+      expect(batches[0].ops.map((op) => op.op_id).sort()).toEqual(edits.map((edit) => edit.op.meta.op_id).sort());
+      await runtimeB.triggerSync();
+      expect(batches).toHaveLength(1);
+      expect(pulls.map((url) => url.searchParams.get('since'))).toEqual(['5', '9']);
+    } finally {
+      finishPush.resolve();
+      await Promise.all([a.close(), b.close()]);
+      apis.restore();
+    }
+    expect(apis.channels.size).toBe(0);
+  });
+});
+
 describe('WasmEngineClient + IndexedDB integration', () => {
   it('overlaps WASM preload with IndexedDB reads, previews the snapshot, and queues mutation until ready', async () => {
     const storage = new IndexedDbStorage({ indexedDB: new IDBFactory() });
@@ -65,14 +337,14 @@ describe('WasmEngineClient + IndexedDB integration', () => {
     const areaId = '01936c8a-0000-7000-8000-000000000102';
     const snapshot = createEmptySnapshot();
     const openGate = deferred<IDBDatabase>();
-    const snapshotGate = deferred<typeof snapshot>();
+    const snapshotGate = deferred<{ snapshot: typeof snapshot; revision: number }>();
     const userGate = deferred<string>();
     const preloadGate = deferred<void>();
     const engineGate = deferred<void>();
     const engineStarted = deferred<void>();
     const preview = deferred<typeof snapshot>();
     const open = vi.spyOn(storage, 'open').mockReturnValueOnce(openGate.promise);
-    const loadSnapshot = vi.spyOn(storage, 'loadSnapshot').mockReturnValueOnce(snapshotGate.promise);
+    const loadSnapshot = vi.spyOn(storage, 'loadSnapshotState').mockReturnValueOnce(snapshotGate.promise);
     const getMeta = vi.spyOn(storage, 'getMeta').mockReturnValueOnce(userGate.promise);
     const commit = vi.spyOn(storage, 'commitMutation');
     const preload = vi.fn(() => preloadGate.promise);
@@ -100,7 +372,7 @@ describe('WasmEngineClient + IndexedDB integration', () => {
     await Promise.resolve();
     expect(loadSnapshot).toHaveBeenCalledOnce();
     expect(getMeta).toHaveBeenCalledWith('user_id');
-    snapshotGate.resolve(snapshot);
+    snapshotGate.resolve({ snapshot, revision: 0 });
     userGate.resolve(userId);
     expect(await preview.promise).toBe(snapshot);
     expect(createEngine).not.toHaveBeenCalled();
@@ -129,8 +401,8 @@ describe('WasmEngineClient + IndexedDB integration', () => {
   it('does not deliver a stale preview or queued import after closing during snapshot read', async () => {
     const storage = new IndexedDbStorage({ indexedDB: new IDBFactory() });
     const reading = deferred<void>();
-    const snapshotGate = deferred<ReturnType<typeof createEmptySnapshot>>();
-    vi.spyOn(storage, 'loadSnapshot').mockImplementationOnce(() => {
+    const snapshotGate = deferred<{ snapshot: ReturnType<typeof createEmptySnapshot>; revision: number }>();
+    vi.spyOn(storage, 'loadSnapshotState').mockImplementationOnce(() => {
       reading.resolve();
       return snapshotGate.promise;
     });
@@ -146,7 +418,7 @@ describe('WasmEngineClient + IndexedDB integration', () => {
     const rejectedImport = expect(client.importJson('{}')).rejects.toThrow(/closed before/);
     const close = client.close();
     const reopen = client.init();
-    snapshotGate.resolve(createEmptySnapshot());
+    snapshotGate.resolve({ snapshot: createEmptySnapshot(), revision: 0 });
 
     await Promise.all([init, close, reopen, rejectedImport]);
     expect(onHydratedSnapshot).not.toHaveBeenCalled();
@@ -395,12 +667,9 @@ describe('WasmEngineClient + IndexedDB integration', () => {
     });
     await client.init({ dbName: 'opending_close_drain' });
 
-    let rejectCommit!: (err: unknown) => void;
+    const commitStarted = deferred<(err: unknown) => void>();
     vi.spyOn(storage, 'commitMutation').mockImplementationOnce(
-      () =>
-        new Promise((_resolve, reject) => {
-          rejectCommit = reject;
-        }),
+      () => new Promise((_resolve, reject) => { commitStarted.resolve(reject); }),
     );
 
     const inFlightDispatch = client.dispatch({
@@ -417,9 +686,7 @@ describe('WasmEngineClient + IndexedDB integration', () => {
       tag_ids: [],
     });
 
-    // Wait a microtask so dispatch enters commitMutation.
-    await Promise.resolve();
-
+    const rejectCommit = await commitStarted.promise;
     const closePromise = client.close();
     // Engine must not be freed while commitMutation is still pending,
     // and new calls are rejected immediately once close() starts.

@@ -536,6 +536,8 @@ export interface EngineClient {
   subscribe(listener: (event: EngineEvent) => void): () => void;
   exportJson(): Promise<string>;
   importJson(payload: string): Promise<ImportSummary>;
+  /** Atomically transform the latest durable snapshot. The transform can be retried on conflict. */
+  transformSnapshotJson?(transform: (payload: string) => string): Promise<ImportSummary>;
   parseQuickEntry(input: string, todayIso?: string): Promise<QuickEntryParsed>;
   getUserId(): string;
   close(): Promise<void>;

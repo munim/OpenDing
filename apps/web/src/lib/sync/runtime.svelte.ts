@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type {
   DispatchOptions,
   DispatchResult,
@@ -9,6 +10,7 @@ import type {
 import { computeBackoffMs, type BackoffOptions } from './backoff';
 import { SyncOutbox, type SyncOutboxOptions } from './outbox';
 import { PresenceManager } from './presence.svelte';
+import { TabCoordinator } from './tabCoordinator';
 import {
   RealtimeClient,
   type EventSourceConstructorLike,
@@ -79,6 +81,8 @@ export class SyncRuntime {
   readonly presence: PresenceManager;
 
   private readonly outbox: SyncOutbox;
+  private readonly localWriteCoordinator: TabCoordinator;
+  private readonly localWrites = new SvelteSet<Promise<unknown>>();
   private readonly http: SyncHttpTransport;
   private readonly realtime: RealtimeClient;
   private readonly pushDebounceMs: number;
@@ -101,6 +105,8 @@ export class SyncRuntime {
   private forceSnapshot = false;
   private suppressEngineNotifications = false;
   private syncInFlight: Promise<void> | null = null;
+  private syncLockTail = Promise.resolve();
+  private tabCoordinator: TabCoordinator | null = null;
   private syncAgainRequested = false;
   private pushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -113,9 +119,11 @@ export class SyncRuntime {
   private flushFocusTimer: ReturnType<typeof setTimeout> | null = null;
   private lifecycleAttached = false;
   private disposed = false;
+  private teardown: Promise<void> | null = null;
 
   constructor(options: SyncRuntimeOptions = {}) {
     this.outbox = options.outbox ?? new SyncOutbox(options.outboxOptions);
+    this.localWriteCoordinator = new TabCoordinator(this.outbox.dbName);
     this.http = options.transport ?? new SyncHttpTransport({ fetch: options.fetch });
     this.pushDebounceMs = options.pushDebounceMs ?? 200;
     this.backoffOptions = options.backoff ?? {};
@@ -200,14 +208,27 @@ export class SyncRuntime {
     if (this.isStale(gen, config)) return;
     const next = Math.max(0, Math.floor(seq));
     if (next <= this.cursor) return;
-    this.cursor = next;
     await this.outbox.setCursor(next);
+    if (!this.isStale(gen, config)) this.cursor = this.outbox.getCursor();
   }
 
   private emitToWrappedListeners(event: EngineEvent): void {
     for (const listener of this.wrappedListeners) {
       listener(event);
     }
+  }
+
+  private subscribeToEngine(engine: EngineClient): void {
+    this.rawUnsubscribe?.();
+    this.rawUnsubscribe = engine.subscribe((event) => {
+      if (this.disposed || this.suppressEngineNotifications || this.rawEngine !== engine) return;
+      this.emitToWrappedListeners(event);
+    });
+  }
+
+  private reactivate(): void {
+    this.disposed = false;
+    if (this.rawEngine && !this.rawUnsubscribe) this.subscribeToEngine(this.rawEngine);
   }
 
   /**
@@ -218,28 +239,34 @@ export class SyncRuntime {
    * - In `LocalOnly` mode (`configureRemote(null)`), behaves 100% locally with zero network I/O.
    */
   wrapEngine(engine: EngineClient): EngineClient {
-    this.rawUnsubscribe?.();
     this.rawEngine = engine;
-    this.rawUnsubscribe = engine.subscribe((event) => {
-      if (this.suppressEngineNotifications) return;
-      this.emitToWrappedListeners(event);
-    });
+    this.subscribeToEngine(engine);
+    const transformSnapshotJson = engine.transformSnapshotJson?.bind(engine);
 
     return {
       init: async (config) => {
+        const teardown = this.teardown;
+        if (this.disposed) await teardown;
+        if (teardown !== this.teardown || this.rawEngine !== engine) return;
+        this.reactivate();
+        const isCurrent = () => !this.disposed && teardown === this.teardown && this.rawEngine === engine;
         await engine.init(config);
+        if (!isCurrent()) return;
         await this.outbox.init();
-        this.syncStateFromOutbox(await this.outbox.count());
+        if (!isCurrent()) return;
+        const pending = await this.outbox.count();
+        if (isCurrent()) this.syncStateFromOutbox(pending);
       },
-      dispatch: async (action: DomainAction, options?: DispatchOptions): Promise<DispatchResult> => {
+      dispatch: (action: DomainAction, options?: DispatchOptions): Promise<DispatchResult> => this.withLocalWriteLock(async () => {
+        const config = this.remoteConfig;
+        const gen = this.configGeneration;
         const effectiveOptions: DispatchOptions | undefined =
-          this.remoteConfig?.userId && !options?.actorId
-            ? { ...options, actorId: this.remoteConfig.userId }
-            : options;
+          config?.userId && !options?.actorId ? { ...options, actorId: config.userId } : options;
         const result = await engine.dispatch(action, effectiveOptions);
         this.rememberAppliedOp(result.op.meta.op_id);
 
-        if (this.remoteConfig) {
+        // A dispatch already committed locally must finish enqueueing during shutdown.
+        if (config && gen === this.configGeneration) {
           try {
             await this.outbox.enqueue({
               op_id: result.op.meta.op_id,
@@ -248,7 +275,10 @@ export class SyncRuntime {
               timestamp_ms: result.op.meta.timestamp_ms,
               action: result.op.action,
             });
-            this.pendingOps = await this.outbox.count();
+            if (this.isStale(gen, config)) return result;
+            const pending = await this.outbox.count();
+            if (this.isStale(gen, config)) return result;
+            this.pendingOps = pending;
             if (!this.isOnlineFn()) {
               this.status = {
                 kind: 'offline',
@@ -258,13 +288,21 @@ export class SyncRuntime {
             } else if (this.status.kind !== 'auth_expired') {
               this.scheduleDebouncedPush();
             }
-          } catch {
-            // Never fail a committed local mutation if outbox persistence hits an error.
+          } catch (err) {
+            if (this.isStale(gen, config)) return result;
+            // The local mutation already committed; surface the sync failure without inviting a repeat edit.
+            this.status = {
+              kind: 'error',
+              message: `Could not persist the sync operation: ${err instanceof Error ? err.message : String(err)}`,
+              pendingOps: this.pendingOps,
+              lastSyncedAt: this.lastSyncedAt,
+              retryAt: null,
+            };
           }
         }
 
         return result;
-      },
+      }),
       queryView: (view) =>
         engine.queryView(
           this.remoteConfig?.userId && !view.user_id
@@ -280,12 +318,19 @@ export class SyncRuntime {
         };
       },
       exportJson: () => engine.exportJson(),
-      importJson: (payload) => engine.importJson(payload),
+      importJson: (payload) => this.withLocalWriteLock(() => engine.importJson(payload)),
+      ...(transformSnapshotJson && {
+        transformSnapshotJson: (transform: (payload: string) => string) =>
+          this.withLocalWriteLock(() => transformSnapshotJson(transform)),
+      }),
       parseQuickEntry: (input, todayIso) => engine.parseQuickEntry(input, todayIso),
       getUserId: () => this.remoteConfig?.userId || engine.getUserId(),
       close: async () => {
-        this.dispose();
-        await engine.close();
+        try {
+          if (this.rawEngine === engine) await this.dispose();
+        } finally {
+          await engine.close();
+        }
       },
     };
   }
@@ -314,8 +359,13 @@ export class SyncRuntime {
   }
 
   async clearRejectedOps(): Promise<void> {
+    if (this.disposed) return;
+    const gen = this.configGeneration;
+    const teardown = this.teardown;
     await this.outbox.clearRejectedOps();
-    this.rejectedOps = [];
+    if (!this.disposed && gen === this.configGeneration && teardown === this.teardown) {
+      this.rejectedOps = [];
+    }
   }
 
   /**
@@ -323,6 +373,9 @@ export class SyncRuntime {
    * Passing `null` returns cleanly to `LocalOnly` mode with zero network activity.
    */
   async configureRemote(config: RemoteSyncConfig | null): Promise<void> {
+    const teardown = this.teardown;
+    if (this.disposed) await teardown;
+    if (teardown !== this.teardown) return;
     this.configGeneration += 1;
     const gen = this.configGeneration;
     this.clearTimers();
@@ -334,6 +387,8 @@ export class SyncRuntime {
     }
 
     if (!config) {
+      this.tabCoordinator?.dispose();
+      this.tabCoordinator = null;
       this.remoteConfig = null;
       this.remoteConfigured = false;
       this.bootstrapped = false;
@@ -351,7 +406,7 @@ export class SyncRuntime {
       return;
     }
 
-    this.disposed = false;
+    this.reactivate();
     this.presence.reset();
     this.remoteConfig = config;
     this.remoteConfigured = true;
@@ -362,11 +417,20 @@ export class SyncRuntime {
     this.deferredRefreshPending = false;
     this.deferredRemoteCount = 0;
 
-    await this.outbox.init();
+    this.tabCoordinator ??= new TabCoordinator(this.outbox.dbName, (message) => {
+      if (message.type === 'sync_completed') void this.handleSiblingSync();
+    });
+    this.bootstrapped = false;
+    try {
+      // Explicitly reopen if this config reactivates a disposed runtime.
+      await this.outbox.init();
+      if (this.isStale(gen, config)) return;
+      await this.refreshSharedSyncState(config, gen);
+    } catch (err) {
+      await this.handleSyncFailure(err, config, gen);
+      return;
+    }
     if (this.isStale(gen, config)) return;
-    this.syncStateFromOutbox(await this.outbox.count());
-    if (this.isStale(gen, config)) return;
-    this.bootstrapped = this.cursor > 0;
     this.attachLifecycleListeners();
 
     // Optional local-only task merge on fresh sign-in (`cursor === 0` with empty outbox).
@@ -377,21 +441,25 @@ export class SyncRuntime {
       this.rawEngine
     ) {
       try {
-        const localJson = await this.rawEngine.exportJson();
-        if (this.isStale(gen, config)) return;
-        const localSnap = JSON.parse(localJson) as Snapshot;
-        const actorId = config.userId || this.rawEngine.getUserId();
-        const mergeInputs = buildMergeEnvelopesFromSnapshot(localSnap, actorId, 'human', this.now());
-        if (mergeInputs.length > 0) {
-          const enqueued = await this.outbox.enqueueBatch(mergeInputs);
+        await this.withSyncLock(config, gen, async () => {
+          await this.refreshSharedSyncState(config, gen);
+          if (this.isStale(gen, config) || this.cursor > 0 || this.pendingOps > 0 || !this.rawEngine) return;
+          const localJson = await this.rawEngine.exportJson();
           if (this.isStale(gen, config)) return;
-          for (const env of enqueued) {
-            this.rememberAppliedOp(env.op_id);
+          const localSnap = JSON.parse(localJson) as Snapshot;
+          const actorId = config.userId || this.rawEngine.getUserId();
+          const mergeInputs = buildMergeEnvelopesFromSnapshot(localSnap, actorId, 'human', this.now());
+          if (mergeInputs.length > 0) {
+            const enqueued = await this.outbox.enqueueBatch(mergeInputs);
+            if (this.isStale(gen, config)) return;
+            for (const env of enqueued) this.rememberAppliedOp(env.op_id);
+            const pending = await this.outbox.count();
+            if (!this.isStale(gen, config)) this.pendingOps = pending;
           }
-          this.pendingOps = await this.outbox.count();
-        }
-      } catch {
-        // Proceed with bootstrap even if local export fails.
+        });
+      } catch (err) {
+        await this.handleSyncFailure(err, config, gen);
+        return;
       }
     }
 
@@ -422,13 +490,13 @@ export class SyncRuntime {
    * the realtime stream so newly granted shared scopes are subscribed immediately.
    */
   async resyncFromSnapshot(): Promise<void> {
-    if (!this.remoteConfig || this.disposed) {
-      return;
-    }
+    const config = this.remoteConfig;
+    const gen = this.configGeneration;
+    if (!config || this.disposed) return;
     this.forceSnapshot = true;
     await this.triggerSync();
-    if (this.remoteConfig && !this.disposed && this.status.kind !== 'auth_expired') {
-      this.realtime.connect(this.remoteConfig);
+    if (!this.isStale(gen, config) && this.status.kind !== 'auth_expired') {
+      this.realtime.connect(config);
     }
   }
 
@@ -445,19 +513,40 @@ export class SyncRuntime {
       return this.syncInFlight;
     }
 
+    const teardown = this.teardown;
     const run = (async () => {
       do {
         this.syncAgainRequested = false;
         await this.performSyncPass();
-      } while (this.syncAgainRequested && this.remoteConfig && !this.disposed);
+      } while (teardown === this.teardown && this.syncAgainRequested && this.remoteConfig && !this.disposed);
     })();
 
     this.syncInFlight = run;
     try {
       await run;
     } finally {
-      this.syncInFlight = null;
+      if (this.syncInFlight === run) this.syncInFlight = null;
     }
+  }
+
+  private withSyncLock(
+    config: RemoteSyncConfig,
+    gen: number,
+    work: () => Promise<void>,
+    { ifAvailable = false }: { ifAvailable?: boolean } = {},
+  ): Promise<void | null> {
+    // Wait for this runtime's work to release the lock before trying it. Only a sibling
+    // should cause a nonblocking pass to skip. Work under the lock must not enqueue itself.
+    const run = this.syncLockTail.then(() => {
+      const coordinator = this.tabCoordinator;
+      if (!coordinator || this.isStale(gen, config)) return;
+      const apply = async () => {
+        if (!this.isStale(gen, config)) await work();
+      };
+      return ifAvailable ? coordinator.withSyncLock('sync', apply) : coordinator.withLock('sync', apply);
+    });
+    this.syncLockTail = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   private async performSyncPass(): Promise<void> {
@@ -468,11 +557,20 @@ export class SyncRuntime {
     this.clearRetryTimer();
     this.clearPushDebounceTimer();
 
-    await this.outbox.init();
-    if (this.isStale(gen, config)) return;
-    this.pendingOps = await this.outbox.count();
-    if (this.isStale(gen, config)) return;
+    try {
+      const completed = await this.withSyncLock(config, gen, async () => {
+        await this.refreshSharedSyncState(config, gen);
+        if (this.isStale(gen, config)) return;
+        await this.syncWhileLocked(config, gen);
+      }, { ifAvailable: true });
+      // A sibling may release without syncing newly enqueued work (or on failure).
+      if (completed === null && !this.isStale(gen, config)) this.scheduleRetry();
+    } catch (err) {
+      await this.handleSyncFailure(err, config, gen);
+    }
+  }
 
+  private async syncWhileLocked(config: RemoteSyncConfig, gen: number): Promise<void> {
     if (!this.isOnlineFn()) {
       this.status = {
         kind: 'offline',
@@ -488,55 +586,49 @@ export class SyncRuntime {
       lastSyncedAt: this.lastSyncedAt,
     };
 
-    try {
-      // Fresh bootstrap if we have never fetched a snapshot or an explicit resync was requested.
-      if (this.forceSnapshot || (!this.bootstrapped && this.cursor === 0)) {
-        await this.bootstrapFromSnapshot(config, gen);
-        if (this.isStale(gen, config)) return;
-        this.forceSnapshot = false;
-      }
+    // Fresh bootstrap if we have never fetched a snapshot or an explicit resync was requested.
+    if (this.forceSnapshot || (!this.bootstrapped && this.cursor === 0)) {
+      await this.bootstrapFromSnapshot(config, gen);
+      if (this.isStale(gen, config)) return;
+      this.forceSnapshot = false;
+    }
 
-      // 1. Flush durable outbox in <=200-op batches.
+    // 1. Flush durable outbox in <=200-op batches.
+    await this.flushOutbox(config, gen);
+    if (this.isStale(gen, config)) return;
+
+    // 2. Paginated pull since cursor (handling 410 Gone transparently while preserving outbox).
+    await this.pullDeltasWithRecovery(config, gen);
+    if (this.isStale(gen, config)) return;
+
+    // 3. If a 410 recovery or merge re-queued pending ops, ensure they are flushed.
+    if ((await this.outbox.count()) > 0) {
+      if (this.isStale(gen, config)) return;
       await this.flushOutbox(config, gen);
       if (this.isStale(gen, config)) return;
+    }
 
-      // 2. Paginated pull since cursor (handling 410 Gone transparently while preserving outbox).
-      await this.pullDeltasWithRecovery(config, gen);
-      if (this.isStale(gen, config)) return;
+    const remainingOps = await this.outbox.count();
+    if (this.isStale(gen, config)) return;
 
-      // 3. If a 410 recovery or merge re-queued pending ops, ensure they are flushed.
-      if ((await this.outbox.count()) > 0) {
-        if (this.isStale(gen, config)) return;
-        await this.flushOutbox(config, gen);
-        if (this.isStale(gen, config)) return;
-      }
+    this.pendingOps = remainingOps;
+    const syncedAt = this.now();
+    await this.outbox.setLastSyncedAt(syncedAt);
+    if (this.isStale(gen, config)) return;
 
-      const remainingOps = await this.outbox.count();
-      if (this.isStale(gen, config)) return;
+    this.lastSyncedAt = this.outbox.getLastSyncedAt() ?? syncedAt;
+    this.retryAttempt = 0;
+    this.status = { kind: 'synced', lastSyncedAt: this.lastSyncedAt };
+    this.tabCoordinator?.broadcast({ type: 'sync_completed', cursor: this.cursor });
 
-      this.pendingOps = remainingOps;
-      const syncedAt = this.now();
-      this.lastSyncedAt = syncedAt;
-      await this.outbox.setLastSyncedAt(syncedAt);
-      if (this.isStale(gen, config)) return;
-
-      this.retryAttempt = 0;
-      this.status = { kind: 'synced', lastSyncedAt: syncedAt };
-
-      if (this.realtime.getState() === 'disconnected') {
-        this.realtime.connect(config);
-      }
-    } catch (err) {
-      await this.handleSyncFailure(err, config, gen);
+    if (this.realtime.getState() === 'disconnected') {
+      this.realtime.connect(config);
     }
   }
 
   private async bootstrapFromSnapshot(config: RemoteSyncConfig, gen: number): Promise<void> {
     const serverSnapshot = await this.http.fetchSnapshot(config);
     if (this.isStale(gen, config)) return;
-    const pending = await this.outbox.getAll();
-    if (this.isStale(gen, config)) return;
-
     if (this.rawEngine) {
       if (isActivelyTyping(this.getDoc())) {
         // Defer replacing snapshot AND persisting cursor until active text input loses focus
@@ -548,16 +640,10 @@ export class SyncRuntime {
         return;
       }
 
-      await this.withSuppressedEngineNotifications(async () => {
-        await reconcileSnapshotWithOutbox(
-          this.rawEngine!,
-          serverSnapshot,
-          pending,
-          this.getAppliedOpSetAdapter(),
-        );
-      });
+      await this.applyServerSnapshot(serverSnapshot, config, gen);
       if (this.isStale(gen, config)) return;
       this.emitSnapshotRefreshed();
+      if (this.isStale(gen, config)) return;
     }
 
     this.deferredSnapshot = null;
@@ -565,10 +651,42 @@ export class SyncRuntime {
     this.deferredRemoteOps = [];
     this.deferredLatestSeq = 0;
     this.deferredRemoteCount = 0;
-    await this.outbox.setCursor(serverSnapshot.latest_seq);
+    await this.outbox.setCursor(serverSnapshot.latest_seq, true);
     if (this.isStale(gen, config)) return;
-    this.cursor = serverSnapshot.latest_seq;
+    this.cursor = this.outbox.getCursor();
     this.bootstrapped = true;
+  }
+
+  private withLocalWriteLock<T>(apply: () => Promise<T>): Promise<T> {
+    // Never hold this lock across HTTP. A sync pass may acquire it, but a local write
+    // must not acquire the sync lock; it only schedules the next background pass.
+    const closedError = () => new Error('Sync runtime closed before the write could start');
+    if (this.disposed) return Promise.reject(closedError());
+    const teardown = this.teardown;
+    return this.localWriteCoordinator.withLock('snapshot-outbox', () => {
+      if (this.disposed || teardown !== this.teardown) throw closedError();
+      // Track only acquired work; shutdown must not wait on a sibling's lock.
+      const work = Promise.resolve().then(() => {
+        if (this.disposed) throw closedError();
+        return apply();
+      });
+      this.localWrites.add(work);
+      const forget = () => { this.localWrites.delete(work); };
+      void work.then(forget, forget);
+      return work;
+    });
+  }
+
+  private async applyServerSnapshot(snapshot: SyncSnapshotResponse, config: RemoteSyncConfig, gen: number): Promise<void> {
+    await this.withLocalWriteLock(async () => {
+      if (this.isStale(gen, config)) return;
+      const pending = await this.outbox.getAll();
+      const engine = this.rawEngine;
+      if (!engine || this.isStale(gen, config)) return;
+      await this.withSuppressedEngineNotifications(() =>
+        reconcileSnapshotWithOutbox(engine, snapshot, pending, this.getAppliedOpSetAdapter()),
+      );
+    });
   }
 
   private async flushOutbox(config: RemoteSyncConfig, gen: number): Promise<void> {
@@ -584,10 +702,11 @@ export class SyncRuntime {
       });
       if (this.isStale(gen, config)) return;
 
-      await this.processPushResponse(batch, resp);
+      await this.processPushResponse(batch, resp, config, gen);
       if (this.isStale(gen, config)) return;
-      this.pendingOps = await this.outbox.count();
+      const pending = await this.outbox.count();
       if (this.isStale(gen, config)) return;
+      this.pendingOps = pending;
 
       // Safety guard against misbehaving server that acknowledges zero ops from batch.
       const remaining = await this.outbox.peekBatch(1);
@@ -598,7 +717,12 @@ export class SyncRuntime {
     }
   }
 
-  private async processPushResponse(batch: readonly OpEnvelope[], resp: PushResponse): Promise<void> {
+  private async processPushResponse(
+    batch: readonly OpEnvelope[],
+    resp: PushResponse,
+    config: RemoteSyncConfig,
+    gen: number,
+  ): Promise<void> {
     const byOpId: Record<string, OpEnvelope> = Object.create(null) as Record<string, OpEnvelope>;
     for (const env of batch) {
       byOpId[env.op_id] = env;
@@ -653,7 +777,9 @@ export class SyncRuntime {
 
     const rejectedList = Object.values(rejectedMap);
     if (rejectedList.length > 0) {
-      this.rejectedOps = await this.outbox.addRejectedOps(rejectedList);
+      const rejectedOps = await this.outbox.addRejectedOps(rejectedList);
+      if (this.isStale(gen, config)) return;
+      this.rejectedOps = rejectedOps;
     }
 
     const removableIds = Object.keys(removableMap);
@@ -677,7 +803,7 @@ export class SyncRuntime {
 
         // Apply any persisted scope revocations first.
         for (const notice of page.revoked_scopes ?? []) {
-          await this.applyScopeRevocation(notice.resource_type, notice.resource_id);
+          await this.applyScopeRevocation(notice.resource_type, notice.resource_id, config, gen);
           if (this.isStale(gen, config)) return;
         }
 
@@ -734,13 +860,14 @@ export class SyncRuntime {
       return;
     }
 
-    if (event.type === 'scope_revoked') {
-      await this.applyScopeRevocation(event.resource_type, event.resource_id);
-      return;
-    }
-
-    if (event.type === 'ops_available') {
-      const ingest = await this.ingestRemoteOps(event.ops, event.latest_seq, config, gen);
+    await this.withSyncUpdateLock(config, gen, async () => {
+      if (event.type === 'scope_revoked') {
+        await this.applyScopeRevocation(event.resource_type, event.resource_id, config, gen);
+        return;
+      }
+      if (event.type !== 'ops_available' || event.latest_seq <= this.cursor) return;
+      const ops = event.ops.filter((op) => op.server_seq > this.cursor);
+      const ingest = await this.ingestRemoteOps(ops, event.latest_seq, config, gen);
       if (this.isStale(gen, config)) return;
       if (ingest.resynced) return;
 
@@ -753,12 +880,32 @@ export class SyncRuntime {
       await this.advanceCursor(event.latest_seq, config, gen);
       if (this.isStale(gen, config)) return;
       const syncedAt = this.now();
-      this.lastSyncedAt = syncedAt;
       await this.outbox.setLastSyncedAt(syncedAt);
       if (this.isStale(gen, config)) return;
+      this.lastSyncedAt = this.outbox.getLastSyncedAt() ?? syncedAt;
       if (this.pendingOps === 0 && this.status.kind !== 'auth_expired') {
-        this.status = { kind: 'synced', lastSyncedAt: syncedAt };
+        this.status = { kind: 'synced', lastSyncedAt: this.lastSyncedAt };
       }
+    });
+  }
+
+  private async withSyncUpdateLock(
+    config: RemoteSyncConfig,
+    gen: number,
+    apply: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await this.withSyncLock(config, gen, async () => {
+        await this.refreshSharedSyncState(config, gen);
+        if (this.isStale(gen, config)) return;
+        const before = this.cursor;
+        await apply();
+        if (!this.isStale(gen, config) && this.cursor !== before) {
+          this.tabCoordinator?.broadcast({ type: 'sync_completed', cursor: this.cursor });
+        }
+      });
+    } catch (err) {
+      await this.handleSyncFailure(err, config, gen);
     }
   }
 
@@ -780,20 +927,14 @@ export class SyncRuntime {
     // Focus/keystroke preservation invariant: defer remote apply while actively typing
     // (or while an earlier snapshot/ops batch is still deferred to preserve causal order).
     if (isActivelyTyping(this.getDoc()) || this.deferredRefreshPending || this.deferredRemoteOps.length > 0) {
-      this.deferredRemoteOps.push(...unseen);
+      const queuedIds = new SvelteSet(this.deferredRemoteOps.map((op) => op.envelope.op_id));
+      this.deferredRemoteOps.push(...unseen.filter((op) => !queuedIds.has(op.envelope.op_id)));
       this.deferredLatestSeq = Math.max(this.deferredLatestSeq, latestSeq);
       this.deferredRemoteCount = this.deferredRemoteOps.length + (this.deferredRefreshPending ? 1 : 0);
       return { appliedCount: 0, deferred: true, resynced: false };
     }
 
-    let outcome = { appliedCount: 0, needsResync: false };
-    await this.withSuppressedEngineNotifications(async () => {
-      outcome = await applyRemoteOpsToEngine(
-        this.rawEngine!,
-        unseen,
-        this.getAppliedOpSetAdapter(),
-      );
-    });
+    const outcome = await this.applyRemoteOps(unseen, config, gen);
     if (this.isStale(gen, config)) {
       return { appliedCount: outcome.appliedCount, deferred: false, resynced: false };
     }
@@ -818,10 +959,15 @@ export class SyncRuntime {
    * Flushes any remote updates that were deferred to protect active typing focus/keystrokes.
    */
   async flushDeferredRemoteUpdates(): Promise<void> {
+    this.clearFlushFocusTimer();
     const config = this.remoteConfig;
     const gen = this.configGeneration;
-    if (this.disposed || !this.rawEngine || !config) return;
-    if (isActivelyTyping(this.getDoc())) return;
+    if (this.disposed || !this.rawEngine || !config || this.deferredRemoteCount === 0) return;
+    await this.withSyncUpdateLock(config, gen, () => this.flushDeferredWhileLocked(config, gen));
+  }
+
+  private async flushDeferredWhileLocked(config: RemoteSyncConfig, gen: number): Promise<void> {
+    if (!this.rawEngine || isActivelyTyping(this.getDoc())) return;
 
     const deferredSnapshot = this.deferredSnapshot;
     const needsSnapshot = this.deferredRefreshPending;
@@ -837,29 +983,13 @@ export class SyncRuntime {
     this.deferredRemoteCount = 0;
 
     if (deferredSnapshot) {
-      const pending = await this.outbox.getAll();
-      if (this.isStale(gen, config)) return;
-      await this.withSuppressedEngineNotifications(async () => {
-        await reconcileSnapshotWithOutbox(
-          this.rawEngine!,
-          deferredSnapshot,
-          pending,
-          this.getAppliedOpSetAdapter(),
-        );
-      });
+      await this.applyServerSnapshot(deferredSnapshot, config, gen);
       if (this.isStale(gen, config)) return;
 
       let appliedCursor = deferredSnapshot.latest_seq;
       const postSnapshotOps = queued.filter((rec) => rec.server_seq > deferredSnapshot.latest_seq);
       if (postSnapshotOps.length > 0) {
-        let postOutcome = { appliedCount: 0, needsResync: false };
-        await this.withSuppressedEngineNotifications(async () => {
-          postOutcome = await applyRemoteOpsToEngine(
-            this.rawEngine!,
-            postSnapshotOps,
-            this.getAppliedOpSetAdapter(),
-          );
-        });
+        const postOutcome = await this.applyRemoteOps(postSnapshotOps, config, gen);
         if (this.isStale(gen, config)) return;
         if (postOutcome.needsResync) {
           await this.bootstrapFromSnapshot(config, gen);
@@ -880,14 +1010,7 @@ export class SyncRuntime {
       return;
     }
 
-    let outcome = { appliedCount: 0, needsResync: false };
-    await this.withSuppressedEngineNotifications(async () => {
-      outcome = await applyRemoteOpsToEngine(
-        this.rawEngine!,
-        queued,
-        this.getAppliedOpSetAdapter(),
-      );
-    });
+    const outcome = await this.applyRemoteOps(queued, config, gen);
     if (this.isStale(gen, config)) return;
 
     if (outcome.needsResync) {
@@ -903,30 +1026,56 @@ export class SyncRuntime {
     }
   }
 
+  private applyRemoteOps(ops: readonly ServerOpRecord[], config: RemoteSyncConfig, gen: number) {
+    return this.withLocalWriteLock(async () => {
+      const engine = this.rawEngine;
+      let outcome = { appliedCount: 0, needsResync: false };
+      if (!engine || this.isStale(gen, config)) return outcome;
+      await this.withSuppressedEngineNotifications(async () => {
+        outcome = await applyRemoteOpsToEngine(engine, ops, this.getAppliedOpSetAdapter());
+      });
+      return outcome;
+    });
+  }
+
   private async applyScopeRevocation(
     resourceType: 'area' | 'project',
     resourceId: string,
+    config: RemoteSyncConfig,
+    gen: number,
   ): Promise<void> {
     let evictedProjectIds: string[] = resourceType === 'project' ? [resourceId] : [];
-    if (this.rawEngine) {
-      try {
-        const currentJson = await this.rawEngine.exportJson();
-        const currentSnapshot = JSON.parse(currentJson) as Snapshot;
-        const result = evictRevokedScope(currentSnapshot, resourceType, resourceId);
-        evictedProjectIds = result.evictedProjectIds;
+    try {
+      await this.withLocalWriteLock(async () => {
+        const engine = this.rawEngine;
+        if (!engine || this.isStale(gen, config)) return;
+
+        const evict = (currentJson: string): string => {
+          const result = evictRevokedScope(JSON.parse(currentJson) as Snapshot, resourceType, resourceId);
+          evictedProjectIds = result.evictedProjectIds;
+          return JSON.stringify(result.snapshot);
+        };
 
         await this.withSuppressedEngineNotifications(async () => {
-          await this.rawEngine!.importJson(JSON.stringify(result.snapshot));
+          if (engine.transformSnapshotJson) {
+            await engine.transformSnapshotJson((payload) => {
+              if (this.isStale(gen, config)) throw new Error('Sync configuration changed during scope eviction');
+              return evict(payload);
+            });
+          } else {
+            // Tauri has no browser snapshot CAS. Serialize with wrapped local writes instead.
+            const currentJson = await engine.exportJson();
+            if (!this.isStale(gen, config)) await engine.importJson(evict(currentJson));
+          }
         });
-        this.emitSnapshotRefreshed();
-      } catch {
-        // Still fire callback even if local eviction hits an error
+        if (!this.isStale(gen, config)) this.emitSnapshotRefreshed();
+      });
+    } finally {
+      // Notify even if local eviction failed, but don't advance the pull cursor in that case.
+      if (!this.isStale(gen, config)) {
+        const payload: ScopeRevokedEvent = { resourceType, resourceId, evictedProjectIds };
+        for (const listener of this.scopeRevokedListeners) listener(payload);
       }
-    }
-
-    const payload: ScopeRevokedEvent = { resourceType, resourceId, evictedProjectIds };
-    for (const listener of this.scopeRevokedListeners) {
-      listener(payload);
     }
   }
 
@@ -936,9 +1085,15 @@ export class SyncRuntime {
     gen: number,
   ): Promise<void> {
     if (this.isStale(gen, config)) return;
-    const pendingCount = await this.outbox.count();
-    if (this.isStale(gen, config)) return;
-    this.pendingOps = pendingCount;
+    try {
+      const pendingCount = await this.outbox.count();
+      if (this.isStale(gen, config)) return;
+      this.pendingOps = pendingCount;
+    } catch (outboxError) {
+      // Preserve the original failure and last known count when storage is unavailable.
+      if (this.isStale(gen, config)) return;
+      console.error('Could not read the sync outbox after a sync failure', outboxError);
+    }
 
     if (err instanceof SyncAuthError) {
       this.presence.clearAll({ silent: true });
@@ -1015,12 +1170,61 @@ export class SyncRuntime {
     }
   }
 
-  private clearTimers(): void {
-    this.clearPushDebounceTimer();
-    this.clearRetryTimer();
+  private clearFlushFocusTimer(): void {
     if (this.flushFocusTimer !== null) {
       clearTimeout(this.flushFocusTimer);
       this.flushFocusTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearPushDebounceTimer();
+    this.clearRetryTimer();
+    this.clearFlushFocusTimer();
+  }
+
+  private async refreshSharedSyncState(config: RemoteSyncConfig, gen: number): Promise<void> {
+    if (this.isStale(gen, config)) return;
+    const pending = await this.outbox.refresh();
+    if (this.isStale(gen, config)) return;
+    const previousCursor = this.cursor;
+    this.syncStateFromOutbox(pending);
+    if (this.cursor > 0) this.bootstrapped = true;
+    if (this.cursor > previousCursor) {
+      // Do not apply a queued snapshot or replay ops already persisted by the sibling.
+      if (this.deferredSnapshot && this.deferredSnapshot.latest_seq <= this.cursor) {
+        this.deferredSnapshot = null;
+        this.deferredRefreshPending = false;
+      }
+      this.deferredRemoteOps = this.deferredRemoteOps.filter((op) => op.server_seq > this.cursor);
+      this.deferredRemoteCount = this.deferredRemoteOps.length + (this.deferredRefreshPending ? 1 : 0);
+      if (this.deferredRemoteCount === 0) this.deferredLatestSeq = 0;
+    }
+  }
+
+  private async handleSiblingSync(): Promise<void> {
+    const config = this.remoteConfig;
+    const gen = this.configGeneration;
+    if (!config || this.disposed) return;
+    try {
+      // Wait until the writer has released the sync lock; message fields are only a hint.
+      await this.withSyncLock(config, gen, async () => {
+        await this.withLocalWriteLock(async () => {
+          await this.refreshSharedSyncState(config, gen);
+          if (this.isStale(gen, config) || this.status.kind === 'auth_expired') return;
+          if (!this.isOnlineFn()) {
+            this.status = { kind: 'offline', pendingOps: this.pendingOps, lastSyncedAt: this.lastSyncedAt };
+          } else if (this.pendingOps === 0 && this.lastSyncedAt !== null) {
+            if (this.bootstrapped && !this.forceSnapshot && this.deferredRemoteCount === 0) {
+              this.clearRetryTimer();
+              this.retryAttempt = 0;
+            }
+            this.status = { kind: 'synced', lastSyncedAt: this.lastSyncedAt };
+          }
+        });
+      });
+    } catch (err) {
+      await this.handleSyncFailure(err, config, gen);
     }
   }
 
@@ -1088,13 +1292,11 @@ export class SyncRuntime {
 
   private readonly handleFocusOut = (): void => {
     if (this.deferredRemoteCount === 0) return;
-    if (this.flushFocusTimer !== null) {
-      clearTimeout(this.flushFocusTimer);
-    }
+    this.clearFlushFocusTimer();
     // Wait one macrotask so focus moving directly to another input stays deferred.
     this.flushFocusTimer = setTimeout(() => {
       this.flushFocusTimer = null;
-      void this.flushDeferredRemoteUpdates();
+      if (!isActivelyTyping(this.getDoc())) void this.flushDeferredRemoteUpdates();
     }, 0);
   };
 
@@ -1122,18 +1324,32 @@ export class SyncRuntime {
     doc?.removeEventListener('focusout', this.handleFocusOut);
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
+    if (this.disposed && this.teardown) return this.teardown;
     this.disposed = true;
-    this.configGeneration += 1;
+    // Do not wait on HTTP or the sync lock. Drain local engine writes, then the outbox's
+    // admitted storage operations. Any remaining sync callbacks check staleness before use.
+    this.teardown = Promise.allSettled([...this.localWrites]).then(() => this.outbox.close());
+    this.syncInFlight = null;
+    this.syncAgainRequested = false;
     this.presence.destroy();
     this.remoteConfig = null;
     this.remoteConfigured = false;
+    this.forceSnapshot = false;
+    this.deferredRemoteOps = [];
+    this.deferredLatestSeq = 0;
+    this.deferredSnapshot = null;
+    this.deferredRefreshPending = false;
+    this.deferredRemoteCount = 0;
+    this.status = { kind: 'local_only' };
     this.clearTimers();
     this.realtime.disconnect();
     this.detachLifecycleListeners();
     this.rawUnsubscribe?.();
     this.rawUnsubscribe = null;
-    this.outbox.close();
+    this.tabCoordinator?.dispose();
+    this.tabCoordinator = null;
+    return this.teardown;
   }
 }
 
