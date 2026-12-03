@@ -335,6 +335,7 @@ fn insert_core_paths(paths: &mut serde_json::Map<String, Value>) {
                 "tags": ["Sync"],
                 "operationId": "syncPushOps",
                 "summary": "Push local operation envelopes",
+                "description": "Applies idempotent operations keyed by op_id. The delete_tag action permanently deletes an owned tag by tag_id. It requires write_tasks and authorization for every affected reference. Affected replicas receive the change via a snapshot refresh, not a pull or live delta. Only submit delete_tag to servers known to support it.",
                 "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SyncPushRequest" } } } },
                 "responses": {
                     "200": { "description": "Batch processed with per-op acks.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SyncPushResponse" } } } },
@@ -1155,7 +1156,7 @@ fn insert_core_schemas(schemas: &mut serde_json::Map<String, Value>) {
                         "create_project", "update_project", "complete_project",
                         "create_area", "update_area", "create_heading", "rename_heading",
                         "archive_heading", "unarchive_heading", "upsert_checklist_item", "toggle_checklist_item",
-                        "delete_checklist_item", "upsert_tag", "set_item_tags",
+                        "delete_checklist_item", "upsert_tag", "delete_tag", "set_item_tags",
                         "reorder_item", "upsert_reminder", "dismiss_reminder",
                         "snooze_reminder", "upsert_repeat_template", "pause_repeat_template",
                         "stop_repeat_template", "upsert_external_ref"

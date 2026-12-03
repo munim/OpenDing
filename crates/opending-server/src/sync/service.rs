@@ -27,14 +27,14 @@ use uuid::Uuid;
 
 use crate::auth::crypto::now_timestamp;
 use crate::auth::{AuthContext, Scope};
-use crate::db::{DbResult, FieldClock, NewSyncOp, Repository, SyncOpStatus};
+use crate::db::{DbError, DbResult, FieldClock, NewSyncOp, Repository, SyncOpStatus};
 use crate::observability::MetricsRegistry;
 use crate::realtime::{
     LiveDeltaEvent, PresenceEntityKind, RealtimeHub, is_op_visible_to_user, is_personal_plan_action,
 };
 use crate::sharing::{
-    AclService, AssigneeResource, EntityRef, ResourceType, ScopeRevokedEvent, SharingService,
-    area_scope_key, project_scope_key, user_scope_key,
+    AclService, AssigneeResource, EntityRef, ResourceType, ScopeRevokedEvent, ShareError,
+    SharingService, area_scope_key, project_scope_key, user_scope_key,
 };
 use crate::sync::error::SyncError;
 
@@ -52,9 +52,6 @@ pub const GLOBAL_WATERMARK_SCOPE: &str = "global";
 
 /// Synthetic `sync_ops.entity_type` value recorded when a user's scope access is revoked.
 pub const SCOPE_REVOKED_ENTITY_TYPE: &str = "scope_revoked";
-
-// REST writes DeleteTag internally. Client submission requires a negotiated wire version.
-const DELETE_TAG_DISABLED: &str = "delete_tag is not supported by server sync";
 
 /// Sentinel field name stored in `entity_field_clocks` to persist permanent purge tombstones.
 const PURGED_AT_FIELD_NAME: &str = "__purged_at";
@@ -778,14 +775,18 @@ impl SyncService {
                 continue;
             }
 
-            if matches!(envelope.action, DomainAction::DeleteTag { .. }) {
-                let err = ApiError::new("unsupported_action", DELETE_TAG_DISABLED);
+            let is_tag_delete = matches!(envelope.action, DomainAction::DeleteTag { .. });
+            // Permanent tag deletion requires the same write scope as the REST route.
+            if is_tag_delete && !auth.scopes.allows(Scope::WriteTasks) {
+                let err =
+                    ApiError::new("insufficient_scope", "missing required scope 'write_tasks'");
                 push_rejection(&mut rejected, &mut acks, op_id, err);
                 continue;
             }
 
-            // 3. Fast-path idempotent deduplication from in-memory cache.
-            if let Some(existing_seq) = self.cached_op_seq(op_id) {
+            // 3. Fast-path idempotent deduplication from in-memory cache. A delete
+            // retry uses its owned tombstone instead of the unscoped cache.
+            if !is_tag_delete && let Some(existing_seq) = self.cached_op_seq(op_id) {
                 duplicate_op_ids.push(op_id);
                 acks.push(SyncPushAck {
                     op_id,
@@ -798,7 +799,7 @@ impl SyncService {
 
             // 4. Hard-delete policy enforcement (`forbid_hard_delete` for agent/MCP PATs).
             if auth.forbid_hard_delete
-                && matches!(envelope.action, DomainAction::PurgeTrashed { .. })
+                && (is_tag_delete || matches!(envelope.action, DomainAction::PurgeTrashed { .. }))
             {
                 let err = ApiError::new(
                     "hard_delete_forbidden",
@@ -814,17 +815,43 @@ impl SyncService {
                 continue;
             }
 
-            if let DomainAction::UpsertTag {
-                tag_id, parent_id, ..
-            } = envelope.action
-            {
-                let (committed, replay_received_at) = match self
-                    .apply_tag_upsert(auth.user_id, tag_id, parent_id, &envelope)
-                    .await?
-                {
+            let tag_result = match envelope.action {
+                DomainAction::UpsertTag {
+                    tag_id, parent_id, ..
+                } => Some(
+                    self.apply_tag_upsert(auth.user_id, tag_id, parent_id, &envelope)
+                        .await?,
+                ),
+                DomainAction::DeleteTag { tag_id } => Some(
+                    match self
+                        .apply_tag_delete(auth, tag_id, &envelope, Some(&req.device_id))
+                        .await
+                    {
+                        // The atomic commit already signals a snapshot refresh; never
+                        // enqueue a replayable DeleteTag delta, even for this device.
+                        Ok(committed) => Ok((committed, None)),
+                        Err(SyncError::Share(ShareError::NotFound(message))) => {
+                            Err(ApiError::new("not_found", message))
+                        }
+                        Err(SyncError::Share(ShareError::Forbidden(message))) => {
+                            Err(ApiError::new("permission_denied", message))
+                        }
+                        Err(SyncError::Db(DbError::Conflict(message))) => {
+                            Err(ApiError::new("conflict", message))
+                        }
+                        Err(other) => return Err(other),
+                    },
+                ),
+                _ => None,
+            };
+            if let Some(tag_result) = tag_result {
+                let (committed, replay_received_at) = match tag_result {
                     Ok(result) => result,
                     Err(err) => {
-                        if let Some(seq) = self.find_persisted_op_seq(auth.user_id, op_id).await? {
+                        if !is_tag_delete
+                            && let Some(seq) =
+                                self.find_persisted_op_seq(auth.user_id, op_id).await?
+                        {
                             self.cache_op_seq(op_id, seq);
                             duplicate_op_ids.push(op_id);
                             acks.push(SyncPushAck {
@@ -840,7 +867,9 @@ impl SyncService {
                     }
                 };
                 let seq = committed.server_seq.max(0) as u64;
-                self.cache_op_seq(op_id, seq);
+                if !is_tag_delete {
+                    self.cache_op_seq(op_id, seq);
+                }
                 let status = match committed.status {
                     SyncOpStatus::Duplicate => {
                         duplicate_op_ids.push(op_id);
@@ -1979,14 +2008,8 @@ impl SyncService {
                 }
             }
 
-            DomainAction::DeleteTag { .. } => {
-                return Ok(Err(ApiError::new(
-                    "unsupported_action",
-                    DELETE_TAG_DISABLED,
-                )));
-            }
-            // The atomic tag path checks live and tombstoned ownership in one hydration.
-            DomainAction::UpsertTag { .. } => {}
+            // The atomic tag path checks ownership and affected-reference ACLs.
+            DomainAction::UpsertTag { .. } | DomainAction::DeleteTag { .. } => {}
 
             DomainAction::SetItemTags { target, .. } => match target {
                 TagTarget::Task(tid) => {

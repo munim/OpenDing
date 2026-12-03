@@ -232,7 +232,11 @@ paths:
       tags: [Sync]
       operationId: syncPushOps
       summary: Push local operation envelopes
-      description: Applies a batch of idempotent OpEnvelope mutations keyed by op_id and returns per-op acknowledgements.
+      description: >-
+        Applies idempotent operations keyed by op_id. The delete_tag action permanently deletes
+        an owned tag by tag_id. It requires write_tasks and authorization for every affected
+        reference. Affected replicas receive the change via a snapshot refresh, not a pull or live delta.
+        Only submit delete_tag to servers known to support it.
       requestBody:
         required: true
         content:
@@ -1216,6 +1220,7 @@ components:
             - toggle_checklist_item
             - delete_checklist_item
             - upsert_tag
+            - delete_tag
             - set_item_tags
             - reorder_item
             - upsert_reminder
