@@ -231,7 +231,7 @@
 
   .move-opt.is-active {
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
   }
 
   .move-opt.create-opt {
@@ -261,7 +261,7 @@
   }
 
   .move-opt.is-active .move-sub {
-    color: rgba(255, 255, 255, 0.85);
+    color: color-mix(in srgb, var(--accent-ink) 85%, transparent);
   }
 
   .move-empty {

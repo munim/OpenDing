@@ -155,6 +155,6 @@
     padding: 5px 11px;
     border-radius: 7px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
   }
 </style>

@@ -1419,7 +1419,7 @@
     content: '';
     width: 6px;
     height: 10px;
-    border: solid #ffffff;
+    border: solid var(--accent-ink);
     border-width: 0 2px 2px 0;
     transform: rotate(42deg) translate(-0.5px, -1px);
   }
