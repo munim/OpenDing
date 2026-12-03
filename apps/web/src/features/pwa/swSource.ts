@@ -154,48 +154,47 @@ self.addEventListener('fetch', (event) => {
   if (request.mode === 'navigate') {
     event.respondWith(
       (async () => {
-        const cache = await caches.open(CACHE_NAME);
-        if (isOffline) {
-          return matchNavigationFallback(cache, request);
-        }
-        try {
-          const networkResponse = await fetch(request);
-          if (networkResponse.ok) {
-            await cache.put('/index.html', networkResponse.clone());
+        if (!isOffline) {
+          try {
+            // Don't replace this worker's offline shell with HTML from a newer build.
+            return await fetch(request);
+          } catch {
+            // Use this worker's installed shell below.
           }
-          return networkResponse;
-        } catch {
-          return matchNavigationFallback(cache, request);
         }
+        return matchNavigationFallback(await caches.open(CACHE_NAME), request);
       })(),
     );
     return;
   }
 
+  const assetUrl = url.pathname + url.search;
+  const hashedChunk = /^\\/assets\\/[^/]+-[\\w-]{8}\\.(js|css)$/.exec(url.pathname);
+  if (!hashedChunk && !PRECACHE_URLS.includes(assetUrl)) return;
+
   event.respondWith(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      const cached =
-        (await cache.match(request, { ignoreVary: true })) ||
-        (await cache.match(url.pathname + url.search, { ignoreVary: true }));
+      const cached = await cache.match(assetUrl, { ignoreVary: true });
       if (cached) return cached;
 
-      if (isOffline) {
-        return new Response('', { status: 503, statusText: 'Offline' });
-      }
-
-      try {
-        const networkResponse = await fetch(request);
-        if (networkResponse.ok && networkResponse.type === 'basic') {
-          await cache.put(url.pathname + url.search, networkResponse.clone());
+      if (!isOffline) {
+        try {
+          const response = await fetch(request);
+          const mime = response.headers.get('Content-Type') || '';
+          const isChunk = !hashedChunk || (hashedChunk[1] === 'css'
+            ? /^text\\/css\\b/i.test(mime)
+            : /^(?:text|application)\\/(?:java|ecma)script\\b/i.test(mime));
+          // A missing chunk may return the site's HTML fallback with a 200 status.
+          if (response.ok && response.type === 'basic' && isChunk) {
+            event.waitUntil(cache.put(assetUrl, response.clone()).catch(() => undefined));
+          }
+          return response;
+        } catch {
+          // Treat a request that failed after the online check as offline.
         }
-        return networkResponse;
-      } catch {
-        const fallback =
-          (await cache.match(request, { ignoreVary: true })) ||
-          (await cache.match(url.pathname + url.search, { ignoreVary: true }));
-        return fallback || new Response('', { status: 503, statusText: 'Offline' });
       }
+      return new Response('', { status: 503, statusText: 'Offline' });
     })(),
   );
 });

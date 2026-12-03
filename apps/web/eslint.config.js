@@ -30,6 +30,7 @@ export default tseslint.config(
   },
   {
     rules: {
+      'svelte/no-at-html-tags': 'error',
       '@typescript-eslint/no-unused-vars': [
         'error',
         { argsIgnorePattern: '^_', varsIgnorePattern: '^_' },

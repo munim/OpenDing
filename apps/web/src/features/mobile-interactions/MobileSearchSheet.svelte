@@ -4,7 +4,8 @@
   import Icon from '../../lib/icons/Icon.svelte';
   import type { IconName } from '../../lib/icons/icons';
   import FloatingSurface from '../../lib/ui/FloatingSurface.svelte';
-  import { isTaskInArchivedHeading, type AppRoute, type TagEntity } from '../views';
+  import { isTaskInArchivedHeading, type TagEntity } from '../views/model';
+  import type { AppRoute } from '../views/router.svelte';
 
   export type MobileSearchScope = 'all' | 'lists' | 'todos' | 'tags' | 'commands';
 

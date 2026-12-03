@@ -158,29 +158,50 @@ function opendingPwaPrecachePlugin(): Plugin {
         res.end(buildDevCleanupServiceWorkerSource());
       });
     },
-    generateBundle(_options, bundle) {
-      const emittedFiles = Object.keys(bundle)
-        .filter((name) => !name.endsWith('.map'))
-        .map((name) => (name.startsWith('/') ? name : `/${name}`))
-        .sort();
+    generateBundle: {
+      order: 'post',
+      handler(_options, bundle) {
+        const urls = new Set(STATIC_PRECACHE_URLS);
+        const visited = new Set<string>();
+        function visitShellChunk(name: string): void {
+          const chunk = bundle[name];
+          if (visited.has(name) || chunk?.type !== 'chunk') return;
+          visited.add(name);
+          urls.add(`/${name}`);
+          for (const css of chunk.viteMetadata?.importedCss ?? []) urls.add(`/${css}`);
+          for (const dependency of chunk.imports) visitShellChunk(dependency);
+        }
 
-      const urls = Array.from(new Set([...STATIC_PRECACHE_URLS, ...emittedFiles])).sort();
-      const version = stableVersionHash(urls.join('\n'));
+        for (const output of Object.values(bundle)) {
+          if (output.fileName.endsWith('.wasm')) urls.add(`/${output.fileName}`);
+          // The dynamically imported WASM glue is required for offline boot, unlike UI chunks.
+          if (output.type !== 'chunk') continue;
+          const hasWasm = [...(output.viteMetadata?.importedAssets ?? [])].some((name) =>
+            name.endsWith('.wasm'),
+          );
+          if (output.isEntry || hasWasm) visitShellChunk(output.fileName);
+        }
 
-      this.emitFile({
-        type: 'asset',
-        fileName: 'sw-precache.json',
-        source: `${JSON.stringify({ version, urls }, null, 2)}\n`,
-      });
+        const precache = [...urls].sort();
+        const html = bundle['index.html'];
+        // A lazy-only change (or a change to SW logic) also needs a fresh cache version.
+        const version = stableVersionHash(JSON.stringify([
+          Object.keys(bundle).filter((name) => !name.endsWith('.map')).sort(),
+          html?.type === 'asset' ? String(html.source) : '',
+          buildServiceWorkerSource('', precache),
+        ]));
 
-      // Emit byte-distinct sw.js embedding build version + precache list so
-      // browsers trigger `updatefound` on every new build and each SW instance
-      // operates strictly against its own CACHE_NAME.
-      this.emitFile({
-        type: 'asset',
-        fileName: 'sw.js',
-        source: buildServiceWorkerSource(version, urls),
-      });
+        this.emitFile({
+          type: 'asset',
+          fileName: 'sw-precache.json',
+          source: `${JSON.stringify({ version, urls: precache }, null, 2)}\n`,
+        });
+        this.emitFile({
+          type: 'asset',
+          fileName: 'sw.js',
+          source: buildServiceWorkerSource(version, precache),
+        });
+      },
     },
   };
 }

@@ -571,7 +571,7 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
 
       await fireEvent.click(screen.getByTestId('pref-cat-notifications'));
       expect(screen.getByTestId('pref-panel-notifications')).toBeTruthy();
-      expect(screen.getByTestId('push-notifications-settings')).toBeTruthy();
+      expect(await screen.findByTestId('push-notifications-settings')).toBeVisible();
 
       await fireEvent.click(screen.getByTestId('pref-cat-data'));
       expect(screen.getByTestId('pref-panel-data')).toBeTruthy();
@@ -592,8 +592,8 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
       expect(screen.getByTestId('pref-cat-desktop')).toBeTruthy();
       expect(screen.getByTestId('pref-cat-cue-desktop')).toHaveTextContent('Update available');
       expect(screen.getByTestId('pref-panel-desktop')).toBeTruthy();
-      expect(screen.getByTestId('desktop-hotkey-settings')).toBeTruthy();
-      expect(screen.getByTestId('desktop-updater-settings')).toBeTruthy();
+      expect(await screen.findByTestId('desktop-hotkey-settings')).toBeVisible();
+      expect(await screen.findByTestId('desktop-updater-settings')).toBeVisible();
     });
 
     it('renders compact expandable integration rows with status pills and accessible aria attributes', async () => {
@@ -661,7 +661,7 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
       await fireEvent.click(mcpToggle);
       expect(mcpToggle).toHaveAttribute('aria-expanded', 'true');
       expect(screen.getByTestId('integration-panel-mcp')).toBeTruthy();
-      expect(screen.getByTestId('mcp-settings-section')).toBeTruthy();
+      expect(await screen.findByTestId('mcp-settings-section')).toBeVisible();
 
       await fireEvent.click(mcpToggle);
       expect(mcpToggle).toHaveAttribute('aria-expanded', 'false');
@@ -671,7 +671,7 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
       const emailToggle = screen.getByTestId('integration-toggle-email');
       await fireEvent.click(emailToggle);
       expect(emailToggle).toHaveAttribute('aria-expanded', 'true');
-      expect(screen.getByTestId('email-settings-section')).toBeTruthy();
+      expect(await screen.findByTestId('email-settings-section')).toBeVisible();
     });
 
     it('filters settings across all categories via search, handles empty/whitespace states, and restores category on clear', async () => {
@@ -710,7 +710,7 @@ describe('Preferences backup validation, Markdown export, stress persistence & U
       // Search "hotkey" -> Desktop (enabled via showDesktopHotkeys)
       await fireEvent.input(searchInput, { target: { value: 'hotkey' } });
       expect(screen.getByTestId('pref-search-group-desktop')).toBeTruthy();
-      expect(screen.getByTestId('desktop-hotkey-settings')).toBeTruthy();
+      expect(await screen.findByTestId('desktop-hotkey-settings')).toBeVisible();
 
       // Non-matching query shows clean empty state with reset button
       await fireEvent.input(searchInput, { target: { value: 'xyznonexistent' } });

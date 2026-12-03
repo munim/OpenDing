@@ -47,7 +47,8 @@
   import MovePicker from './pickers/MovePicker.svelte';
   import RepeatReminderPicker from './pickers/RepeatReminderPicker.svelte';
   import TagPicker from './pickers/TagPicker.svelte';
-  import { AssigneePicker, type MemberInfo } from '../sharing';
+  import AssigneePicker from '../sharing/AssigneePicker.svelte';
+  import type { MemberInfo } from '../sharing/types';
   import { EditingPresenceBanner } from '../presence';
   import WhenPicker from './pickers/WhenPicker.svelte';
 

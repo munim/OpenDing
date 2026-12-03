@@ -1,6 +1,7 @@
 import { SvelteSet } from 'svelte/reactivity';
 import type { Project, Task } from '../../lib/engine/client';
-import { authStore, type AuthStore, type FetchLike } from '../auth';
+import type { FetchLike } from '../auth/api';
+import { authStore, type AuthStore } from '../auth/authStore.svelte';
 import { SharingApiClient } from './api';
 import {
   extractShareScopeTarget,
