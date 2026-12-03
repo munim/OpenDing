@@ -543,6 +543,32 @@ describe('M1-11 Mobile Interactions components', () => {
     expect(callOrder).toEqual(['save', 'duplicate']);
   });
 
+  it('MobileTaskEditor retains focused notes on Task Actions dismissal and restores trigger focus', async () => {
+    const task = makeTask({ id: 't-mob-actions-notes', notes: 'Saved notes' });
+    const onSaveContent = vi.fn();
+    const onClose = vi.fn();
+    renderMobileEditor({ task, onSaveContent, onClose });
+
+    const notes = screen.getByRole('textbox', { name: 'Task notes' });
+    const trigger = screen.getByTestId('mob-task-actions-trigger');
+    notes.focus();
+    await fireEvent.input(notes, { target: { value: 'Draft notes' } });
+    // Pointer activation must not move focus before the sheet opens.
+    expect(await fireEvent.pointerDown(trigger)).toBe(false);
+    expect(await fireEvent.mouseDown(trigger)).toBe(false);
+    await fireEvent.click(trigger);
+    const firstAction = screen.getByTestId('mob-act-evening');
+    expect(firstAction).toHaveFocus();
+
+    await fireEvent.keyDown(firstAction, { key: 'Escape' });
+    expect(screen.queryByTestId('mob-task-actions-sheet')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    expect(notes).toHaveValue('Draft notes');
+    expect(onSaveContent).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    clearFieldDraft(makeDraftKey('task', task.id, 'notes'));
+  });
+
   it('MobileTaskEditor commits on blur/visibilitychange/pagehide, restores drafts, protects focused fields, and resets on entity switch', async () => {
     vi.useFakeTimers();
     const taskId = 't-mob-sync';
@@ -704,8 +730,8 @@ describe('M1-11 Mobile Interactions components', () => {
     expect(loadFieldDraft(makeDraftKey('task', 't-mob-cancel-seq', 'title'), 'Original')).toBeNull();
     seqView.unmount();
 
-    // 5. Failed flush aborts Duplicate / Convert in MobileTaskEditor
-    const failMobSave = vi.fn(async () => false);
+    // 5. Failed Convert flush aborts the action without retrying until the user acts again
+    const failMobSave = vi.fn(async () => true).mockResolvedValueOnce(false);
     const onMobConvert = vi.fn();
     const onMobClose = vi.fn();
     renderMobileEditor({
@@ -715,13 +741,23 @@ describe('M1-11 Mobile Interactions components', () => {
       onClose: onMobClose,
     });
     const abortInput = screen.getByTestId('inline-task-editor-input');
+    const abortTrigger = screen.getByTestId('mob-task-actions-trigger');
+    expect(abortInput).toHaveFocus();
     await fireEvent.input(abortInput, { target: { value: 'Fails to save' } });
-    await fireEvent.click(screen.getByTestId('mob-task-actions-trigger'));
+    await fireEvent.click(abortTrigger);
+    expect(failMobSave).not.toHaveBeenCalled();
     await fireEvent.click(screen.getByTestId('mob-act-convert'));
     await vi.waitFor(() => expect(failMobSave).toHaveBeenCalledTimes(1));
     expect(onMobConvert).not.toHaveBeenCalled();
     expect(onMobClose).not.toHaveBeenCalled();
-    clearFieldDraft(makeDraftKey('task', 't-mob-abort', 'title'));
+    expect(abortInput).toHaveValue('Fails to save');
+
+    await fireEvent.click(abortTrigger);
+    await fireEvent.click(screen.getByTestId('mob-act-convert'));
+    await vi.waitFor(() => expect(onMobConvert).toHaveBeenCalledWith('t-mob-abort'));
+    expect(failMobSave).toHaveBeenCalledTimes(2);
+    expect(onMobClose).toHaveBeenCalledTimes(1);
+    expect(loadFieldDraft(makeDraftKey('task', 't-mob-abort', 'title'), 'Start')).toBeNull();
   });
 
   it('MobileTaskEditor keeps editor open when Done save fails, clears newer draft on Cancel while older save is pending, and isolates per-task failures', async () => {

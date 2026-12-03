@@ -149,6 +149,7 @@
   let notesWrapEl = $state<HTMLDivElement | null>(null);
   let checklistSlotEl = $state<HTMLDivElement | null>(null);
   let activePicker = $state<PickerKind>(null);
+  let actionsTriggerEl = $state<HTMLButtonElement | null>(null);
   let actionsSheetOpen = $state(false);
 
   let trackedTaskId = $state('');
@@ -725,7 +726,8 @@
       titleDraftToken = null;
       return;
     }
-    await commitFields({ title: true }, wasAllowedToEdit);
+    // Moving focus into Task Actions leaves the save to the selected action.
+    if (!actionsSheetOpen) await commitFields({ title: true }, wasAllowedToEdit);
   }
 
   function handleNotesFocus(): void {
@@ -782,7 +784,7 @@
       notesDraftToken = null;
       return;
     }
-    await commitFields({ notes: true }, wasAllowedToEdit);
+    if (!actionsSheetOpen) await commitFields({ notes: true }, wasAllowedToEdit);
   }
 
   function handleChecklistFocus(): void {
@@ -1146,11 +1148,15 @@
         <span>{activeReminder ? activeReminder.time : hasActiveRepeat ? repeatConfig.cadence : 'Repeat'}</span>
       </button>
 
+      <!-- Keep pointer activation from blurring the editor before the sheet owns focus. -->
       <button
+        bind:this={actionsTriggerEl}
         type="button"
         class="mob-ed-pill mob-ed-more"
         data-testid="mob-task-actions-trigger"
         aria-label="Task actions"
+        onpointerdown={(event) => event.preventDefault()}
+        onmousedown={(event) => event.preventDefault()}
         onclick={() => (actionsSheetOpen = true)}
       >
         <Icon name="more-dots" size={15} />
@@ -1265,6 +1271,7 @@
   <!-- ••• Task Actions Bottom Sheet -->
   <FloatingSurface
     bind:open={actionsSheetOpen}
+    anchor={actionsTriggerEl}
     forceMode="sheet"
     label="Task actions"
     mobileTitle="Task Actions"
