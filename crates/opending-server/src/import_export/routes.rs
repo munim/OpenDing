@@ -537,7 +537,7 @@ async fn preflight_authorize_actions(
                             .to_string(),
                 });
             }
-            // Fail the whole import preflight before sending any chunk to sync.
+            // DeleteTag is REST-only; reject the whole import before sending any chunk to sync.
             DomainAction::DeleteTag { .. } => {
                 return Err(ImportExportError::Rejected {
                     code: "unsupported_action",

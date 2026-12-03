@@ -427,7 +427,14 @@ async fn sharing_auth_and_revocation_middleware(
         user_id: auth.user_id,
     });
 
+    // Serialize share changes with writes that authorize against these grants.
+    let write_guard = if req.method() == Method::GET {
+        None
+    } else {
+        Some(state.sync.write_guard().await)
+    };
     let response = next.run(req).await;
+    drop(write_guard);
 
     if is_member_delete && response.status() == StatusCode::OK {
         let (parts, body) = response.into_parts();

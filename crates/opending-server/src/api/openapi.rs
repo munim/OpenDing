@@ -702,10 +702,13 @@ fn insert_domain_paths(paths: &mut serde_json::Map<String, Value>) {
                 "tags": ["Tags"],
                 "operationId": "deleteTag",
                 "summary": "Delete a tag",
+                "description": "Atomically deletes an owned tag, removes its direct associations, and reparents its children. The caller must be allowed to edit every affected association and child tag.",
                 "parameters": [{ "$ref": "#/components/parameters/ResourceId" }],
                 "responses": {
                     "204": { "description": "Tag deleted." },
-                    "404": { "$ref": "#/components/responses/NotFound" }
+                    "403": { "$ref": "#/components/responses/Forbidden" },
+                    "404": { "$ref": "#/components/responses/NotFound" },
+                    "409": { "description": "Tag references or ownership changed before deletion." }
                 }
             }
         }),
