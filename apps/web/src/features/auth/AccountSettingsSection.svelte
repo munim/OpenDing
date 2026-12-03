@@ -660,7 +660,7 @@
 
   .acct-primary-btn {
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
   }
 
   .acct-secondary-btn {

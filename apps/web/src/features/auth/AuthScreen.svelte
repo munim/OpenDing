@@ -1079,14 +1079,10 @@
     padding: 9px 14px;
     border-radius: 9px;
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
     font-size: 13.5px;
     font-weight: 600;
     cursor: pointer;
-  }
-
-  :global([data-theme='graphite']) .auth-primary-btn {
-    color: #0b1220;
   }
 
   .auth-primary-btn:hover:not(:disabled) {

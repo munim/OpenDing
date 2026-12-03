@@ -944,7 +944,7 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
 
   .email-primary-btn {
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
   }
 
   .email-secondary-btn {
