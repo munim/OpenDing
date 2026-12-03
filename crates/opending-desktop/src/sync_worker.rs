@@ -15,22 +15,24 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use opending_core::wire::{
     OpEnvelope, PROTOCOL_VERSION, PushOpStatus, ServerOpRecord, SyncPushAck, SyncPushRequest,
+    TagSyncMetadata,
 };
 use opending_core::{
-    Area, ChecklistItem, ExternalRef, Heading, HeadingId, OpId, OrderEntry, Project, Reminder,
-    RepeatTemplate, ShareGrant, Snapshot, Tag, Task, TaskId, Timestamp, UserId, UserTaskPlan,
+    Area, ChecklistItem, DomainAction, ExternalRef, Heading, HeadingId, OpId, OrderEntry, Project,
+    Reminder, RepeatTemplate, ShareGrant, Snapshot, Tag, Task, TaskId, Timestamp, UserId,
+    UserTaskPlan,
 };
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use crate::storage::sqlite::{now_timestamp, require_tag_delete_negotiation};
+use crate::storage::sqlite::now_timestamp;
 use crate::storage::{CredentialStore, RejectedOpError, SYNC_TOKEN_ACCOUNT, SqliteStorage};
 
 /// Tauri event emitted whenever local or remote mutations update SQLite workspace state.
@@ -42,6 +44,8 @@ pub const EVENT_SYNC_STATUS: &str = "opending://sync-status";
 pub const MAX_PUSH_BATCH_SIZE: usize = 200;
 /// Default page size for `GET /api/v1/sync/pull`.
 pub const DEFAULT_PULL_LIMIT: u32 = 500;
+// Retry discovery on a legacy server without fetching its full snapshot every cycle.
+const LEGACY_TAG_SYNC_RECHECK_MS: i64 = 15 * 60 * 1000;
 
 /// Origin of a workspace state change emitted on [`EVENT_STATE_CHANGED`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +191,59 @@ pub struct SyncConfig {
     pub disconnect: bool,
 }
 
+impl SyncConfig {
+    pub(crate) async fn persist(
+        self,
+        storage: &SqliteStorage,
+        credentials: &dyn CredentialStore,
+    ) -> Result<(), String> {
+        if self.disconnect || self.server_url.is_some() {
+            let url = self
+                .server_url
+                .as_deref()
+                .map(normalize_base_url)
+                .unwrap_or_default();
+            storage
+                .set_server_url((!self.disconnect && !url.is_empty()).then_some(url.as_str()))
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        if !self.disconnect
+            && let Some(uid) = self.user_id
+        {
+            storage
+                .ensure_user_id(Some(uid))
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        if self.disconnect || self.access_token.is_some() {
+            let token = self
+                .access_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !self.disconnect && !t.is_empty());
+            if credentials
+                .get_secret(SYNC_TOKEN_ACCOUNT)
+                .as_ref()
+                .ok()
+                .map(|t| t.as_deref())
+                != Some(token)
+            {
+                storage
+                    .reset_tag_sync_negotiation()
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
+            match token {
+                Some(token) => credentials.set_secret(SYNC_TOKEN_ACCOUNT, token),
+                None => credentials.delete_secret(SYNC_TOKEN_ACCOUNT),
+            }
+            .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 /// Tuning knobs for background sync backoff and polling intervals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncWorkerOptions {
@@ -308,6 +365,7 @@ pub struct SyncWorkerHandle {
     credentials: Arc<dyn CredentialStore>,
     sink: Arc<dyn SyncEventSink>,
     status: Arc<RwLock<SyncStatusSnapshot>>,
+    remote_gate: Arc<Mutex<()>>,
     cmd_tx: mpsc::UnboundedSender<WorkerCommand>,
     local_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
@@ -358,11 +416,13 @@ impl SyncWorkerHandle {
         let local_notify = Arc::new(Notify::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let remote_gate = Arc::new(Mutex::new(()));
         let runner = SyncWorkerRunner {
             storage: storage.clone(),
             credentials: credentials.clone(),
             sink: sink.clone(),
             status: status.clone(),
+            remote_gate: remote_gate.clone(),
             options,
             http: Client::builder()
                 .timeout(options.request_timeout)
@@ -379,6 +439,7 @@ impl SyncWorkerHandle {
             credentials,
             sink,
             status,
+            remote_gate,
             cmd_tx,
             local_notify,
             shutdown_tx,
@@ -410,47 +471,12 @@ impl SyncWorkerHandle {
     /// Persists `server_url` and `user_id` into SQLite `sync_meta` and writes `access_token`
     /// exclusively to the OS [`CredentialStore`] (never SQLite or `localStorage`).
     pub async fn configure(&self, config: SyncConfig) -> Result<SyncStatusSnapshot, String> {
-        if config.disconnect {
-            self.storage
-                .set_server_url(None)
-                .await
-                .map_err(|err| err.to_string())?;
-            self.credentials
-                .delete_secret(SYNC_TOKEN_ACCOUNT)
-                .map_err(|err| err.to_string())?;
-        } else {
-            if let Some(url) = config.server_url.as_deref() {
-                let normalized = normalize_base_url(url);
-                if normalized.is_empty() {
-                    self.storage
-                        .set_server_url(None)
-                        .await
-                        .map_err(|err| err.to_string())?;
-                } else {
-                    self.storage
-                        .set_server_url(Some(&normalized))
-                        .await
-                        .map_err(|err| err.to_string())?;
-                }
-            }
-            if let Some(user_id) = config.user_id {
-                self.storage
-                    .ensure_user_id(Some(user_id))
-                    .await
-                    .map_err(|err| err.to_string())?;
-            }
-            if let Some(token) = config.access_token.as_deref() {
-                let trimmed = token.trim();
-                if trimmed.is_empty() {
-                    self.credentials
-                        .delete_secret(SYNC_TOKEN_ACCOUNT)
-                        .map_err(|err| err.to_string())?;
-                } else {
-                    self.credentials
-                        .set_secret(SYNC_TOKEN_ACCOUNT, trimmed)
-                        .map_err(|err| err.to_string())?;
-                }
-            }
+        {
+            // Do not let an in-flight response authorize a different server or token.
+            let _gate = self.remote_gate.lock().await;
+            config
+                .persist(&self.storage, self.credentials.as_ref())
+                .await?;
         }
 
         let _ = self.cmd_tx.send(WorkerCommand::Reconfigure);
@@ -575,6 +601,8 @@ struct WireSnapshotResponse {
     #[serde(default)]
     heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
     #[serde(default)]
+    tag_sync: Option<TagSyncMetadata>,
+    #[serde(default)]
     latest_seq: u64,
 }
 
@@ -662,6 +690,7 @@ struct SyncWorkerRunner {
     credentials: Arc<dyn CredentialStore>,
     sink: Arc<dyn SyncEventSink>,
     status: Arc<RwLock<SyncStatusSnapshot>>,
+    remote_gate: Arc<Mutex<()>>,
     options: SyncWorkerOptions,
     http: Client,
     consecutive_failures: u32,
@@ -845,16 +874,7 @@ impl SyncWorkerRunner {
                 self.apply_ws_op_batch(cursor, ops).await
             }
             WireLiveDeltaEvent::ScopeRevoked { .. } | WireLiveDeltaEvent::ResyncRequired { .. } => {
-                // Trigger full snapshot recovery / pull resync.
-                if let Some((base_url, token)) = self.current_remote_config().await
-                    && self
-                        .recover_from_snapshot(&base_url, token.as_deref())
-                        .await
-                        .is_ok()
-                {
-                    return self.execute_cycle_and_schedule_backoff().await;
-                }
-                self.execute_cycle_and_schedule_backoff().await
+                self.execute_cycle(true).await
             }
             WireLiveDeltaEvent::Hello { server_cursor } => {
                 let local_cursor = self
@@ -931,7 +951,11 @@ impl SyncWorkerRunner {
     }
 
     async fn execute_cycle_and_schedule_backoff(&mut self) -> Option<tokio::time::Instant> {
-        match self.run_sync_cycle().await {
+        self.execute_cycle(false).await
+    }
+
+    async fn execute_cycle(&mut self, snapshot_required: bool) -> Option<tokio::time::Instant> {
+        match self.run_sync_cycle(snapshot_required).await {
             Ok(()) => {
                 self.consecutive_failures = 0;
                 self.auth_paused = false;
@@ -1000,7 +1024,8 @@ impl SyncWorkerRunner {
         }
     }
 
-    async fn run_sync_cycle(&mut self) -> Result<(), SyncCycleError> {
+    async fn run_sync_cycle(&self, snapshot_required: bool) -> Result<(), SyncCycleError> {
+        let _gate = self.remote_gate.lock().await;
         let Some((base_url, token)) = self.current_remote_config().await else {
             return Err(SyncCycleError::NotConfigured);
         };
@@ -1018,23 +1043,65 @@ impl SyncWorkerRunner {
         })
         .await;
 
-        // 1. Push pending outbox in batches <= MAX_PUSH_BATCH_SIZE (200).
-        self.push_pending_outbox(&base_url, token.as_deref())
-            .await?;
+        let token = token.as_deref();
+        let meta = self.storage.get_sync_meta().await.map_err(storage_error)?;
+        let pending_delete = self
+            .storage
+            .has_pending_tag_delete()
+            .await
+            .map_err(storage_error)?;
+        let probe_due = meta.tag_sync.is_none_or(|check| {
+            if check.owner_id.is_some() {
+                pending_delete
+            } else {
+                now_timestamp()
+                    .as_millis()
+                    .saturating_sub(check.checked_at.as_millis())
+                    >= LEGACY_TAG_SYNC_RECHECK_MS
+            }
+        });
+        // A persisted positive check enables offline dispatch, but is not sufficient to
+        // send a delete: the same URL can now point at an older deployment.
+        let owner = if snapshot_required || probe_due {
+            match self
+                .recover_from_snapshot(&base_url, token, snapshot_required)
+                .await
+            {
+                Ok(owner) => owner,
+                Err(err) if snapshot_required => {
+                    // A legacy or broken snapshot must not hold up compatible writes.
+                    self.push_pending_outbox(&base_url, token, None).await?;
+                    return Err(err);
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if self.push_pending_outbox(&base_url, token, owner).await? {
+            self.recover_from_snapshot(&base_url, token, true).await?;
+        }
 
-        // 2. Pull remote deltas since cursor (handling 410 Gone via snapshot recovery).
-        match self.pull_remote_deltas(&base_url, token.as_deref()).await {
+        match self.pull_remote_deltas(&base_url, token).await {
             Ok(()) => {}
             Err(SyncCycleError::Gone) => {
-                self.recover_from_snapshot(&base_url, token.as_deref())
-                    .await?;
-                // Flush any preserved offline outbox entries right after snapshot recovery.
-                self.push_pending_outbox(&base_url, token.as_deref())
-                    .await?;
+                let owner = self.recover_from_snapshot(&base_url, token, true).await?;
+                if self.push_pending_outbox(&base_url, token, owner).await? {
+                    self.recover_from_snapshot(&base_url, token, true).await?;
+                }
             }
             Err(err) => return Err(err),
         }
-
+        if self
+            .storage
+            .has_pending_tag_delete()
+            .await
+            .map_err(storage_error)?
+        {
+            return Err(SyncCycleError::Server {
+                message: "pending tag deletion requires current server support".into(),
+            });
+        }
         self.refresh_synced_status().await;
         Ok(())
     }
@@ -1043,27 +1110,19 @@ impl SyncWorkerRunner {
         &self,
         base_url: &str,
         token: Option<&str>,
-    ) -> Result<(), SyncCycleError> {
-        let meta = self
-            .storage
-            .get_sync_meta()
-            .await
-            .map_err(|e| SyncCycleError::Storage(e.to_string()))?;
+        tag_sync_owner: Option<UserId>,
+    ) -> Result<bool, SyncCycleError> {
+        let meta = self.storage.get_sync_meta().await.map_err(storage_error)?;
+        let mut delete_resolved = false;
 
         loop {
             let batch = self
                 .storage
-                .list_pending_outbox(MAX_PUSH_BATCH_SIZE)
+                .list_pushable_outbox(MAX_PUSH_BATCH_SIZE, tag_sync_owner)
                 .await
-                .map_err(|e| SyncCycleError::Storage(e.to_string()))?;
+                .map_err(storage_error)?;
             if batch.is_empty() {
                 break;
-            }
-
-            // Also guard already-persisted entries; replay support does not authorize v1 push.
-            for entry in &batch {
-                require_tag_delete_negotiation(&entry.envelope.action)
-                    .map_err(|e| SyncCycleError::Storage(e.to_string()))?;
             }
             let ops: Vec<OpEnvelope> = batch.iter().map(|entry| entry.envelope.clone()).collect();
             let req_body = SyncPushRequest {
@@ -1131,6 +1190,11 @@ impl SyncWorkerRunner {
                 }
             }
 
+            delete_resolved |= batch.iter().any(|entry| {
+                matches!(entry.envelope.action, DomainAction::DeleteTag { .. })
+                    && (acked.contains(&entry.op_id)
+                        || rejected.iter().any(|(id, _)| *id == entry.op_id))
+            });
             self.storage
                 .ack_outbox_ops(&acked, &rejected)
                 .await
@@ -1140,12 +1204,12 @@ impl SyncWorkerRunner {
             // may have committed ops at sequences prior to `latest_seq`. `pull_remote_deltas`
             // runs immediately afterward from the pre-push cursor and advances `cursor` safely.
 
-            if batch.len() < MAX_PUSH_BATCH_SIZE {
+            if batch.len() < MAX_PUSH_BATCH_SIZE || (acked.is_empty() && rejected.is_empty()) {
                 break;
             }
         }
 
-        Ok(())
+        Ok(delete_resolved)
     }
 
     async fn pull_remote_deltas(
@@ -1213,7 +1277,9 @@ impl SyncWorkerRunner {
         &self,
         base_url: &str,
         token: Option<&str>,
-    ) -> Result<(), SyncCycleError> {
+        required: bool,
+    ) -> Result<Option<UserId>, SyncCycleError> {
+        let meta = self.storage.get_sync_meta().await.map_err(storage_error)?;
         let url = format!("{base_url}/api/v1/sync/snapshot");
         let response = self
             .http
@@ -1223,20 +1289,44 @@ impl SyncWorkerRunner {
             .await
             .map_err(|err| SyncCycleError::Network(err.to_string()))?;
 
-        let snap_resp: WireSnapshotResponse = parse_json_response(response).await?;
+        let mut snap_resp: WireSnapshotResponse = parse_json_response(response).await?;
         let latest_seq = snap_resp.latest_seq;
-        let (core_snapshot, heading_trash_links) = snap_resp.into_core_snapshot_and_links();
+        let metadata = snap_resp.tag_sync.take();
+        let owner = metadata.as_ref().map(|m| m.owner_id);
         let synced_at = now_timestamp();
-
-        self.storage
-            .replace_snapshot_with_trash_links_preserving_outbox(
-                core_snapshot,
-                heading_trash_links,
-                latest_seq,
-                synced_at,
-            )
-            .await
-            .map_err(|e| SyncCycleError::Storage(e.to_string()))?;
+        if metadata.is_none() {
+            self.storage
+                .record_legacy_tag_sync_check(&meta, synced_at)
+                .await
+                .map_err(storage_error)?;
+            if !required {
+                return Ok(None); // A legacy discovery response is not a recovery request.
+            }
+        }
+        let (core_snapshot, heading_trash_links) = snap_resp.into_core_snapshot_and_links();
+        if let Some(metadata) = metadata {
+            self.storage
+                .replace_negotiated_snapshot(
+                    core_snapshot,
+                    heading_trash_links,
+                    metadata,
+                    latest_seq,
+                    synced_at,
+                    &meta,
+                )
+                .await
+                .map_err(storage_error)?;
+        } else {
+            self.storage
+                .replace_snapshot_with_trash_links_preserving_outbox(
+                    core_snapshot,
+                    heading_trash_links,
+                    latest_seq,
+                    synced_at,
+                )
+                .await
+                .map_err(storage_error)?;
+        }
 
         self.sink.emit_state_changed(&StateChangedEvent {
             source: StateChangeSource::SnapshotRecovery,
@@ -1245,7 +1335,7 @@ impl SyncWorkerRunner {
             cursor: latest_seq,
             timestamp_ms: synced_at,
         });
-        Ok(())
+        Ok(owner)
     }
 
     async fn current_remote_config(&self) -> Option<(String, Option<String>)> {
@@ -1479,6 +1569,10 @@ fn build_auth_headers(token: Option<&str>) -> HeaderMap {
     headers
 }
 
+fn storage_error(err: opending_core::DomainError) -> SyncCycleError {
+    SyncCycleError::Storage(err.to_string())
+}
+
 async fn parse_json_response<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> Result<T, SyncCycleError> {
@@ -1551,10 +1645,11 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use opending_core::reducer::ActionContext;
+    use opending_core::sync::{EntityKind, FieldKey, FieldStamp};
     use opending_core::wire::{ApiError, SyncPushAck};
     use opending_core::{
         ActionMetadata, ActorId, ActorType, CalendarDate, DomainAction, ProcessingState,
-        StoragePort, TaskId, UserId,
+        StoragePort, TagId, TaskId, UserId,
     };
     use serde_json::json;
     use tokio::net::TcpListener;
@@ -1563,6 +1658,11 @@ mod tests {
 
     use super::*;
     use crate::storage::MemoryCredentialStore;
+
+    struct MockTagSnapshot {
+        tags: Vec<Tag>,
+        metadata: TagSyncMetadata,
+    }
 
     #[derive(Clone)]
     struct MockSyncServerState {
@@ -1579,6 +1679,7 @@ mod tests {
         pull_calls: Arc<AtomicUsize>,
         ws_connect_attempts: Arc<AtomicUsize>,
         snapshot_tasks: Arc<StdMutex<Vec<Task>>>,
+        tag_snapshot: Arc<StdMutex<Option<MockTagSnapshot>>>,
         ws_tx: broadcast::Sender<String>,
     }
 
@@ -1599,6 +1700,7 @@ mod tests {
                 pull_calls: Arc::new(AtomicUsize::new(0)),
                 ws_connect_attempts: Arc::new(AtomicUsize::new(0)),
                 snapshot_tasks: Arc::new(StdMutex::new(Vec::new())),
+                tag_snapshot: Arc::new(StdMutex::new(None)),
                 ws_tx,
             }
         }
@@ -1677,11 +1779,29 @@ mod tests {
             if inserted {
                 let s = state.seq.fetch_add(1, Ordering::SeqCst) + 1;
                 state.pushed_ops.lock().unwrap().push(env.clone());
-                state.server_log.lock().unwrap().push(ServerOpRecord {
-                    server_seq: s,
-                    received_at_ms: now_timestamp(),
-                    envelope: env.clone(),
-                });
+                if let DomainAction::DeleteTag { tag_id } = env.action {
+                    let mut snapshot = state.tag_snapshot.lock().unwrap();
+                    let snapshot = snapshot
+                        .as_mut()
+                        .expect("legacy peer received a delete_tag");
+                    let index = snapshot
+                        .tags
+                        .iter()
+                        .position(|tag| tag.id == tag_id)
+                        .unwrap();
+                    let parent = snapshot.tags.remove(index).parent_id;
+                    snapshot.metadata.parent_sources.insert(tag_id, parent);
+                    snapshot.metadata.deletion_clocks.insert(
+                        tag_id,
+                        FieldStamp::new(env.timestamp_ms, 0, env.actor_id, env.op_id),
+                    );
+                } else {
+                    state.server_log.lock().unwrap().push(ServerOpRecord {
+                        server_seq: s,
+                        received_at_ms: now_timestamp(),
+                        envelope: env.clone(),
+                    });
+                }
                 acks.push(SyncPushAck {
                     op_id: env.op_id,
                     server_seq: s,
@@ -1788,30 +1908,31 @@ mod tests {
         }
         let latest = state.seq.load(Ordering::SeqCst);
         let tasks = state.snapshot_tasks.lock().unwrap().clone();
-        (
-            AxumStatus::OK,
-            Json(json!({
-                "protocol_version": PROTOCOL_VERSION,
-                "entities": {
-                    "tasks": tasks,
-                    "projects": [],
-                    "areas": [],
-                    "headings": [],
-                    "checklist_items": [],
-                    "tags": [],
-                    "reminders": [],
-                    "repeat_templates": [],
-                    "external_refs": []
-                },
-                "user_task_plans": [],
-                "order_entries": [],
-                "shares": [],
-                "latest_seq": latest,
-                "compaction_watermark": 0,
-                "server_time_ms": now_timestamp().as_millis(),
-            })),
-        )
-            .into_response()
+        let tag_snapshot = state.tag_snapshot.lock().unwrap();
+        let mut body = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "entities": {
+                "tasks": tasks,
+                "projects": [],
+                "areas": [],
+                "headings": [],
+                "checklist_items": [],
+                "tags": tag_snapshot.as_ref().map(|snapshot| snapshot.tags.as_slice()).unwrap_or_default(),
+                "reminders": [],
+                "repeat_templates": [],
+                "external_refs": []
+            },
+            "user_task_plans": [],
+            "order_entries": [],
+            "shares": [],
+            "latest_seq": latest,
+            "compaction_watermark": 0,
+            "server_time_ms": now_timestamp().as_millis(),
+        });
+        if let Some(snapshot) = tag_snapshot.as_ref() {
+            body["tag_sync"] = json!(snapshot.metadata);
+        }
+        (AxumStatus::OK, Json(body)).into_response()
     }
 
     async fn mock_ws(
@@ -1859,6 +1980,236 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    async fn dispatch_tag_action(
+        storage: &SqliteStorage,
+        action: DomainAction,
+        user: UserId,
+    ) -> Result<OpId, opending_core::DomainError> {
+        let op_id = OpId::new();
+        storage
+            .dispatch_local_action(
+                action,
+                ActionMetadata {
+                    op_id,
+                    actor_id: ActorId::from_uuid(user.as_uuid()),
+                    actor_type: ActorType::Human,
+                    timestamp_ms: now_timestamp(),
+                },
+                ActionContext::default(),
+            )
+            .await?;
+        Ok(op_id)
+    }
+
+    #[tokio::test]
+    async fn tag_delete_legacy_holds_offline_delete_without_blocking_ordinary_writes() {
+        let server = MockSyncServerState::new("legacy");
+        let base_url = spawn_mock_server(server.clone()).await;
+        let folder = std::env::temp_dir().join(format!("opending-tag-legacy-{}", Uuid::now_v7()));
+        let path = folder.join("local.db");
+        let storage = SqliteStorage::open(&path).unwrap();
+        let owner = storage.ensure_user_id(None).await.unwrap();
+        let victim = TagId::new();
+        let survivor = TagId::new();
+        let upsert = |tag_id| DomainAction::UpsertTag {
+            tag_id,
+            parent_id: None,
+            name: "label".into(),
+            shortcut_slot: None,
+        };
+        dispatch_tag_action(&storage, upsert(victim), owner)
+            .await
+            .unwrap();
+        let pending_delete =
+            dispatch_tag_action(&storage, DomainAction::DeleteTag { tag_id: victim }, owner)
+                .await
+                .unwrap();
+        let later_write = dispatch_tag_action(&storage, upsert(survivor), owner)
+            .await
+            .unwrap();
+        drop(storage);
+
+        let storage = SqliteStorage::open(&path).unwrap();
+        let worker = SyncWorkerHandle::spawn(
+            storage.clone(),
+            Arc::new(MemoryCredentialStore::new()),
+            Arc::new(NoopSyncEventSink),
+            SyncWorkerOptions::default(),
+        );
+        server.force_gone_once.store(true, Ordering::SeqCst);
+        let status = worker
+            .configure(SyncConfig {
+                server_url: Some(base_url),
+                access_token: Some("legacy".into()),
+                user_id: Some(owner),
+                disconnect: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(status.pending_ops, 1);
+        let pending = storage.list_pending_outbox(2).await.unwrap();
+        assert_eq!(pending[0].op_id, pending_delete);
+        assert_eq!(
+            server.pushed_ops.lock().unwrap().last().unwrap().op_id,
+            later_write
+        );
+        assert!(
+            server
+                .pushed_ops
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|op| !matches!(op.action, DomainAction::DeleteTag { .. }))
+        );
+        let check = storage.get_sync_meta().await.unwrap().tag_sync.unwrap();
+        assert_eq!(check.owner_id, None);
+        let before = storage.export_snapshot_json().await.unwrap();
+        assert_eq!(
+            storage
+                .load_snapshot()
+                .await
+                .unwrap()
+                .tags
+                .iter()
+                .map(|tag| tag.id)
+                .collect::<Vec<_>>(),
+            vec![survivor]
+        );
+        let err = dispatch_tag_action(
+            &storage,
+            DomainAction::DeleteTag { tag_id: survivor },
+            owner,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("negotiated sync support"));
+        assert_eq!(storage.export_snapshot_json().await.unwrap(), before);
+        assert_eq!(
+            storage.list_pending_outbox(2).await.unwrap()[0].op_id,
+            pending_delete
+        );
+        worker.shutdown().await;
+        drop(storage);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tag_sync_negotiates_and_reconciles_push_after_offline_restart() {
+        let server = MockSyncServerState::new("supported");
+        let base_url = spawn_mock_server(server.clone()).await;
+        let folder = std::env::temp_dir().join(format!("opending-tag-sync-{}", Uuid::now_v7()));
+        let path = folder.join("local.db");
+        let storage = SqliteStorage::open(&path).unwrap();
+        let owner = storage.ensure_user_id(None).await.unwrap();
+        let (victim, denied, downgraded) = (TagId::new(), TagId::new(), TagId::new());
+        let ts = Timestamp::from_millis(10);
+        *server.tag_snapshot.lock().unwrap() = Some(MockTagSnapshot {
+            tags: [victim, denied, downgraded]
+                .into_iter()
+                .map(|id| Tag {
+                    id,
+                    name: id.to_string(),
+                    parent_id: None,
+                    shortcut_slot: None,
+                    created_at: ts,
+                    updated_at: ts,
+                })
+                .collect(),
+            metadata: TagSyncMetadata {
+                owner_id: owner,
+                deletion_clocks: BTreeMap::new(),
+                parent_clocks: BTreeMap::new(),
+                parent_sources: BTreeMap::new(),
+            },
+        });
+        let creds = Arc::new(MemoryCredentialStore::new());
+        let worker = SyncWorkerHandle::spawn(
+            storage.clone(),
+            creds.clone(),
+            Arc::new(NoopSyncEventSink),
+            SyncWorkerOptions::default(),
+        );
+        worker
+            .configure(SyncConfig {
+                server_url: Some(base_url.clone()),
+                access_token: Some("supported".into()),
+                user_id: Some(owner),
+                disconnect: false,
+            })
+            .await
+            .unwrap();
+        let proven = storage.get_sync_meta().await.unwrap().tag_sync.unwrap();
+        assert_eq!(proven.owner_id, Some(owner));
+        worker.shutdown().await;
+        drop(storage);
+
+        let storage = SqliteStorage::open(&path).unwrap();
+        assert_eq!(
+            storage.get_sync_meta().await.unwrap().tag_sync,
+            Some(proven)
+        );
+        let accepted =
+            dispatch_tag_action(&storage, DomainAction::DeleteTag { tag_id: victim }, owner)
+                .await
+                .unwrap();
+        let rejected =
+            dispatch_tag_action(&storage, DomainAction::DeleteTag { tag_id: denied }, owner)
+                .await
+                .unwrap();
+        server.reject_op_ids.lock().unwrap().insert(rejected);
+        let worker = SyncWorkerHandle::spawn(
+            storage.clone(),
+            creds,
+            Arc::new(NoopSyncEventSink),
+            SyncWorkerOptions::default(),
+        );
+        let status = worker.sync_now().await;
+        assert_eq!(status.cursor, 1);
+        assert_eq!(status.pending_ops, 0);
+        assert_eq!(status.rejected_ops[0].op_id, rejected);
+        assert_eq!(server.pushed_ops.lock().unwrap()[0].op_id, accepted);
+        assert!(server.server_log.lock().unwrap().is_empty());
+        let clocks = storage.load_field_clocks().await.unwrap();
+        assert_eq!(
+            clocks[&(EntityKind::Tag, victim.as_uuid(), FieldKey::Deleted)].op_id,
+            accepted
+        );
+        assert!(!clocks.contains_key(&(EntityKind::Tag, denied.as_uuid(), FieldKey::Deleted)));
+        let snapshot = storage.load_snapshot().await.unwrap();
+        assert!(snapshot.tags.iter().any(|tag| tag.id == denied));
+        assert!(snapshot.tags.iter().all(|tag| tag.id != victim));
+
+        // The same server URL may be running a legacy deployment by the next push.
+        *server.tag_snapshot.lock().unwrap() = None;
+        let queued = dispatch_tag_action(
+            &storage,
+            DomainAction::DeleteTag { tag_id: downgraded },
+            owner,
+        )
+        .await
+        .unwrap();
+        let status = worker.sync_now().await;
+        assert_eq!(status.pending_ops, 1);
+        assert_eq!(
+            storage.list_pending_outbox(1).await.unwrap()[0].op_id,
+            queued
+        );
+        assert_eq!(server.pushed_ops.lock().unwrap().len(), 1);
+        assert_eq!(
+            storage
+                .get_sync_meta()
+                .await
+                .unwrap()
+                .tag_sync
+                .unwrap()
+                .owner_id,
+            None
+        );
+        worker.shutdown().await;
+        drop(storage);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

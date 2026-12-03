@@ -37,10 +37,10 @@ use crate::ipc_server::{
     ExpandedIpcServerHandle, build_desktop_ipc_handler, spawn_expanded_ipc_server,
 };
 use crate::notifications::ReminderDeduplicator;
-use crate::storage::{CredentialStore, KeyringCredentialStore, SYNC_TOKEN_ACCOUNT, SqliteStorage};
+use crate::storage::{CredentialStore, KeyringCredentialStore, SqliteStorage};
 use crate::sync_worker::{
     RealtimeTransportState, StateChangedEvent, SyncConfig, SyncLifecycleState, SyncStatusSnapshot,
-    SyncWorkerHandle, SyncWorkerOptions, TauriSyncEventSink, normalize_base_url,
+    SyncWorkerHandle, SyncWorkerOptions, TauriSyncEventSink,
 };
 use crate::tray::TrayState;
 use crate::updater::UpdaterService;
@@ -265,41 +265,9 @@ impl DesktopState {
             return worker.configure(config).await;
         }
         // Headless fallback if worker is not attached yet.
-        if config.disconnect {
-            self.storage
-                .set_server_url(None)
-                .await
-                .map_err(|e| e.to_string())?;
-            self.credentials
-                .delete_secret(SYNC_TOKEN_ACCOUNT)
-                .map_err(|e| e.to_string())?;
-        } else {
-            if let Some(url) = config.server_url.as_deref() {
-                let normalized = normalize_base_url(url);
-                self.storage
-                    .set_server_url((!normalized.is_empty()).then_some(normalized.as_str()))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            if let Some(uid) = config.user_id {
-                self.storage
-                    .ensure_user_id(Some(uid))
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            if let Some(token) = config.access_token.as_deref() {
-                let trimmed = token.trim();
-                if trimmed.is_empty() {
-                    self.credentials
-                        .delete_secret(SYNC_TOKEN_ACCOUNT)
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    self.credentials
-                        .set_secret(SYNC_TOKEN_ACCOUNT, trimmed)
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-        }
+        config
+            .persist(&self.storage, self.credentials.as_ref())
+            .await?;
         Ok(self.sync_status().await)
     }
 

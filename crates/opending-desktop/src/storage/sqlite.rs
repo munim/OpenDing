@@ -22,7 +22,9 @@ use opending_core::sync::{
     EntityKind, FieldKey, FieldStamp, HlcTimestamp, SyncApplyContext, SyncState, TombstoneRecord,
     apply_remote_op, order_entity_uuid,
 };
-use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION, PushOpStatus, ServerOpRecord};
+use opending_core::wire::{
+    OpEnvelope, PROTOCOL_VERSION, PushOpStatus, ServerOpRecord, TagSyncMetadata,
+};
 use opending_core::{
     ActionMetadata, ActorId, Area, AreaId, CalendarDate, ChecklistItem, ChecklistItemId,
     DomainAction, DomainError, ExternalRef, ExternalRefId, Heading, HeadingId, OpId, OpLogEntry,
@@ -63,6 +65,7 @@ const META_USER_ID: &str = "user_id";
 const META_SERVER_URL: &str = "server_url";
 const META_NEXT_CLIENT_SEQ: &str = "next_client_seq";
 const META_LAST_SYNCED_AT: &str = "last_synced_at";
+const META_TAG_SYNC: &str = "tag_sync_negotiation";
 
 const INIT_PRAGMAS_AND_V1_SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -199,6 +202,15 @@ pub struct SyncMeta {
     pub next_client_seq: u64,
     /// UTC epoch ms of the most recent successful server sync, if any.
     pub last_synced_at: Option<Timestamp>,
+    #[serde(skip)]
+    pub(crate) tag_sync: Option<TagSyncNegotiation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TagSyncNegotiation {
+    // None means the snapshot endpoint responded without advertising support.
+    pub(crate) owner_id: Option<UserId>,
+    pub(crate) checked_at: Timestamp,
 }
 
 /// Outbox delivery state for a locally committed operation.
@@ -709,7 +721,13 @@ impl SqliteStorage {
         let current = read_sync_meta(&guard.conn)?.user_id;
         let resolved = override_user_id.or(current).unwrap_or_default();
         if current != Some(resolved) {
-            upsert_sync_meta(&guard.conn, META_USER_ID, &resolved.to_string())?;
+            run_sqlite_tx(&guard.conn, |conn| {
+                // Initializing a device-local identity is not an account switch.
+                if current.is_some() || override_user_id.is_some() {
+                    delete_sync_meta(conn, META_TAG_SYNC)?;
+                }
+                upsert_sync_meta(conn, META_USER_ID, &resolved.to_string())
+            })?;
         }
         Ok(resolved)
     }
@@ -717,10 +735,32 @@ impl SqliteStorage {
     /// Persists or clears the configured remote server URL in `sync_meta`.
     pub async fn set_server_url(&self, server_url: Option<&str>) -> Result<(), DomainError> {
         let guard = self.inner.lock().await;
-        match server_url.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(url) => upsert_sync_meta(&guard.conn, META_SERVER_URL, url),
-            None => delete_sync_meta(&guard.conn, META_SERVER_URL),
+        let server_url = server_url.map(str::trim).filter(|s| !s.is_empty());
+        if read_sync_meta(&guard.conn)?.server_url.as_deref() == server_url {
+            return Ok(());
         }
+        run_sqlite_tx(&guard.conn, |conn| {
+            delete_sync_meta(conn, META_TAG_SYNC)?;
+            match server_url {
+                Some(url) => upsert_sync_meta(conn, META_SERVER_URL, url),
+                None => delete_sync_meta(conn, META_SERVER_URL),
+            }
+        })
+    }
+
+    pub(crate) async fn reset_tag_sync_negotiation(&self) -> Result<(), DomainError> {
+        let guard = self.inner.lock().await;
+        delete_sync_meta(&guard.conn, META_TAG_SYNC)
+    }
+
+    pub(crate) async fn record_legacy_tag_sync_check(
+        &self,
+        remote: &SyncMeta,
+        checked_at: Timestamp,
+    ) -> Result<(), DomainError> {
+        let guard = self.inner.lock().await;
+        require_current_remote(&guard.conn, remote)?;
+        write_tag_sync_check(&guard.conn, None, checked_at)
     }
 
     /// Updates the durable sync cursor and optional `last_synced_at` timestamp.
@@ -745,13 +785,44 @@ impl SqliteStorage {
     /// Lists up to `limit` pending operations from `op_outbox` ordered by `client_seq ASC`.
     pub async fn list_pending_outbox(&self, limit: usize) -> Result<Vec<OutboxEntry>, DomainError> {
         let guard = self.inner.lock().await;
-        query_outbox_by_status(&guard.conn, OutboxStatus::Pending, Some(limit))
+        query_outbox_by_status(&guard.conn, OutboxStatus::Pending, Some(limit), true)
+    }
+
+    pub(crate) async fn list_pushable_outbox(
+        &self,
+        limit: usize,
+        tag_sync_owner: Option<UserId>,
+    ) -> Result<Vec<OutboxEntry>, DomainError> {
+        let guard = self.inner.lock().await;
+        let confirmed = read_sync_meta(&guard.conn)?
+            .tag_sync
+            .and_then(|check| check.owner_id);
+        let allow_delete = tag_sync_owner.is_some() && tag_sync_owner == confirmed;
+        query_outbox_by_status(
+            &guard.conn,
+            OutboxStatus::Pending,
+            Some(limit),
+            allow_delete,
+        )
+    }
+
+    pub(crate) async fn has_pending_tag_delete(&self) -> Result<bool, DomainError> {
+        let guard = self.inner.lock().await;
+        guard
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM op_outbox WHERE status = 'pending'
+                AND json_extract(envelope_json, '$.action.type') = 'delete_tag')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)
     }
 
     /// Lists all permanently rejected operations recorded in `op_outbox`.
     pub async fn list_rejected_outbox(&self) -> Result<Vec<OutboxEntry>, DomainError> {
         let guard = self.inner.lock().await;
-        query_outbox_by_status(&guard.conn, OutboxStatus::Rejected, None)
+        query_outbox_by_status(&guard.conn, OutboxStatus::Rejected, None, true)
     }
 
     /// Counts pending operations waiting in `op_outbox`.
@@ -792,14 +863,20 @@ impl SqliteStorage {
 
             let mut rej_stmt = conn
                 .prepare(
-                    "UPDATE op_outbox SET status = 'rejected', error_json = ?2 WHERE op_id = ?1",
+                    "UPDATE op_outbox SET status = 'rejected', error_json = ?2 WHERE op_id = ?1
+                     RETURNING json_extract(envelope_json, '$.action.type')",
                 )
                 .map_err(map_sql_err)?;
             for (op_id, err_info) in rejected {
                 let err_json = serde_json::to_string(err_info)?;
-                rej_stmt
-                    .execute(params![op_id.to_string(), err_json])
+                let kind: Option<String> = rej_stmt
+                    .query_row(params![op_id.to_string(), err_json], |row| row.get(0))
+                    .optional()
                     .map_err(map_sql_err)?;
+                if kind.as_deref() == Some("delete_tag") {
+                    // Refresh from a snapshot even after a crash between ack and recovery.
+                    delete_sync_meta(conn, META_TAG_SYNC)?;
+                }
             }
             Ok(())
         })
@@ -822,19 +899,24 @@ impl SqliteStorage {
         meta: ActionMetadata,
         ctx: ActionContext,
     ) -> Result<DispatchResult, DomainError> {
-        require_tag_delete_negotiation(&action)?;
-        self.commit_local_action(action, meta, ctx).await
-    }
-
-    // Callers must negotiate DeleteTag before reaching this path with a delete.
-    async fn commit_local_action(
-        &self,
-        action: DomainAction,
-        meta: ActionMetadata,
-        ctx: ActionContext,
-    ) -> Result<DispatchResult, DomainError> {
         let mut guard = self.inner.lock().await;
         guard.ensure_hydrated()?;
+        let sync_meta = read_sync_meta(&guard.conn)?;
+
+        if let DomainAction::DeleteTag { tag_id } = action {
+            let server_user = sync_meta.tag_sync.and_then(|check| check.owner_id);
+            if sync_meta.server_url.is_some() && server_user.is_none() {
+                return Err(DomainError::InvalidTransition(
+                    "delete_tag requires negotiated sync support".into(),
+                ));
+            }
+            tag_metadata::require_private_delete(
+                &guard.sync_state.workspace,
+                tag_id,
+                sync_meta.user_id,
+                server_user,
+            )?;
+        }
 
         match &action {
             // Local delete uses the reducer's live-tag patch. Only remote deletes may
@@ -877,7 +959,6 @@ impl SqliteStorage {
             )));
         }
 
-        let sync_meta = read_sync_meta(&guard.conn)?;
         let client_seq = sync_meta.next_client_seq.max(1);
 
         // 1. Validate & compute exact touched entity patch via the pure reducer.
@@ -1009,9 +1090,14 @@ impl SqliteStorage {
         records: &[ServerOpRecord],
         new_cursor: Option<u64>,
     ) -> Result<RemoteApplySummary, DomainError> {
-        // Reject the legacy batch without advancing its cursor past an unsupported operation.
-        for record in records {
-            require_tag_delete_negotiation(&record.envelope.action)?;
+        // v1 pull and live must use a snapshot barrier, not a raw tag deletion.
+        if records
+            .iter()
+            .any(|record| matches!(record.envelope.action, DomainAction::DeleteTag { .. }))
+        {
+            return Err(DomainError::InvalidTransition(
+                "raw delete_tag received in a sync delta".into(),
+            ));
         }
         self.merge_remote_records(records, new_cursor).await
     }
@@ -1144,29 +1230,58 @@ impl SqliteStorage {
             SyncState::from_workspace(workspace),
             new_cursor,
             synced_at,
-            false,
+            None,
         )
         .await
     }
 
-    // The negotiated caller must assemble this replica's SyncState from one server
-    // snapshot cursor: materialized entities, deleted-tag tombstones, winning direct
-    // parent sources, and the original field stamps (including surviving references
-    // and order). Do not reconstruct these stamps from entity updated_at values.
+    pub(crate) async fn replace_negotiated_snapshot(
+        &self,
+        snapshot: Snapshot,
+        heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
+        metadata: TagSyncMetadata,
+        new_cursor: u64,
+        synced_at: Timestamp,
+        remote: &SyncMeta,
+    ) -> Result<usize, DomainError> {
+        let owner = metadata.owner_id;
+        let mut workspace = WorkspaceState::from_snapshot(snapshot);
+        workspace.heading_trash_links = heading_trash_links
+            .into_iter()
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect();
+        let state =
+            tag_metadata::restore_snapshot_tags(SyncState::from_workspace(workspace), metadata);
+        self.install_sync_snapshot_preserving_outbox(
+            state,
+            new_cursor,
+            synced_at,
+            Some((remote, owner)),
+        )
+        .await
+    }
+
     async fn install_sync_snapshot_preserving_outbox(
         &self,
         mut merged_state: SyncState,
         new_cursor: u64,
         synced_at: Timestamp,
-        tag_metadata_negotiated: bool,
+        negotiation: Option<(&SyncMeta, UserId)>,
     ) -> Result<usize, DomainError> {
         let mut guard = self.inner.lock().await;
         guard.ensure_hydrated()?;
-        let pending = query_outbox_by_status(&guard.conn, OutboxStatus::Pending, None)?;
-        if !tag_metadata_negotiated {
+        let pending = query_outbox_by_status(&guard.conn, OutboxStatus::Pending, None, true)?;
+        if let Some((remote, _)) = negotiation {
+            require_current_remote(&guard.conn, remote)?;
+        } else {
             require_metadata_free_replacement(&guard.conn)?;
-            for entry in &pending {
-                require_tag_delete_negotiation(&entry.envelope.action)?;
+            if pending
+                .iter()
+                .any(|entry| matches!(entry.envelope.action, DomainAction::DeleteTag { .. }))
+            {
+                return Err(DomainError::InvalidTransition(
+                    "snapshot replacement requires tag deletion metadata".into(),
+                ));
             }
         }
         let preserved_count = pending.len();
@@ -1185,21 +1300,36 @@ impl SqliteStorage {
             }
         }
         merged_state.server_cursor = new_cursor;
-        if guard
-            .sync_state
-            .tombstones
-            .iter()
-            .any(|(&(kind, id), record)| {
-                kind == EntityKind::Tag && record.is_purged() && !merged_state.is_purged(kind, id)
-            })
-        {
-            return Err(DomainError::InvalidTransition(
-                "sync snapshot omits a known tag tombstone".into(),
-            ));
+        for (&(kind, id), record) in &guard.sync_state.tombstones {
+            if kind != EntityKind::Tag || !record.is_purged() || merged_state.is_purged(kind, id) {
+                continue;
+            }
+            let rejected = if let Some(stamp) =
+                guard
+                    .sync_state
+                    .field_clocks
+                    .get(&(kind, id, FieldKey::Deleted))
+            {
+                guard.conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM op_outbox WHERE op_id = ?1 AND status = 'rejected')",
+                    [stamp.op_id.to_string()],
+                    |row| row.get(0),
+                ).map_err(map_sql_err)?
+            } else {
+                false
+            };
+            if !rejected {
+                return Err(DomainError::InvalidTransition(
+                    "sync snapshot omits a known tag tombstone".into(),
+                ));
+            }
         }
 
         let tx_result = run_sqlite_tx(&guard.conn, |conn| {
             write_sync_snapshot_sql(conn, &merged_state)?;
+            if let Some((_, owner)) = negotiation {
+                write_tag_sync_check(conn, Some(owner), synced_at)?;
+            }
             upsert_sync_meta(conn, META_CURSOR, &new_cursor.to_string())?;
             upsert_sync_meta(
                 conn,
@@ -2070,7 +2200,36 @@ fn read_sync_meta(conn: &Connection) -> Result<SyncMeta, DomainError> {
         server_url,
         next_client_seq,
         last_synced_at,
+        tag_sync: map
+            .get(META_TAG_SYNC)
+            .map(|value| serde_json::from_str(value))
+            .transpose()?,
     })
+}
+
+fn require_current_remote(conn: &Connection, remote: &SyncMeta) -> Result<(), DomainError> {
+    let current = read_sync_meta(conn)?;
+    if current.server_url != remote.server_url || current.user_id != remote.user_id {
+        return Err(DomainError::InvalidTransition(
+            "sync configuration changed during snapshot fetch".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_tag_sync_check(
+    conn: &Connection,
+    owner_id: Option<UserId>,
+    checked_at: Timestamp,
+) -> Result<(), DomainError> {
+    upsert_sync_meta(
+        conn,
+        META_TAG_SYNC,
+        &serde_json::to_string(&TagSyncNegotiation {
+            owner_id,
+            checked_at,
+        })?,
+    )
 }
 
 fn upsert_sync_meta(conn: &Connection, key: &str, value: &str) -> Result<(), DomainError> {
@@ -2093,18 +2252,13 @@ fn query_outbox_by_status(
     conn: &Connection,
     status: OutboxStatus,
     limit: Option<usize>,
+    allow_tag_delete: bool,
 ) -> Result<Vec<OutboxEntry>, DomainError> {
-    let sql = match limit {
-        Some(_) => {
-            "SELECT op_id, client_seq, envelope_json, status, error_json, created_at
-             FROM op_outbox WHERE status = ?1 ORDER BY client_seq ASC LIMIT ?2"
-        }
-        None => {
-            "SELECT op_id, client_seq, envelope_json, status, error_json, created_at
-             FROM op_outbox WHERE status = ?1 ORDER BY client_seq ASC"
-        }
-    };
-    let mut stmt = conn.prepare(sql).map_err(map_sql_err)?;
+    let mut stmt = conn.prepare(
+        "SELECT op_id, client_seq, envelope_json, status, error_json, created_at
+         FROM op_outbox WHERE status = ?1 AND (?2 OR json_extract(envelope_json, '$.action.type') <> 'delete_tag')
+         ORDER BY client_seq ASC LIMIT ?3",
+    ).map_err(map_sql_err)?;
 
     let row_mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, i64, String, String, Option<String>, i64)> {
         Ok((
@@ -2117,20 +2271,15 @@ fn query_outbox_by_status(
         ))
     };
 
-    let raw_rows: Vec<_> = match limit {
-        Some(lim) => {
-            let lim_i64 = i64::try_from(lim).unwrap_or(i64::MAX);
-            stmt.query_map(params![status.as_str(), lim_i64], row_mapper)
-                .map_err(map_sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_sql_err)?
-        }
-        None => stmt
-            .query_map(params![status.as_str()], row_mapper)
-            .map_err(map_sql_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_sql_err)?,
-    };
+    let limit = limit.map_or(-1, |lim| i64::try_from(lim).unwrap_or(i64::MAX));
+    let raw_rows: Vec<_> = stmt
+        .query_map(
+            params![status.as_str(), allow_tag_delete, limit],
+            row_mapper,
+        )
+        .map_err(map_sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sql_err)?;
 
     let mut out = Vec::with_capacity(raw_rows.len());
     for (op_id_str, client_seq, envelope_json, status_str, error_json, created_at) in raw_rows {
@@ -3158,17 +3307,6 @@ fn collect_deltas_and_clocks(
         .collect();
 
     Ok((deltas, affected_ids, sql_mutations, clocks, tombstones))
-}
-
-pub(crate) fn require_tag_delete_negotiation(action: &DomainAction) -> Result<(), DomainError> {
-    // Protocol v1 cannot safely send DeleteTag to all existing peers. #75b3b must
-    // negotiate delete operations and causal snapshot metadata before enabling it.
-    if matches!(action, DomainAction::DeleteTag { .. }) {
-        return Err(DomainError::InvalidTransition(
-            "delete_tag requires negotiated sync support".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn action_target_ids(action: &DomainAction) -> Vec<String> {

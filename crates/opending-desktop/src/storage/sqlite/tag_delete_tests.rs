@@ -158,7 +158,7 @@ async fn tag_delete_reducer_patch_commits_entities_order_clocks_and_metadata_ato
         .unwrap();
     assert!(matches!(
         storage
-            .commit_local_action(f.delete(), delete_meta, ActionContext::default())
+            .dispatch_local_action(f.delete(), delete_meta, ActionContext::default())
             .await,
         Err(DomainError::Storage(_))
     ));
@@ -179,7 +179,7 @@ async fn tag_delete_reducer_patch_commits_entities_order_clocks_and_metadata_ato
         .execute_batch("DROP TRIGGER reject_tag_tombstone")
         .unwrap();
     let result = storage
-        .commit_local_action(f.delete(), delete_meta, ActionContext::default())
+        .dispatch_local_action(f.delete(), delete_meta, ActionContext::default())
         .await
         .unwrap();
     assert_eq!(
@@ -207,7 +207,13 @@ async fn tag_delete_reducer_patch_commits_entities_order_clocks_and_metadata_ato
     assert!(after.is_op_applied(delete_meta.op_id));
     let pending = storage.list_pending_outbox(1).await.unwrap();
     assert_eq!(pending[0].envelope.op_id, delete_meta.op_id);
-    assert!(require_tag_delete_negotiation(&pending[0].envelope.action).is_err());
+    assert!(
+        storage
+            .list_pushable_outbox(1, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // Locally generated reducer patches must not bypass merge removal by
     // recreating a tag or its order entry from a stale UI command.
     for action in [upsert(f.deleted, None), order(f.deleted)] {
@@ -349,6 +355,34 @@ async fn tag_sources_and_clocks_survive_migration_and_restarts_with_late_merges(
 }
 
 #[tokio::test]
+async fn tag_delete_refuses_known_shared_references_without_mutation() {
+    let storage = SqliteStorage::open_in_memory().unwrap();
+    let f = Fixture::new();
+    f.seed(&storage).await;
+    let area = storage.load_snapshot().await.unwrap().areas[0].id;
+    let mut tx = storage.begin().await.unwrap();
+    tx.upsert_share_grant(ShareGrant {
+        scope: ShareScope::Area(area),
+        user_id: UserId::new(),
+        role: opending_core::ShareRole::Editor,
+        granted_by: UserId::new(),
+        created_at: Timestamp::from_millis(150),
+        updated_at: Timestamp::from_millis(150),
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let before = durable_state(&storage).await;
+    let err = storage
+        .dispatch_local_action(f.delete(), meta(200), ActionContext::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("shared scope"));
+    assert_eq!(durable_state(&storage).await, before);
+    assert!(storage.list_pending_outbox(1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn tag_sync_snapshot_metadata_is_installed_before_pending_outbox_replay() {
     let f = Fixture::new();
     let storage = SqliteStorage::open_in_memory().unwrap();
@@ -357,7 +391,7 @@ async fn tag_sync_snapshot_metadata_is_installed_before_pending_outbox_replay() 
     f.seed(&server).await;
     let delete_child = DomainAction::DeleteTag { tag_id: f.child };
     storage
-        .commit_local_action(delete_child, meta(220), ActionContext::default())
+        .dispatch_local_action(delete_child, meta(220), ActionContext::default())
         .await
         .unwrap();
     let lagging_refs = DomainAction::SetItemTags {
@@ -390,10 +424,37 @@ async fn tag_sync_snapshot_metadata_is_installed_before_pending_outbox_replay() 
     );
     assert_eq!(durable_state(&storage).await, before);
 
-    let server_clock =
-        authoritative.field_clocks[&(EntityKind::Task, f.task.as_uuid(), FieldKey::TagIds)];
+    storage
+        .set_server_url(Some("https://sync.example.com"))
+        .await
+        .unwrap();
+    let local_user = storage.ensure_user_id(None).await.unwrap();
+    let remote = storage.get_sync_meta().await.unwrap();
+    let clocks = |field| {
+        authoritative
+            .field_clocks
+            .iter()
+            .filter_map(|(&(kind, id, key), &stamp)| {
+                (kind == EntityKind::Tag && key == field).then_some((TagId::from_uuid(id), stamp))
+            })
+            .collect()
+    };
+    let metadata = TagSyncMetadata {
+        owner_id: local_user,
+        deletion_clocks: clocks(FieldKey::Deleted),
+        parent_clocks: clocks(FieldKey::ParentId),
+        parent_sources: authoritative.tag_parent_sources().clone(),
+    };
+    let server_clock = metadata.parent_clocks[&f.child];
     let count = storage
-        .install_sync_snapshot_preserving_outbox(authoritative, 12, synced_at, true)
+        .replace_negotiated_snapshot(
+            authoritative.to_snapshot(),
+            BTreeMap::new(),
+            metadata,
+            12,
+            synced_at,
+            &remote,
+        )
         .await
         .unwrap();
     assert_eq!(count, 2);
@@ -408,7 +469,7 @@ async fn tag_sync_snapshot_metadata_is_installed_before_pending_outbox_replay() 
     );
     assert_eq!(recovered.workspace.tasks[&f.task].tag_ids, vec![f.other]);
     assert_eq!(
-        recovered.field_clocks[&(EntityKind::Task, f.task.as_uuid(), FieldKey::TagIds)],
+        recovered.field_clocks[&(EntityKind::Tag, f.child.as_uuid(), FieldKey::ParentId)],
         server_clock
     );
     assert!(
@@ -417,4 +478,26 @@ async fn tag_sync_snapshot_metadata_is_installed_before_pending_outbox_replay() 
             .order_entries
             .contains_key(&(OrderContext::Tags, f.child.as_uuid()))
     );
+    assert_eq!(
+        storage
+            .get_sync_meta()
+            .await
+            .unwrap()
+            .tag_sync
+            .unwrap()
+            .owner_id,
+        Some(local_user)
+    );
+    storage.ensure_user_id(Some(UserId::new())).await.unwrap();
+    assert!(storage.get_sync_meta().await.unwrap().tag_sync.is_none());
+    let remote = storage.get_sync_meta().await.unwrap();
+    storage
+        .record_legacy_tag_sync_check(&remote, synced_at)
+        .await
+        .unwrap();
+    storage
+        .set_server_url(Some("https://other.example.com"))
+        .await
+        .unwrap();
+    assert!(storage.get_sync_meta().await.unwrap().tag_sync.is_none());
 }
