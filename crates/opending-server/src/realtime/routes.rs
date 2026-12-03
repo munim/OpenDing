@@ -33,6 +33,7 @@ use crate::realtime::hub::{
 use crate::sharing::{
     AclService, EntityRef, area_scope_key, max_role, project_scope_key, user_scope_key,
 };
+use crate::sync::service::effective_compaction_watermark;
 
 /// Optional query parameters accepted by `/api/v1/realtime/ws` and `/api/v1/realtime/sse`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -469,18 +470,20 @@ async fn filter_outgoing_event_for_user(
             }
         }
         event @ LiveDeltaEvent::OpsAvailable { .. } => {
-            // V1 realtime has no client cursor. Once a user has a snapshot barrier, use
-            // pull notifications: otherwise a later live delta could advance a stale
-            // replica's cursor past the barrier, even on a newly opened connection.
-            match auth_state
-                .repo
-                .get_compaction_watermark(&user_scope_key(user_id))
-                .await
+            // V1 realtime has no client cursor, so a live delta could skip a snapshot
+            // barrier. Use the same scopes as pull, resolving them again after any rejoin.
+            let acl = AclService::new(auth_state.repo.clone());
+            if let Ok(scopes) = acl.resolve_authorized_scopes(user_id).await
+                && matches!(
+                    effective_compaction_watermark(auth_state.repo.as_ref(), &scopes).await,
+                    Ok(0)
+                )
             {
-                Ok(None) => Some(event),
-                _ => Some(LiveDeltaEvent::ResyncRequired {
+                Some(event)
+            } else {
+                Some(LiveDeltaEvent::ResyncRequired {
                     reason: "pull_required".into(),
-                }),
+                })
             }
         }
         other => Some(other),

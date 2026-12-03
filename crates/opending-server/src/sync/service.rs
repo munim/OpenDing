@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::auth::crypto::now_timestamp;
 use crate::auth::{AuthContext, Scope};
-use crate::db::{FieldClock, NewSyncOp, Repository, SyncOpStatus};
+use crate::db::{DbResult, FieldClock, NewSyncOp, Repository, SyncOpStatus};
 use crate::observability::MetricsRegistry;
 use crate::realtime::{
     LiveDeltaEvent, PresenceEntityKind, RealtimeHub, is_op_visible_to_user, is_personal_plan_action,
@@ -314,6 +314,22 @@ pub trait PostCommitHook: Send + Sync + fmt::Debug {
     fn on_committed(self: Arc<Self>, scopes: Vec<String>, record: ServerOpRecord);
 }
 
+/// Returns the highest watermark across the global scope and the caller's authorized scopes.
+pub(crate) async fn effective_compaction_watermark(
+    repo: &dyn Repository,
+    authorized_scopes: &[String],
+) -> DbResult<i64> {
+    let mut watermark = 0;
+    for scope in
+        std::iter::once(GLOBAL_WATERMARK_SCOPE).chain(authorized_scopes.iter().map(String::as_str))
+    {
+        if let Some(wm) = repo.get_compaction_watermark(scope).await? {
+            watermark = watermark.max(wm.compacted_before_seq);
+        }
+    }
+    Ok(watermark)
+}
+
 // ============================================================================
 // SyncService
 // ============================================================================
@@ -557,10 +573,8 @@ impl SyncService {
         }
 
         let latest_seq = self.repo.latest_server_seq().await?.max(0) as u64;
-        let compaction_watermark = self
-            .effective_compaction_watermark(&authorized_scopes)
-            .await?
-            .max(0) as u64;
+        let compaction_watermark =
+            effective_compaction_watermark(self.repo.as_ref(), &authorized_scopes).await? as u64;
 
         Ok(SyncSnapshotResponse {
             protocol_version: PROTOCOL_VERSION,
@@ -610,9 +624,8 @@ impl SyncService {
         let _guard = self.write_guard().await;
 
         let authorized_scopes = self.acl.resolve_authorized_scopes(auth.user_id).await?;
-        let compaction_watermark = self
-            .effective_compaction_watermark(&authorized_scopes)
-            .await?;
+        let compaction_watermark =
+            effective_compaction_watermark(self.repo.as_ref(), &authorized_scopes).await?;
         let latest_seq = self.repo.latest_server_seq().await?.max(0) as u64;
 
         if compaction_watermark > 0 && since < compaction_watermark {
@@ -1318,26 +1331,6 @@ impl SyncService {
                 return Ok(None);
             }
         }
-    }
-
-    async fn effective_compaction_watermark(
-        &self,
-        authorized_scopes: &[String],
-    ) -> Result<i64, SyncError> {
-        let mut watermark: i64 = 0;
-        if let Some(wm) = self
-            .repo
-            .get_compaction_watermark(GLOBAL_WATERMARK_SCOPE)
-            .await?
-        {
-            watermark = watermark.max(wm.compacted_before_seq);
-        }
-        for scope in authorized_scopes {
-            if let Some(wm) = self.repo.get_compaction_watermark(scope).await? {
-                watermark = watermark.max(wm.compacted_before_seq);
-            }
-        }
-        Ok(watermark)
     }
 
     async fn load_authorized_tasks(

@@ -2,10 +2,12 @@ use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION};
 use opending_core::{
     ActorId, ActorType, OpId, OrderContext, OrderEntry, OrderKey, TagId, TagTarget, Timestamp,
 };
+use tokio::net::TcpStream;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::*;
-use crate::sharing::{area_scope_key, project_scope_key, user_scope_key};
-use crate::sync::{PushResponse, SyncSnapshotResponse};
+use crate::sharing::{ResourceType, area_scope_key, project_scope_key, user_scope_key};
+use crate::sync::{GLOBAL_WATERMARK_SCOPE, PushResponse, SyncSnapshotResponse};
 
 struct Api<'a>(&'a TestHarness, &'a str);
 
@@ -128,11 +130,11 @@ async fn tag_delete_atomic_postgres() {
 async fn tag_delete_contract(h: TestHarness) {
     let owner = h.create_user("tag-owner").await;
     let area_owner = h.create_user("tag-collab").await;
-    let outsider = h.create_user("tag-unrelated").await;
+    let returning_member = h.create_user("tag-returning").await;
     let scopes = ["read", "write_tasks", "sync"];
     let (_, pat) = h.create_pat(owner, "tag-owner", &scopes).await;
     let (_, area_pat) = h.create_pat(area_owner, "area-owner", &scopes).await;
-    let (_, outsider_pat) = h.create_pat(outsider, "unrelated", &scopes).await;
+    let (_, returning_pat) = h.create_pat(returning_member, "returning", &scopes).await;
     let api = Api(&h, &pat);
     let shared = Api(&h, &area_pat);
     let root = api.tag("root", None).await;
@@ -228,6 +230,15 @@ async fn tag_delete_contract(h: TestHarness) {
             json!({"parent_id":null}),
         )
         .await;
+
+    let project_invites = format!("/api/v1/shares/project/{}/invites", project.id);
+    let project_member = format!(
+        "/api/v1/shares/project/{}/members/{returning_member}",
+        project.id
+    );
+    let invite = json!({"username":"tag-returning", "role":"viewer"});
+    let _: Value = shared.post(&project_invites, invite.clone()).await;
+    shared.delete(&project_member, StatusCode::OK).await;
 
     let before_seq = repo.latest_server_seq().await.unwrap();
     let task_clocks = repo
@@ -337,7 +348,8 @@ async fn tag_delete_contract(h: TestHarness) {
             "resync_required"
         );
     }
-    Api(&h, &outsider_pat).get(&old_pull, StatusCode::OK).await;
+    let returning = Api(&h, &returning_pat);
+    returning.get(&old_pull, StatusCode::OK).await;
     let snap: SyncSnapshotResponse =
         serde_json::from_value(api.get("/api/v1/sync/snapshot", StatusCode::OK).await).unwrap();
     assert_eq!(snap.latest_seq, u64::try_from(seq).unwrap());
@@ -397,7 +409,14 @@ async fn tag_delete_contract(h: TestHarness) {
         target: TagTarget::Task(own_task.id),
         tag_ids: vec![victim.id, keep.id],
     };
-    assert_v1_realtime_uses_pull(&api, &op).await;
+    let pull_required = LiveDeltaEvent::ResyncRequired {
+        reason: "pull_required".into(),
+    };
+    let (server, mut owner_ws) = connect_v1_realtime(&api).await;
+    assert_eq!(api.push(&op).await.accepted_op_ids, vec![op.op_id]);
+    assert_eq!(next_v1_event(&mut owner_ws).await, pull_required);
+    server.abort();
+    drop(owner_ws);
     let since_late = format!("/api/v1/sync/pull?since={}", late.latest_seq);
     let pull = api.get(&since_late, StatusCode::OK).await;
     assert_eq!(
@@ -414,9 +433,58 @@ async fn tag_delete_contract(h: TestHarness) {
         repo.get_tag(leaf.id).await.unwrap().unwrap().parent_id,
         Some(keep.id)
     );
+
+    // The project barrier must not affect a former member's private live edits.
+    let shared = Api(&h, &area_pat);
+    let (server, mut returning_ws) = connect_v1_realtime(&returning).await;
+    let _: Task = returning
+        .post("/api/v1/tasks", json!({"title":"while away"}))
+        .await;
+    assert!(matches!(
+        next_v1_event(&mut returning_ws).await,
+        LiveDeltaEvent::OpsAvailable { .. }
+    ));
+
+    // Rejoining makes the deletion barrier effective, even on a connection opened while away.
+    let _: Value = shared.post(&project_invites, invite).await;
+    let gone = returning.get(&old_pull, StatusCode::GONE).await;
+    assert_eq!(gone["details"]["compaction_watermark"], seq);
+    let _: Task = returning
+        .post("/api/v1/tasks", json!({"title":"after rejoin"}))
+        .await;
+    assert_eq!(next_v1_event(&mut returning_ws).await, pull_required);
+
+    // Leaving removes the scoped barrier again, but the global barrier applies independently.
+    shared.delete(&project_member, StatusCode::OK).await;
+    assert_eq!(
+        next_v1_event(&mut returning_ws).await,
+        LiveDeltaEvent::ScopeRevoked {
+            resource_type: ResourceType::Project,
+            resource_id: project.id.as_uuid(),
+        }
+    );
+    returning.get(&old_pull, StatusCode::OK).await;
+    let _: Task = returning
+        .post("/api/v1/tasks", json!({"title":"after leaving"}))
+        .await;
+    assert!(matches!(
+        next_v1_event(&mut returning_ws).await,
+        LiveDeltaEvent::OpsAvailable { .. }
+    ));
+    repo.set_compaction_watermark(GLOBAL_WATERMARK_SCOPE, seq, now_timestamp())
+        .await
+        .unwrap();
+    returning.get(&old_pull, StatusCode::GONE).await;
+    let _: Task = returning
+        .post("/api/v1/tasks", json!({"title":"after global compaction"}))
+        .await;
+    assert_eq!(next_v1_event(&mut returning_ws).await, pull_required);
+    server.abort();
 }
 
-async fn assert_v1_realtime_uses_pull(api: &Api<'_>, op: &OpEnvelope) {
+type V1Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn connect_v1_realtime(api: &Api<'_>) -> (tokio::task::JoinHandle<()>, V1Socket) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = api.0.app.clone();
@@ -428,14 +496,15 @@ async fn assert_v1_realtime_uses_pull(api: &Api<'_>, op: &OpEnvelope) {
         .unwrap();
     req.headers_mut()
         .insert(AUTHORIZATION, format!("Bearer {}", api.1).parse().unwrap());
-    let (mut client, _) = connect_async(req).await.unwrap();
-    assert_eq!(api.push(op).await.accepted_op_ids, vec![op.op_id]);
+    let (client, _) = connect_async(req).await.unwrap();
+    (server, client)
+}
+
+async fn next_v1_event(client: &mut V1Socket) -> LiveDeltaEvent {
     let frame = timeout(Duration::from_secs(2), client.next())
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    server.abort();
-    let event: LiveDeltaEvent = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-    assert!(matches!(event, LiveDeltaEvent::ResyncRequired { .. }));
+    serde_json::from_str(frame.to_text().unwrap()).unwrap()
 }
