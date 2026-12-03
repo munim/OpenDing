@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
+  import Button from '../../lib/ui/Button.svelte';
+  import SettingsSection from '../../lib/ui/SettingsSection.svelte';
   import { toast } from '../../lib/ui/toastStore.svelte';
   import { authStore as defaultAuthStore, type AuthStore } from '../auth/authStore.svelte';
 
@@ -540,29 +542,21 @@
   }
 </script>
 
-<section
-  class="wh-card"
-  data-testid="webhooks-settings-section"
-  aria-label="Outbound Webhooks"
->
-  <div class="wh-head">
-    <div>
-      <h2 class="wh-title">Outbound Webhooks</h2>
-      <p class="wh-desc">
-        Deliver HMAC-SHA256 signed events (<code>X-OpenDing-Signature-256</code>) with automatic
-        retries and circuit-breaker protection to n8n, Home Assistant, or your own automation server.
-      </p>
-    </div>
+{#snippet webhookRows()}
+  <div class="wh-summary">
+    <p class="wh-desc">
+      Deliver HMAC-SHA256 signed events (<code>X-OpenDing-Signature-256</code>) with automatic
+      retries and circuit-breaker protection to n8n, Home Assistant, or your own automation server.
+    </p>
     {#if store.isAuthenticated}
-      <button
-        type="button"
-        class="wh-secondary-btn"
+      <Button
+        size="sm"
         data-testid="webhooks-refresh-btn"
         disabled={loading}
         onclick={() => void loadWebhooks()}
       >
         {loading ? 'Refreshing…' : 'Refresh'}
-      </button>
+      </Button>
     {/if}
   </div>
 
@@ -595,24 +589,23 @@
           <code class="wh-secret-value" data-testid="webhook-secret-value">
             {revealedSecret.secret}
           </code>
-          <button
-            type="button"
-            class="wh-primary-btn"
+          <Button
+            variant="primary"
+            size="sm"
             data-testid="webhook-copy-secret-btn"
             onclick={() => void copyText(revealedSecret?.secret ?? '', 'signing secret')}
           >
             Copy Secret
-          </button>
-          <button
-            type="button"
-            class="wh-secondary-btn"
+          </Button>
+          <Button
+            size="sm"
             data-testid="webhook-dismiss-secret-btn"
             onclick={() => {
               revealedSecret = null;
             }}
           >
             Done
-          </button>
+          </Button>
         </div>
       </div>
     {/if}
@@ -652,14 +645,9 @@
       </fieldset>
 
       <div class="wh-form-actions">
-        <button
-          type="submit"
-          class="wh-primary-btn"
-          data-testid="webhook-create-btn"
-          disabled={createBusy}
-        >
+        <Button type="submit" variant="primary" size="sm" data-testid="webhook-create-btn" disabled={createBusy}>
           {createBusy ? 'Adding Webhook…' : 'Add Webhook'}
-        </button>
+        </Button>
       </div>
     </form>
 
@@ -684,15 +672,15 @@
                       `Auto-paused after ${hook.consecutive_failures} consecutive failures.`}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  class="wh-primary-btn"
+                <Button
+                  variant="primary"
+                  size="sm"
                   data-testid={`webhook-resume-btn-${hook.id}`}
                   disabled={busyWebhookId === hook.id}
                   onclick={() => void handleToggleEnabled(hook, true)}
                 >
                   Resume
-                </button>
+                </Button>
               </div>
             {/if}
 
@@ -722,22 +710,16 @@
                   {/each}
                 </div>
                 <div class="wh-row-actions">
-                  <button
-                    type="button"
-                    class="wh-primary-btn"
+                  <Button
+                    variant="primary"
+                    size="sm"
                     data-testid={`webhook-save-edit-${hook.id}`}
                     disabled={editBusy}
                     onclick={() => void handleSaveEdit(hook.id)}
                   >
                     {editBusy ? 'Saving…' : 'Save Changes'}
-                  </button>
-                  <button
-                    type="button"
-                    class="wh-secondary-btn"
-                    onclick={cancelEdit}
-                  >
-                    Cancel
-                  </button>
+                  </Button>
+                  <Button size="sm" onclick={cancelEdit}>Cancel</Button>
                 </div>
               </div>
             {:else}
@@ -764,58 +746,49 @@
                 </div>
 
                 <div class="wh-row-actions">
-                  <button
-                    type="button"
-                    class="wh-secondary-btn"
+                  <Button
+                    size="sm"
                     data-testid={`webhook-test-btn-${hook.id}`}
                     disabled={testingId === hook.id}
                     onclick={() => void handleTestPing(hook)}
                   >
                     {testingId === hook.id ? 'Pinging…' : 'Send Test Ping'}
-                  </button>
-                  <button
-                    type="button"
-                    class="wh-secondary-btn"
+                  </Button>
+                  <Button
+                    size="sm"
                     data-testid={`webhook-deliveries-btn-${hook.id}`}
                     onclick={() => void handleToggleInspect(hook.id)}
                   >
                     {inspectedWebhookId === hook.id ? 'Hide Deliveries' : 'Deliveries'}
-                  </button>
-                  <button
-                    type="button"
-                    class="wh-secondary-btn"
+                  </Button>
+                  <Button
+                    size="sm"
                     data-testid={`webhook-rotate-btn-${hook.id}`}
                     disabled={busyWebhookId === hook.id}
                     onclick={() => void handleRotateSecret(hook)}
                   >
                     Rotate Secret
-                  </button>
-                  <button
-                    type="button"
-                    class="wh-secondary-btn"
-                    data-testid={`webhook-edit-btn-${hook.id}`}
-                    onclick={() => startEdit(hook)}
-                  >
+                  </Button>
+                  <Button size="sm" data-testid={`webhook-edit-btn-${hook.id}`} onclick={() => startEdit(hook)}>
                     Edit
-                  </button>
-                  <button
-                    type="button"
-                    class="wh-secondary-btn"
+                  </Button>
+                  <Button
+                    size="sm"
                     data-testid={`webhook-toggle-btn-${hook.id}`}
                     disabled={busyWebhookId === hook.id}
                     onclick={() => void handleToggleEnabled(hook, !hook.enabled)}
                   >
                     {hook.enabled ? 'Disable' : 'Enable'}
-                  </button>
-                  <button
-                    type="button"
-                    class="wh-danger-btn"
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="sm"
                     data-testid={`webhook-delete-btn-${hook.id}`}
                     disabled={busyWebhookId === hook.id}
                     onclick={() => void handleDeleteWebhook(hook)}
                   >
                     Delete
-                  </button>
+                  </Button>
                 </div>
               </div>
             {/if}
@@ -836,14 +809,9 @@
               >
                 <div class="wh-deliveries-head">
                   <strong>Recent Deliveries (last 50)</strong>
-                  <button
-                    type="button"
-                    class="wh-secondary-btn"
-                    disabled={deliveriesLoading}
-                    onclick={() => void loadDeliveries(hook.id)}
-                  >
+                  <Button size="sm" disabled={deliveriesLoading} onclick={() => void loadDeliveries(hook.id)}>
                     {deliveriesLoading ? 'Loading…' : 'Reload'}
-                  </button>
+                  </Button>
                 </div>
 
                 {#if deliveries.length === 0 && !deliveriesLoading}
@@ -871,15 +839,15 @@
                         <span class="wh-deliv-time">
                           {formatTimestamp(d.delivered_at ?? d.created_at)}
                         </span>
-                        <button
-                          type="button"
-                          class="wh-secondary-btn wh-redeliver-btn"
+                        <Button
+                          size="sm"
+                          class="wh-redeliver-btn"
                           data-testid={`webhook-redeliver-btn-${d.id}`}
                           disabled={!hook.enabled || redeliveringId === d.id}
                           onclick={() => void handleRedeliver(hook.id, d.id)}
                         >
                           {redeliveringId === d.id ? 'Queuing…' : 'Redeliver'}
-                        </button>
+                        </Button>
                       </div>
                     {/each}
                   </div>
@@ -934,14 +902,13 @@
       <div class="wh-preset-box" data-testid="webhook-preset-n8n">
         <div class="wh-preset-bar">
           <span>Import into n8n · includes HMAC-SHA256 signature verification node</span>
-          <button
-            type="button"
-            class="wh-secondary-btn"
+          <Button
+            size="sm"
             data-testid="webhook-copy-n8n-btn"
             onclick={() => void copyText(n8nWorkflowPreset, 'n8n workflow JSON')}
           >
             Copy n8n JSON
-          </button>
+          </Button>
         </div>
         <pre class="wh-code"><code data-testid="webhook-n8n-code">{n8nWorkflowPreset}</code></pre>
       </div>
@@ -949,47 +916,43 @@
       <div class="wh-preset-box" data-testid="webhook-preset-ha">
         <div class="wh-preset-bar">
           <span>Add to Home Assistant <code>automations.yaml</code></span>
-          <button
-            type="button"
-            class="wh-secondary-btn"
+          <Button
+            size="sm"
             data-testid="webhook-copy-ha-btn"
             onclick={() => void copyText(homeAssistantYamlPreset, 'Home Assistant YAML')}
           >
             Copy HA YAML
-          </button>
+          </Button>
         </div>
         <pre class="wh-code"><code data-testid="webhook-ha-code">{homeAssistantYamlPreset}</code></pre>
       </div>
     {/if}
   </div>
-</section>
+{/snippet}
+
+<SettingsSection title="Outbound Webhooks">
+  <div class="wh-panel" data-testid="webhooks-settings-section">
+    {@render webhookRows()}
+  </div>
+</SettingsSection>
 
 <style>
-  .wh-card {
-    grid-column: 1 / -1;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 16px;
-    border-radius: 12px;
-    background: var(--card);
-    border: 1px solid var(--card-border);
-    min-width: 0;
+  .wh-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: inherit;
   }
 
-  .wh-head {
+  .wh-summary {
     display: flex;
     align-items: flex-start;
-    justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
   }
 
-  .wh-title {
-    margin: 0 0 4px;
-    font-size: 14.5px;
-    font-weight: 650;
-    color: var(--ink);
+  .wh-summary p {
+    flex: 1 1 14rem;
+    overflow-wrap: anywhere;
   }
 
   .wh-desc,
@@ -1086,7 +1049,7 @@
 
   .wh-events-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
     gap: 6px 10px;
   }
 
@@ -1291,7 +1254,7 @@
     color: var(--muted);
   }
 
-  .wh-redeliver-btn {
+  .wh-delivery-row :global(.wh-redeliver-btn) {
     margin-left: auto;
   }
 
@@ -1325,6 +1288,7 @@
 
   .wh-preset-tabs {
     display: inline-flex;
+    flex-wrap: wrap;
     gap: 6px;
   }
 
@@ -1371,38 +1335,5 @@
     overflow-x: auto;
     color: var(--ink);
     background: var(--card);
-  }
-
-  .wh-primary-btn,
-  .wh-secondary-btn,
-  .wh-danger-btn {
-    padding: 5px 11px;
-    border-radius: 8px;
-    font-size: 12.2px;
-    font-weight: 580;
-    cursor: pointer;
-  }
-
-  .wh-primary-btn {
-    background: var(--accent);
-    color: var(--accent-ink);
-    border: 1px solid transparent;
-  }
-
-  .wh-secondary-btn {
-    background: var(--card);
-    color: var(--ink);
-    border: 1px solid var(--line);
-  }
-
-  .wh-danger-btn {
-    background: var(--card);
-    color: #b91c1c;
-    border: 1px solid rgba(185, 28, 28, 0.35);
-  }
-
-  button:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
   }
 </style>

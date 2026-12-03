@@ -1,5 +1,8 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import Button from '../../lib/ui/Button.svelte';
+  import SettingsRow from '../../lib/ui/SettingsRow.svelte';
+  import SettingsSection from '../../lib/ui/SettingsSection.svelte';
   import { toast } from '../../lib/ui/toastStore.svelte';
   import { authStore as defaultAuthStore, type AuthStore } from '../auth/authStore.svelte';
 
@@ -50,6 +53,7 @@
   }
 
   let { store = defaultAuthStore, fetchImpl }: Props = $props();
+  const imapEnabledId = $props.id();
 
   const PLACEHOLDER_SLUG = 'od_eml_REPLACE_WITH_YOUR_SECRET_SLUG';
 
@@ -342,29 +346,16 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
   }
 </script>
 
-<section
-  class="email-card"
-  data-testid="email-settings-section"
-  aria-label="Email-to-Inbox Ingestion"
->
-  <div class="email-head">
-    <h2 class="email-title">Email-to-Inbox Ingestion</h2>
-    <span class="email-badge" data-testid="email-status-badge">
-      {#if loading}
-        Loading…
-      {:else if inbox?.enabled}
-        Active
-      {:else}
-        Not configured
-      {/if}
-    </span>
-  </div>
-
-  <p class="email-desc">
-    Forward emails straight into your OpenDing Inbox without opening SMTP port 25 — use an
-    authenticated inbound HTTP webhook (Cloudflare Email Workers, Postmark, Mailgun, Postal)
-    and/or a TLS-encrypted IMAP IDLE mailbox worker.
-  </p>
+{#snippet emailRows()}
+  <span class="email-badge" data-testid="email-status-badge">
+    {#if loading}
+      Loading…
+    {:else if inbox?.enabled}
+      Active
+    {:else}
+      Not configured
+    {/if}
+  </span>
 
   {#if !store.isAuthenticated}
     <p class="email-auth-hint" data-testid="email-auth-hint">
@@ -386,9 +377,9 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
     </div>
 
     <div class="rotate-row">
-      <button
-        type="button"
-        class="email-primary-btn"
+      <Button
+        variant="primary"
+        size="sm"
         data-testid="email-rotate-btn"
         disabled={!store.isAuthenticated || rotateBusy}
         onclick={() => void handleRotateAddress()}
@@ -400,7 +391,7 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
         {:else}
           Generate Secret Address
         {/if}
-      </button>
+      </Button>
 
       <label class="inline-check">
         <input
@@ -413,15 +404,15 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
       </label>
 
       {#if inbox}
-        <button
-          type="button"
-          class="email-danger-btn"
+        <Button
+          variant="danger"
+          size="sm"
           data-testid="email-delete-btn"
           disabled={deleteBusy}
           onclick={() => void handleDeleteInbox()}
         >
           {deleteBusy ? 'Deleting…' : 'Delete Address'}
-        </button>
+        </Button>
       {/if}
     </div>
 
@@ -438,36 +429,30 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
         </div>
         <div class="reveal-row">
           <code class="secret-code" data-testid="email-revealed-url">{revealedWebhookUrl}</code>
-          <button
-            type="button"
-            class="email-primary-btn"
+          <Button
+            variant="primary"
+            size="sm"
             data-testid="email-copy-url-btn"
             onclick={() => void copyText(revealedWebhookUrl ?? '', 'inbound webhook URL')}
           >
             Copy URL
-          </button>
-          <button
-            type="button"
-            class="email-secondary-btn"
-            data-testid="email-dismiss-reveal-btn"
-            onclick={dismissRevealedSecret}
-          >
+          </Button>
+          <Button size="sm" data-testid="email-dismiss-reveal-btn" onclick={dismissRevealedSecret}>
             Done
-          </button>
+          </Button>
         </div>
 
         {#if revealedWebhookSecret}
           <div class="reveal-row">
             <span class="secret-label">HMAC Secret (<code>X-OpenDing-Email-Signature</code>):</span>
             <code class="secret-code" data-testid="email-revealed-secret">{revealedWebhookSecret}</code>
-            <button
-              type="button"
-              class="email-secondary-btn"
+            <Button
+              size="sm"
               data-testid="email-copy-secret-btn"
               onclick={() => void copyText(revealedWebhookSecret ?? '', 'HMAC webhook secret')}
             >
               Copy Secret
-            </button>
+            </Button>
           </div>
         {/if}
       </div>
@@ -479,14 +464,13 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
           <h4 class="snippet-title">Cloudflare Email Worker</h4>
           <span class="snippet-sub">worker.js — forwards raw RFC 822 over HTTPS</span>
         </div>
-        <button
-          type="button"
-          class="email-secondary-btn"
+        <Button
+          size="sm"
           data-testid="email-copy-cf-btn"
           onclick={() => void copyText(cloudflareWorkerSnippet, 'Cloudflare Email Worker snippet')}
         >
           Copy Snippet
-        </button>
+        </Button>
       </div>
       <pre class="snippet-code"><code data-testid="email-cf-snippet">{cloudflareWorkerSnippet}</code></pre>
     </div>
@@ -531,18 +515,18 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
     </div>
 
     <div class="email-subcard" data-testid="email-imap-section">
-      <div class="sub-head">
-        <h3 class="sub-title">Path 2 — IMAP TLS Mailbox Worker</h3>
-        <label class="inline-check">
+      <h3 class="sub-title">Path 2 — IMAP TLS Mailbox Worker</h3>
+      <SettingsRow label="Enable IMAP TLS polling / IDLE" controlId={imapEnabledId}>
+        {#snippet control()}
           <input
+            id={imapEnabledId}
             type="checkbox"
             bind:checked={imapEnabled}
             data-testid="email-imap-enabled"
             disabled={!store.isAuthenticated || saveBusy}
           />
-          <span>Enable IMAP TLS polling / IDLE</span>
-        </label>
-      </div>
+        {/snippet}
+      </SettingsRow>
 
       <p class="imap-hint">
         Passwords are encrypted at rest with AES-256-GCM (HKDF-SHA256) and are never returned by the
@@ -669,48 +653,38 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
           <span>Use IMAP IDLE push when supported</span>
         </label>
 
-        <button
+        <Button
           type="submit"
-          class="email-primary-btn"
+          variant="primary"
+          size="sm"
           data-testid="email-save-settings-btn"
           disabled={!store.isAuthenticated || saveBusy}
         >
           {saveBusy ? 'Saving…' : 'Save Email Settings'}
-        </button>
+        </Button>
       </div>
     </div>
   </form>
-</section>
+{/snippet}
+
+<SettingsSection
+  title="Email-to-Inbox Ingestion"
+  description="Forward emails straight into your OpenDing Inbox without opening SMTP port 25 — use an authenticated inbound HTTP webhook (Cloudflare Email Workers, Postmark, Mailgun, Postal) and/or a TLS-encrypted IMAP IDLE mailbox worker."
+>
+  <div class="email-panel" data-testid="email-settings-section">
+    {@render emailRows()}
+  </div>
+</SettingsSection>
 
 <style>
-  .email-card {
-    grid-column: 1 / -1;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 16px;
-    border-radius: 12px;
-    background: var(--card);
-    border: 1px solid var(--card-border);
-    min-width: 0;
-  }
-
-  .email-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  .email-title {
-    margin: 0;
-    font-size: 14.5px;
-    font-weight: 650;
-    color: var(--ink);
+  .email-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: inherit;
   }
 
   .email-badge {
+    justify-self: start;
     font-size: 11.5px;
     font-weight: 600;
     color: var(--ink-soft);
@@ -720,7 +694,6 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
     padding: 2px 9px;
   }
 
-  .email-desc,
   .imap-hint,
   .email-auth-hint {
     margin: 0;
@@ -738,12 +711,14 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
   }
 
   .email-form {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 12px;
   }
 
   .email-subcard {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -927,42 +902,7 @@ ${sigLines}    const res = await fetch(${JSON.stringify(targetUrl)}, {
 
   .imap-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
     gap: 10px;
-  }
-
-  .email-primary-btn,
-  .email-secondary-btn,
-  .email-danger-btn {
-    padding: 6px 12px;
-    border-radius: 8px;
-    font-size: 12.2px;
-    font-weight: 600;
-    cursor: pointer;
-    border: 1px solid transparent;
-  }
-
-  .email-primary-btn {
-    background: var(--accent);
-    color: var(--accent-ink);
-  }
-
-  .email-secondary-btn {
-    background: var(--card);
-    border-color: var(--line);
-    color: var(--ink);
-  }
-
-  .email-danger-btn {
-    background: var(--danger-soft);
-    border-color: transparent;
-    color: var(--danger);
-  }
-
-  .email-primary-btn:disabled,
-  .email-secondary-btn:disabled,
-  .email-danger-btn:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
   }
 </style>

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import Button from '../../lib/ui/Button.svelte';
+  import SettingsSection from '../../lib/ui/SettingsSection.svelte';
   import { toast } from '../../lib/ui/toastStore.svelte';
   import { authStore as defaultAuthStore, type AuthStore } from '../auth/authStore.svelte';
   import type { PatScope } from '../auth/types';
@@ -166,20 +168,8 @@
   }
 </script>
 
-<section
-  class="mcp-card"
-  data-testid="mcp-settings-section"
-  aria-label="MCP Agent Server"
->
-  <div class="mcp-head">
-    <h2 class="mcp-title">MCP Agent Server</h2>
-    <code class="mcp-endpoint" data-testid="mcp-endpoint-url">{mcpEndpointUrl}</code>
-  </div>
-
-  <p class="mcp-desc">
-    Connect AI coding and planning agents (OpenCode, Claude Desktop) directly to your OpenDing
-    workspace over Streamable HTTP MCP. Tools are dynamically filtered to your token's exact scopes.
-  </p>
+{#snippet mcpRows()}
+  <code class="mcp-endpoint" data-testid="mcp-endpoint-url">{mcpEndpointUrl}</code>
 
   <div class="mcp-guard-note" data-testid="mcp-hard-delete-guardrail">
     <strong>Absolute hard-delete &amp; admin guardrail:</strong> Every <code>mcp</code> token
@@ -219,9 +209,9 @@
   </div>
 
   <div class="mcp-mint-row">
-    <button
-      type="button"
-      class="mcp-primary-btn"
+    <Button
+      variant="primary"
+      size="sm"
       data-testid="mcp-mint-pat-btn"
       disabled={!store.isAuthenticated || mintBusy}
       onclick={() => void handleMintMcpPat()}
@@ -231,7 +221,7 @@
       {:else}
         Mint {activePreset.label} PAT
       {/if}
-    </button>
+    </Button>
     {#if !store.isAuthenticated}
       <span class="mcp-auth-hint" data-testid="mcp-auth-hint">
         Sign in to your OpenDing server to mint a scoped PAT with 1 click.
@@ -251,22 +241,17 @@
       </div>
       <div class="mcp-reveal-row">
         <code class="mcp-secret" data-testid="mcp-plaintext-value">{revealedPlaintext}</code>
-        <button
-          type="button"
-          class="mcp-primary-btn"
+        <Button
+          variant="primary"
+          size="sm"
           data-testid="mcp-copy-token-btn"
           onclick={() => void copyText(revealedPlaintext ?? '', 'MCP PAT')}
         >
           Copy Token
-        </button>
-        <button
-          type="button"
-          class="mcp-secondary-btn"
-          data-testid="mcp-dismiss-token-btn"
-          onclick={dismissPlaintext}
-        >
+        </Button>
+        <Button size="sm" data-testid="mcp-dismiss-token-btn" onclick={dismissPlaintext}>
           Done
-        </button>
+        </Button>
       </div>
     </div>
   {/if}
@@ -278,14 +263,13 @@
           <h3 class="snippet-title">OpenCode</h3>
           <span class="snippet-sub">opencode.json</span>
         </div>
-        <button
-          type="button"
-          class="mcp-secondary-btn"
+        <Button
+          size="sm"
           data-testid="mcp-copy-opencode-btn"
           onclick={() => void copyText(openCodeSnippet, 'OpenCode MCP config')}
         >
           Copy JSON
-        </button>
+        </Button>
       </div>
       <pre class="snippet-code"><code data-testid="mcp-opencode-json">{openCodeSnippet}</code></pre>
     </div>
@@ -296,49 +280,37 @@
           <h3 class="snippet-title">Claude Desktop</h3>
           <span class="snippet-sub">claude_desktop_config.json</span>
         </div>
-        <button
-          type="button"
-          class="mcp-secondary-btn"
+        <Button
+          size="sm"
           data-testid="mcp-copy-claude-btn"
           onclick={() => void copyText(claudeDesktopSnippet, 'Claude Desktop MCP config')}
         >
           Copy JSON
-        </button>
+        </Button>
       </div>
       <pre class="snippet-code"><code data-testid="mcp-claude-json">{claudeDesktopSnippet}</code></pre>
     </div>
   </div>
-</section>
+{/snippet}
+
+<SettingsSection
+  title="MCP Agent Server"
+  description="Connect AI coding and planning agents (OpenCode, Claude Desktop) directly to your OpenDing workspace over Streamable HTTP MCP. Tools are dynamically filtered to your token's exact scopes."
+>
+  <div class="mcp-panel" data-testid="mcp-settings-section">
+    {@render mcpRows()}
+  </div>
+</SettingsSection>
 
 <style>
-  .mcp-card {
-    grid-column: 1 / -1;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 16px;
-    border-radius: 12px;
-    background: var(--card);
-    border: 1px solid var(--card-border);
-    min-width: 0;
-  }
-
-  .mcp-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  .mcp-title {
-    margin: 0;
-    font-size: 14.5px;
-    font-weight: 650;
-    color: var(--ink);
+  .mcp-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: inherit;
   }
 
   .mcp-endpoint {
+    justify-self: start;
     font-size: 11.8px;
     padding: 2px 8px;
     border-radius: 999px;
@@ -346,13 +318,6 @@
     border: 1px solid var(--line);
     color: var(--ink-soft);
     overflow-wrap: anywhere;
-  }
-
-  .mcp-desc {
-    margin: 0;
-    font-size: 12.8px;
-    color: var(--muted);
-    line-height: 1.45;
   }
 
   .mcp-guard-note {
@@ -518,6 +483,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
   }
 
@@ -546,34 +512,10 @@
     white-space: pre;
   }
 
-  .mcp-primary-btn,
-  .mcp-secondary-btn {
-    padding: 7px 12px;
-    border-radius: 8px;
-    font-size: 12.5px;
-    font-weight: 560;
-    flex: none;
-  }
-
-  .mcp-primary-btn {
-    background: var(--accent);
-    color: var(--accent-ink);
-  }
-
-  .mcp-primary-btn:disabled {
-    opacity: 0.55;
-  }
-
-  .mcp-secondary-btn {
-    background: var(--card);
-    color: var(--ink-soft);
-    border: 1px solid var(--line);
-  }
-
   @media (max-width: 720px) {
     .mcp-preset-group,
     .snippets-grid {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>
