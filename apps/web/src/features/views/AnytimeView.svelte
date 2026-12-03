@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { registerVisibleTaskSections } from '../../lib/workspace/visibleTaskRows.svelte';
   import type { Snippet } from 'svelte';
   import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
@@ -70,6 +71,7 @@
   const hierarchy = $derived(
     groupTasksByHierarchy(filteredTasks, areas, projects, tasks),
   );
+  registerVisibleTaskSections(() => [hierarchy.loose, ...hierarchy.groups.map((group) => group.tasks)]);
 
   function buildContext(task: Task): TaskRowContext {
     const plan = planByTask.get(task.id);

@@ -3,8 +3,11 @@ import { createRawSnippet, tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
 import { authStore } from './features/auth/authStore.svelte';
+import { selectionStore } from './features/batch-dock';
+import { offsetIsoDate } from './features/views/model';
 import { viewRouter } from './features/views/router.svelte';
-import { createEmptySnapshot, type EngineClient, type Task, type ViewSnapshot } from './lib/engine/client';
+import { createEmptySnapshot, localTodayIso, type EngineClient, type PlanningBucket, type Snapshot, type Task, type ViewSnapshot } from './lib/engine/client';
+import { overdueStyle } from './lib/ui/overdueStyle.svelte';
 import { viewport } from './lib/ui/viewport.svelte';
 
 const faults = vi.hoisted(() => ({ sharing: false, invite: false, editor: false, importWizard: false }));
@@ -83,10 +86,9 @@ const view: ViewSnapshot = {
   view: 'all', tasks: [], user_task_plans: [], projects: [], areas: [], counts,
 };
 
-function fakeBoot() {
+function fakeBoot(snapshot: Snapshot = snapshotWithTitle('Initial todo')) {
   let notify: Parameters<EngineClient['subscribe']>[0] | undefined;
-  const exportJson = vi.fn<EngineClient['exportJson']>()
-    .mockResolvedValue(JSON.stringify(snapshotWithTitle('Initial todo')));
+  const exportJson = vi.fn<EngineClient['exportJson']>().mockResolvedValue(JSON.stringify(snapshot));
   const queryView = vi.fn<EngineClient['queryView']>().mockResolvedValue(view);
   const dispatch = vi.fn<EngineClient['dispatch']>();
   const client: EngineClient = {
@@ -130,6 +132,149 @@ afterEach(() => {
   faults.editor = false;
   faults.importWizard = false;
   vi.restoreAllMocks();
+});
+
+describe('workspace keyboard row order', () => {
+  const base = snapshotWithTitle('Initial todo');
+  const task = (id: string, patch: Partial<Task> = {}): Task => ({
+    ...base.tasks[0]!, id, title: id, processing: 'processed', ...patch,
+  });
+  const plan = (taskId: string, planning: PlanningBucket, evening = false) => ({
+    task_id: taskId, user_id: 'local-user', planning, evening_intent: evening, today_order: null, updated_at: 1,
+  });
+  const projectParent = (headingId: string | null = null) => ({
+    project: { project_id: 'p1', heading_id: headingId },
+  });
+  const row = (id: string) => screen.getAllByTestId('engine-task-row').find((el) => el.dataset.taskId === id)!;
+  const selectAll = () => {
+    const isMac = /mac|iphone|ipad|ipod/i.test(navigator.platform);
+    return fireEvent.keyDown(window, { key: 'a', metaKey: isMac, ctrlKey: !isMac });
+  };
+
+  afterEach(() => selectionStore.clear());
+
+  it('keeps Today navigation and Shift-click in filtered, grouped and expanded section order', async () => {
+    const previousStyle = overdueStyle.style;
+    const collapsedKey = 'opending-today-carried-over-collapsed';
+    const previousCollapsed = window.sessionStorage.getItem(collapsedKey);
+    window.sessionStorage.removeItem(collapsedKey);
+    overdueStyle.setStyle('section');
+    try {
+      const today = localTodayIso();
+      const tag_ids = ['focus'];
+      viewRouter.reset({ kind: 'today' });
+      render(App, { props: fakeBoot({
+        ...base,
+        tasks: [
+          task('project-day', { parent: projectParent(), tag_ids }), task('no-tag'),
+          task('evening', { tag_ids }), task('loose-day', { tag_ids }), task('carried', { tag_ids }),
+        ],
+        tags: [{ id: 'focus', name: 'focus' }],
+        user_task_plans: [
+          ...['project-day', 'no-tag', 'loose-day'].map((id) => plan(id, { scheduled: today })),
+          plan('evening', { scheduled: today }, true),
+          plan('carried', { scheduled: offsetIsoDate(today, -1) }),
+        ],
+      }) });
+      await screen.findByTestId('today-view');
+      await fireEvent.click(screen.getByTestId('today-group-toggle'));
+      await fireEvent.click(screen.getByTestId('tag-filter-toggle'));
+      await fireEvent.click(screen.getByTestId('tag-chip-focus'));
+      await selectAll();
+      expect(selectionStore.ids).toEqual(['carried', 'loose-day', 'project-day', 'evening']);
+
+      await fireEvent.click(screen.getByTestId('carried-over-toggle'));
+      await selectAll();
+      expect(selectionStore.ids).toEqual(['loose-day', 'project-day', 'evening']);
+      row('loose-day').focus();
+      // A matching DOM row outside the view model must not reorder or extend selection.
+      const decoy = document.createElement('li');
+      decoy.dataset.testid = 'engine-task-row';
+      decoy.dataset.taskId = 'decoy';
+      decoy.tabIndex = 0;
+      row('loose-day').after(decoy);
+      await fireEvent.keyDown(row('loose-day'), { key: 'ArrowDown' });
+      expect(row('project-day')).toHaveFocus();
+      await fireEvent.click(row('loose-day'));
+      await fireEvent.click(row('evening'), { shiftKey: true });
+      expect(selectionStore.ids).toEqual(['loose-day', 'project-day', 'evening']);
+
+      await fireEvent.dblClick(row('project-day'));
+      expect(await screen.findByRole('textbox', { name: /task title/i })).toHaveValue('project-day');
+      row('loose-day').focus();
+      await fireEvent.click(row('evening'), { shiftKey: true });
+      // Range uses the rows present at click time, before dismissing the inline editor.
+      expect(selectionStore.ids).toEqual(['loose-day', 'evening']);
+    } finally {
+      overdueStyle.setStyle(previousStyle);
+      if (previousCollapsed === null) window.sessionStorage.removeItem(collapsedKey);
+      else window.sessionStorage.setItem(collapsedKey, previousCollapsed);
+    }
+  });
+
+  it('skips Upcoming calendar items, linked deadlines and repeat forecasts between dated task rows', async () => {
+    const today = localTodayIso();
+    viewRouter.reset({ kind: 'upcoming' });
+    render(App, { props: {
+      ...fakeBoot({
+        ...base,
+        tasks: [task('far'), task('due-only', { deadline: offsetIsoDate(today, 2) }), task('soon')],
+        user_task_plans: [plan('far', { scheduled: offsetIsoDate(today, 9) }), plan('soon', { scheduled: offsetIsoDate(today, 1) })],
+        repeat_templates: [{ id: 'forecast', title: 'Forecast', cadence: { daily: { interval: 3 } } }],
+      }),
+      calendarEvents: [{ id: 'event', dayOffset: 2, time: '10:00', title: 'Calendar event' }],
+    } });
+    expect(await screen.findByTestId('upcoming-deadline-due-only')).toBeVisible();
+    expect(screen.getByTestId('upcoming-forecast-forecast')).toBeVisible();
+    expect(screen.getByText('Calendar event')).toBeVisible();
+    row('soon').focus();
+    await fireEvent.keyDown(row('soon'), { key: 'ArrowDown' });
+    expect(row('far')).toHaveFocus();
+    await selectAll();
+    expect(selectionStore.ids).toEqual(['soon', 'far']);
+  });
+
+  it('tracks a lazy Project view’s heading order and disclosures, then releases it on navigation', async () => {
+    viewRouter.reset({ kind: 'project', id: 'p1' });
+    render(App, { props: fakeBoot({
+      ...base,
+      tasks: [
+        task('in-second', { parent: projectParent('second') }),
+        task('later', { parent: projectParent() }), task('loose', { parent: projectParent() }),
+        task('in-first', { parent: projectParent('first') }),
+        task('archived', { parent: projectParent('archive') }),
+        task('logged', { parent: projectParent(), lifecycle: { status: 'completed', at: 1 }, logged_at: 1 }),
+      ],
+      headings: ['second', 'first', 'archive'].map((id) => ({
+        id, title: id, project_id: 'p1', archived_at: id === 'archive' ? 1 : null,
+      })),
+      order_entries: ['first', 'second'].map((id, i) => ({
+        context: { project: 'p1' }, item_id: id, position: i === 0 ? 'a' : 'b', updated_at: 1,
+      })),
+      user_task_plans: [plan('later', 'someday')],
+    }) });
+    await screen.findByText('in-first');
+    await selectAll();
+    expect(selectionStore.ids).toEqual(['loose', 'in-first', 'in-second']);
+    await fireEvent.click(screen.getByTestId('toggle-later'));
+    await fireEvent.click(screen.getByTestId('toggle-logged'));
+    await fireEvent.click(screen.getByTestId('toggle-archived-headings'));
+    expect(screen.getByText('archived')).toBeVisible();
+    row('later').focus();
+    await fireEvent.keyDown(row('later'), { key: 'ArrowDown' });
+    expect(row('logged')).toHaveFocus();
+    await fireEvent.keyDown(row('logged'), { key: 'ArrowDown' });
+    expect(row('logged')).toHaveFocus();
+    await selectAll();
+    // Existing selection pruning excludes logged tasks outside Logbook.
+    expect(selectionStore.ids).toEqual(['loose', 'in-first', 'in-second', 'later']);
+
+    viewRouter.navigate({ kind: 'all-projects' });
+    await screen.findByTestId('special-view-all-projects');
+    selectionStore.clear();
+    await selectAll();
+    expect(selectionStore.ids).toEqual([]);
+  });
 });
 
 describe('lazy workspace surfaces', () => {

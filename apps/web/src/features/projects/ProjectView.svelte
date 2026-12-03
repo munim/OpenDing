@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { registerVisibleTaskSections } from '../../lib/workspace/visibleTaskRows.svelte';
   import { onMount, tick, untrack, type Snippet } from 'svelte';
   import {
     clearFieldDraftByKey,
@@ -590,6 +591,16 @@
       return !projectHeadings.some((h) => h.id === hid);
     }),
   );
+  const activeHeadingSections = $derived(projectHeadings.map((heading) => ({
+    heading,
+    tasks: projectActiveNow.filter((task) => getTaskHeadingId(task) === heading.id),
+  })));
+  registerVisibleTaskSections(() => [
+    unheadedTasks,
+    ...activeHeadingSections.map((section) => section.tasks),
+    showLater ? projectLaterTasks : [],
+    showLogged ? projectLoggedTasks : [],
+  ]);
 
   const health = $derived(
     activeProject
@@ -2179,8 +2190,7 @@
     </div>
   {/if}
 
-  {#each projectHeadings as heading (heading.id)}
-    {@const hTasks = projectActiveNow.filter((t) => getTaskHeadingId(t) === heading.id)}
+  {#each activeHeadingSections as { heading, tasks: hTasks } (heading.id)}
     {@const headingCanDrag = !isReadOnly && renamingHeadingId !== heading.id}
     <div
       class="proj-heading-group"

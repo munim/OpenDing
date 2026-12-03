@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { registerVisibleTaskSections } from '../../lib/workspace/visibleTaskRows.svelte';
   import type { Snippet } from 'svelte';
   import type { Area, PlanningBucket, Project, Task, UserTaskPlan } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
@@ -193,6 +194,14 @@
   const groupedDaytime = $derived(
     groupTasksByHierarchy(todayOnlyTasks, areas, projects, tasks),
   );
+  const visibleCarriedOver = $derived(showCarriedOverSection && !carriedOverCollapsed);
+  registerVisibleTaskSections(() => [
+    visibleCarriedOver ? carriedOverTasks : [],
+    ...(groupByProject
+      ? [groupedDaytime.loose, ...groupedDaytime.groups.map((group) => group.tasks)]
+      : [todayOnlyTasks]),
+    eveningTasks,
+  ]);
 
   const tomorrowIso = $derived(offsetIsoDate(todayIso, 1));
   const nextMondayIso = $derived(getNextMondayIso(todayIso));
@@ -504,7 +513,7 @@
         </button>
       </div>
 
-      {#if !carriedOverCollapsed}
+      {#if visibleCarriedOver}
         <ul class="spine-list" data-testid="carried-over-list">
           {#each carriedOverTasks as task (task.id)}
             {@const ctx = buildContext(task, true)}

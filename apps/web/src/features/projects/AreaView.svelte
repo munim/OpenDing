@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { registerVisibleTaskSections } from '../../lib/workspace/visibleTaskRows.svelte';
   import type { Snippet } from 'svelte';
   import type {
     Area,
@@ -128,6 +129,7 @@
       ? tasks.filter((t) => isTaskOpen(t) && getTaskAreaId(t) === activeArea.id)
       : [],
   );
+  registerVisibleTaskSections(() => [areaLooseTasks]);
 
   function buildContext(task: Task): TaskRowContext {
     const plan = planByTask.get(task.id);

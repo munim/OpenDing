@@ -115,7 +115,6 @@
   } from './features/batch-dock';
   import CommandPalette from './features/command-palette/CommandPalette.svelte';
   import { resolveTaskRoute } from './features/command-palette/search';
-  import { shouldTriggerTypeToSearch } from './features/command-palette/typeToSearch';
   import type { PaletteCommandId } from './features/command-palette/types';
   import {
     buildOrderMapForContext,
@@ -153,12 +152,7 @@
   import Icon from './lib/icons/Icon.svelte';
   import type { IconName } from './lib/icons/icons';
   import type { SyncState } from './lib/sync';
-  import {
-    canTriggerNewBelowSelection,
-    createDesktopKeyAdapter,
-    isDesktopRuntime,
-  } from './lib/keyboard/desktop-map';
-  import { createKeyboardRouter } from './lib/keyboard/router';
+  import { canTriggerNewBelowSelection, isDesktopRuntime } from './lib/keyboard/desktop-map';
   import FloatingSurface from './lib/ui/FloatingSurface.svelte';
   import { getSurfaceStackSize } from './lib/ui/surfaceStack';
   import Toast from './lib/ui/Toast.svelte';
@@ -171,6 +165,8 @@
   import { toast } from './lib/ui/toastStore.svelte';
   import { viewport } from './lib/ui/viewport.svelte';
   import { createWorkspaceContext, setWorkspaceContext, type WorkspaceModalKind } from './lib/workspace';
+  import { createKeyboardController } from './lib/workspace/keyboardController';
+  import { provideVisibleTaskRows } from './lib/workspace/visibleTaskRows.svelte';
 
   export interface MobileHeaderSlotProps {
     title: string;
@@ -222,6 +218,7 @@
   }: Props = $props();
 
   const { workspace, modals } = setWorkspaceContext(createWorkspaceContext());
+  const visibleTaskRows = provideVisibleTaskRows();
   const quickFindOpen = $derived(modals.isOpen('quick-find'));
   const quickEntryOpen = $derived(modals.isOpen('quick-entry'));
   const quickEntryContextOverride = $derived(modals.getModal('quick-entry')?.contextOverride);
@@ -2722,27 +2719,19 @@
     }
   }
 
-  function getVisibleTaskIds(): string[] {
-    const scope = workspaceSheetEl ?? document;
-    return Array.from(scope.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"]'))
-      .map((el) => el.dataset.taskId ?? '')
-      .filter(Boolean);
-  }
+  const visibleTaskIds = $derived.by(() => {
+    const ids = visibleTaskRows.ids;
+    // The default inline editor replaces its row; Trash always renders a row.
+    return editingTaskId && !taskRow && activeRoute.kind !== 'trash'
+      ? ids.filter((id) => id !== editingTaskId)
+      : ids;
+  });
 
-  function handleNavigateRow(direction: 'up' | 'down', currentId: string): void {
-    const rows = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"]'),
-    );
-    const idx = rows.findIndex((el) => el.dataset.taskId === currentId);
-    if (idx === -1) return;
-    const nextIdx = direction === 'down' ? idx + 1 : idx - 1;
-    const target = rows[nextIdx];
-    if (!target) return;
-    const nextId = target.dataset.taskId ?? null;
-    if (nextId) {
-      selectionStore.selectOnly(nextId);
-    }
-    target.focus();
+  function focusTaskRow(id: string): void {
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(id)
+      : id.replace(/["\\]/g, '\\$&');
+    workspaceSheetEl?.querySelector<HTMLElement>(`[data-task-id="${escaped}"]`)?.focus();
   }
 
   function handleSheetMousedownCapture(event: MouseEvent): void {
@@ -2769,8 +2758,8 @@
 
     event.preventDefault();
     event.stopPropagation();
+    keyboardController.selectRow(taskId, event);
     editingTaskId = null;
-    selectionStore.handleRowClick(taskId, event, getVisibleTaskIds());
   }
 
   async function handleBatchWhen(planning: PlanningBucket, evening: boolean): Promise<void> {
@@ -3815,32 +3804,8 @@
     }
   }
 
-  function getActiveTaskIdForDesktopShortcut(): string | null {
-    return editingTaskId ?? primarySelectedTask?.id ?? null;
-  }
-
-  async function handleDesktopReorder(direction: 'up' | 'down'): Promise<void> {
-    const activeId = getActiveTaskIdForDesktopShortcut();
-    if (!activeId) return;
-    const orderedIds = getVisibleTaskIds();
-    const idx = orderedIds.indexOf(activeId);
-    if (idx === -1) return;
-    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-    const targetTaskId = orderedIds[targetIdx];
-    if (!targetTaskId) return;
-    await handleReorderRow({
-      draggedIds: selectionStore.isSelected(activeId) && selectionStore.count > 1 ? [...selectionStore.ids] : [activeId],
-      targetTaskId,
-      edge: direction === 'up' ? 'above' : 'below',
-      orderedIds,
-      targetZone: null,
-    });
-  }
-
-  function handleDesktopShowParentList(): void {
-    const activeId = getActiveTaskIdForDesktopShortcut();
-    if (!activeId) return;
-    const task = allTasks.find((t) => t.id === activeId);
+  function handleDesktopShowParentList(taskId: string): void {
+    const task = allTasks.find((t) => t.id === taskId);
     if (!task) return;
     if (task.parent && 'project' in task.parent) {
       navigateTo({ kind: 'project', id: task.parent.project.project_id });
@@ -3853,439 +3818,113 @@
     }
   }
 
-  onMount(() => {
-    const desktopRuntime = isDesktopRuntime();
-    const keyboard = createKeyboardRouter(createDesktopKeyAdapter({ isDesktop: desktopRuntime }));
-    const noOverlayOpen = (): boolean =>
-      !quickFindOpen &&
-      !preferencesOpen &&
-      !quickEntryOpen &&
-      getSurfaceStackSize() === 0;
-
-    keyboard.register({
-      id: 'quick-entry',
-      keys: 'Ctrl+Space',
-      when: () => !viewport.isMobile && noOverlayOpen(),
-      handler: () => void focusQuickCapture(),
+  function canCreateBelowSelection(event: KeyboardEvent): boolean {
+    if (event.target instanceof Element && !event.target.matches('[data-testid="engine-task-row"]')) {
+      return false;
+    }
+    const focusedRow = document.activeElement;
+    const taskId = focusedRow?.getAttribute('data-task-id');
+    const task = taskId ? allTasks.find((t) => t.id === taskId) : undefined;
+    return canTriggerNewBelowSelection(focusedRow, {
+      isReadOnly: activeRouteReadOnly || (taskId ? isTaskReadOnly(taskId) : false),
+      isTrashed: activeRoute.kind === 'trash' || activeRoute.kind === 'logbook' || Boolean(task?.trashed_at),
     });
+  }
 
-    keyboard.register({
-      id: 'toggle-focus',
-      keys: 'f',
-      when: noOverlayOpen,
-      handler: () => toggleFocusMode(),
-    });
+  function openQuickEntryBelowSelection(): void {
+    const focusedTaskId = document.activeElement?.getAttribute('data-task-id');
+    const task = focusedTaskId ? allTasks.find((t) => t.id === focusedTaskId) : undefined;
+    if (
+      activeRoute.kind === 'project' && !activeRouteReadOnly && task?.parent &&
+      'project' in task.parent && task.parent.project.project_id === activeRoute.id
+    ) {
+      const headingId = task.parent.project.heading_id;
+      const validHeading = headingId && !archivedHeadingIds.has(headingId) &&
+        quickEntryHeadings.some((h) => h.id === headingId && h.project_id === activeRoute.id);
+      openQuickEntryModal(buildQuickEntryContextForRoute(activeRoute, {
+        todayIso,
+        knownTags: quickEntryTags,
+        headingId: validHeading ? headingId : undefined,
+      }));
+    } else {
+      openQuickEntryModal(null);
+    }
+  }
 
-    keyboard.register({
-      id: 'toggle-theme',
-      keys: 't',
-      when: noOverlayOpen,
-      handler: () => toggleThemeMode(),
-    });
+  function activateTagShortcut(slot: number): void {
+    const matched = allTags.find((t) => t.shortcut_slot === slot);
+    if (!matched) return;
+    const activeId = editingTaskId ?? primarySelectedTask?.id ?? null;
+    if (activeId) {
+      void handleEditorToggleTag(activeId, matched.id);
+    } else {
+      modals.closeAll();
+      viewRouter.openTag(cleanTagName(matched.name));
+    }
+  }
 
-    keyboard.register({
-      id: 'quick-find',
-      keys: ['Mod+k', '/'],
-      when: (event) => event.metaKey || event.ctrlKey || noOverlayOpen(),
-      handler: () => toggleQuickFind(),
-    });
-
-    keyboard.register({
-      id: 'open-schedule',
-      keys: 's',
-      when: () => viewport.isMobile && noOverlayOpen(),
-      handler: () => toggleSchedule(),
-    });
-
-    keyboard.register({
-      id: 'log-completed-sweep',
-      keys: 'Mod+Shift+y',
-      handler: () => {
+  const desktopRuntime = isDesktopRuntime();
+  const keyboardController = createKeyboardController({
+    isDesktop: desktopRuntime,
+    state: {
+      get isMobile() { return viewport.isMobile; },
+      get quickFindOpen() { return quickFindOpen; },
+      get preferencesOpen() { return preferencesOpen; },
+      get quickEntryOpen() { return quickEntryOpen; },
+      get tagManagerOpen() { return tagManagerOpen; },
+      get shortcutsHubOpen() { return shortcutsHubOpen; },
+      get hasOpenSurface() { return getSurfaceStackSize() > 0; },
+      get editingTaskId() { return editingTaskId; },
+      get activeTaskId() { return editingTaskId ?? primarySelectedTask?.id ?? null; },
+      get inProject() { return activeRoute.kind === 'project'; },
+      get todayIso() { return todayIso; },
+    },
+    selection: selectionStore,
+    visibleTaskIds: () => visibleTaskIds,
+    focusTaskRow,
+    actions: {
+      quickCapture: focusQuickCapture,
+      toggleFocusMode,
+      toggleTheme: toggleThemeMode,
+      toggleQuickFind,
+      toggleSchedule,
+      logCompletedSweep: () => {
         const unlogged = activeAllTasks
           .filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
           .map((t) => t.id);
-        if (unlogged.length > 0) {
-          void handleLogCompleted(unlogged);
-        }
+        if (unlogged.length > 0) void handleLogCompleted(unlogged);
       },
-    });
+      openShortcutsHub,
+      openPreferences: openPreferencesView,
+      closeShortcutsHub: () => modals.closeModal('shortcuts-hub'),
+      closeTagManager: () => modals.closeModal('tag-manager'),
+      undo: handleUndo,
+      activateTagSlot: activateTagShortcut,
+      selectBuiltIn,
+      newTask: () => openQuickEntryModal(null),
+      canCreateBelowSelection,
+      newBelowSelection: openQuickEntryBelowSelection,
+      newProject: () => void openSidebarCreator('project'),
+      newHeading: requestProjectAddHeading,
+      editTask: (id) => { editingTaskId = id; },
+      openTagManager,
+      scheduleTask: handleEditorSelectWhen,
+      scheduleBatch: handleBatchWhen,
+      moveTaskToEvening: handleMoveToEvening,
+      moveBatchToEvening: handleBatchEvening,
+      completeTask: handleToggleComplete,
+      completeBatch: handleBatchDone,
+      cancelTask: handleEditorToggleCancel,
+      duplicateTask: handleEditorDuplicate,
+      duplicateBatch: handleBatchDuplicate,
+      reorder: handleReorderRow,
+      showParentList: handleDesktopShowParentList,
+      openQuickFindWithSeed,
+    },
+  });
 
-    keyboard.register({
-      id: 'open-shortcuts-hub',
-      keys: '?',
-      when: noOverlayOpen,
-      handler: () => openShortcutsHub(),
-    });
-
-    keyboard.register({
-      id: 'open-preferences-view',
-      keys: 'Mod+,',
-      handler: () => openPreferencesView(),
-    });
-
-    keyboard.register({
-      id: 'select-all-visible',
-      keys: 'Mod+a',
-      when: () =>
-        !viewport.isMobile &&
-        !quickFindOpen &&
-        !editingTaskId &&
-        !tagManagerOpen &&
-        !shortcutsHubOpen &&
-        !preferencesOpen &&
-        !quickEntryOpen &&
-        getSurfaceStackSize() === 0,
-      handler: () => {
-        const visible = getVisibleTaskIds();
-        if (visible.length > 0) {
-          selectionStore.selectAll(visible);
-        }
-      },
-    });
-
-    keyboard.register({
-      id: 'clear-selection-or-hub',
-      keys: 'Escape',
-      when: () =>
-        !quickFindOpen &&
-        !editingTaskId &&
-        !preferencesOpen &&
-        !quickEntryOpen &&
-        getSurfaceStackSize() === 0 &&
-        (selectionStore.hasSelection || shortcutsHubOpen || tagManagerOpen),
-      handler: () => {
-        if (selectionStore.hasSelection) {
-          selectionStore.clear();
-        } else if (shortcutsHubOpen) {
-          modals.closeModal('shortcuts-hub');
-        } else if (tagManagerOpen) {
-          modals.closeModal('tag-manager');
-        }
-      },
-    });
-
-    keyboard.register({
-      id: 'undo-task-mutation',
-      keys: 'Mod+z',
-      handler: () => void handleUndo(),
-    });
-
-    for (let slot = 1; slot <= 6; slot += 1) {
-      keyboard.register({
-        id: `tag-quick-key-${slot}`,
-        keys: `Alt+${slot}`,
-        handler: () => {
-          const matched = allTags.find((t) => t.shortcut_slot === slot);
-          if (!matched) return;
-          const activeId = editingTaskId ?? primarySelectedTask?.id ?? null;
-          if (activeId) {
-            void handleEditorToggleTag(activeId, matched.id);
-          } else {
-            modals.closeAll();
-            viewRouter.openTag(cleanTagName(matched.name));
-          }
-        },
-      });
-    }
-
-    const numericViews: BuiltInViewKind[] = [
-      'inbox',
-      'today',
-      'upcoming',
-      'anytime',
-      'someday',
-      'logbook',
-    ];
-    numericViews.forEach((kind, index) => {
-      keyboard.register({
-        id: `nav-${kind}`,
-        keys: String(index + 1),
-        when: noOverlayOpen,
-        handler: () => selectBuiltIn(kind),
-      });
-    });
-
-    keyboard.register({
-      id: 'new-task',
-      keys: 'Mod+n',
-      when: () => (!viewport.isMobile || desktopRuntime) && noOverlayOpen(),
-      handler: () => openQuickEntryModal(null),
-    });
-
-    keyboard.register({
-      id: 'new-below-selection',
-      keys: 'Space',
-      when: (event) => {
-        if ((!desktopRuntime && viewport.isMobile) || !noOverlayOpen() || Boolean(editingTaskId)) {
-          return false;
-        }
-        if (
-          event.target instanceof Element &&
-          !event.target.matches('[data-testid="engine-task-row"]')
-        ) {
-          return false;
-        }
-        const activeEl = document.activeElement;
-        const rowTaskId = activeEl?.getAttribute('data-task-id') ?? null;
-        const rowTask = rowTaskId ? allTasks.find((t) => t.id === rowTaskId) : undefined;
-        return canTriggerNewBelowSelection(activeEl, {
-          isReadOnly: activeRouteReadOnly || (rowTaskId ? isTaskReadOnly(rowTaskId) : false),
-          isTrashed:
-            activeRoute.kind === 'trash' ||
-            activeRoute.kind === 'logbook' ||
-            Boolean(rowTask?.trashed_at),
-        });
-      },
-      handler: () => {
-        const focusedTaskId = document.activeElement?.getAttribute('data-task-id') ?? null;
-        const focusedTask = focusedTaskId
-          ? allTasks.find((t) => t.id === focusedTaskId)
-          : undefined;
-        if (
-          activeRoute.kind === 'project' &&
-          !activeRouteReadOnly &&
-          focusedTask?.parent &&
-          'project' in focusedTask.parent &&
-          focusedTask.parent.project.project_id === activeRoute.id
-        ) {
-          const focusedHeadingId = focusedTask.parent.project.heading_id;
-          if (
-            focusedHeadingId &&
-            !archivedHeadingIds.has(focusedHeadingId) &&
-            quickEntryHeadings.some(
-              (h) => h.id === focusedHeadingId && h.project_id === activeRoute.id,
-            )
-          ) {
-            openQuickEntryModal(
-              buildQuickEntryContextForRoute(activeRoute, {
-                todayIso,
-                knownTags: quickEntryTags,
-                headingId: focusedHeadingId,
-              }),
-            );
-            return;
-          }
-          openQuickEntryModal(
-            buildQuickEntryContextForRoute(activeRoute, {
-              todayIso,
-              knownTags: quickEntryTags,
-            }),
-          );
-          return;
-        }
-        openQuickEntryModal(null);
-      },
-    });
-
-    if (desktopRuntime) {
-
-      keyboard.register({
-        id: 'new-project',
-        keys: 'Alt+Mod+n',
-        when: noOverlayOpen,
-        handler: () => void openSidebarCreator('project'),
-      });
-
-      keyboard.register({
-        id: 'new-heading',
-        keys: 'Shift+Mod+n',
-        when: () => noOverlayOpen() && activeRoute.kind === 'project',
-        handler: () => requestProjectAddHeading(),
-      });
-
-      keyboard.register({
-        id: 'add-checklist',
-        keys: 'Shift+Mod+c',
-        when: noOverlayOpen,
-        handler: () => {
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            editingTaskId = activeId;
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'schedule-today',
-        keys: 'Mod+t',
-        when: noOverlayOpen,
-        handler: () => {
-          if (selectionStore.count > 1) {
-            void handleBatchWhen({ scheduled: todayIso }, false);
-            return;
-          }
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            void handleEditorSelectWhen(activeId, { scheduled: todayIso }, false);
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'schedule-evening',
-        keys: 'Mod+e',
-        when: noOverlayOpen,
-        handler: () => {
-          if (selectionStore.count > 1) {
-            void handleBatchEvening();
-            return;
-          }
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            void handleMoveToEvening(activeId);
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'schedule-anytime',
-        keys: 'Mod+r',
-        when: noOverlayOpen,
-        handler: () => {
-          if (selectionStore.count > 1) {
-            void handleBatchWhen('active', false);
-            return;
-          }
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            void handleEditorSelectWhen(activeId, 'active', false);
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'schedule-someday',
-        keys: 'Mod+o',
-        when: noOverlayOpen,
-        handler: () => {
-          if (selectionStore.count > 1) {
-            void handleBatchWhen('someday', false);
-            return;
-          }
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            void handleEditorSelectWhen(activeId, 'someday', false);
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'edit-deadline',
-        keys: 'Shift+Mod+d',
-        when: noOverlayOpen,
-        handler: () => {
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            editingTaskId = activeId;
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'edit-repeat',
-        keys: 'Shift+Mod+r',
-        when: noOverlayOpen,
-        handler: () => {
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            editingTaskId = activeId;
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'edit-tags',
-        keys: 'Shift+Mod+t',
-        when: noOverlayOpen,
-        handler: () => {
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            editingTaskId = activeId;
-          } else {
-            openTagManager();
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'complete-task',
-        keys: 'Mod+k',
-        when: noOverlayOpen,
-        handler: () => {
-          if (selectionStore.count > 1) {
-            void handleBatchDone();
-            return;
-          }
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            void handleToggleComplete(activeId);
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'cancel-task',
-        keys: 'Alt+Mod+k',
-        when: noOverlayOpen,
-        handler: () => {
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            void handleEditorToggleCancel(activeId);
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'move-task',
-        keys: 'Shift+Mod+m',
-        when: noOverlayOpen,
-        handler: () => {
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            editingTaskId = activeId;
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'duplicate-task',
-        keys: 'Mod+d',
-        when: noOverlayOpen,
-        handler: () => {
-          if (selectionStore.count > 1) {
-            void handleBatchDuplicate();
-            return;
-          }
-          const activeId = getActiveTaskIdForDesktopShortcut();
-          if (activeId) {
-            void handleEditorDuplicate(activeId);
-          }
-        },
-      });
-
-      keyboard.register({
-        id: 'reorder-up',
-        keys: 'Mod+ArrowUp',
-        when: noOverlayOpen,
-        handler: () => void handleDesktopReorder('up'),
-      });
-
-      keyboard.register({
-        id: 'reorder-down',
-        keys: 'Mod+ArrowDown',
-        when: noOverlayOpen,
-        handler: () => void handleDesktopReorder('down'),
-      });
-
-      keyboard.register({
-        id: 'show-parent-list',
-        keys: 'Mod+l',
-        when: noOverlayOpen,
-        handler: () => handleDesktopShowParentList(),
-      });
-    }
-
-    const detach = keyboard.attach(window);
+  onMount(() => {
+    const detachKeyboard = keyboardController.attach(window);
 
     const handleDeepLinkDomEvent = (event: Event): void => {
       const detail = (event as CustomEvent<DeepLinkEventPayload>).detail;
@@ -4345,27 +3984,6 @@
           .catch(() => undefined);
       }
     }
-
-    const handleTypeToSearch = (event: KeyboardEvent): void => {
-      if (
-        !shouldTriggerTypeToSearch(event, {
-          isBlocked:
-            viewport.isMobile ||
-            quickFindOpen ||
-            Boolean(editingTaskId) ||
-            tagManagerOpen ||
-            shortcutsHubOpen ||
-            preferencesOpen ||
-            quickEntryOpen ||
-            getSurfaceStackSize() > 0,
-        })
-      ) {
-        return;
-      }
-      event.preventDefault();
-      openQuickFindWithSeed(event.key);
-    };
-    window.addEventListener('keydown', handleTypeToSearch);
 
     const handlePopState = (): void => {
       inviteToken = parseInviteTokenFromPath(window.location.pathname);
@@ -4471,8 +4089,7 @@
       window.removeEventListener('popstate', handlePopState);
       stopOnlineSync();
       swController?.dispose();
-      window.removeEventListener('keydown', handleTypeToSearch);
-      detach();
+      detachKeyboard();
       unsubscribeScopeRevoked();
       workspace.detachEngine();
       modals.closeAll();
@@ -4657,7 +4274,7 @@
       onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
       onOpenProject={(id) => navigateTo({ kind: 'project', id })}
       onOpenArea={(id) => navigateTo({ kind: 'area', id })}
-      onNavigateRow={handleNavigateRow}
+      onNavigateRow={keyboardController.navigateRow}
       onQuickFind={() => toggleQuickFind()}
       onDragTaskStart={(id, e) => prepareTaskDragTransfer(id, selectionStore.ids, e)}
       checklistPeek={checklistPeek ?? defaultChecklistPeek}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { registerVisibleTaskSections } from '../../lib/workspace/visibleTaskRows.svelte';
   import type { Snippet } from 'svelte';
   import type { Area, Project, Task, UserTaskPlan } from '../../lib/engine/client';
   import Icon from '../../lib/icons/Icon.svelte';
@@ -186,6 +187,29 @@
       ? computeProjectProgress(route.id, tasks, archivedHeadingIds)
       : { completed: 0, open: 0, total: 0, ratio: 0 },
   );
+
+  const unheaded = $derived(projectActiveNow.filter((task) => !getTaskHeadingId(task)));
+  const activeHeadingSections = $derived(projectHeadings.map((heading) => ({
+    heading,
+    tasks: projectActiveNow.filter((task) => getTaskHeadingId(task) === heading.id),
+  })));
+
+  registerVisibleTaskSections(() => {
+    switch (route.kind) {
+      case 'tomorrow': return [tomorrowTasks];
+      case 'deadlines': return [deadlineTasks];
+      case 'repeating': return [repeatingTasks];
+      case 'global-tag': return [globalTagTasks];
+      case 'area': return [areaLooseTasks];
+      case 'project': return [
+        unheaded,
+        ...activeHeadingSections.map((section) => section.tasks),
+        showProjectLater ? projectLaterTasks : [],
+        showProjectLogged ? projectLoggedTasks : [],
+      ];
+      default: return [];
+    }
+  });
 
   function buildContext(task: Task, opts: { showProjectBadge?: boolean; showStartPrefix?: boolean; showStopDate?: boolean } = {}): TaskRowContext {
     const plan = planByTask.get(task.id);
@@ -509,7 +533,6 @@
       {/if}
     </header>
 
-    {@const unheaded = projectActiveNow.filter((t) => !getTaskHeadingId(t))}
     {#if unheaded.length > 0}
       <ul class="spine-list">
         {#each unheaded as task (task.id)}
@@ -525,8 +548,7 @@
       <div class="empty-state">No active tasks in this project yet.</div>
     {/if}
 
-    {#each projectHeadings as heading (heading.id)}
-      {@const hTasks = projectActiveNow.filter((t) => getTaskHeadingId(t) === heading.id)}
+    {#each activeHeadingSections as { heading, tasks: hTasks } (heading.id)}
       <div class="sec-head">
         <h2 class="project-heading">{heading.title}</h2>
       </div>
