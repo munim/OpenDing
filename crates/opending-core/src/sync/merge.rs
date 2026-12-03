@@ -23,7 +23,9 @@ use crate::order::rebalance_keys;
 use crate::reducer::{LoggingPolicy, WorkspaceState};
 use crate::sync::hlc::{FieldStamp, HlcClock, HlcError, HlcTimestamp};
 use crate::sync::notes_merge::NoteMergeState;
-use crate::wire::{ApiError, OpEnvelope, PROTOCOL_VERSION, PushOpStatus, SyncPushAck};
+use crate::wire::{
+    ApiError, OpEnvelope, PROTOCOL_VERSION, PushOpStatus, SyncPushAck, TagSyncMetadata,
+};
 
 /// Default tombstone retention window in days before compaction may drop purged tombstones.
 pub const DEFAULT_TOMBSTONE_RETENTION_DAYS: u32 = 90;
@@ -748,12 +750,114 @@ impl SyncState {
         }
     }
 
+    /// Restores the tag state of a snapshot. Project the retained deletions as well, so
+    /// a metadata-free snapshot from an older server cannot resurrect known tags.
+    #[must_use]
+    pub fn from_tag_snapshot(workspace: WorkspaceState, metadata: Option<TagSyncMetadata>) -> Self {
+        let mut state = Self {
+            workspace,
+            ..Self::default()
+        };
+        for tag in state.workspace.tags.values() {
+            let id = tag.id.as_uuid();
+            let stamp = FieldStamp::initial(tag.updated_at);
+            for field in [
+                FieldKey::Name,
+                FieldKey::ParentId,
+                FieldKey::ShortcutSlot,
+                FieldKey::UpdatedMeta,
+            ] {
+                state
+                    .field_clocks
+                    .insert((EntityKind::Tag, id, field), stamp);
+            }
+            state.field_clocks.insert(
+                (EntityKind::Tag, id, FieldKey::CreatedMeta),
+                FieldStamp::initial(tag.created_at),
+            );
+        }
+        if let Some(metadata) = metadata {
+            state.tag_parent_sources = metadata.parent_sources;
+            for (id, stamp) in metadata.parent_clocks {
+                state
+                    .field_clocks
+                    .insert((EntityKind::Tag, id.as_uuid(), FieldKey::ParentId), stamp);
+            }
+            for (id, stamp) in metadata.deletion_clocks {
+                // Restore tombstones before projecting once, not once per deleted tag.
+                state.record_tag_deletion(id, stamp);
+            }
+            state.project_tag_deletions();
+        }
+        state
+    }
+
+    /// Captures only the tag tombstones and declared-parent merge metadata.
+    #[must_use]
+    pub fn tag_sync_metadata(&self, owner_id: UserId) -> TagSyncMetadata {
+        let mut metadata = TagSyncMetadata {
+            owner_id,
+            deletion_clocks: BTreeMap::new(),
+            parent_clocks: BTreeMap::new(),
+            parent_sources: self.tag_parent_sources.clone(),
+        };
+        for (&(kind, id, field), &stamp) in &self.field_clocks {
+            if kind != EntityKind::Tag {
+                continue;
+            }
+            match field {
+                FieldKey::Deleted => metadata.deletion_clocks.insert(TagId::from_uuid(id), stamp),
+                FieldKey::ParentId => metadata.parent_clocks.insert(TagId::from_uuid(id), stamp),
+                _ => continue,
+            };
+        }
+        metadata
+    }
+
+    /// Applies a validated tag upsert or delete using the same merge rules as remote sync.
+    pub fn merge_tag_mutation(&mut self, action: &DomainAction, stamp: FieldStamp) {
+        match action {
+            DomainAction::UpsertTag {
+                tag_id,
+                name,
+                parent_id,
+                shortcut_slot,
+            } => {
+                self.upsert_tag(*tag_id, name, *parent_id, *shortcut_slot, stamp);
+            }
+            DomainAction::DeleteTag { tag_id } => self.delete_tag(*tag_id, stamp),
+            _ => {}
+        }
+    }
+
     fn delete_tag(&mut self, tag_id: TagId, stamp: FieldStamp) {
         let id = tag_id.as_uuid();
         if !self.lww_wins(EntityKind::Tag, id, FieldKey::Deleted, stamp) {
             return;
         }
         let was_deleted = self.is_purged(EntityKind::Tag, id);
+        self.record_tag_deletion(tag_id, stamp);
+        if was_deleted {
+            return;
+        }
+
+        // Projection does not write TagIds, ParentId, or audit clocks on surviving entities.
+        for task in self.workspace.tasks.values_mut() {
+            task.tag_ids.retain(|id| *id != tag_id);
+        }
+        for project in self.workspace.projects.values_mut() {
+            project.tag_ids.retain(|id| *id != tag_id);
+        }
+        for area in self.workspace.areas.values_mut() {
+            area.tag_ids.retain(|id| *id != tag_id);
+        }
+        self.normalize_tag_parents();
+    }
+
+    fn record_tag_deletion(&mut self, tag_id: TagId, stamp: FieldStamp) {
+        let id = tag_id.as_uuid();
+        self.field_clocks
+            .insert((EntityKind::Tag, id, FieldKey::Deleted), stamp);
         self.tombstones.insert(
             (EntityKind::Tag, id),
             TombstoneRecord {
@@ -762,9 +866,6 @@ impl SyncState {
                 tombstone_hlc: stamp.hlc(),
             },
         );
-        if was_deleted {
-            return;
-        }
         if let Some(tag) = self.workspace.tags.remove(&tag_id) {
             // A previously projected parent must not overwrite its direct assignment.
             self.tag_parent_sources
@@ -787,18 +888,75 @@ impl SyncState {
         ] {
             self.field_clocks.remove(&(EntityKind::Tag, id, field));
         }
+    }
 
-        // Projection does not write TagIds, ParentId, or audit clocks on surviving entities.
+    fn project_tag_deletions(&mut self) {
+        if self.tombstones.is_empty() {
+            return;
+        }
+        let tombstones = &self.tombstones;
+        let live = |id: &TagId| !tombstones.contains_key(&(EntityKind::Tag, id.as_uuid()));
         for task in self.workspace.tasks.values_mut() {
-            task.tag_ids.retain(|id| *id != tag_id);
+            task.tag_ids.retain(live);
         }
         for project in self.workspace.projects.values_mut() {
-            project.tag_ids.retain(|id| *id != tag_id);
+            project.tag_ids.retain(live);
         }
         for area in self.workspace.areas.values_mut() {
-            area.tag_ids.retain(|id| *id != tag_id);
+            area.tag_ids.retain(live);
         }
         self.normalize_tag_parents();
+    }
+
+    fn upsert_tag(
+        &mut self,
+        tag_id: TagId,
+        name: &str,
+        parent_id: Option<TagId>,
+        shortcut_slot: Option<u8>,
+        stamp: FieldStamp,
+    ) {
+        let id = tag_id.as_uuid();
+        if self.is_purged(EntityKind::Tag, id) {
+            // A late upsert cannot resurrect the tag, but its winning parent assignment
+            // still determines where children of the deleted tag should go.
+            if self.lww_wins(EntityKind::Tag, id, FieldKey::ParentId, stamp) {
+                self.tag_parent_sources.insert(tag_id, parent_id);
+                self.normalize_tag_parents();
+            }
+            return;
+        }
+        let mut tag = self
+            .workspace
+            .tags
+            .get(&tag_id)
+            .cloned()
+            .unwrap_or_else(|| Tag {
+                id: tag_id,
+                name: name.trim().to_string(),
+                parent_id,
+                shortcut_slot,
+                created_at: stamp.timestamp_ms,
+                updated_at: stamp.timestamp_ms,
+            });
+        if self.lww_wins(EntityKind::Tag, id, FieldKey::Name, stamp) {
+            tag.name = name.trim().to_string();
+        }
+        if self.lww_wins(EntityKind::Tag, id, FieldKey::ParentId, stamp) {
+            self.tag_parent_sources.remove(&tag_id);
+            tag.parent_id = parent_id;
+        }
+        if self.lww_wins(EntityKind::Tag, id, FieldKey::ShortcutSlot, stamp) {
+            tag.shortcut_slot = shortcut_slot;
+        }
+        if self.lww_min_wins(EntityKind::Tag, id, FieldKey::CreatedMeta, stamp) {
+            tag.created_at = stamp.timestamp_ms;
+        }
+        if self.lww_wins(EntityKind::Tag, id, FieldKey::UpdatedMeta, stamp) {
+            tag.updated_at = stamp.timestamp_ms;
+        }
+        Self::normalize_tag_parent(&self.tombstones, &mut self.tag_parent_sources, &mut tag);
+        self.workspace.tags.insert(tag_id, tag);
     }
 
     fn seed_task_clocks(&mut self, id: Uuid, stamp: FieldStamp) {
@@ -3609,62 +3767,8 @@ fn apply_action_field_merge(
             Ok(false)
         }
 
-        DomainAction::UpsertTag {
-            tag_id,
-            name,
-            parent_id,
-            shortcut_slot,
-        } => {
-            let id = Uuid::from(*tag_id);
-            if state.is_purged(EntityKind::Tag, id) {
-                // A late upsert cannot resurrect the tag, but its winning parent assignment
-                // still determines where children of the deleted tag should go.
-                if state.lww_wins(EntityKind::Tag, id, FieldKey::ParentId, stamp) {
-                    state.tag_parent_sources.insert(*tag_id, *parent_id);
-                    state.normalize_tag_parents();
-                }
-                return Ok(false);
-            }
-            let mut tag = state
-                .workspace
-                .tags
-                .get(tag_id)
-                .cloned()
-                .unwrap_or_else(|| Tag {
-                    id: *tag_id,
-                    name: name.trim().to_string(),
-                    parent_id: *parent_id,
-                    shortcut_slot: *shortcut_slot,
-                    created_at: meta.timestamp_ms,
-                    updated_at: meta.timestamp_ms,
-                });
-            if state.lww_wins(EntityKind::Tag, id, FieldKey::Name, stamp) {
-                tag.name = name.trim().to_string();
-            }
-            if state.lww_wins(EntityKind::Tag, id, FieldKey::ParentId, stamp) {
-                state.tag_parent_sources.remove(tag_id);
-                tag.parent_id = *parent_id;
-            }
-            if state.lww_wins(EntityKind::Tag, id, FieldKey::ShortcutSlot, stamp) {
-                tag.shortcut_slot = *shortcut_slot;
-            }
-            if state.lww_min_wins(EntityKind::Tag, id, FieldKey::CreatedMeta, stamp) {
-                tag.created_at = meta.timestamp_ms;
-            }
-            if state.lww_wins(EntityKind::Tag, id, FieldKey::UpdatedMeta, stamp) {
-                tag.updated_at = stamp.timestamp_ms;
-            }
-            SyncState::normalize_tag_parent(
-                &state.tombstones,
-                &mut state.tag_parent_sources,
-                &mut tag,
-            );
-            state.workspace.tags.insert(*tag_id, tag);
-            Ok(false)
-        }
-
-        DomainAction::DeleteTag { tag_id } => {
-            state.delete_tag(*tag_id, stamp);
+        DomainAction::UpsertTag { .. } | DomainAction::DeleteTag { .. } => {
+            state.merge_tag_mutation(action, stamp);
             Ok(false)
         }
 

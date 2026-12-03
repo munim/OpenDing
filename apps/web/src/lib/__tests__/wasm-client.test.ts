@@ -13,6 +13,7 @@ import {
   type WasmEngineInstance,
   type WasmRuntimeAdapter,
 } from '../engine';
+import type { TagSyncMetadata } from '../engine/client';
 import {
   IndexedDbStorage,
   StorageBlockedError,
@@ -21,7 +22,7 @@ import {
 import { SyncOutbox } from '../sync/outbox';
 import { SyncRuntime } from '../sync/runtime.svelte';
 import { installTabApis } from '../sync/__tests__/tabCoordinator.fixtures';
-import { PROTOCOL_VERSION, type PullResponse, type PushRequest, type PushResponse } from '../sync/types';
+import { PROTOCOL_VERSION, type PullResponse, type PushRequest, type PushResponse, type SyncSnapshotResponse } from '../sync/types';
 import { dispatchCreateHeading, dispatchRenameHeading, dispatchArchiveHeading } from '../../features/projects/actions';
 import { wrapEngineWithQuotaMonitor } from '../../features/pwa/pwaStore.svelte';
 
@@ -65,7 +66,7 @@ function deferred<T>() {
 
 const SHARED_TASK = '01936c8a-0000-7000-8000-000000008001';
 
-function createTabTask(title: string, taskId = SHARED_TASK): DomainAction {
+function createTabTask(title: string, taskId = SHARED_TASK): Extract<DomainAction, { type: 'create_task' }> {
   return {
     type: 'create_task', task_id: taskId, title, notes: '', processing: 'inbox',
     parent: null, deadline: null, effort_minutes: null, assignee_id: null, source_url: null, tag_ids: [],
@@ -79,6 +80,18 @@ function editTabTask(title: string | null, notes: string | null, taskId = SHARED
 function browserTab(indexedDB: IDBFactory, dbName: string) {
   const storage = new IndexedDbStorage({ indexedDB, dbName });
   return { storage, client: new WasmEngineClient({ storage, wasmRuntime: realWasmRuntime }) };
+}
+
+const OWNER = '01936c8a-0000-7000-8000-000000008100';
+const OTHER_OWNER = '01936c8a-0000-7000-8000-000000008101';
+const ROOT_TAG = '01936c8a-0000-7000-8000-000000008110';
+const DELETED_TAG = '01936c8a-0000-7000-8000-000000008111';
+const CHILD_TAG = '01936c8a-0000-7000-8000-000000008112';
+const DELETE_OP = '01936c8a-0000-7000-8000-000000008120';
+const DELETE_TAG = { type: 'delete_tag', tag_id: DELETED_TAG } as const;
+
+function upsertTag(tag_id: string, parent_id: string | null): DomainAction {
+  return { type: 'upsert_tag', tag_id, parent_id, name: tag_id, shortcut_slot: null };
 }
 
 async function exportSnapshot(client: WasmEngineClient): Promise<Snapshot> {
@@ -174,6 +187,60 @@ describe('browser tabs with shared IndexedDB', () => {
     } finally {
       storageB.close();
       await a.close();
+      apis.restore();
+    }
+  });
+
+  it('commits tag metadata with the delete, rolls it back on abort, and reloads it on CAS retry and reopen', async () => {
+    const apis = installTabApis({ broadcast: false, locks: false });
+    const indexedDB = new IDBFactory();
+    const { client, storage } = browserTab(indexedDB, 'tag-cas');
+    const sibling = new IndexedDbStorage({ indexedDB, dbName: storage.dbName });
+    try {
+      await client.init({ userId: OWNER });
+      await client.dispatch(upsertTag(ROOT_TAG, null), { timestampMs: 100 });
+      await client.dispatch(upsertTag(DELETED_TAG, ROOT_TAG), { timestampMs: 110 });
+      await client.dispatch(upsertTag(CHILD_TAG, DELETED_TAG), { timestampMs: 120 });
+      const task = await client.dispatch({ ...createTabTask('Keep me'), tag_ids: [DELETED_TAG, ROOT_TAG] });
+      const before = await storage.loadSnapshotState();
+      await expect(client.dispatch(DELETE_TAG, { opId: task.op.meta.op_id, timestampMs: 200 })).rejects.toThrow();
+      expect(await storage.loadSnapshotState()).toEqual(before);
+      expect((await exportSnapshot(client)).tags).toHaveLength(3);
+
+      const commit = storage.commitMutation.bind(storage);
+      const writes = vi.spyOn(storage, 'commitMutation').mockImplementationOnce(async (...args) => {
+        const { snapshot, revision } = await sibling.loadSnapshotState();
+        snapshot.tasks[0].notes = 'Saved in a sibling during delete';
+        await sibling.replaceSnapshot(snapshot, revision);
+        return commit(...args);
+      });
+      const result = await client.dispatch(DELETE_TAG, { opId: DELETE_OP, timestampMs: 200 });
+      expect(writes).toHaveBeenCalledTimes(2);
+      expect(result.entity_deltas.deleted_entities).toEqual([{ kind: 'tag', id: DELETED_TAG }]);
+      const { snapshot } = await storage.loadSnapshotState();
+      expect(snapshot.tag_state_v1).toMatchObject({
+        owner_id: OWNER,
+        deletion_clocks: { [DELETED_TAG]: { op_id: DELETE_OP, timestamp_ms: 200 } },
+        parent_sources: { [DELETED_TAG]: ROOT_TAG, [CHILD_TAG]: DELETED_TAG },
+      });
+      expect(snapshot.tasks).toMatchObject([{ tag_ids: [ROOT_TAG], notes: 'Saved in a sibling during delete' }]);
+      expect(snapshot.tags).toContainEqual(expect.objectContaining({ id: CHILD_TAG, parent_id: ROOT_TAG }));
+      expect((await storage.listOutbox()).filter((op) => op.action.type === 'delete_tag')).toHaveLength(1);
+      expect(await storage.exportJson()).not.toContain('tag_state_v1');
+      expect(await client.exportJson()).not.toContain('tag_state_v1');
+
+      await client.close();
+      const onHydratedSnapshot = vi.fn();
+      await client.init({ onHydratedSnapshot });
+      expect(onHydratedSnapshot.mock.calls[0][0]).not.toHaveProperty('tag_state_v1');
+      await client.dispatch(upsertTag(DELETED_TAG, null), { timestampMs: 300 });
+      const reopened = await storage.loadSnapshotState();
+      expect(reopened.snapshot.tags.map((tag) => tag.id)).not.toContain(DELETED_TAG);
+      expect(reopened.snapshot.tags).toContainEqual(expect.objectContaining({ id: CHILD_TAG, parent_id: null }));
+      expect(reopened.snapshot.tag_state_v1?.parent_sources[DELETED_TAG]).toBeNull();
+    } finally {
+      sibling.close();
+      await client.close();
       apis.restore();
     }
   });
@@ -326,6 +393,99 @@ describe('browser tabs with shared IndexedDB', () => {
       apis.restore();
     }
     expect(apis.channels.size).toBe(0);
+  });
+});
+
+describe('tag deletion through browser sync', () => {
+  it.each(['accepted', 'rejected'] as const)('holds on legacy, renegotiates on account switch, then reconciles an %s delete', async (outcome) => {
+    const indexedDB = new IDBFactory();
+    const { client, storage } = browserTab(indexedDB, `tag-sync-${outcome}`);
+    const outbox = new SyncOutbox({ indexedDB, dbName: `tag-outbox-${outcome}` });
+    let online = true;
+    let modern = true;
+    let deletePushed = false;
+    let latestSeq = 10;
+    const trace: string[] = [];
+    const tag = { id: DELETED_TAG, parent_id: null, name: 'Victim', shortcut_slot: null, created_at: 20, updated_at: 20 };
+    const fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = new URL(String(input));
+      const other = url.hostname === 'other.example.test';
+      const owner_id = other ? OTHER_OWNER : OWNER;
+      if (url.pathname.endsWith('/snapshot')) {
+        const supported = modern || other;
+        trace.push(`snapshot:${owner_id}:${supported}`);
+        const deleted = !other && deletePushed && outcome === 'accepted';
+        const snapshot: SyncSnapshotResponse & { tag_sync?: TagSyncMetadata } = {
+          protocol_version: PROTOCOL_VERSION,
+          entities: { tasks: [], projects: [], areas: [], headings: [], checklist_items: [], tags: other || deleted ? [] : [tag], reminders: [], repeat_templates: [], external_refs: [] },
+          user_task_plans: [], order_entries: [], shares: [], latest_seq: latestSeq,
+          compaction_watermark: 0, server_time_ms: 100,
+          ...(supported && { tag_sync: {
+            owner_id, parent_clocks: {}, parent_sources: deleted ? { [DELETED_TAG]: null } : {},
+            deletion_clocks: deleted ? { [DELETED_TAG]: { actor_id: OWNER, op_id: DELETE_OP, timestamp_ms: 200, logical: 0, node_id: 0 } } : {},
+          } }),
+        };
+        return Response.json(snapshot);
+      }
+      if (url.pathname.endsWith('/push')) {
+        const { ops } = JSON.parse(String(init?.body)) as PushRequest;
+        trace.push(...ops.map((op) => `push:${owner_id}:${op.action.type}`));
+        const deletion = ops.find((op) => op.action.type === 'delete_tag');
+        if (deletion) {
+          expect(modern && !other).toBe(true);
+          expect(deletion.op_id).toBe(DELETE_OP);
+          deletePushed = true;
+        }
+        latestSeq += 1;
+        const rejected = deletion && outcome === 'rejected' ? [{ op_id: DELETE_OP, code: 'permission_denied', reason: 'Shared scope' }] : [];
+        return Response.json({
+          protocol_version: PROTOCOL_VERSION, accepted_op_ids: ops.filter((op) => !rejected.some((r) => r.op_id === op.op_id)).map((op) => op.op_id),
+          duplicate_op_ids: [], rejected, acks: [], latest_seq: latestSeq, server_cursor: latestSeq, server_time_ms: 100,
+        } satisfies PushResponse);
+      }
+      return Response.json({
+        protocol_version: PROTOCOL_VERSION, ops: [], revoked_scopes: [], next_seq: latestSeq,
+        next_cursor: latestSeq, latest_seq: latestSeq, has_more: false, server_time_ms: 100,
+      } satisfies PullResponse);
+    };
+    const runtime = new SyncRuntime({ outbox, fetch, isOnline: () => online, WebSocket: null, EventSource: null, document: null });
+    const engine = runtime.wrapEngine(wrapEngineWithQuotaMonitor(client));
+    const home = { baseUrl: 'https://home.example.test', userId: OWNER };
+    try {
+      await engine.init({ userId: OWNER });
+      await runtime.configureRemote(home);
+      expect(trace).toEqual([`snapshot:${OWNER}:true`]);
+      trace.length = 0;
+      // Same URL, but no longer the same server capability. Prior metadata is not proof.
+      modern = false;
+      online = false;
+      await engine.dispatch(DELETE_TAG, { opId: DELETE_OP, timestampMs: 200 });
+      await engine.dispatch(createTabTask('This write must not wait'));
+      online = true;
+      await runtime.triggerSync();
+      expect(trace).toEqual([`snapshot:${OWNER}:false`, `push:${OWNER}:create_task`]);
+      expect((await outbox.getAll()).map((op) => op.op_id)).toEqual([DELETE_OP]);
+      expect((await storage.loadSnapshotState()).snapshot.tag_state_v1?.deletion_clocks[DELETED_TAG]?.op_id).toBe(DELETE_OP);
+
+      await runtime.configureRemote(null);
+      await runtime.configureRemote({ baseUrl: 'https://other.example.test', userId: OTHER_OWNER });
+      expect(trace.at(-1)).toBe(`snapshot:${OTHER_OWNER}:true`);
+      expect((await outbox.getAll()).map((op) => op.op_id)).toEqual([DELETE_OP]);
+      expect((await storage.loadSnapshotState()).snapshot.tag_state_v1).toMatchObject({ owner_id: OTHER_OWNER, deletion_clocks: {} });
+
+      modern = true;
+      await runtime.configureRemote(home);
+      expect(trace.slice(-3)).toEqual([`snapshot:${OWNER}:true`, `push:${OWNER}:delete_tag`, `snapshot:${OWNER}:true`]);
+      expect(await outbox.getAll()).toEqual([]);
+      const { snapshot } = await storage.loadSnapshotState();
+      expect(snapshot.tags).toEqual(outcome === 'accepted' ? [] : [tag]);
+      expect(Object.keys(snapshot.tag_state_v1?.deletion_clocks ?? {})).toEqual(outcome === 'accepted' ? [DELETED_TAG] : []);
+      expect(runtime.getSyncStatus().rejectedOps).toHaveLength(outcome === 'accepted' ? 0 : 1);
+      // Only the original local operation was logged, not a synthetic replay.
+      expect((await storage.listOutbox()).filter((op) => op.action.type === 'delete_tag')).toHaveLength(1);
+    } finally {
+      await engine.close();
+    }
   });
 });
 

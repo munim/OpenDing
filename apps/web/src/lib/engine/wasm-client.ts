@@ -13,6 +13,7 @@ import { IndexedDbStorage, StorageSnapshotConflictError } from '../storage/index
 import { TabCoordinator } from '../sync/tabCoordinator';
 import {
   localTodayIso,
+  publicSnapshot,
   type ActorType,
   type DispatchOptions,
   type DispatchResult,
@@ -22,7 +23,8 @@ import {
   type EngineInitConfig,
   type ImportSummary,
   type QuickEntryParsed,
-  type Snapshot,
+  type StoredSnapshot,
+  type SyncSnapshotInstall,
   type ViewQuery,
   type ViewSnapshot,
 } from './client';
@@ -99,7 +101,7 @@ export class WasmEngineClient implements EngineClient {
 
       const userId = config.userId ?? storedUserId ?? await storage.getOrSetMeta('user_id', generateUuid());
       if (this.initGeneration !== generation) return;
-      config.onHydratedSnapshot?.(persistedSnapshot, userId);
+      config.onHydratedSnapshot?.(publicSnapshot(persistedSnapshot), userId);
       if (this.initGeneration !== generation) return;
       if (config.userId && config.userId !== storedUserId) {
         await storage.setMeta('user_id', userId);
@@ -182,17 +184,40 @@ export class WasmEngineClient implements EngineClient {
 
   async exportJson(): Promise<string> {
     const { engine } = this.requireReady();
-    return engine.export_snapshot_json();
+    const payload = engine.export_snapshot_json();
+    const snapshot = JSON.parse(payload) as StoredSnapshot;
+    return snapshot.tag_state_v1 ? JSON.stringify(publicSnapshot(snapshot)) : payload;
   }
 
   importJson(payload: string): Promise<ImportSummary> {
-    return this.transformSnapshotJson(() => payload);
+    return this.replaceSnapshot(() => {
+      const snapshot = JSON.parse(payload) as Partial<SyncSnapshotInstall>;
+      if (snapshot && typeof snapshot === 'object') {
+        delete snapshot.tag_state_v1;
+        delete snapshot.sync_replay_v1;
+      }
+      return snapshot as StoredSnapshot;
+    });
   }
 
   transformSnapshotJson(transform: (payload: string) => string): Promise<ImportSummary> {
+    return this.replaceSnapshot((previous) => {
+      const next = JSON.parse(transform(JSON.stringify(previous))) as StoredSnapshot;
+      // An ordinary transform (such as scope eviction) doesn't replace tag merge state.
+      if (next && typeof next === 'object' && !('tag_state_v1' in next)) {
+        next.tag_state_v1 = previous.tag_state_v1;
+      }
+      return next;
+    });
+  }
+
+  private replaceSnapshot(
+    build: (previous: StoredSnapshot) => StoredSnapshot,
+  ): Promise<ImportSummary> {
     return this.commitWithRebase(async ({ engine, storage }, revision, previous) => {
-      const summary = engine.import_snapshot_json(transform(previous)) as ImportSummary;
-      const normalizedSnapshot = JSON.parse(engine.export_snapshot_json()) as Snapshot;
+      const next = build(JSON.parse(previous) as StoredSnapshot);
+      const summary = engine.import_snapshot_json(JSON.stringify(next)) as ImportSummary;
+      const normalizedSnapshot = JSON.parse(engine.export_snapshot_json()) as StoredSnapshot;
       await storage.replaceSnapshot(normalizedSnapshot, revision);
       return summary;
     }, (summary) => {

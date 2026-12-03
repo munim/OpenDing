@@ -11,6 +11,7 @@
 
 import {
   createEmptySnapshot,
+  publicSnapshot,
   type EntityDeltas,
   type EntityRecord,
   type OpLogEntry,
@@ -18,12 +19,15 @@ import {
   type OrderContextRecord,
   type OrderEntry,
   type Snapshot,
+  type StoredSnapshot,
+  type TagSyncMetadata,
   type UserTaskPlan,
 } from '../engine/client';
 
 export const DEFAULT_DB_NAME = 'opending_v1';
 export const DB_VERSION = 1;
 const SNAPSHOT_REVISION = 'snapshot_revision';
+const TAG_STATE_V1 = 'tag_state_v1';
 
 export const STORES = {
   ENTITIES: 'entities',
@@ -519,12 +523,12 @@ export class IndexedDbStorage {
   }
 
   async loadSnapshot(): Promise<Snapshot> {
-    return (await this.loadSnapshotState()).snapshot;
+    return publicSnapshot((await this.loadSnapshotState()).snapshot);
   }
 
-  loadSnapshotState(): Promise<{ revision: number; snapshot: Snapshot }>;
-  loadSnapshotState(knownRevision: number): Promise<{ revision: number; snapshot: Snapshot | null }>;
-  async loadSnapshotState(knownRevision?: number): Promise<{ revision: number; snapshot: Snapshot | null }> {
+  loadSnapshotState(): Promise<{ revision: number; snapshot: StoredSnapshot }>;
+  loadSnapshotState(knownRevision: number): Promise<{ revision: number; snapshot: StoredSnapshot | null }>;
+  async loadSnapshotState(knownRevision?: number): Promise<{ revision: number; snapshot: StoredSnapshot | null }> {
     const db = await this.open();
     return new Promise((resolve, reject) => {
       let tx: IDBTransaction;
@@ -539,6 +543,7 @@ export class IndexedDbStorage {
       let userPlans: UserTaskPlan[] = [];
       let orders: OrderContextRecord[] = [];
       let revision = 0;
+      let tagState: TagSyncMetadata | undefined;
       let settled = false;
 
       const fail = (err: unknown) => {
@@ -553,14 +558,18 @@ export class IndexedDbStorage {
       tx.oncomplete = () => {
         if (!settled) {
           settled = true;
-          resolve({
-            revision,
-            snapshot: knownRevision === revision ? null : recordsToSnapshot(entities, userPlans, orders),
-          });
+          const snapshot: StoredSnapshot | null = knownRevision === revision
+            ? null : recordsToSnapshot(entities, userPlans, orders);
+          if (snapshot && tagState) snapshot.tag_state_v1 = tagState;
+          resolve({ revision, snapshot });
         }
       };
 
       const readSnapshot = () => {
+        const tagReq = tx.objectStore(STORES.META).get(TAG_STATE_V1) as IDBRequest<MetaRecord | undefined>;
+        tagReq.onsuccess = () => { tagState = tagReq.result?.value as TagSyncMetadata | undefined; };
+        tagReq.onerror = () => fail(tagReq.error);
+
         const entitiesReq = tx.objectStore(STORES.ENTITIES).getAll() as IDBRequest<EntityRecord[]>;
         entitiesReq.onsuccess = () => {
           entities = entitiesReq.result ?? [];
@@ -718,6 +727,11 @@ export class IndexedDbStorage {
           req.onerror = () => fail(req.error);
         }
 
+        if (commit.deltas.tag_state_v1) {
+          const req = metaStore.put({ key: TAG_STATE_V1, value: commit.deltas.tag_state_v1 } satisfies MetaRecord);
+          req.onerror = () => fail(req.error);
+        }
+
         const outboxRecord: OpOutboxRecord = {
           op_id: commit.op.meta.op_id,
           meta: commit.op.meta,
@@ -750,7 +764,7 @@ export class IndexedDbStorage {
    * Atomically replaces all entity, personal-plan, and order stores with `snapshot`.
    * Resolves ONLY inside `tx.oncomplete`.
    */
-  async replaceSnapshot(snapshot: Snapshot, expectedRevision?: number): Promise<void> {
+  async replaceSnapshot(snapshot: StoredSnapshot, expectedRevision?: number): Promise<void> {
     const db = await this.open();
     const { entities, userPlans, orders } = snapshotToRecords(snapshot);
 
@@ -792,6 +806,10 @@ export class IndexedDbStorage {
         entitiesStore.clear();
         plansStore.clear();
         ordersStore.clear();
+        const tagReq = snapshot.tag_state_v1
+          ? metaStore.put({ key: TAG_STATE_V1, value: snapshot.tag_state_v1 } satisfies MetaRecord)
+          : metaStore.delete(TAG_STATE_V1);
+        tagReq.onerror = () => fail(tagReq.error);
 
         for (const entity of entities) {
           const req = entitiesStore.put(entity);
