@@ -1,3 +1,4 @@
+import { parseNaturalDate as parseCalendarDate } from '@opending/date-shorthand';
 import type {
   Area,
   DomainAction,
@@ -415,32 +416,9 @@ export function computeDeadlineBadge(
   };
 }
 
-const MONTH_NAMES: Record<string, number> = {
-  jan: 0,
-  january: 0,
-  feb: 1,
-  february: 1,
-  mar: 2,
-  march: 2,
-  apr: 3,
-  april: 3,
-  may: 4,
-  jun: 5,
-  june: 5,
-  jul: 6,
-  july: 6,
-  aug: 7,
-  august: 7,
-  sep: 8,
-  sept: 8,
-  september: 8,
-  oct: 9,
-  october: 9,
-  nov: 10,
-  november: 10,
-  dec: 11,
-  december: 11,
-};
+function editorDate(dateIso: string): NaturalDateParsed {
+  return { kind: 'date', dateIso, planning: { scheduled: dateIso }, evening: false, label: formatShortDate(dateIso) };
+}
 
 export function parseNaturalDate(raw: string, todayIso: string): NaturalDateParsed | null {
   const s = raw.trim().toLowerCase();
@@ -451,54 +429,33 @@ export function parseNaturalDate(raw: string, todayIso: string): NaturalDatePars
   }
 
   if (s === 'eom' || s === 'end of month') {
-    const base = parseIsoDate(todayIso);
-    const eom = new Date(base.getFullYear(), base.getMonth() + 1, 0, 12, 0, 0, 0);
-    const iso = toIsoDate(eom);
-    return {
-      kind: 'date',
-      dateIso: iso,
-      planning: { scheduled: iso },
-      evening: false,
-      label: formatShortDate(iso),
-    };
+    const parsed = parseCalendarDate('eom', toIsoDate(parseIsoDate(todayIso)));
+    return parsed && typeof parsed.planning === 'object'
+      ? editorDate(toIsoDate(parseIsoDate(parsed.planning.scheduled)))
+      : null;
   }
 
   const plusDays = /^\+(\d+)\s*d(?:ays?)?$/.exec(s);
-  if (plusDays) {
-    const n = Number.parseInt(plusDays[1] ?? '0', 10);
-    if (n >= 0 && n <= 3650) {
-      const iso = offsetIsoDate(todayIso, n);
-      return {
-        kind: 'date',
-        dateIso: iso,
-        planning: { scheduled: iso },
-        evening: false,
-        label: formatShortDate(iso),
-      };
-    }
+  if (plusDays && Number(plusDays[1]) <= 3650) {
+    return editorDate(offsetIsoDate(todayIso, Number(plusDays[1])));
   }
 
   const monthDay = /^([a-z]+)\s+(\d{1,2})(?:\s*,?\s*(\d{4}))?$/.exec(s);
   if (monthDay) {
-    const monthIndex = MONTH_NAMES[monthDay[1] ?? ''];
-    const day = Number.parseInt(monthDay[2] ?? '0', 10);
-    if (monthIndex !== undefined && day >= 1 && day <= 31) {
-      const base = parseIsoDate(todayIso);
-      let year = monthDay[3] ? Number.parseInt(monthDay[3], 10) : base.getFullYear();
-      let candidate = new Date(year, monthIndex, day, 12, 0, 0, 0);
-      if (candidate.getMonth() === monthIndex) {
-        if (!monthDay[3] && toIsoDate(candidate) < todayIso) {
-          year += 1;
-          candidate = new Date(year, monthIndex, day, 12, 0, 0, 0);
-        }
-        const iso = toIsoDate(candidate);
-        return {
-          kind: 'date',
-          dateIso: iso,
-          planning: { scheduled: iso },
-          evening: false,
-          label: formatShortDate(iso),
-        };
+    const [, month, day, explicitYear] = monthDay;
+    const base = parseIsoDate(todayIso);
+    // Validate in the requested (or current) year first, as the editor always
+    // has. Its yearless date rolls forward once, not to the next valid leap year.
+    const requestedYear = explicitYear ? Number(explicitYear) : base.getFullYear();
+    const year = requestedYear >= 0 && requestedYear < 100 ? 1900 + requestedYear : requestedYear;
+    const parsed = parseCalendarDate(`${month} ${day} ${year}`, toIsoDate(base));
+    if (parsed && typeof parsed.planning === 'object') {
+      const scheduled = parsed.planning.scheduled;
+      const local = toIsoDate(parseIsoDate(scheduled));
+      if (local.slice(5, 7) === scheduled.slice(5, 7)) {
+        return editorDate(!explicitYear && local < todayIso
+          ? toIsoDate(parseIsoDate(`${year + 1}${scheduled.slice(4)}`))
+          : local);
       }
     }
   }

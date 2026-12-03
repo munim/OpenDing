@@ -15,6 +15,7 @@
     "test:e2e": "playwright test --reporter=list"
   },
   "dependencies": {
+    "@opending/date-shorthand": "workspace:*",
     "svelte": "^5.25.0"
   },
   "devDependencies": {

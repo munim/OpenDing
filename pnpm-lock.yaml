@@ -37,6 +37,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@opending/date-shorthand':
+        specifier: workspace:*
+        version: link:../../packages/date-shorthand
       svelte:
         specifier: ^5.25.0
         version: 5.59.2(@typescript-eslint/types@8.74.0)

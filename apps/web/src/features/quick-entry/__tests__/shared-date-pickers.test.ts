@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
+import { parseNaturalDate as parseEditorDate } from '../../task-editor/model';
 import EditorWhenPicker from '../../task-editor/pickers/WhenPicker.svelte';
+import { formatShortDate, parseIsoDate, parseNaturalDateHint } from '../../views/model';
 import QuickWhenPicker from '../pickers/WhenPicker.svelte';
 
 const TODAY = '2026-12-02';
@@ -11,6 +13,19 @@ function focusableOrder(surface: HTMLElement): (string | null)[] {
 }
 
 describe('shared When picker adapters', () => {
+  it('retains the editor date aliases, picker weekday semantics, and local-noon dates', () => {
+    expect(parseEditorDate('remove', TODAY)).toEqual({ kind: 'clear', label: 'Clear' });
+    expect(parseEditorDate('end of month', TODAY)).toMatchObject({ kind: 'date', dateIso: '2026-12-31' });
+    expect(parseEditorDate('+2 days', TODAY)).toMatchObject({ kind: 'date', dateIso: '2026-12-04' });
+    expect(parseEditorDate('Jan 12', TODAY)).toMatchObject({ kind: 'date', dateIso: SELECTED });
+    expect(parseNaturalDateHint('next fri', TODAY)?.planning).toEqual({ scheduled: '2026-12-04' });
+    expect(parseNaturalDateHint('next week', TODAY)?.planning).toEqual({ scheduled: '2026-12-09' });
+    expect(parseNaturalDateHint('eve', TODAY)).toEqual({
+      planning: { scheduled: TODAY }, evening: true, label: `This Evening · ${formatShortDate(TODAY)}`,
+    });
+    expect(parseIsoDate('2026-03-08').getHours()).toBe(12);
+  });
+
   it('keeps the forced Quick Entry sheet, today-based calendar, and draft selection shape', async () => {
     const props = {
       open: true,
