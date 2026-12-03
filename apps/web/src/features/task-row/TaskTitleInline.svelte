@@ -94,6 +94,11 @@
     line-height: var(--task-title-line-height);
   }
 
+  .mob-title {
+    line-height: var(--task-title-line-height);
+    word-break: break-word;
+  }
+
   .mob-title-line > .spine-title-chip {
     block-size: 19px;
   }

@@ -12,6 +12,8 @@
 
   let { model, placement = 'subline', onSelectTag, onOpenProject, onOpenArea }: Props = $props();
   const isMobile = $derived(model.variant === 'mobile');
+  const isEditor = $derived(model.variant === 'editor');
+  const isViews = $derived(model.variant === 'views');
   const iconSize = $derived(model.variant === 'views' ? 12.5 : 11.5);
   const INLINE_SPACE = ' ';
 </script>
@@ -19,6 +21,7 @@
 {#snippet chips()}
   {#each model.meta[placement] as item (item.key ?? item.kind)}
     {@const action = item.action}
+    {@const deadline = item.kind === 'deadline'}
     {@const callback = action?.kind === 'tag' ? onSelectTag
       : action?.kind === 'project' ? onOpenProject
       : action?.kind === 'area' ? onOpenArea : undefined}
@@ -30,7 +33,9 @@
         class:spine-title-chip={placement === 'title'}
         class:mob-tag-chip={isMobile && item.kind === 'tag'}
         class:mob-proj-chip={isMobile && item.kind === 'breadcrumb'}
-        class:inherited={item.inherited && model.variant !== 'views'}
+        class:parent-link={isViews && item.kind === 'breadcrumb'}
+        class:whisper-tag={isViews && item.kind === 'tag'}
+        class:inherited={item.inherited && !isViews}
         data-kind={item.kind}
         data-testid={item.testId}
         data-no-drag="true"
@@ -51,7 +56,15 @@
         class:mobile-chip={isMobile}
         class:mob-tag-chip={isMobile && item.kind === 'tag'}
         class:mob-proj-chip={isMobile && item.kind === 'breadcrumb'}
-        class:inherited={item.inherited && model.variant !== 'views'}
+        class:inherited={item.inherited && !isViews}
+        class:te-quiet-chip={isEditor && item.kind === 'reminder'}
+        class:te-dl-flag={isEditor && deadline}
+        class:is-overdue={isEditor && deadline && item.tone === 'overdue'}
+        class:is-today={isEditor && deadline && item.tone === 'today'}
+        class:mob-dl-flag={isMobile && deadline}
+        class:urgent={isMobile && deadline && (item.tone === 'overdue' || item.tone === 'today')}
+        class:soon={isMobile && deadline && item.tone === 'soon'}
+        class:overdue-meta={isViews && deadline && item.tone === 'overdue'}
         data-kind={item.kind}
         data-tone={item.tone}
         data-testid={item.testId}
@@ -61,7 +74,15 @@
         aria-label={item.ariaLabel}
       >
         {#if item.icon}<Icon name={item.icon} size={iconSize} />{/if}
-        {#if item.kind === 'overdue-subline'}<span class="overdue-dot" aria-hidden="true"></span>{/if}
+        {#if item.kind === 'overdue-subline'}
+          <span
+            class="overdue-dot"
+            class:te-overdue-dot={isEditor}
+            class:mob-overdue-dot={isMobile}
+            class:views-overdue-dot={isViews}
+            aria-hidden="true"
+          ></span>
+        {/if}
         {#if item.label}<span>{item.label}</span>{/if}
       </span>
     {/if}
@@ -71,7 +92,7 @@
 {#if placement !== 'subline'}
   {@render chips()}
 {:else if model.showSubline}
-  <div class="spine-meta" class:mobile-meta={isMobile} data-testid={isMobile ? 'mob-row-meta' : undefined}>
+  <div class="spine-meta" class:mobile-meta={isMobile} class:editor-meta={isEditor} data-testid={isMobile ? 'mob-row-meta' : undefined}>
     {@render chips()}
   </div>
 {/if}
@@ -79,6 +100,10 @@
 <style>
   .mobile-meta {
     gap: 6px;
+  }
+
+  .editor-meta {
+    flex-wrap: nowrap;
   }
 
   .row-meta-chip {
@@ -153,7 +178,34 @@
   }
 
   .row-meta-chip.inherited {
-    opacity: 0.8;
+    opacity: 0.85;
+  }
+
+  .row-meta-chip.mob-tag-chip {
+    color: var(--ink-soft);
+  }
+
+  .row-meta-chip.mob-tag-chip.inherited {
+    opacity: 0.72;
+  }
+
+  .row-meta-chip.whisper-tag {
+    padding-inline: 6px;
+    font-weight: 500;
+  }
+
+  button.row-meta-chip[data-kind='tag']:hover:not(:disabled) {
+    color: var(--ink);
+    background: var(--rail-hover);
+  }
+
+  .row-meta-chip[data-kind='assignee'] {
+    background: var(--input);
+    border: 1px solid var(--line);
+  }
+
+  .row-meta-chip[data-kind='stop-date'] {
+    color: var(--muted-faint);
   }
 
   .row-meta-chip.spine-title-chip[data-kind='repeat'] {
@@ -170,6 +222,16 @@
     line-height: 1.25;
     font-weight: 540;
     font-variant-numeric: tabular-nums;
+  }
+
+  .row-meta-chip.te-dl-flag {
+    font-weight: 580;
+  }
+
+  .row-meta-chip.mob-dl-flag {
+    gap: 3px;
+    font-size: 12px;
+    font-weight: 600;
   }
 
   .row-meta-chip[data-tone='overdue'] {
@@ -189,8 +251,26 @@
     color: var(--sun);
   }
 
+  .row-meta-chip.overdue-meta {
+    font-weight: 560;
+  }
+
   .row-meta-chip[data-kind='overdue-age'],
+  .row-meta-chip[data-kind='overdue-date'] {
+    line-height: 1.2;
+  }
+
+  .row-meta-chip[data-kind='overdue-age'] {
+    color: var(--overdue-amber-muted);
+    font-weight: 580;
+  }
+
+  .row-meta-chip[data-kind='overdue-date'] {
+    font-weight: 500;
+  }
+
   .row-meta-chip[data-kind='overdue-subline'] {
+    gap: 5px;
     color: var(--overdue-amber-muted);
   }
 
@@ -204,6 +284,8 @@
 
   .row-meta-separator {
     color: var(--muted-faint);
+    font-size: 11.5px;
+    line-height: 1;
     user-select: none;
   }
 </style>
