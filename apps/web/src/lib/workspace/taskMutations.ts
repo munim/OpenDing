@@ -13,11 +13,12 @@ import type { ProcessedInboxItem } from '../../features/views/InboxView.svelte';
 import { getTaskHeadingId, isTaskOpen, offsetIsoDate, type LogMode, type RepeatTemplateEntity } from '../../features/views/model';
 import type { AppRoute } from '../../features/views/router.svelte';
 import { createScopedSaveQueue } from '../drafts';
-import type { DomainAction, EngineClient, PlanningBucket, ProcessingState, Snapshot, Task, TaskParent } from '../engine/client';
+import type { DomainAction, EngineClient, PlanningBucket, ProcessingState, Task, TaskParent } from '../engine/client';
+import { syncRuntime } from '../sync/runtime.svelte';
 import type { OverdueStyle } from '../ui/overdueStyle.svelte';
 import type { ToastAction } from '../ui/toastStore.svelte';
 import { createTaskBatchMutations } from './taskBatchMutations';
-import type { WorkspaceSnapshot, WorkspaceStore } from './workspaceStore.svelte';
+import type { WorkspaceStore } from './workspaceStore.svelte';
 
 type ToastOptions = { action?: ToastAction; duration?: number };
 
@@ -1480,14 +1481,33 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
   async function handleTagManagerDelete(tagId: string): Promise<void> {
     const engineClient = workspace.engineClient;
     if (!engineClient) return;
-    const targetTag = workspace.snapshot.allTags.find((t) => t.id === tagId);
+    const { allTags, allTasks, allProjects, allAreas } = workspace.snapshot;
+    const targetTag = allTags.find((tag) => tag.id === tagId);
     if (!targetTag) return;
+    if (isRouteReadOnly()
+      || allTasks.some((task) => task.tag_ids.includes(tagId) && isTargetContainerReadOnly(task.parent))
+      || allProjects.some((project) => project.tag_ids.includes(tagId) && isTargetContainerReadOnly({ project: { project_id: project.id, heading_id: null } }))
+      || allAreas.some((area) => area.tag_ids.includes(tagId) && isTargetContainerReadOnly({ area: area.id }))) {
+      notify(VIEWER_LOCK_TOAST);
+      return;
+    }
+
+    const name = cleanTagName(targetTag.name);
+    if (!window.confirm(`Delete #${name}? Tasks, projects, and areas will be kept.`)) return;
     try {
-      await deleteTagLegacy(engineClient, targetTag);
-      await refreshSnapshot();
-      notify(`Deleted #${cleanTagName(targetTag.name)} (tasks preserved)`);
+      // The workspace subscription refreshes the read model after a commit.
+      const result = await engineClient.dispatch({ type: 'delete_tag', tag_id: tagId });
+      if (!result.entity_deltas.deleted_entities.some(({ kind, id }) => kind === 'tag' && id === tagId)) {
+        notify(`Tag #${name} was not deleted`);
+        return;
+      }
+      if (syncRuntime.remoteConfigured || options.getAuthUserId()) {
+        notify(`Tag deletion for #${name} is not confirmed by the server. Sync requires a server that supports tag deletion.`);
+      } else {
+        notify(`Deleted #${name} (tasks preserved)`);
+      }
     } catch (err) {
-      notify(`Delete tag failed: ${formatError(err)}`);
+      reportFailure('Delete tag', err);
     }
   }
 
@@ -1661,56 +1681,6 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
     } finally {
       captureBusy = false;
     }
-  }
-
-  // #75: replace this legacy bridge with one delete_tag dispatch at wire cutover.
-  async function deleteTagLegacy(
-    engineClient: EngineClient,
-    targetTag: WorkspaceSnapshot['allTags'][number],
-  ): Promise<void> {
-    const tagId = targetTag.id;
-    // Non-destructive delete: detach tag from all tasks/projects/areas and reparent children.
-    for (const task of workspace.snapshot.allTasks) {
-      if (task.tag_ids.includes(tagId)) {
-        await engineClient.dispatch({
-          type: 'set_item_tags',
-          target: { task: task.id },
-          tag_ids: task.tag_ids.filter((id) => id !== tagId),
-        });
-      }
-    }
-    for (const proj of workspace.snapshot.allProjects) {
-      if (proj.tag_ids.includes(tagId)) {
-        await engineClient.dispatch({
-          type: 'set_item_tags',
-          target: { project: proj.id },
-          tag_ids: proj.tag_ids.filter((id) => id !== tagId),
-        });
-      }
-    }
-    for (const area of workspace.snapshot.allAreas) {
-      if (area.tag_ids.includes(tagId)) {
-        await engineClient.dispatch({
-          type: 'set_item_tags',
-          target: { area: area.id },
-          tag_ids: area.tag_ids.filter((id) => id !== tagId),
-        });
-      }
-    }
-    for (const child of workspace.snapshot.allTags) {
-      if (child.parent_id === tagId) {
-        await engineClient.dispatch({
-          type: 'upsert_tag',
-          tag_id: child.id,
-          name: cleanTagName(child.name),
-          parent_id: targetTag.parent_id,
-          shortcut_slot: child.shortcut_slot,
-        });
-      }
-    }
-    const exported = JSON.parse(await engineClient.exportJson()) as Snapshot;
-    exported.tags = exported.tags.filter((raw) => raw.id !== tagId);
-    await engineClient.importJson(JSON.stringify(exported));
   }
 
   const batch = createTaskBatchMutations(workspace, options, {
