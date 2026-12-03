@@ -269,7 +269,7 @@ async fn tag_sources_and_clocks_survive_migration_and_restarts_with_late_merges(
     );
     let late = record(upsert(f.deleted, Some(f.other)), 300, 12);
     storage
-        .apply_remote_records(&[late.clone()], None)
+        .apply_remote_records(std::slice::from_ref(&late), None)
         .await
         .unwrap();
     drop(storage);
