@@ -1,5 +1,7 @@
 <script lang="ts">
   import Icon from '../../lib/icons/Icon.svelte';
+  import Button from '../../lib/ui/Button.svelte';
+  import SettingsRow from '../../lib/ui/SettingsRow.svelte';
   import { toast } from '../../lib/ui/toastStore.svelte';
   import { authStore as defaultAuthStore, type AuthStore } from './authStore.svelte';
   import type { TotpSetupResponse } from './types';
@@ -181,15 +183,9 @@
         {#if store.user.totp_enabled}
           <span class="status-mint" data-testid="totp-enabled-badge">Enabled</span>
         {:else if !totpSetup}
-          <button
-            type="button"
-            class="acct-secondary-btn"
-            data-testid="totp-setup-btn"
-            disabled={totpBusy}
-            onclick={() => void handleStartTotp()}
-          >
+          <Button size="sm" data-testid="totp-setup-btn" disabled={totpBusy} onclick={() => void handleStartTotp()}>
             {totpBusy ? 'Preparing…' : 'Set up TOTP'}
-          </button>
+          </Button>
         {/if}
       </div>
 
@@ -199,14 +195,13 @@
             <span class="detail-label">Authenticator URI (`otpauth://`)</span>
             <div class="mono-copy-row">
               <code class="mono-code" data-testid="totp-otpauth-uri">{totpSetup.otpauth_uri}</code>
-              <button
-                type="button"
-                class="acct-secondary-btn"
+              <Button
+                size="sm"
                 data-testid="totp-copy-uri"
                 onclick={() => void copyText(totpSetup!.otpauth_uri, 'otpauth URI')}
               >
                 Copy
-              </button>
+              </Button>
             </div>
             <span class="secret-hint">Manual secret: <code>{totpSetup.secret}</code></span>
           </div>
@@ -214,14 +209,9 @@
           <div class="recovery-block" data-testid="totp-recovery-codes">
             <div class="recovery-head">
               <span class="detail-label">One-time recovery codes (save these now)</span>
-              <button
-                type="button"
-                class="acct-secondary-btn"
-                onclick={() =>
-                  void copyText(totpSetup!.recovery_codes.join('\n'), 'recovery codes')}
-              >
+              <Button size="sm" onclick={() => void copyText(totpSetup!.recovery_codes.join('\n'), 'recovery codes')}>
                 Copy all
-              </button>
+              </Button>
             </div>
             <div class="recovery-grid">
               {#each totpSetup.recovery_codes as code (code)}
@@ -241,24 +231,24 @@
               aria-label="6-digit TOTP code"
               required
             />
-            <button
+            <Button
               type="submit"
-              class="acct-primary-btn"
+              variant="primary"
+              size="sm"
               data-testid="totp-verify-submit"
               disabled={totpBusy || !totpVerifyCode.trim()}
             >
               {totpBusy ? 'Verifying…' : 'Verify & Enable'}
-            </button>
-            <button
-              type="button"
-              class="acct-secondary-btn"
+            </Button>
+            <Button
+              size="sm"
               onclick={() => {
                 totpSetup = null;
                 totpVerifyCode = '';
               }}
             >
               Cancel
-            </button>
+            </Button>
           </form>
         </div>
       {/if}
@@ -282,15 +272,14 @@
             placeholder="Device label (optional)"
             aria-label="Passkey label"
           />
-          <button
-            type="button"
-            class="acct-secondary-btn"
+          <Button
+            size="sm"
             data-testid="passkey-register-btn"
             disabled={passkeyBusy}
             onclick={() => void handleRegisterPasskey()}
           >
             {passkeyBusy ? 'Waiting…' : 'Add Passkey'}
-          </button>
+          </Button>
         </div>
       </div>
     </div>
@@ -314,15 +303,15 @@
         <span>Wipe local cache on sign-out</span>
       </label>
 
-      <button
-        type="button"
-        class="acct-danger-btn"
+      <Button
+        variant="danger"
+        size="sm"
         data-testid="account-signout-btn"
         disabled={store.loading}
         onclick={() => void handleSignOut()}
       >
         Sign Out
-      </button>
+      </Button>
     </div>
   {:else}
     <p class="acct-desc">
@@ -330,27 +319,23 @@
       sync across devices, share Areas and Projects, and manage Personal Access Tokens.
     </p>
 
-    <div class="server-edit-row">
-      <label for="pref-server-url" class="detail-label">Server URL</label>
-      <div class="server-input-group">
-        <input
-          id="pref-server-url"
-          type="url"
-          class="acct-input"
-          data-testid="pref-server-url-input"
-          bind:value={serverUrlDraft}
-          placeholder="https://tasks.example.com"
-        />
-        <button
-          type="button"
-          class="acct-secondary-btn"
-          data-testid="pref-save-server-url"
-          onclick={saveServerUrl}
-        >
-          Save URL
-        </button>
-      </div>
-    </div>
+    <SettingsRow label="Server URL" controlId="pref-server-url">
+      {#snippet control()}
+        <div class="server-input-group">
+          <input
+            id="pref-server-url"
+            type="url"
+            class="acct-input"
+            data-testid="pref-server-url-input"
+            bind:value={serverUrlDraft}
+            placeholder="https://tasks.example.com"
+          />
+          <Button size="sm" data-testid="pref-save-server-url" onclick={saveServerUrl}>
+            Save URL
+          </Button>
+        </div>
+      {/snippet}
+    </SettingsRow>
 
     {#if sectionError}
       <div class="acct-alert is-error" role="alert" data-testid="account-error">
@@ -359,23 +344,18 @@
     {/if}
 
     <div class="signin-cta-row">
-      <button
-        type="button"
-        class="acct-primary-btn"
+      <Button
+        variant="primary"
+        size="sm"
+        icon="user"
         data-testid="account-signup-btn"
         onclick={() => openAuthWithDraft('signup')}
       >
-        <Icon name="user" size={14.5} />
-        <span>Create Server Account</span>
-      </button>
-      <button
-        type="button"
-        class="acct-secondary-btn"
-        data-testid="account-signin-btn"
-        onclick={() => openAuthWithDraft('signin')}
-      >
-        <span>Sign In to Server</span>
-      </button>
+        Create Server Account
+      </Button>
+      <Button size="sm" data-testid="account-signin-btn" onclick={() => openAuthWithDraft('signin')}>
+        Sign In to Server
+      </Button>
     </div>
   {/if}
 </section>
@@ -622,12 +602,6 @@
     flex-wrap: wrap;
   }
 
-  .server-edit-row {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
   .acct-input {
     flex: 1;
     min-width: 150px;
@@ -642,40 +616,6 @@
 
   .passkey-label-input {
     max-width: 190px;
-  }
-
-  .acct-primary-btn,
-  .acct-secondary-btn,
-  .acct-danger-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 7px 12px;
-    border-radius: 8px;
-    font-size: 12.6px;
-    font-weight: 560;
-    flex: none;
-  }
-
-  .acct-primary-btn {
-    background: var(--accent);
-    color: var(--accent-ink);
-  }
-
-  .acct-secondary-btn {
-    background: var(--card);
-    color: var(--ink-soft);
-    border: 1px solid var(--line);
-  }
-
-  .acct-secondary-btn:hover:not(:disabled) {
-    background: var(--row-hover);
-  }
-
-  .acct-danger-btn {
-    background: var(--danger-soft);
-    color: var(--danger);
   }
 
   .acct-alert {

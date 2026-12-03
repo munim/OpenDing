@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
+  import Button from '../../lib/ui/Button.svelte';
+  import EmptyState from '../../lib/ui/EmptyState.svelte';
   import { toast } from '../../lib/ui/toastStore.svelte';
   import { authStore as defaultAuthStore, type AuthStore } from './authStore.svelte';
   import { PAT_SCOPE_META, type PatScope } from './types';
@@ -162,22 +164,17 @@
         </div>
         <div class="pat-reveal-row">
           <code class="pat-secret" data-testid="pat-plaintext-value">{revealedPlaintext}</code>
-          <button
-            type="button"
-            class="pat-primary-btn"
+          <Button
+            variant="primary"
+            size="sm"
             data-testid="pat-copy-btn"
             onclick={() => void handleCopyPlaintext()}
           >
             Copy
-          </button>
-          <button
-            type="button"
-            class="pat-secondary-btn"
-            data-testid="pat-dismiss-btn"
-            onclick={dismissPlaintext}
-          >
+          </Button>
+          <Button size="sm" data-testid="pat-dismiss-btn" onclick={dismissPlaintext}>
             Done
-          </button>
+          </Button>
         </div>
       </div>
     {/if}
@@ -246,23 +243,28 @@
       {/if}
 
       <div>
-        <button
+        <Button
           type="submit"
-          class="pat-primary-btn"
+          variant="primary"
+          size="sm"
           data-testid="pat-create-btn"
           disabled={createBusy || !tokenName.trim() || selectedScopes.length === 0}
         >
           {createBusy ? 'Generating…' : 'Generate Token'}
-        </button>
+        </Button>
       </div>
     </form>
 
     <div class="pat-list-wrap" data-testid="pat-list">
-      <h3 class="pat-list-heading">Active Tokens</h3>
+      {#if store.tokensLoading || store.tokens.length > 0}
+        <h3 class="pat-list-heading">Active Tokens</h3>
+      {/if}
       {#if store.tokensLoading}
-        <p class="pat-empty">Loading tokens…</p>
+        <p class="pat-loading">Loading tokens…</p>
       {:else if store.tokens.length === 0}
-        <p class="pat-empty" data-testid="pat-empty">No active Personal Access Tokens.</p>
+        <div data-testid="pat-empty">
+          <EmptyState icon="user" title="Active Tokens" hint="No active Personal Access Tokens." />
+        </div>
       {:else}
         <ul class="pat-list">
           {#each store.tokens as item (item.id)}
@@ -283,15 +285,15 @@
                   <span>Expires: {formatDate(item.expires_at)}</span>
                 </div>
               </div>
-              <button
-                type="button"
-                class="pat-revoke-btn"
+              <Button
+                variant="danger"
+                size="sm"
                 data-testid={`pat-revoke-${item.id}`}
                 disabled={revokingId === item.id}
                 onclick={() => void handleRevoke(item.id, item.name)}
               >
                 {revokingId === item.id ? 'Revoking…' : 'Revoke'}
-              </button>
+              </Button>
             </li>
           {/each}
         </ul>
@@ -489,36 +491,6 @@
     font-size: 12.4px;
   }
 
-  .pat-primary-btn,
-  .pat-secondary-btn,
-  .pat-revoke-btn {
-    padding: 7px 12px;
-    border-radius: 8px;
-    font-size: 12.5px;
-    font-weight: 560;
-    flex: none;
-  }
-
-  .pat-primary-btn {
-    background: var(--accent);
-    color: var(--accent-ink);
-  }
-
-  .pat-primary-btn:disabled {
-    opacity: 0.55;
-  }
-
-  .pat-secondary-btn {
-    background: var(--card);
-    color: var(--ink-soft);
-    border: 1px solid var(--line);
-  }
-
-  .pat-revoke-btn {
-    background: var(--danger-soft);
-    color: var(--danger);
-  }
-
   .pat-list-wrap {
     display: flex;
     flex-direction: column;
@@ -534,7 +506,7 @@
     color: var(--ink);
   }
 
-  .pat-empty {
+  .pat-loading {
     margin: 0;
     font-size: 12.5px;
     color: var(--muted);

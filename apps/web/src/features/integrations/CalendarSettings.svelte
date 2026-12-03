@@ -1,4 +1,7 @@
 <script lang="ts">
+  import Button from '../../lib/ui/Button.svelte';
+  import EmptyState from '../../lib/ui/EmptyState.svelte';
+  import SettingsSection from '../../lib/ui/SettingsSection.svelte';
   import { toast } from '../../lib/ui/toastStore.svelte';
   import type { FetchLike } from '../auth/api';
   import { authStore as defaultAuthStore, type AuthStore } from '../auth/authStore.svelte';
@@ -278,19 +281,12 @@
   }
 </script>
 
-<section
-  class="cal-card"
-  data-testid="calendar-settings-section"
-  aria-label="Calendar Integration"
->
-  <div class="cal-head">
-    <div>
-      <h2 class="cal-title">Calendar Integration</h2>
-      <p class="cal-desc">
-        Subscribe to read-only external ICS or CalDAV calendars for Today &amp; Upcoming agenda
-        context, and publish a revocable read-only <code>.ics</code> feed of your OpenDing schedule.
-      </p>
-    </div>
+{#snippet calendarRows()}
+  <div class="cal-summary">
+    <p class="cal-desc">
+      Subscribe to read-only external ICS or CalDAV calendars for Today &amp; Upcoming agenda
+      context, and publish a revocable read-only <code>.ics</code> feed of your OpenDing schedule.
+    </p>
     <span class="cal-ro-badge">Read-Only</span>
   </div>
 
@@ -400,14 +396,9 @@
             {/each}
           </div>
 
-          <button
-            type="submit"
-            class="cal-primary-btn"
-            data-testid="calendar-add-submit"
-            disabled={addBusy}
-          >
+          <Button type="submit" variant="primary" size="sm" data-testid="calendar-add-submit" disabled={addBusy}>
             {addBusy ? 'Adding…' : 'Add Calendar'}
-          </button>
+          </Button>
         </div>
 
         {#if addError}
@@ -418,9 +409,13 @@
       {#if loading && feeds.length === 0}
         <p class="cal-muted">Loading calendars…</p>
       {:else if feeds.length === 0}
-        <p class="cal-muted" data-testid="calendar-feeds-empty">
-          No external calendars added yet. OpenDing never writes back to external calendars.
-        </p>
+        <div data-testid="calendar-feeds-empty">
+          <EmptyState
+            icon="calendar"
+            title="No external calendars added yet."
+            hint="OpenDing never writes back to external calendars."
+          />
+        </div>
       {:else}
         <ul class="feed-list" data-testid="calendar-feed-list">
           {#each feeds as feed (feed.id)}
@@ -465,34 +460,32 @@
                   {/each}
                 </div>
 
-                <button
-                  type="button"
-                  class="cal-sec-btn"
+                <Button
+                  size="sm"
                   data-testid={`calendar-feed-toggle-${feed.id}`}
                   aria-pressed={feed.enabled}
                   disabled={Boolean(busyFeedIds[feed.id])}
                   onclick={() => void handleToggleFeed(feed)}
                 >
                   {feed.enabled ? 'Enabled' : 'Paused'}
-                </button>
-                <button
-                  type="button"
-                  class="cal-sec-btn"
+                </Button>
+                <Button
+                  size="sm"
                   data-testid={`calendar-feed-refresh-${feed.id}`}
                   disabled={Boolean(busyFeedIds[feed.id])}
                   onclick={() => void handleRefreshFeed(feed)}
                 >
                   Refresh
-                </button>
-                <button
-                  type="button"
-                  class="cal-danger-btn"
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
                   data-testid={`calendar-feed-delete-${feed.id}`}
                   disabled={Boolean(busyFeedIds[feed.id])}
                   onclick={() => void handleDeleteFeed(feed)}
                 >
                   Remove
-                </button>
+                </Button>
               </div>
             </li>
           {/each}
@@ -522,18 +515,13 @@
 
         <div class="outbound-actions">
           {#if outbound.feed_url}
-            <button
-              type="button"
-              class="cal-sec-btn"
-              data-testid="calendar-outbound-copy"
-              onclick={() => void copyOutboundUrl()}
-            >
+            <Button size="sm" data-testid="calendar-outbound-copy" onclick={() => void copyOutboundUrl()}>
               Copy URL
-            </button>
+            </Button>
           {/if}
-          <button
-            type="button"
-            class="cal-primary-btn"
+          <Button
+            variant="primary"
+            size="sm"
             data-testid="calendar-outbound-rotate"
             disabled={outboundBusy}
             onclick={() => void handleRotateOutbound()}
@@ -543,7 +531,7 @@
               : outbound.configured
                 ? 'Rotate Secret URL'
                 : 'Generate Feed URL'}
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -597,32 +585,31 @@
       {/if}
     </div>
   {/if}
-</section>
+{/snippet}
+
+<SettingsSection title="Calendar Integration">
+  <div class="cal-panel" data-testid="calendar-settings-section">
+    {@render calendarRows()}
+  </div>
+</SettingsSection>
 
 <style>
-  .cal-card {
-    grid-column: 1 / -1;
-    background: var(--card);
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    padding: 16px 18px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
+  .cal-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: inherit;
   }
 
-  .cal-head {
+  .cal-summary {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
+    flex-wrap: wrap;
   }
 
-  .cal-title {
-    margin: 0;
-    font-size: 14.5px;
-    font-weight: 650;
-    color: var(--ink);
+  .cal-summary p {
+    flex: 1 1 14rem;
   }
 
   .cal-desc {
@@ -716,7 +703,7 @@
 
   .field-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
     gap: 8px;
   }
 
@@ -887,6 +874,7 @@
   .outbound-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
   }
 
@@ -898,7 +886,7 @@
 
   .scope-group {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
     gap: 8px;
   }
 
@@ -939,38 +927,4 @@
     cursor: pointer;
   }
 
-  .cal-primary-btn,
-  .cal-sec-btn,
-  .cal-danger-btn {
-    font-size: 12px;
-    font-weight: 560;
-    padding: 6px 11px;
-    border-radius: 7px;
-    cursor: pointer;
-  }
-
-  .cal-primary-btn {
-    background: var(--accent);
-    color: var(--accent-ink);
-    border: 1px solid transparent;
-  }
-
-  .cal-sec-btn {
-    background: var(--card);
-    color: var(--ink);
-    border: 1px solid var(--line);
-  }
-
-  .cal-danger-btn {
-    background: var(--card);
-    color: var(--danger);
-    border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
-  }
-
-  .cal-primary-btn:disabled,
-  .cal-sec-btn:disabled,
-  .cal-danger-btn:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
 </style>
