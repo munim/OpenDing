@@ -13,7 +13,9 @@ import type { LogMode } from '../views/model';
 
 export interface BatchContext {
   client: EngineClient;
-  undoStack: TaskUndoStack;
+  undoStack: Pick<TaskUndoStack, 'push'>;
+  /** Viewer tasks may be planned personally, but their shared Inbox state must not change. */
+  canProcessInboxTask?: (taskId: string) => boolean;
   tasks: readonly Task[];
   planByTask: ReadonlyMap<string, UserTaskPlan>;
   userId: string;
@@ -47,7 +49,7 @@ function pluralizeItems(n: number): string {
 
 async function runAtomicBatch(
   client: EngineClient,
-  undoStack: TaskUndoStack,
+  undoStack: BatchContext['undoStack'],
   forwardActions: DomainAction[],
   undoEntry: UndoEntry,
 ): Promise<void> {
@@ -78,7 +80,7 @@ export async function executeBatchWhen(
 
   for (const task of matched) {
     const prevPlan = ctx.planByTask.get(task.id);
-    if (task.processing === 'inbox') {
+    if (task.processing === 'inbox' && (ctx.canProcessInboxTask?.(task.id) ?? true)) {
       forward.push({
         type: 'move_task',
         task_id: task.id,

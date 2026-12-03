@@ -24,9 +24,8 @@
 
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from 'svelte';
-  import { clearAllFieldDrafts, createScopedSaveQueue, setDraftScope } from './lib/drafts';
+  import { clearAllFieldDrafts, setDraftScope } from './lib/drafts';
   import { ChecklistEditor, InlineChecklistPeek } from './features/checklists';
-  import type { DragDropTarget } from './features/mobile-interactions/gestures';
   import MobileBatchDock from './features/mobile-interactions/MobileBatchDock.svelte';
   import MobileQuickEntryHost from './features/mobile-interactions/MobileQuickEntryHost.svelte';
   import MobileSearchSheet, { type MobileSearchCommand } from './features/mobile-interactions/MobileSearchSheet.svelte';
@@ -43,7 +42,6 @@
     mobileShell,
     readStoredLogMode,
     type MobileAreaItem,
-    type MobileProjectAction,
     type MobileProjectItem,
     type MobileTagItem,
     type MobileViewId,
@@ -60,7 +58,6 @@
   import { MarkdownNotes } from './features/notes';
   import { formatBackupFilename, triggerFileDownload } from './features/preferences/download';
   import type { PreferenceCategory } from './features/preferences/settingsCatalog';
-  import { dispatchCompleteProject } from './features/projects/actions';
   import {
     OfflineStatusBadge,
     pwaStore,
@@ -69,65 +66,37 @@
     unregisterServiceWorkers,
     type SwController,
   } from './features/pwa';
-  import { Sidebar, type SidebarAuthAccount, type SidebarDropTarget } from './features/sidebar';
+  import { Sidebar, type SidebarAuthAccount } from './features/sidebar';
   import { SyncStatusPill } from './features/sync-status';
-  import {
-    buildRepeatCadence,
-    cleanTagName,
-    countTagUsage,
-    getLocalTimezone,
-    type ExtendedDomainAction,
-    type RepeatCadencePreset,
-    type RepeatModeOption,
-  } from './features/task-editor/model';
+  import { cleanTagName, countTagUsage } from './features/task-editor/model';
   import type { ChecklistSlotProps, NotesSlotProps } from './features/task-editor/TaskEditorCard.svelte';
   import EditorTaskRow, { type ChecklistPeekSlotProps } from './features/task-editor/TaskRow.svelte';
-  import { TaskUndoStack, type UndoEntry } from './features/task-editor/undo';
   import InboxView, { type ProcessedInboxItem } from './features/views/InboxView.svelte';
   import AnytimeView from './features/views/AnytimeView.svelte';
   import TodayView from './features/views/TodayView.svelte';
   import UpcomingView from './features/views/UpcomingView.svelte';
   import {
     computeProjectProgress,
-    computeTaskOverdueState,
-    getTaskHeadingId,
-    isTaskEvening,
     isTaskInArchivedHeading,
     isTaskInToday,
-    isTaskOpen,
     isTaskOverdue,
-    offsetIsoDate,
     type CalendarEvent,
     type LogMode,
     type RepeatTemplateEntity,
     type TaskRowContext,
   } from './features/views/model';
   import { routeLabel, viewRouter, type AppRoute, type BuiltInViewKind } from './features/views/router.svelte';
-  import {
-    BatchDock,
-    executeBatchComplete,
-    executeBatchDuplicate,
-    executeBatchEvening,
-    executeBatchMove,
-    executeBatchTrash,
-    executeBatchWhen,
-    selectionStore,
-  } from './features/batch-dock';
+  import { BatchDock, selectionStore } from './features/batch-dock';
   import CommandPalette from './features/command-palette/CommandPalette.svelte';
   import { resolveTaskRoute } from './features/command-palette/search';
   import type { PaletteCommandId } from './features/command-palette/types';
   import {
     buildOrderMapForContext,
-    computeReorderInversePositions,
-    computeReorderPositions,
     desktopDnd,
     getActiveDragIds,
     prepareTaskDragTransfer,
     resolveOrderContextForRoute,
     sortTasksByOrderContext,
-    type HeadingDropPayload,
-    type RowReorderPayload,
-    type TodayDropZone,
   } from './features/dnd';
   import { authStore } from './features/auth/authStore.svelte';
   import {
@@ -140,12 +109,8 @@
     createEmptySnapshot,
     localTodayIso,
     type Area,
-    type DomainAction,
-    type PlanningBucket,
-    type ProcessingState,
     type Project,
     type Task,
-    type TaskParent,
     type ViewCounts,
     type ViewSnapshot,
   } from './lib/engine';
@@ -166,6 +131,7 @@
   import { viewport } from './lib/ui/viewport.svelte';
   import { createWorkspaceContext, setWorkspaceContext, type WorkspaceModalKind } from './lib/workspace';
   import { createKeyboardController } from './lib/workspace/keyboardController';
+  import type { DeepLinkAddEventPayload } from './lib/workspace/taskMutations';
   import { provideVisibleTaskRows } from './lib/workspace/visibleTaskRows.svelte';
 
   export interface MobileHeaderSlotProps {
@@ -217,7 +183,44 @@
     calendarEvents = [],
   }: Props = $props();
 
-  const { workspace, modals } = setWorkspaceContext(createWorkspaceContext());
+  const { workspace, modals, mutations } = setWorkspaceContext(createWorkspaceContext({
+    sharing: sharingStore,
+    notify: (message, options) => toast.show(message, options),
+    state: {
+      get route() { return activeRoute; },
+      get todayIso() { return todayIso; },
+      get logMode() { return logMode; },
+      get editingTaskId() { return editingTaskId; },
+      get mobileSelectedIds() { return mobileSelectedIds; },
+      get capturePreset() { return capturePreset; },
+      get overdueStyle() { return overdueStyle.style; },
+    },
+    selection: selectionStore,
+    getAuthUserId: () => authStore.user?.id,
+    getActiveDragIds,
+    resolveRowDropOrder,
+    resolveTaskRepeatTemplate,
+    rememberRepeatTemplate: (taskId, templateId) => {
+      taskRepeatTemplateMap = { ...taskRepeatTemplateMap, [taskId]: templateId };
+    },
+    recordProcessedInboxItem: (item) => {
+      processedInboxItems = [...processedInboxItems, item];
+    },
+    cancelEditingTask,
+    exitMobileSelectMode,
+    requestProjectAddHeading: () => { projectAddHeadingSignal += 1; },
+    navigateTo,
+    openProject: (id) => viewRouter.openProject(id),
+    openArea: (id) => viewRouter.openArea(id),
+    openInbox: () => viewRouter.navigate('inbox'),
+    resetCapturePreset: () => { capturePreset = 'inbox'; },
+  }));
+  const selectTaskWhen = async (...args: Parameters<typeof mutations.handleEditorSelectWhen>): Promise<void> => {
+    await mutations.handleEditorSelectWhen(...args);
+  };
+  const moveTask = async (...args: Parameters<typeof mutations.handleEditorMoveTask>): Promise<void> => {
+    await mutations.handleEditorMoveTask(...args);
+  };
   const visibleTaskRows = provideVisibleTaskRows();
   const quickFindOpen = $derived(modals.isOpen('quick-find'));
   const quickEntryOpen = $derived(modals.isOpen('quick-entry'));
@@ -268,7 +271,6 @@
   let hasBootstrapSyncOverride = $state(false);
   let wiredAuthSyncKey: string | null = null;
 
-  let captureBusy = $state(false);
   let capturePreset = $state<'inbox' | 'today' | 'evening' | 'someday'>('inbox');
 
   const {
@@ -278,14 +280,6 @@
   } = $derived(workspace.snapshot);
   let taskRepeatTemplateMap = $state<Record<string, string>>({});
   let newTagName = $state('');
-  const undoStack = new TaskUndoStack();
-  let undoVersion = $state(0);
-  const canUndo = $derived(undoVersion >= 0 && undoStack.canUndo);
-
-  function bumpUndo(): void {
-    undoVersion += 1;
-  }
-
   function setLogMode(next: LogMode): void {
     logMode = next;
     mobileShell.setLogMode(next);
@@ -344,66 +338,6 @@
       allAreas.length === 0,
   );
   const sharedResourceKeys = $derived(sharingStore.getSharedResourceKeys(allProjects));
-
-  const activeRouteReadOnly = $derived.by(() => {
-    const r = viewRouter.current;
-    if (r.kind === 'project') {
-      const proj = projectById[r.id];
-      return sharingStore.getUserRole('project', r.id, activeUserId, proj?.area_id ?? null) === 'viewer';
-    }
-    if (r.kind === 'area') {
-      return sharingStore.getUserRole('area', r.id, activeUserId) === 'viewer';
-    }
-    return false;
-  });
-
-  function getCurrentActorId(): string {
-    return authStore.user?.id || engineClient?.getUserId() || workspace.engineUserId;
-  }
-
-  const VIEWER_LOCK_TOAST = 'Read-only (Viewer) — shared items cannot be modified';
-
-  function isTaskReadOnly(taskId: string): boolean {
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return false;
-    return sharingStore.getTaskSharingState(task, allProjects, activeUserId).readOnly;
-  }
-
-  function isTargetContainerReadOnly(parent: TaskParent | null): boolean {
-    if (!parent) return false;
-    if ('project' in parent) {
-      const proj = projectById[parent.project.project_id];
-      return (
-        sharingStore.getUserRole(
-          'project',
-          parent.project.project_id,
-          activeUserId,
-          proj?.area_id ?? null,
-        ) === 'viewer'
-      );
-    }
-    return sharingStore.getUserRole('area', parent.area, activeUserId) === 'viewer';
-  }
-
-  function blockReadOnlyTask(taskId: string): boolean {
-    if (!isTaskReadOnly(taskId)) return false;
-    toast.show(VIEWER_LOCK_TOAST);
-    return true;
-  }
-
-  function blockReadOnlyRoute(): boolean {
-    if (!activeRouteReadOnly) return false;
-    toast.show(VIEWER_LOCK_TOAST);
-    return true;
-  }
-
-  function filterEditableTaskIds(ids: readonly string[]): string[] {
-    const editable = ids.filter((id) => !isTaskReadOnly(id));
-    if (editable.length < ids.length) {
-      toast.show(VIEWER_LOCK_TOAST);
-    }
-    return editable;
-  }
 
   let lastAuthenticatedUserId: string | null = null;
 
@@ -617,7 +551,7 @@
 
   const quickEntryWritableProjects = $derived(
     allProjects.filter(
-      (p) => !isTargetContainerReadOnly({ project: { project_id: p.id, heading_id: null } }),
+      (p) => !mutations.isTargetContainerReadOnly({ project: { project_id: p.id, heading_id: null } }),
     ),
   );
 
@@ -626,7 +560,7 @@
   );
 
   const quickEntryWritableAreas = $derived(
-    allAreas.filter((a) => !isTargetContainerReadOnly({ area: a.id })),
+    allAreas.filter((a) => !mutations.isTargetContainerReadOnly({ area: a.id })),
   );
 
   const quickEntrySnapshot = $derived<ViewSnapshot>({
@@ -662,7 +596,7 @@
   });
 
   const selectedProjectHeadingId = $derived.by<string | undefined>(() => {
-    if (activeRoute.kind !== 'project' || activeRouteReadOnly) return undefined;
+    if (activeRoute.kind !== 'project' || mutations.activeRouteReadOnly) return undefined;
     const task = activeSelectedTaskForQuickEntry;
     if (!task?.parent || !('project' in task.parent)) return undefined;
     if (task.parent.project.project_id !== activeRoute.id) return undefined;
@@ -678,7 +612,7 @@
     if (quickEntryContextOverride) {
       return quickEntryContextOverride;
     }
-    const route = activeRouteReadOnly ? ({ kind: 'inbox' } as const) : activeRoute;
+    const route = mutations.activeRouteReadOnly ? ({ kind: 'inbox' } as const) : activeRoute;
     return buildQuickEntryContextForRoute(route, {
       todayIso,
       knownTags: quickEntryTags,
@@ -755,14 +689,7 @@
       meta: 'Logbook',
       icon: 'check-circle',
       run: () => {
-        const unlogged = activeAllTasks
-          .filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
-          .map((t) => t.id);
-        if (unlogged.length > 0) {
-          void handleLogCompleted(unlogged);
-        } else {
-          toast.show('No completed items to log');
-        }
+        void mutations.logCompletedSweep(true);
       },
     },
   ]);
@@ -908,280 +835,24 @@
     mobileSelectedIds = [];
   }
 
-  async function handleMobileCompleteAndLog(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const wasOpen = task.lifecycle.status === 'open';
-    try {
-      if (wasOpen) {
-        await engineClient.dispatch({
-          type: 'complete_task',
-          task_id: taskId,
-          completed_by: getCurrentActorId(),
-        });
-      }
-      await engineClient.dispatch({
-        type: 'log_completed',
-        task_ids: [taskId],
-        project_ids: [],
-      });
-      if (activeRoute.kind !== 'logbook') {
-        if (editingTaskId === taskId) {
-          cancelEditingTask();
-        }
-        if (selectionStore.isSelected(taskId)) {
-          selectionStore.toggle(taskId);
-        }
-      }
-      let undoEntry: UndoEntry | undefined;
-      if (wasOpen) {
-        undoEntry = {
-          label: `complete "${task.title}"`,
-          inverseActions: [{ type: 'reopen_task', task_id: taskId }],
-        };
-        undoStack.push(undoEntry);
-        bumpUndo();
-      }
-      await refreshSnapshot();
-      toast.show(
-        `Completed & logged "${task.title}"`,
-        undoEntry
-          ? {
-              action: {
-                label: 'Undo',
-                onClick: () => {
-                  void handleUndoEntry(undoEntry);
-                },
-              },
-            }
-          : undefined,
-      );
-    } catch (err) {
-      toast.show(`Complete & log failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleMobileSwipeSchedule(
-    taskId: string,
-    planning: PlanningBucket,
-    evening: boolean,
-    label?: string,
-  ): Promise<void> {
-    const task = allTasks.find((t) => t.id === taskId);
-    await handleEditorSelectWhen(taskId, planning, evening);
-    if (task) {
-      toast.show(`Scheduled "${task.title}"${label ? ` for ${label}` : ''}`);
-    }
-  }
-
-  async function handleMobileTouchDrop(taskId: string, target: DragDropTarget): Promise<void> {
-    if (!target || !engineClient || !engineReady) return;
-    if (target.kind === 'evening') {
-      await handleMoveToEvening(taskId);
-      return;
-    }
-    if (target.kind === 'daytime') {
-      await handleDropDaytime([taskId]);
-      return;
-    }
-    if (target.kind === 'date') {
-      await handleDropOnDate(target.dateIso, [taskId]);
-      toast.show(`Scheduled for ${target.dateIso}`);
-      return;
-    }
-    if (target.kind === 'heading') {
-      await handleDropHeading({ draggedIds: [taskId], headingId: target.headingId });
-      return;
-    }
-    if (target.kind === 'row') {
-      if (target.taskId === taskId) return;
-      const targetPlan = planByTask.get(target.taskId);
-      const targetZone: TodayDropZone =
-        activeRoute.kind === 'today'
-          ? targetPlan?.evening_intent
-            ? 'evening'
-            : overdueStyle.style === 'section' && isDaytimeCarriedOverTask(target.taskId)
-              ? 'carried_over'
-              : 'daytime'
-          : null;
-
-      if (targetZone === 'carried_over' && !isDaytimeCarriedOverTask(taskId)) {
-        return;
-      }
-
-      const escapedTargetId =
-        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-          ? CSS.escape(target.taskId)
-          : target.taskId;
-      const targetRowEl = document.querySelector<HTMLElement>(
-        `[data-testid="engine-task-row"][data-task-id="${escapedTargetId}"]`,
-      );
-      const siblingScope = targetRowEl?.closest('ul.spine-list') ?? document;
-      const renderedIds = Array.from(
-        siblingScope.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"][data-task-id]'),
-      )
-        .map((el) => el.dataset.taskId)
-        .filter((id): id is string => Boolean(id));
-      const orderedIds = renderedIds.includes(target.taskId)
-        ? renderedIds
-        : viewTasks.map((t) => t.id);
-
-      const wasCarriedOverToToday =
-        targetZone === 'daytime' && isDaytimeCarriedOverTask(taskId);
-
-      await handleReorderRow({
-        draggedIds: [taskId],
-        targetTaskId: target.taskId,
-        edge: target.position === 'before' ? 'above' : 'below',
-        orderedIds,
-        targetZone,
-      });
-      if (!wasCarriedOverToToday) {
-        toast.show('Reordered task');
-      }
-    }
-  }
-
-  async function handleMobileBatchWhen(planning: PlanningBucket, evening: boolean): Promise<void> {
-    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    const ids = [...mobileSelectedIds];
-    try {
-      for (const taskId of ids) {
-        const task = allTasks.find((t) => t.id === taskId);
-        if (!task) continue;
-        if (task.processing === 'inbox') {
-          await engineClient.dispatch({
-            type: 'move_task',
-            task_id: taskId,
-            parent: task.parent,
-            processing: 'processed',
-          });
-        }
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: getCurrentActorId(),
-          task_id: taskId,
-          planning,
-          evening_intent: evening,
-          today_order: 'unchanged',
-        });
-      }
-      await refreshSnapshot();
-      exitMobileSelectMode();
-      toast.show(`Scheduled ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'}`);
-    } catch (err) {
-      toast.show(`Batch schedule failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleMobileBatchEvening(): Promise<void> {
-    const ids = [...mobileSelectedIds];
-    if (ids.length === 0) return;
-    await moveTasksToTodaySlot(ids, true);
-    exitMobileSelectMode();
-  }
-
-  async function handleMobileBatchMove(
-    parent: TaskParent | null,
-    processing: ProcessingState,
-  ): Promise<void> {
-    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    if (isTargetContainerReadOnly(parent)) {
-      toast.show(VIEWER_LOCK_TOAST);
-      return;
-    }
-    const ids = filterEditableTaskIds(mobileSelectedIds);
-    if (ids.length === 0) return;
-    try {
-      for (const taskId of ids) {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent,
-          processing,
-        });
-      }
-      await refreshSnapshot();
-      exitMobileSelectMode();
-      toast.show(`Moved ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'}`);
-    } catch (err) {
-      toast.show(`Batch move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleMobileBatchCreateProjectAndMove(projectTitle: string): Promise<void> {
-    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    const ids = filterEditableTaskIds(mobileSelectedIds);
-    if (ids.length === 0) return;
-    const cleanTitle = projectTitle.trim();
-    if (!cleanTitle) return;
-    const projectId = crypto.randomUUID();
-    try {
-      await engineClient.dispatch({
-        type: 'create_project',
-        project_id: projectId,
-        title: cleanTitle,
-        notes: '',
-        area_id: null,
-        planning: 'active',
-        deadline: null,
-        tag_ids: [],
-      });
-      await handleMobileBatchMove(
-        { project: { project_id: projectId, heading_id: null } },
-        'processed',
-      );
-    } catch (err) {
-      toast.show(`Create & move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleMobileBatchComplete(): Promise<void> {
-    const ctx = getBatchContext();
-    if (!ctx || mobileSelectedIds.length === 0) return;
-    const ids = filterEditableTaskIds(mobileSelectedIds);
-    if (ids.length === 0) return;
-    try {
-      const result = await executeBatchComplete(ctx, ids, logMode);
-      if (result.affectedCount === 0) return;
-      const undoEntry = undoStack.peek();
-      bumpUndo();
-      await refreshSnapshot();
-      exitMobileSelectMode();
-      const verb = result.completed ? 'Completed' : 'Reopened';
-      toast.show(
-        `${verb} ${result.affectedCount} ${result.affectedCount === 1 ? 'task' : 'tasks'}`,
-        undoEntry
-          ? {
-              action: {
-                label: 'Undo',
-                onClick: () => {
-                  void handleUndoEntry(undoEntry);
-                },
-              },
-            }
-          : undefined,
-      );
-    } catch (err) {
-      toast.show(`Batch complete failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleMobileBatchTrash(): Promise<void> {
-    if (!engineClient || !engineReady || mobileSelectedIds.length === 0) return;
-    const ids = filterEditableTaskIds(mobileSelectedIds);
-    if (ids.length === 0) return;
-    try {
-      for (const taskId of ids) {
-        await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
-      }
-      await refreshSnapshot();
-      exitMobileSelectMode();
-      toast.show(`Moved ${ids.length} ${ids.length === 1 ? 'task' : 'tasks'} to Trash`);
-    } catch (err) {
-      toast.show(`Batch trash failed: ${formatError(err)}`);
-    }
+  function resolveRowDropOrder(targetTaskId: string): string[] {
+    // Touch drops use the target's sibling list, not the full keyboard navigation sequence.
+    const escapedTargetId =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(targetTaskId)
+        : targetTaskId;
+    const targetRowEl = document.querySelector<HTMLElement>(
+      `[data-testid="engine-task-row"][data-task-id="${escapedTargetId}"]`,
+    );
+    const siblingScope = targetRowEl?.closest('ul.spine-list') ?? document;
+    const renderedIds = Array.from(
+      siblingScope.querySelectorAll<HTMLElement>('[data-testid="engine-task-row"][data-task-id]'),
+    )
+      .map((el) => el.dataset.taskId)
+      .filter((id): id is string => Boolean(id));
+    return renderedIds.includes(targetTaskId)
+      ? renderedIds
+      : viewTasks.map((t) => t.id);
   }
 
   async function handleMobileSearchSelectTask(task: Task): Promise<void> {
@@ -1238,10 +909,8 @@
     navigateTo({ kind: view as BuiltInViewKind });
   }
 
-  async function refreshSnapshot(): Promise<void> {
-    await workspace.refreshSnapshot();
-    // Editor actions can push to the non-reactive undo stack before refreshing.
-    bumpUndo();
+  function refreshSnapshot(): Promise<void> {
+    return workspace.refreshSnapshot();
   }
 
   function openShareForProject(project: Project, anchor: HTMLElement | null): void {
@@ -1303,30 +972,6 @@
     toast.show('Local workspace cache wiped');
   }
 
-  async function handleEditorSelectAssignee(
-    taskId: string,
-    assigneeId: string | null,
-  ): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const prev = allTasks.find((t) => t.id === taskId);
-    if (!prev || prev.assignee_id === assigneeId) return;
-    try {
-      await engineClient.dispatch({
-        type: 'update_task_content',
-        task_id: taskId,
-        title: null,
-        notes: null,
-        assignee_id: assigneeId ? { set: assigneeId } : 'clear',
-        source_url: 'unchanged',
-      });
-      await refreshSnapshot();
-      const label = assigneeId ? sharingStore.resolveAssigneeLabel(assigneeId) : null;
-      toast.show(label ? `Assigned to ${label}` : 'Cleared assignee');
-    } catch (err) {
-      toast.show(`Assignee update failed: ${formatError(err)}`);
-    }
-  }
-
   function openQuickEntryModal(contextOverride: QuickEntryInitialContext | null = null): void {
     cancelEditingTask();
     modals.openModal({ kind: 'quick-entry', contextOverride });
@@ -1340,1383 +985,8 @@
     openQuickEntryModal(null);
   }
 
-  async function handleToggleComplete(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const isCompleted = task.lifecycle.status === 'completed';
-    const actorId = getCurrentActorId();
-    try {
-      const inverseActions: ExtendedDomainAction[] = [];
-      if (isCompleted) {
-        await engineClient.dispatch({ type: 'reopen_task', task_id: taskId });
-        inverseActions.push({
-          type: 'complete_task',
-          task_id: taskId,
-          completed_by: task.completed_by ?? actorId,
-        });
-        if (task.logged_at !== null) {
-          inverseActions.push({
-            type: 'log_completed',
-            task_ids: [taskId],
-            project_ids: [],
-          });
-        }
-      } else {
-        await engineClient.dispatch({
-          type: 'complete_task',
-          task_id: taskId,
-          completed_by: actorId,
-        });
-        if (logMode === 'immediate') {
-          await engineClient.dispatch({
-            type: 'log_completed',
-            task_ids: [taskId],
-            project_ids: [],
-          });
-          if (activeRoute.kind !== 'logbook') {
-            if (editingTaskId === taskId) {
-              cancelEditingTask();
-            }
-            if (selectionStore.isSelected(taskId)) {
-              selectionStore.toggle(taskId);
-            }
-          }
-        }
-        inverseActions.push({ type: 'reopen_task', task_id: taskId });
-      }
-      const undoEntry: UndoEntry = {
-        label: isCompleted ? `reopen "${task.title}"` : `complete "${task.title}"`,
-        inverseActions,
-      };
-      undoStack.push(undoEntry);
-      bumpUndo();
-      await refreshSnapshot();
-      toast.show(isCompleted ? `Reopened "${task.title}"` : `Completed "${task.title}"`, {
-        action: {
-          label: 'Undo',
-          onClick: () => {
-            void handleUndoEntry(undoEntry);
-          },
-        },
-      });
-    } catch (err) {
-      toast.show(`Update failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
   function formatError(err: unknown): string {
     return err instanceof Error ? err.message : String(err);
-  }
-
-  const projectSaveQueue = createScopedSaveQueue();
-
-  function canEditProject(projectId: string): boolean {
-    const targetProject = projectById[projectId];
-    if (!targetProject) return false;
-    return (
-      sharingStore.getUserRole('project', projectId, activeUserId, targetProject.area_id) !==
-      'viewer'
-    );
-  }
-
-  async function executeSaveProjectContent(
-    projectId: string,
-    patch: { title?: string; notes?: string },
-  ): Promise<boolean> {
-    if (!engineClient || !engineReady) return false;
-    const targetProject = projectById[projectId];
-    if (!targetProject) return false;
-    if (!canEditProject(projectId)) {
-      toast.show(VIEWER_LOCK_TOAST);
-      return false;
-    }
-    const nextTitle =
-      patch.title !== undefined && patch.title !== targetProject.title ? patch.title : null;
-    const nextNotes =
-      patch.notes !== undefined && patch.notes !== targetProject.notes ? patch.notes : null;
-    if (nextTitle === null && nextNotes === null) return true;
-    try {
-      await engineClient.dispatch({
-        type: 'update_project',
-        project_id: projectId,
-        title: nextTitle,
-        notes: nextNotes,
-        area_id: 'unchanged',
-        planning: null,
-        deadline: 'unchanged',
-        evening_intent: null,
-      });
-      await refreshSnapshot();
-      return true;
-    } catch (err) {
-      toast.show(
-        nextTitle !== null
-          ? `Rename failed: ${formatError(err)}`
-          : `Notes save failed: ${formatError(err)}`,
-      );
-      throw err;
-    }
-  }
-
-  function handleSaveProjectTitle(
-    projectId: string,
-    title: string,
-    originScope?: string,
-  ): Promise<boolean> {
-    return projectSaveQueue.enqueue(
-      projectId,
-      () => executeSaveProjectContent(projectId, { title }),
-      originScope,
-    );
-  }
-
-  function handleSaveProjectNotes(
-    projectId: string,
-    notes: string,
-    originScope?: string,
-  ): Promise<boolean> {
-    return projectSaveQueue.enqueue(
-      projectId,
-      () => executeSaveProjectContent(projectId, { notes }),
-      originScope,
-    );
-  }
-
-  function handleProjectNotesChange(
-    notes: string,
-    projectId?: string,
-    originScope?: string,
-  ): Promise<boolean> {
-    const targetId = projectId ?? (activeRoute.kind === 'project' ? activeRoute.id : null);
-    if (!targetId) return Promise.resolve(false);
-    return handleSaveProjectNotes(targetId, notes, originScope);
-  }
-
-  function requestProjectAddHeading(): void {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || blockReadOnlyRoute()) return;
-    projectAddHeadingSignal += 1;
-  }
-
-  async function handleMobileProjectAction(action: MobileProjectAction): Promise<void> {
-    if (!engineClient || !engineReady || activeRoute.kind !== 'project' || blockReadOnlyRoute()) return;
-    const project = projectById[activeRoute.id];
-    if (!project) return;
-    try {
-      if (action === 'add-heading') {
-        requestProjectAddHeading();
-      } else if (action === 'park-someday') {
-        const nextPlanning: PlanningBucket =
-          project.planning === 'someday' ? 'active' : 'someday';
-        await engineClient.dispatch({
-          type: 'update_project',
-          project_id: project.id,
-          title: null,
-          notes: null,
-          area_id: 'unchanged',
-          planning: nextPlanning,
-          deadline: 'unchanged',
-          evening_intent: null,
-        });
-        await refreshSnapshot();
-        toast.show(
-          nextPlanning === 'someday'
-            ? `Parked "${project.title}" in Someday`
-            : `Activated "${project.title}"`,
-        );
-      } else if (action === 'duplicate') {
-        const copyId = crypto.randomUUID();
-        await engineClient.dispatch({
-          type: 'create_project',
-          project_id: copyId,
-          title: `${project.title} (Copy)`,
-          notes: project.notes,
-          area_id: project.area_id,
-          planning: project.planning,
-          deadline: project.deadline,
-          tag_ids: [...project.tag_ids],
-        });
-        await refreshSnapshot();
-        toast.show(`Duplicated "${project.title}"`);
-      } else if (action === 'complete-project') {
-        const { dispatched, previousSnapshotJson } = await dispatchCompleteProject(
-          engineClient,
-          project.id,
-          logMode,
-        );
-        if (dispatched) {
-          await refreshSnapshot();
-          toast.show(
-            `Completed "${project.title}"`,
-            previousSnapshotJson
-              ? {
-                  duration: 6000,
-                  action: {
-                    label: 'Undo',
-                    onClick: () => {
-                      if (!engineClient) return;
-                      void engineClient
-                        .importJson(previousSnapshotJson)
-                        .then(() => refreshSnapshot());
-                    },
-                  },
-                }
-              : undefined,
-          );
-        }
-      } else if (action === 'trash-project') {
-        navigateTo({ kind: 'today' });
-        toast.show(`Moved "${project.title}" to Trash`);
-      }
-    } catch (err) {
-      toast.show(`Action failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleInboxSchedule(
-    taskId: string,
-    planning: PlanningBucket,
-    evening: boolean,
-    label?: string,
-  ): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    try {
-      await engineClient.dispatch({
-        type: 'move_task',
-        task_id: taskId,
-        parent: task.parent,
-        processing: 'processed',
-      });
-      await engineClient.dispatch({
-        type: 'assign_personal_plan',
-        user_id: getCurrentActorId(),
-        task_id: taskId,
-        planning,
-        evening_intent: evening,
-        today_order: 'unchanged',
-      });
-      processedInboxItems = [
-        ...processedInboxItems,
-        { id: task.id, title: task.title, destination: label },
-      ];
-      await refreshSnapshot();
-      toast.show(`Scheduled "${task.title}"${label ? ` for ${label}` : ''}`);
-    } catch (err) {
-      toast.show(`Schedule failed: ${formatError(err)}`);
-    }
-  }
-
-  function getBatchContext() {
-    if (!engineClient || !engineReady) return null;
-    return {
-      client: engineClient,
-      undoStack,
-      tasks: allTasks,
-      planByTask,
-      userId: getCurrentActorId(),
-      logMode,
-    };
-  }
-
-  async function moveTasksToTodaySlot(taskIds: string[], evening: boolean): Promise<void> {
-    const ctx = getBatchContext();
-    const resolvedIds = taskIds.length > 0 ? taskIds : [...getActiveDragIds()];
-    if (!ctx || resolvedIds.length === 0) return;
-
-    try {
-      const result = await executeBatchEvening(ctx, resolvedIds, todayIso, evening);
-      if (result.affectedCount === 0) return;
-      bumpUndo();
-      await refreshSnapshot();
-      const targetLabel = evening ? 'This Evening' : 'Daytime';
-      if (result.affectedCount === 1) {
-        const single = allTasks.find((t) => t.id === resolvedIds[0]);
-        toast.show(
-          single ? `Moved "${single.title}" to ${targetLabel}` : `Moved 1 item to ${targetLabel}`,
-        );
-      } else {
-        toast.show(`Moved ${result.affectedCount} items to ${targetLabel}`);
-      }
-    } catch (err) {
-      toast.show(`Move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleMoveToEvening(taskId: string): Promise<void> {
-    await moveTasksToTodaySlot([taskId], true);
-  }
-
-  async function handleMoveToDaytime(taskId: string): Promise<void> {
-    await moveTasksToTodaySlot([taskId], false);
-  }
-
-  function isDaytimeCarriedOverTask(taskId: string): boolean {
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return false;
-    const plan = planByTask.get(taskId);
-    if (isTaskEvening(task, plan, todayIso)) return false;
-    return computeTaskOverdueState(task, plan, todayIso).carriedOver !== null;
-  }
-
-  function canDropOnRow(payload: {
-    draggedIds: readonly string[];
-    targetTaskId: string;
-    targetZone: TodayDropZone;
-  }): boolean {
-    if (payload.targetZone === 'carried_over') {
-      if (payload.draggedIds.length === 0) return false;
-      return payload.draggedIds.every((id) => isDaytimeCarriedOverTask(id));
-    }
-    return true;
-  }
-
-  async function handleRescheduleCarriedOver(
-    taskIds: string[],
-    planning: PlanningBucket,
-    targetLabel: string,
-  ): Promise<void> {
-    const ctx = getBatchContext();
-    if (!ctx || taskIds.length === 0) return;
-    const editableIds = filterEditableTaskIds(taskIds);
-    if (editableIds.length === 0) return;
-    const noun = editableIds.length === 1 ? 'task' : 'tasks';
-    const verb = planning === 'active' || planning === 'someday' ? 'move' : 'reschedule';
-    try {
-      const result = await executeBatchWhen(
-        ctx,
-        editableIds,
-        planning,
-        false,
-        `${verb} ${editableIds.length} ${noun} to ${targetLabel}`,
-      );
-      if (result.affectedCount === 0) return;
-      bumpUndo();
-      await refreshSnapshot();
-      const count = result.affectedCount;
-      const countLabel = count === 1 ? '1 task' : `${count} tasks`;
-      if (planning === 'active') {
-        toast.show(`Moved ${countLabel} to Anytime`);
-      } else if (planning === 'someday') {
-        toast.show(`Moved ${countLabel} to Someday`);
-      } else {
-        toast.show(`Rescheduled ${countLabel} to ${targetLabel}`);
-      }
-    } catch (err) {
-      toast.show(`Reschedule failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleDropDaytime(taskIds: string[]): Promise<void> {
-    const resolvedIds = taskIds.length > 0 ? taskIds : [...getActiveDragIds()];
-    if (resolvedIds.length === 0) return;
-    const hasCarriedOver = resolvedIds.some((id) => isDaytimeCarriedOverTask(id));
-    if (hasCarriedOver) {
-      await handleRescheduleCarriedOver(resolvedIds, { scheduled: todayIso }, 'Today');
-      return;
-    }
-    await moveTasksToTodaySlot(resolvedIds, false);
-  }
-
-  async function handleCreateEveningTask(title: string): Promise<boolean> {
-    if (!engineClient || !engineReady) return false;
-    const taskId = crypto.randomUUID();
-    try {
-      await engineClient.dispatch({
-        type: 'create_task',
-        task_id: taskId,
-        title,
-        notes: '',
-        processing: 'processed',
-        parent: null,
-        deadline: null,
-        effort_minutes: null,
-        assignee_id: null,
-        source_url: null,
-        tag_ids: [],
-      });
-      await engineClient.dispatch({
-        type: 'assign_personal_plan',
-        user_id: getCurrentActorId(),
-        task_id: taskId,
-        planning: { scheduled: todayIso },
-        evening_intent: true,
-        today_order: 'unchanged',
-      });
-      await refreshSnapshot();
-      toast.show(`Added "${title}" to This Evening`);
-      return true;
-    } catch (err) {
-      toast.show(`Save failed: ${formatError(err)}`);
-      return false;
-    }
-  }
-
-  async function handlePlanOnDate(dateIso: string, title: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const taskId = crypto.randomUUID();
-    try {
-      await engineClient.dispatch({
-        type: 'create_task',
-        task_id: taskId,
-        title,
-        notes: '',
-        processing: 'processed',
-        parent: null,
-        deadline: null,
-        effort_minutes: null,
-        assignee_id: null,
-        source_url: null,
-        tag_ids: [],
-      });
-      await engineClient.dispatch({
-        type: 'assign_personal_plan',
-        user_id: getCurrentActorId(),
-        task_id: taskId,
-        planning: { scheduled: dateIso },
-        evening_intent: false,
-        today_order: 'unchanged',
-      });
-      await refreshSnapshot();
-      toast.show(`Planned "${title}" for ${dateIso}`);
-    } catch (err) {
-      toast.show(`Plan failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleLogCompleted(taskIds: string[]): Promise<void> {
-    if (!engineClient || !engineReady || taskIds.length === 0) return;
-    try {
-      await engineClient.dispatch({
-        type: 'log_completed',
-        task_ids: taskIds,
-        project_ids: [],
-      });
-      await refreshSnapshot();
-      toast.show(`Logged ${taskIds.length} ${taskIds.length === 1 ? 'item' : 'items'} to Logbook`);
-    } catch (err) {
-      toast.show(`Log failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleRestoreTask(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    if (blockReadOnlyTask(taskId)) return;
-    try {
-      await engineClient.dispatch({ type: 'restore_task', task_id: taskId });
-      await refreshSnapshot();
-      toast.show('Restored from Trash');
-    } catch (err) {
-      toast.show(`Restore failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleRestoreHeading(headingId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const heading = allHeadings.find((h) => h.id === headingId);
-    if (
-      heading &&
-      isTargetContainerReadOnly({
-        project: { project_id: heading.project_id, heading_id: null },
-      })
-    ) {
-      toast.show(VIEWER_LOCK_TOAST);
-      return;
-    }
-    const beforeOpenUnderHeading = new Set(
-      allTasks
-        .filter((t) => isTaskOpen(t) && getTaskHeadingId(t) === headingId)
-        .map((t) => t.id),
-    );
-    try {
-      await engineClient.dispatch({ type: 'restore_heading', heading_id: headingId });
-      await refreshSnapshot();
-      const restoredLinkedOpen = allTasks.some(
-        (t) =>
-          isTaskOpen(t) &&
-          getTaskHeadingId(t) === headingId &&
-          !beforeOpenUnderHeading.has(t.id),
-      );
-      const undoEntry: UndoEntry = {
-        label: heading ? `restore heading "${heading.title}"` : 'restore heading',
-        inverseActions: [
-          {
-            type: 'trash_heading',
-            heading_id: headingId,
-            trash_open_tasks: restoredLinkedOpen,
-          },
-        ],
-      };
-      handlePushUndo(undoEntry);
-      toast.show(
-        heading ? `Restored heading "${heading.title}"` : 'Restored heading from Trash',
-        {
-          duration: 5000,
-          action: {
-            label: 'Undo',
-            onClick: () => void handleUndoEntry(undoEntry),
-          },
-        },
-      );
-    } catch (err) {
-      toast.show(`Restore failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEmptyTrash(taskIds: string[], headingIds: string[] = []): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    if (taskIds.length + headingIds.length === 0) return;
-    const editableTaskIds = taskIds.filter((id) => !isTaskReadOnly(id));
-    const editableHeadingIds = headingIds.filter((id) => {
-      const heading = allHeadings.find((h) => h.id === id);
-      return (
-        !heading ||
-        !isTargetContainerReadOnly({
-          project: { project_id: heading.project_id, heading_id: null },
-        })
-      );
-    });
-    const total = editableTaskIds.length + editableHeadingIds.length;
-    if (total === 0) {
-      toast.show(VIEWER_LOCK_TOAST);
-      return;
-    }
-    let anyPurged = false;
-    let refreshed = false;
-    try {
-      for (const id of editableTaskIds) {
-        await engineClient.dispatch(
-          { type: 'purge_trashed', target: { task: id } },
-          { capabilities: { allow_permanent_purge: true } },
-        );
-        anyPurged = true;
-      }
-      for (const id of editableHeadingIds) {
-        await engineClient.dispatch(
-          { type: 'purge_trashed', target: { heading: id } },
-          { capabilities: { allow_permanent_purge: true } },
-        );
-        anyPurged = true;
-      }
-      await refreshSnapshot();
-      refreshed = true;
-      toast.show(`Emptied ${total} ${total === 1 ? 'item' : 'items'} from Trash`);
-    } catch (err) {
-      toast.show(`Empty Trash failed: ${formatError(err)}`);
-    } finally {
-      if (anyPurged && !refreshed) {
-        try {
-          await refreshSnapshot();
-        } catch {
-          // Ignore secondary refresh error after partial purge failure.
-        }
-      }
-    }
-  }
-
-  async function handleCreateProject(payload: {
-    title: string;
-    areaId: string | null;
-  }): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const projectId = crypto.randomUUID();
-    try {
-      await engineClient.dispatch({
-        type: 'create_project',
-        project_id: projectId,
-        title: payload.title,
-        notes: '',
-        area_id: payload.areaId,
-        planning: 'active',
-        deadline: null,
-        tag_ids: [],
-      });
-      await refreshSnapshot();
-      cancelEditingTask();
-      viewRouter.openProject(projectId);
-      toast.show(`Created project "${payload.title}"`);
-    } catch (err) {
-      toast.show(`Create project failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleCreateArea(payload: { name: string }): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const areaId = crypto.randomUUID();
-    try {
-      await engineClient.dispatch({
-        type: 'create_area',
-        area_id: areaId,
-        name: payload.name,
-        tag_ids: [],
-      });
-      await refreshSnapshot();
-      cancelEditingTask();
-      viewRouter.openArea(areaId);
-      toast.show(`Created area "${payload.name}"`);
-    } catch (err) {
-      toast.show(`Create area failed: ${formatError(err)}`);
-    }
-  }
-
-  async function dispatchAction(action: ExtendedDomainAction): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    await engineClient.dispatch(action as DomainAction);
-  }
-
-  function handlePushUndo(entry: UndoEntry): void {
-    undoStack.push(entry);
-    bumpUndo();
-  }
-
-  async function handleUndo(): Promise<void> {
-    if (!engineClient || !engineReady || !undoStack.canUndo) return;
-    try {
-      const label = await undoStack.undo(engineClient);
-      bumpUndo();
-      await refreshSnapshot();
-      if (label) {
-        toast.show(`Undid ${label}`);
-      }
-    } catch (err) {
-      toast.show(`Undo failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleUndoEntry(entry: UndoEntry): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    try {
-      const label = await undoStack.undoEntry(engineClient, entry);
-      bumpUndo();
-      if (label) {
-        await refreshSnapshot();
-        toast.show(`Undid ${label}`);
-      }
-    } catch (err) {
-      toast.show(`Undo failed: ${formatError(err)}`);
-    }
-  }
-
-  const taskSaveQueue = createScopedSaveQueue();
-
-  async function executeSaveTaskContent(
-    taskId: string,
-    patch: { title?: string; notes?: string },
-  ): Promise<boolean> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return false;
-    const prev = allTasks.find((t) => t.id === taskId);
-    if (!prev) return false;
-    const nextTitle =
-      patch.title !== undefined && patch.title !== prev.title ? patch.title : null;
-    const nextNotes =
-      patch.notes !== undefined && patch.notes !== prev.notes ? patch.notes : null;
-    if (nextTitle === null && nextNotes === null) return true;
-    try {
-      await engineClient.dispatch({
-        type: 'update_task_content',
-        task_id: taskId,
-        title: nextTitle,
-        notes: nextNotes,
-        assignee_id: 'unchanged',
-        source_url: 'unchanged',
-      });
-      undoStack.push({
-        label: 'edit task',
-        inverseActions: [
-          {
-            type: 'update_task_content',
-            task_id: taskId,
-            title: nextTitle !== null ? prev.title : null,
-            notes: nextNotes !== null ? prev.notes : null,
-            assignee_id: 'unchanged',
-            source_url: 'unchanged',
-          },
-        ],
-      });
-      await refreshSnapshot();
-      return true;
-    } catch (err) {
-      toast.show(`Save failed: ${formatError(err)}`);
-      throw err;
-    }
-  }
-
-  function handleSaveTaskContent(
-    taskId: string,
-    patch: { title?: string; notes?: string },
-    originScope?: string,
-  ): Promise<boolean> {
-    return taskSaveQueue.enqueue(
-      taskId,
-      () => executeSaveTaskContent(taskId, patch),
-      originScope,
-    );
-  }
-
-  async function handleEditorSelectWhen(
-    taskId: string,
-    planning: PlanningBucket,
-    evening: boolean,
-  ): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const prevPlan = planByTask.get(taskId);
-    try {
-      const inverseActions: ExtendedDomainAction[] = [];
-      if (task.processing === 'inbox' && !isTaskReadOnly(taskId)) {
-        await engineClient.dispatch({
-          type: 'move_task',
-          task_id: taskId,
-          parent: task.parent,
-          processing: 'processed',
-        });
-        inverseActions.push({
-          type: 'move_task',
-          task_id: taskId,
-          parent: task.parent,
-          processing: 'inbox',
-        });
-      }
-      await engineClient.dispatch({
-        type: 'assign_personal_plan',
-        user_id: getCurrentActorId(),
-        task_id: taskId,
-        planning,
-        evening_intent: evening,
-        today_order: 'unchanged',
-      });
-      inverseActions.push({
-        type: 'assign_personal_plan',
-        user_id: getCurrentActorId(),
-        task_id: taskId,
-        planning: prevPlan?.planning ?? 'active',
-        evening_intent: prevPlan?.evening_intent ?? false,
-        today_order: 'unchanged',
-      });
-      undoStack.push({ label: 'schedule change', inverseActions });
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Schedule failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorClearWhen(taskId: string): Promise<void> {
-    // Clearing When moves task to Anytime (`planning: 'active'`, `evening_intent: false`)
-    // and NEVER touches `deadline`.
-    await handleEditorSelectWhen(taskId, 'active', false);
-  }
-
-  async function handleEditorSelectDeadline(
-    taskId: string,
-    deadlineIso: string | null,
-  ): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const prevDeadline = task.deadline;
-    try {
-      // Clearing or setting deadline NEVER touches start_date / personal plan.
-      await engineClient.dispatch({
-        type: 'assign_deadline',
-        task_id: taskId,
-        deadline: deadlineIso,
-      });
-      undoStack.push({
-        label: 'deadline change',
-        inverseActions: [
-          {
-            type: 'assign_deadline',
-            task_id: taskId,
-            deadline: prevDeadline,
-          },
-        ],
-      });
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Deadline update failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorMoveTask(
-    taskId: string,
-    parent: TaskParent | null,
-    processing: ProcessingState,
-  ): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    if (isTargetContainerReadOnly(parent)) {
-      toast.show(VIEWER_LOCK_TOAST);
-      return;
-    }
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const prevParent = task.parent;
-    const prevProcessing = task.processing;
-    try {
-      await engineClient.dispatch({
-        type: 'move_task',
-        task_id: taskId,
-        parent,
-        processing,
-      });
-      undoStack.push({
-        label: 'move task',
-        inverseActions: [
-          {
-            type: 'move_task',
-            task_id: taskId,
-            parent: prevParent,
-            processing: prevProcessing,
-          },
-        ],
-      });
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorCreateProjectAndMove(
-    taskId: string,
-    projectTitle: string,
-  ): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const cleanTitle = projectTitle.trim();
-    if (!cleanTitle) return;
-    const projectId = crypto.randomUUID();
-    try {
-      await engineClient.dispatch({
-        type: 'create_project',
-        project_id: projectId,
-        title: cleanTitle,
-        notes: '',
-        area_id: null,
-        planning: 'active',
-        deadline: null,
-        tag_ids: [],
-      });
-      await handleEditorMoveTask(
-        taskId,
-        { project: { project_id: projectId, heading_id: null } },
-        'processed',
-      );
-      toast.show(`Created "${cleanTitle}" and moved task`);
-    } catch (err) {
-      toast.show(`Create & move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorToggleTag(taskId: string, tagId: string): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const prevTags = [...task.tag_ids];
-    const nextTags = prevTags.includes(tagId)
-      ? prevTags.filter((id) => id !== tagId)
-      : [...prevTags, tagId];
-    try {
-      await engineClient.dispatch({
-        type: 'set_item_tags',
-        target: { task: taskId },
-        tag_ids: nextTags,
-      });
-      undoStack.push({
-        label: 'tag change',
-        inverseActions: [
-          {
-            type: 'set_item_tags',
-            target: { task: taskId },
-            tag_ids: prevTags,
-          },
-        ],
-      });
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Tag update failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorCreateAndAttachTags(
-    taskId: string,
-    rawNames: readonly string[],
-  ): Promise<void> {
-    if (!engineClient || !engineReady || rawNames.length === 0 || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-
-    const cleanedNames: string[] = [];
-    for (const raw of rawNames) {
-      const clean = cleanTagName(raw);
-      if (clean && !cleanedNames.some((n) => n.toLowerCase() === clean.toLowerCase())) {
-        cleanedNames.push(clean);
-      }
-    }
-    if (cleanedNames.length === 0) return;
-
-    try {
-      const prevTags = [...task.tag_ids];
-      const nextTags = [...prevTags];
-      const createdByLower: Record<string, string> = {};
-
-      for (const clean of cleanedNames) {
-        const lower = clean.toLowerCase();
-        const existing = allTags.find((t) => cleanTagName(t.name).toLowerCase() === lower);
-        let tagId = existing?.id ?? createdByLower[lower];
-        if (!tagId) {
-          tagId = crypto.randomUUID();
-          await engineClient.dispatch({
-            type: 'upsert_tag',
-            tag_id: tagId,
-            name: clean,
-            parent_id: null,
-            shortcut_slot: null,
-          });
-          createdByLower[lower] = tagId;
-        }
-        if (!nextTags.includes(tagId)) {
-          nextTags.push(tagId);
-        }
-      }
-
-      if (nextTags.length !== prevTags.length) {
-        await engineClient.dispatch({
-          type: 'set_item_tags',
-          target: { task: taskId },
-          tag_ids: nextTags,
-        });
-        undoStack.push({
-          label: cleanedNames.map((n) => `#${n}`).join(', '),
-          inverseActions: [
-            {
-              type: 'set_item_tags',
-              target: { task: taskId },
-              tag_ids: prevTags,
-            },
-          ],
-        });
-      }
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Tag attach failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorCreateAndAttachTag(
-    taskId: string,
-    rawName: string,
-  ): Promise<void> {
-    await handleEditorCreateAndAttachTags(taskId, [rawName]);
-  }
-
-  async function handleEditorSetEffort(
-    taskId: string,
-    minutes: number | null,
-  ): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const prevMinutes = task.effort_minutes;
-    try {
-      await engineClient.dispatch({
-        type: 'set_effort',
-        task_id: taskId,
-        effort_minutes: minutes,
-      });
-      undoStack.push({
-        label: 'effort change',
-        inverseActions: [
-          {
-            type: 'set_effort',
-            task_id: taskId,
-            effort_minutes: prevMinutes,
-          },
-        ],
-      });
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Effort update failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorSetReminder(
-    taskId: string,
-    time: string | null,
-  ): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const existing = reminderByTask.get(taskId);
-    try {
-      if (!time) {
-        if (existing) {
-          await dispatchAction({
-            type: 'dismiss_reminder',
-            reminder_id: existing.id,
-          });
-        }
-      } else {
-        await dispatchAction({
-          type: 'upsert_reminder',
-          reminder_id: existing?.id ?? crypto.randomUUID(),
-          task_id: taskId,
-          time,
-          timezone: getLocalTimezone(),
-        });
-      }
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Reminder update failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorSaveRepeat(
-    taskId: string,
-    config: { cadence: RepeatCadencePreset; interval: number; mode: RepeatModeOption },
-  ): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const existingTemplate = resolveTaskRepeatTemplate(task);
-    try {
-      if (config.cadence === 'none') {
-        if (existingTemplate && existingTemplate.stopped_at === null) {
-          await dispatchAction({
-            type: 'stop_repeat_template',
-            template_id: existingTemplate.id,
-          });
-        }
-      } else {
-        const templateId =
-          existingTemplate && existingTemplate.stopped_at === null
-            ? existingTemplate.id
-            : crypto.randomUUID();
-        const activeReminder = reminderByTask.get(taskId);
-        await dispatchAction({
-          type: 'upsert_repeat_template',
-          template_id: templateId,
-          target_kind: 'task',
-          title: task.title,
-          notes: task.notes,
-          parent: task.parent,
-          mode: config.mode,
-          cadence: buildRepeatCadence(config.cadence, config.interval, todayIso),
-          deadline_offset_days: null,
-          reminder_time: activeReminder?.time ?? null,
-          end_date: null,
-        });
-        taskRepeatTemplateMap = { ...taskRepeatTemplateMap, [taskId]: templateId };
-      }
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Repeat update failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorPauseRepeat(taskId: string, paused: boolean): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const existingTemplate = resolveTaskRepeatTemplate(task);
-    if (!existingTemplate) return;
-    try {
-      await dispatchAction({
-        type: 'pause_repeat_template',
-        template_id: existingTemplate.id,
-        paused,
-      });
-      await refreshSnapshot();
-      toast.show(paused ? 'Repeat paused' : 'Repeat resumed');
-    } catch (err) {
-      toast.show(`Repeat pause failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorStopRepeat(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const existingTemplate = resolveTaskRepeatTemplate(task);
-    if (!existingTemplate) return;
-    try {
-      await dispatchAction({
-        type: 'stop_repeat_template',
-        template_id: existingTemplate.id,
-      });
-      await refreshSnapshot();
-      toast.show('Repeat stopped');
-    } catch (err) {
-      toast.show(`Repeat stop failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorDuplicate(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const plan = planByTask.get(taskId);
-    const copyId = crypto.randomUUID();
-    try {
-      await engineClient.dispatch({
-        type: 'create_task',
-        task_id: copyId,
-        title: `${task.title} (copy)`,
-        notes: task.notes,
-        processing: task.processing,
-        parent: task.parent,
-        deadline: task.deadline,
-        effort_minutes: task.effort_minutes,
-        assignee_id: task.assignee_id,
-        source_url: task.source_url,
-        tag_ids: [...task.tag_ids],
-      });
-      if (plan) {
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: getCurrentActorId(),
-          task_id: copyId,
-          planning: plan.planning,
-          evening_intent: plan.evening_intent,
-          today_order: 'unchanged',
-        });
-      }
-      await refreshSnapshot();
-      toast.show(`Duplicated "${task.title}"`);
-    } catch (err) {
-      toast.show(`Duplicate failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorConvertToProject(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const plan = planByTask.get(taskId);
-    const projectId = crypto.randomUUID();
-    const areaId =
-      task.parent && 'area' in task.parent
-        ? task.parent.area
-        : task.parent && 'project' in task.parent
-          ? (projectById[task.parent.project.project_id]?.area_id ?? null)
-          : null;
-    try {
-      await engineClient.dispatch({
-        type: 'create_project',
-        project_id: projectId,
-        title: task.title,
-        notes: task.notes,
-        area_id: areaId,
-        planning: plan?.planning ?? 'active',
-        deadline: task.deadline,
-        tag_ids: [...task.tag_ids],
-      });
-      await engineClient.dispatch({
-        type: 'trash_task',
-        task_id: taskId,
-      });
-      await refreshSnapshot();
-      viewRouter.openProject(projectId);
-      toast.show(`Converted "${task.title}" to Project`);
-    } catch (err) {
-      toast.show(`Convert failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorToggleCancel(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    const wasCanceled = task.lifecycle.status === 'canceled';
-    try {
-      const inverseActions: ExtendedDomainAction[] = [];
-      if (wasCanceled) {
-        await engineClient.dispatch({ type: 'reopen_task', task_id: taskId });
-        inverseActions.push({ type: 'cancel_task', task_id: taskId });
-        if (task.logged_at !== null) {
-          inverseActions.push({
-            type: 'log_completed',
-            task_ids: [taskId],
-            project_ids: [],
-          });
-        }
-      } else {
-        await engineClient.dispatch({ type: 'cancel_task', task_id: taskId });
-        if (logMode === 'immediate') {
-          await engineClient.dispatch({
-            type: 'log_completed',
-            task_ids: [taskId],
-            project_ids: [],
-          });
-          if (activeRoute.kind !== 'logbook') {
-            if (editingTaskId === taskId) {
-              cancelEditingTask();
-            }
-            if (selectionStore.isSelected(taskId)) {
-              selectionStore.toggle(taskId);
-            }
-          }
-        }
-        inverseActions.push({ type: 'reopen_task', task_id: taskId });
-      }
-      const undoEntry: UndoEntry = {
-        label: wasCanceled ? `reopen "${task.title}"` : `cancel "${task.title}"`,
-        inverseActions,
-      };
-      undoStack.push(undoEntry);
-      bumpUndo();
-      await refreshSnapshot();
-      toast.show(wasCanceled ? `Reopened "${task.title}"` : `Canceled "${task.title}"`, {
-        action: {
-          label: 'Undo',
-          onClick: () => {
-            void handleUndoEntry(undoEntry);
-          },
-        },
-      });
-    } catch (err) {
-      toast.show(`Update failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleEditorTrash(taskId: string): Promise<void> {
-    if (!engineClient || !engineReady || blockReadOnlyTask(taskId)) return;
-    const task = allTasks.find((t) => t.id === taskId);
-    if (!task) return;
-    try {
-      await engineClient.dispatch({ type: 'trash_task', task_id: taskId });
-      undoStack.push({
-        label: 'move to Trash',
-        inverseActions: [{ type: 'restore_task', task_id: taskId }],
-      });
-      await refreshSnapshot();
-      toast.show(`Moved "${task.title}" to Trash`);
-    } catch (err) {
-      toast.show(`Trash failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleTagManagerCreate(payload: {
-    name: string;
-    parentId: string | null;
-    shortcutSlot: number | null;
-  }): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const clean = cleanTagName(payload.name);
-    if (!clean) return;
-    try {
-      if (payload.shortcutSlot !== null) {
-        for (const existing of allTags) {
-          if (existing.shortcut_slot === payload.shortcutSlot) {
-            await engineClient.dispatch({
-              type: 'upsert_tag',
-              tag_id: existing.id,
-              name: cleanTagName(existing.name),
-              parent_id: existing.parent_id,
-              shortcut_slot: null,
-            });
-          }
-        }
-      }
-      await engineClient.dispatch({
-        type: 'upsert_tag',
-        tag_id: crypto.randomUUID(),
-        name: clean,
-        parent_id: payload.parentId,
-        shortcut_slot: payload.shortcutSlot,
-      });
-      await refreshSnapshot();
-      toast.show(`Added tag #${clean}`);
-    } catch (err) {
-      toast.show(`Create tag failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleTagManagerUpdate(payload: {
-    tagId: string;
-    name: string;
-    parentId: string | null;
-    shortcutSlot: number | null;
-  }): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const clean = cleanTagName(payload.name);
-    if (!clean) return;
-    try {
-      if (payload.shortcutSlot !== null) {
-        for (const existing of allTags) {
-          if (existing.id !== payload.tagId && existing.shortcut_slot === payload.shortcutSlot) {
-            await engineClient.dispatch({
-              type: 'upsert_tag',
-              tag_id: existing.id,
-              name: cleanTagName(existing.name),
-              parent_id: existing.parent_id,
-              shortcut_slot: null,
-            });
-          }
-        }
-      }
-      await engineClient.dispatch({
-        type: 'upsert_tag',
-        tag_id: payload.tagId,
-        name: clean,
-        parent_id: payload.parentId,
-        shortcut_slot: payload.shortcutSlot,
-      });
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Update tag failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleTagManagerDelete(tagId: string): Promise<void> {
-    if (!engineClient || !engineReady) return;
-    const targetTag = allTags.find((t) => t.id === tagId);
-    if (!targetTag) return;
-    try {
-      // Non-destructive delete: detach tag from all tasks/projects/areas and reparent children.
-      for (const task of allTasks) {
-        if (task.tag_ids.includes(tagId)) {
-          await engineClient.dispatch({
-            type: 'set_item_tags',
-            target: { task: task.id },
-            tag_ids: task.tag_ids.filter((id) => id !== tagId),
-          });
-        }
-      }
-      for (const proj of allProjects) {
-        if (proj.tag_ids.includes(tagId)) {
-          await engineClient.dispatch({
-            type: 'set_item_tags',
-            target: { project: proj.id },
-            tag_ids: proj.tag_ids.filter((id) => id !== tagId),
-          });
-        }
-      }
-      for (const area of allAreas) {
-        if (area.tag_ids.includes(tagId)) {
-          await engineClient.dispatch({
-            type: 'set_item_tags',
-            target: { area: area.id },
-            tag_ids: area.tag_ids.filter((id) => id !== tagId),
-          });
-        }
-      }
-      for (const child of allTags) {
-        if (child.parent_id === tagId) {
-          await engineClient.dispatch({
-            type: 'upsert_tag',
-            tag_id: child.id,
-            name: cleanTagName(child.name),
-            parent_id: targetTag.parent_id,
-            shortcut_slot: child.shortcut_slot,
-          });
-        }
-      }
-      const exported = JSON.parse(await engineClient.exportJson()) as Snapshot;
-      exported.tags = exported.tags.filter((raw) => raw.id !== tagId);
-      await engineClient.importJson(JSON.stringify(exported));
-      await refreshSnapshot();
-      toast.show(`Deleted #${cleanTagName(targetTag.name)} (tasks preserved)`);
-    } catch (err) {
-      toast.show(`Delete tag failed: ${formatError(err)}`);
-    }
   }
 
   const visibleTaskIds = $derived.by(() => {
@@ -2760,437 +1030,6 @@
     event.stopPropagation();
     keyboardController.selectRow(taskId, event);
     editingTaskId = null;
-  }
-
-  async function handleBatchWhen(planning: PlanningBucket, evening: boolean): Promise<void> {
-    const ctx = getBatchContext();
-    if (!ctx || !selectionStore.hasSelection) return;
-    try {
-      const result = await executeBatchWhen(ctx, selectionStore.ids, planning, evening);
-      if (result.affectedCount === 0) return;
-      bumpUndo();
-      await refreshSnapshot();
-      toast.show(`Scheduled ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`);
-    } catch (err) {
-      toast.show(`Schedule failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleBatchClearWhen(): Promise<void> {
-    await handleBatchWhen('active', false);
-  }
-
-  async function handleBatchEvening(): Promise<void> {
-    const ctx = getBatchContext();
-    if (!ctx || !selectionStore.hasSelection) return;
-    try {
-      const result = await executeBatchEvening(ctx, selectionStore.ids, todayIso);
-      if (result.affectedCount === 0) return;
-      bumpUndo();
-      await refreshSnapshot();
-      const dest = result.movedToEvening ? 'This Evening' : 'Daytime';
-      toast.show(
-        `Moved ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'} to ${dest}`,
-      );
-    } catch (err) {
-      toast.show(`Evening move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleBatchMove(
-    parent: TaskParent | null,
-    processing: ProcessingState,
-  ): Promise<void> {
-    const ctx = getBatchContext();
-    if (!ctx || !selectionStore.hasSelection) return;
-    if (isTargetContainerReadOnly(parent)) {
-      toast.show(VIEWER_LOCK_TOAST);
-      return;
-    }
-    const editableIds = filterEditableTaskIds(selectionStore.ids);
-    if (editableIds.length === 0) return;
-    try {
-      const result = await executeBatchMove(ctx, editableIds, parent, processing);
-      if (result.affectedCount === 0) return;
-      bumpUndo();
-      await refreshSnapshot();
-      toast.show(`Moved ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`);
-    } catch (err) {
-      toast.show(`Move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleBatchCreateProjectAndMove(projectTitle: string): Promise<void> {
-    if (!engineClient || !engineReady || !selectionStore.hasSelection) return;
-    const editableIds = filterEditableTaskIds(selectionStore.ids);
-    if (editableIds.length === 0) return;
-    const cleanTitle = projectTitle.trim();
-    if (!cleanTitle) return;
-    const projectId = crypto.randomUUID();
-    try {
-      await engineClient.dispatch({
-        type: 'create_project',
-        project_id: projectId,
-        title: cleanTitle,
-        notes: '',
-        area_id: null,
-        planning: 'active',
-        deadline: null,
-        tag_ids: [],
-      });
-      await handleBatchMove(
-        { project: { project_id: projectId, heading_id: null } },
-        'processed',
-      );
-    } catch (err) {
-      toast.show(`Create & move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleBatchDone(): Promise<void> {
-    const ctx = getBatchContext();
-    if (!ctx || !selectionStore.hasSelection) return;
-    const editableIds = filterEditableTaskIds(selectionStore.ids);
-    if (editableIds.length === 0) return;
-    try {
-      const result = await executeBatchComplete(ctx, editableIds, logMode);
-      if (result.affectedCount === 0) return;
-      const undoEntry = undoStack.peek();
-      if (result.completed && logMode === 'immediate') {
-        selectionStore.clear();
-      }
-      bumpUndo();
-      await refreshSnapshot();
-      const verb = result.completed ? 'Completed' : 'Reopened';
-      toast.show(
-        `${verb} ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`,
-        undoEntry
-          ? {
-              action: {
-                label: 'Undo',
-                onClick: () => {
-                  void handleUndoEntry(undoEntry);
-                },
-              },
-            }
-          : undefined,
-      );
-    } catch (err) {
-      toast.show(`Update failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleBatchDuplicate(): Promise<void> {
-    const ctx = getBatchContext();
-    if (!ctx || !selectionStore.hasSelection) return;
-    const editableIds = filterEditableTaskIds(selectionStore.ids);
-    if (editableIds.length === 0) return;
-    try {
-      const result = await executeBatchDuplicate(ctx, editableIds);
-      if (result.affectedCount === 0) return;
-      bumpUndo();
-      await refreshSnapshot();
-      toast.show(`Duplicated ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'}`);
-    } catch (err) {
-      toast.show(`Duplicate failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleBatchTrash(): Promise<void> {
-    const ctx = getBatchContext();
-    if (!ctx || !selectionStore.hasSelection) return;
-    const editableIds = filterEditableTaskIds(selectionStore.ids);
-    if (editableIds.length === 0) return;
-    try {
-      const result = await executeBatchTrash(ctx, editableIds);
-      if (result.affectedCount === 0) return;
-      selectionStore.clear();
-      bumpUndo();
-      await refreshSnapshot();
-      toast.show(`Moved ${result.affectedCount} ${result.affectedCount === 1 ? 'item' : 'items'} to Trash`);
-    } catch (err) {
-      toast.show(`Trash failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleReorderRow(payload: RowReorderPayload): Promise<void> {
-    if (!engineClient || !engineReady || payload.draggedIds.length === 0) return;
-    // Block reordering inside read-only shared Projects/Areas while still allowing personal Today reorder.
-    if (
-      (activeRoute.kind === 'project' || activeRoute.kind === 'area') &&
-      blockReadOnlyRoute()
-    ) {
-      return;
-    }
-    const targetTask = allTasks.find((t) => t.id === payload.targetTaskId);
-    if (!targetTask) return;
-
-    // Disallow dropping non-carried-over tasks (Today, This Evening, or mixed batches) into Carried over.
-    if (
-      payload.targetZone === 'carried_over' &&
-      !payload.draggedIds.every((id) => isDaytimeCarriedOverTask(id))
-    ) {
-      return;
-    }
-
-    let effectiveDraggedIds = payload.draggedIds;
-    if (payload.targetZone === 'daytime') {
-      const hasCarriedOver = payload.draggedIds.some((id) => isDaytimeCarriedOverTask(id));
-      if (hasCarriedOver) {
-        const editableIds = filterEditableTaskIds(payload.draggedIds);
-        if (editableIds.length === 0) return;
-        effectiveDraggedIds = editableIds;
-      }
-    }
-
-    const inverseActions: ExtendedDomainAction[] = [];
-    let rescheduledToTodayCount = 0;
-
-    try {
-      // Cross-zone move in Today (Carried over -> Today, Daytime <-> This Evening) when dropping onto a row.
-      // Within Carried over (`targetZone === 'carried_over'`), preserve scheduled dates and only update order.
-      if (payload.targetZone === 'daytime' || payload.targetZone === 'evening') {
-        const wantEvening = payload.targetZone === 'evening';
-        for (const id of effectiveDraggedIds) {
-          const task = allTasks.find((t) => t.id === id);
-          if (!task) continue;
-          const prevPlan = planByTask.get(id);
-          const wasEvening = Boolean(prevPlan?.evening_intent);
-          const wasCarriedOver =
-            !wasEvening && computeTaskOverdueState(task, prevPlan, todayIso).carriedOver !== null;
-          if (task.processing === 'inbox') {
-            await engineClient.dispatch({
-              type: 'move_task',
-              task_id: id,
-              parent: task.parent,
-              processing: 'processed',
-            });
-            inverseActions.push({
-              type: 'move_task',
-              task_id: id,
-              parent: task.parent,
-              processing: 'inbox',
-            });
-          }
-          if (wasEvening !== wantEvening || (!wantEvening && wasCarriedOver)) {
-            await engineClient.dispatch({
-              type: 'assign_personal_plan',
-              user_id: getCurrentActorId(),
-              task_id: id,
-              planning: { scheduled: todayIso },
-              evening_intent: wantEvening,
-              today_order: 'unchanged',
-            });
-            inverseActions.push({
-              type: 'assign_personal_plan',
-              user_id: getCurrentActorId(),
-              task_id: id,
-              planning: prevPlan?.planning ?? 'active',
-              evening_intent: prevPlan?.evening_intent ?? false,
-              today_order: 'unchanged',
-            });
-            if (!wantEvening && wasCarriedOver) {
-              rescheduledToTodayCount += 1;
-            }
-          }
-        }
-      }
-
-      // Cross-heading move inside a Project when dropping onto a row under a different heading
-      if (
-        activeRoute.kind === 'project' &&
-        targetTask.parent &&
-        'project' in targetTask.parent
-      ) {
-        const targetHeadingId = targetTask.parent.project.heading_id;
-        for (const id of effectiveDraggedIds) {
-          const task = allTasks.find((t) => t.id === id);
-          if (!task) continue;
-          const prevHeadingId =
-            task.parent && 'project' in task.parent ? task.parent.project.heading_id : null;
-          if (prevHeadingId !== targetHeadingId) {
-            await engineClient.dispatch({
-              type: 'move_task',
-              task_id: id,
-              parent: { project: { project_id: activeRoute.id, heading_id: targetHeadingId } },
-              processing: 'processed',
-            });
-            inverseActions.push({
-              type: 'move_task',
-              task_id: id,
-              parent: task.parent,
-              processing: task.processing,
-            });
-          }
-        }
-      }
-
-      const orderContext = resolveOrderContextForRoute(activeRoute, activeUserId, targetTask);
-      if (orderContext) {
-        const existingPositions = buildOrderMapForContext(allOrderEntries, orderContext);
-        const updates = computeReorderPositions({
-          orderedIds: payload.orderedIds,
-          draggedIds: effectiveDraggedIds,
-          targetTaskId: payload.targetTaskId,
-          edge: payload.edge,
-          existingPositions,
-        });
-        for (const upd of updates) {
-          await engineClient.dispatch({
-            type: 'reorder_item',
-            context: orderContext,
-            item_id: upd.taskId,
-            position: upd.position,
-          });
-        }
-        const inversePositions = computeReorderInversePositions({
-          orderedIds: payload.orderedIds,
-          updates,
-        });
-        for (const inv of inversePositions) {
-          inverseActions.push({
-            type: 'reorder_item',
-            context: orderContext,
-            item_id: inv.taskId,
-            position: inv.position,
-          });
-        }
-      }
-
-      if (inverseActions.length > 0) {
-        const undoLabel =
-          rescheduledToTodayCount > 0
-            ? `reschedule ${rescheduledToTodayCount === 1 ? '1 task' : `${rescheduledToTodayCount} tasks`} to Today`
-            : effectiveDraggedIds.length > 1
-              ? `reorder ${effectiveDraggedIds.length} items`
-              : 'reorder task';
-        undoStack.push({
-          label: undoLabel,
-          inverseActions: inverseActions.reverse(),
-        });
-        bumpUndo();
-      }
-      await refreshSnapshot();
-      if (rescheduledToTodayCount > 0) {
-        toast.show(
-          `Rescheduled ${rescheduledToTodayCount === 1 ? '1 task' : `${rescheduledToTodayCount} tasks`} to Today`,
-        );
-      }
-    } catch (err) {
-      toast.show(`Reorder failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleDropHeading(payload: HeadingDropPayload): Promise<void> {
-    const ctx = getBatchContext();
-    if (!ctx || activeRoute.kind !== 'project' || payload.draggedIds.length === 0) return;
-    if (blockReadOnlyRoute()) return;
-    const editableIds = filterEditableTaskIds(payload.draggedIds);
-    if (editableIds.length === 0) return;
-    try {
-      const result = await executeBatchMove(
-        ctx,
-        editableIds,
-        { project: { project_id: activeRoute.id, heading_id: payload.headingId } },
-        'processed',
-      );
-      if (result.affectedCount === 0) return;
-      bumpUndo();
-      await refreshSnapshot();
-      const heading = allHeadings.find((h) => h.id === payload.headingId);
-      toast.show(
-        heading
-          ? `Moved ${result.affectedCount === 1 ? 'item' : `${result.affectedCount} items`} to "${heading.title}"`
-          : `Moved ${result.affectedCount} items`,
-      );
-    } catch (err) {
-      toast.show(`Heading move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleSidebarDrop(
-    target: SidebarDropTarget,
-    taskIds: string[],
-  ): Promise<void> {
-    const ctx = getBatchContext();
-    const resolvedIds = taskIds.length > 0 ? taskIds : [...getActiveDragIds()];
-    if (!ctx || !engineClient || resolvedIds.length === 0) return;
-
-    try {
-      if (target.kind === 'trash') {
-        const editableIds = filterEditableTaskIds(resolvedIds);
-        if (editableIds.length === 0) return;
-        await executeBatchTrash(ctx, editableIds);
-      } else if (target.kind === 'logbook') {
-        const editableIds = filterEditableTaskIds(resolvedIds);
-        if (editableIds.length === 0) return;
-        const logbookIds: string[] = [];
-        for (const taskId of editableIds) {
-          const task = allTasks.find((t) => t.id === taskId);
-          if (!task) continue;
-          if (task.lifecycle.status === 'open') {
-            await engineClient.dispatch({
-              type: 'complete_task',
-              task_id: taskId,
-              completed_by: getCurrentActorId(),
-            });
-          }
-          logbookIds.push(taskId);
-        }
-        if (logbookIds.length > 0) {
-          await engineClient.dispatch({
-            type: 'log_completed',
-            task_ids: logbookIds,
-            project_ids: [],
-          });
-        }
-      } else if (target.kind === 'inbox') {
-        const editableIds = filterEditableTaskIds(resolvedIds);
-        if (editableIds.length === 0) return;
-        await executeBatchMove(ctx, editableIds, null, 'inbox');
-      } else if (target.kind === 'today') {
-        await executeBatchWhen(ctx, resolvedIds, { scheduled: todayIso }, false);
-      } else if (target.kind === 'upcoming') {
-        await executeBatchWhen(ctx, resolvedIds, { scheduled: offsetIsoDate(todayIso, 1) }, false);
-      } else if (target.kind === 'anytime') {
-        await executeBatchWhen(ctx, resolvedIds, 'active', false);
-      } else if (target.kind === 'someday') {
-        await executeBatchWhen(ctx, resolvedIds, 'someday', false);
-      } else if (target.kind === 'area') {
-        const targetParent: TaskParent = { area: target.id };
-        if (isTargetContainerReadOnly(targetParent)) {
-          toast.show(VIEWER_LOCK_TOAST);
-          return;
-        }
-        const editableIds = filterEditableTaskIds(resolvedIds);
-        if (editableIds.length === 0) return;
-        await executeBatchMove(ctx, editableIds, targetParent, 'processed');
-      } else if (target.kind === 'project') {
-        const targetParent: TaskParent = { project: { project_id: target.id, heading_id: null } };
-        if (isTargetContainerReadOnly(targetParent)) {
-          toast.show(VIEWER_LOCK_TOAST);
-          return;
-        }
-        const editableIds = filterEditableTaskIds(resolvedIds);
-        if (editableIds.length === 0) return;
-        await executeBatchMove(ctx, editableIds, targetParent, 'processed');
-      }
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Move failed: ${formatError(err)}`);
-    }
-  }
-
-  async function handleDropOnDate(dateIso: string, taskIds: string[]): Promise<void> {
-    const ctx = getBatchContext();
-    const resolvedIds = taskIds.length > 0 ? taskIds : [...getActiveDragIds()];
-    if (!ctx || resolvedIds.length === 0) return;
-    try {
-      await executeBatchWhen(ctx, resolvedIds, { scheduled: dateIso }, false);
-      await refreshSnapshot();
-    } catch (err) {
-      toast.show(`Schedule failed: ${formatError(err)}`);
-    }
   }
 
   function invokeTauriCommand<T = unknown>(
@@ -3374,14 +1213,7 @@
         toggleFocusMode();
         break;
       case 'log-completed': {
-        const unlogged = activeAllTasks
-          .filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
-          .map((t) => t.id);
-        if (unlogged.length > 0) {
-          void handleLogCompleted(unlogged);
-        } else {
-          toast.show('No completed items to log');
-        }
+        void mutations.logCompletedSweep(true);
         break;
       }
       case 'switch-theme':
@@ -3409,24 +1241,11 @@
     modals.toggleAnchoredModal('tags-surface', trigger);
   }
 
-  async function handleCreateTag(event: SubmitEvent): Promise<void> {
+  function handleCreateTag(event: SubmitEvent): void {
     event.preventDefault();
-    const clean = cleanTagName(newTagName);
-    if (!clean || !engineClient || !engineReady) return;
-    try {
-      await engineClient.dispatch({
-        type: 'upsert_tag',
-        tag_id: crypto.randomUUID(),
-        name: clean,
-        parent_id: null,
-        shortcut_slot: null,
-      });
+    void mutations.handleTagManagerCreate({ name: newTagName, parentId: null, shortcutSlot: null }, () => {
       newTagName = '';
-      await refreshSnapshot();
-      toast.show(`Added tag #${clean}`);
-    } catch (err) {
-      toast.show(`Create tag failed: ${formatError(err)}`);
-    }
+    });
   }
 
   function openAuthFromEntry(tab: 'signin' | 'signup' = 'signin'): void {
@@ -3543,19 +1362,6 @@
     };
   });
 
-  type DeepLinkAddEventPayload = {
-    action: 'add';
-    title: string;
-    notes?: string;
-    when?: string;
-    deadline?: string;
-    tags?: readonly string[];
-    list?: string;
-    checklist?: readonly string[];
-    source_url?: string;
-    requires_confirmation?: boolean;
-  };
-
   type DeepLinkEventPayload =
     | DeepLinkAddEventPayload
     | {
@@ -3568,179 +1374,6 @@
       };
 
   const queuedDeepLinksBeforeReady: DeepLinkEventPayload[] = [];
-
-  function resolveDeepLinkParent(listName?: string): TaskParent | null {
-    const trimmed = listName?.trim();
-    if (!trimmed || trimmed.toLowerCase() === 'inbox') return null;
-    const lower = trimmed.toLowerCase();
-    const matchedProject = allProjects.find(
-      (p) => !p.trashed_at && p.title.trim().toLowerCase() === lower,
-    );
-    if (matchedProject) {
-      return { project: { project_id: matchedProject.id, heading_id: null } };
-    }
-    const matchedArea = allAreas.find((a) => a.name.trim().toLowerCase() === lower);
-    if (matchedArea) {
-      return { area: matchedArea.id };
-    }
-    return null;
-  }
-
-  function resolveDeepLinkWhen(rawWhen?: string): {
-    planning: PlanningBucket | null;
-    eveningIntent: boolean;
-  } {
-    const normalized = rawWhen?.trim().toLowerCase() ?? '';
-    if (!normalized) return { planning: null, eveningIntent: false };
-    if (normalized === 'today') {
-      return { planning: { scheduled: todayIso }, eveningIntent: false };
-    }
-    if (normalized === 'evening' || normalized === 'this evening' || normalized === 'tonight') {
-      return { planning: { scheduled: todayIso }, eveningIntent: true };
-    }
-    if (normalized === 'tomorrow') {
-      return { planning: { scheduled: offsetIsoDate(todayIso, 1) }, eveningIntent: false };
-    }
-    if (normalized === 'anytime') {
-      return { planning: 'active', eveningIntent: false };
-    }
-    if (normalized === 'someday') {
-      return { planning: 'someday', eveningIntent: false };
-    }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(normalized)) {
-      return { planning: { scheduled: normalized }, eveningIntent: false };
-    }
-    return { planning: null, eveningIntent: false };
-  }
-
-  async function resolveDeepLinkTagIds(rawTags?: readonly string[]): Promise<string[]> {
-    if (!engineClient || !rawTags || rawTags.length === 0) return [];
-    const tagIds: string[] = [];
-    const createdByLower: Record<string, string> = {};
-
-    for (const raw of rawTags) {
-      const clean = cleanTagName(raw);
-      if (!clean) continue;
-      const lower = clean.toLowerCase();
-      const existing = allTags.find((t) => cleanTagName(t.name).toLowerCase() === lower);
-      let tagId = existing?.id ?? createdByLower[lower];
-      if (!tagId) {
-        tagId = crypto.randomUUID();
-        await engineClient.dispatch({
-          type: 'upsert_tag',
-          tag_id: tagId,
-          name: clean,
-          parent_id: null,
-          shortcut_slot: null,
-        });
-        createdByLower[lower] = tagId;
-      }
-      if (!tagIds.includes(tagId)) {
-        tagIds.push(tagId);
-      }
-    }
-    return tagIds;
-  }
-
-  async function createTaskFromDeepLink(payload: DeepLinkAddEventPayload): Promise<void> {
-    if (!engineClient || !engineReady || captureBusy) return;
-    const title = payload.title.trim();
-    if (!title) return;
-
-    captureBusy = true;
-    try {
-      const taskId = crypto.randomUUID();
-      let { planning, eveningIntent } = resolveDeepLinkWhen(payload.when);
-
-      if (planning === null && payload.when?.trim()) {
-        const parsedWhen = await engineClient.parseQuickEntry(payload.when.trim(), todayIso);
-        planning = parsedWhen.planning;
-        eveningIntent = parsedWhen.evening_intent;
-      }
-
-      if (planning === null && capturePreset !== 'inbox') {
-        if (capturePreset === 'today') {
-          planning = { scheduled: todayIso };
-        } else if (capturePreset === 'evening') {
-          planning = { scheduled: todayIso };
-          eveningIntent = true;
-        } else if (capturePreset === 'someday') {
-          planning = 'someday';
-        }
-      }
-
-      const route = viewRouter.current;
-      const listParent = resolveDeepLinkParent(payload.list);
-      const fallbackRouteParent: TaskParent | null =
-        route.kind === 'project'
-          ? { project: { project_id: route.id, heading_id: null } }
-          : route.kind === 'area'
-            ? { area: route.id }
-            : null;
-      const parent = payload.list?.trim() ? listParent : fallbackRouteParent;
-
-      if (isTargetContainerReadOnly(parent)) {
-        toast.show(VIEWER_LOCK_TOAST);
-        return;
-      }
-
-      const processing: ProcessingState =
-        parent !== null || planning !== null ? 'processed' : 'inbox';
-      const tagIds = await resolveDeepLinkTagIds(payload.tags);
-
-      await engineClient.dispatch({
-        type: 'create_task',
-        task_id: taskId,
-        title,
-        notes: payload.notes ?? '',
-        processing,
-        parent,
-        deadline: payload.deadline ?? null,
-        effort_minutes: null,
-        assignee_id: null,
-        source_url: payload.source_url ?? null,
-        tag_ids: tagIds,
-      });
-
-      if (planning !== null) {
-        await engineClient.dispatch({
-          type: 'assign_personal_plan',
-          user_id: getCurrentActorId(),
-          task_id: taskId,
-          planning,
-          evening_intent: eveningIntent,
-          today_order: 'unchanged',
-        });
-      }
-
-      if (payload.checklist && payload.checklist.length > 0) {
-        for (const stepText of payload.checklist) {
-          const trimmedStep = stepText.trim();
-          if (!trimmedStep) continue;
-          await engineClient.dispatch({
-            type: 'upsert_checklist_item',
-            item_id: crypto.randomUUID(),
-            task_id: taskId,
-            text: trimmedStep,
-            completed: false,
-          } as unknown as DomainAction);
-        }
-      }
-
-      capturePreset = 'inbox';
-      if (processing === 'inbox' && viewRouter.current.kind !== 'inbox') {
-        viewRouter.navigate('inbox');
-      }
-      await refreshSnapshot();
-      toast.show(`Captured "${title}"`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      workspace.setEngineError(msg);
-      toast.show(`Save failed: ${msg}`);
-    } finally {
-      captureBusy = false;
-    }
-  }
 
   async function handleDeepLinkAction(payload: DeepLinkEventPayload): Promise<void> {
     if (!payload || typeof payload !== 'object') return;
@@ -3778,11 +1411,11 @@
       const title = payload.title?.trim() ?? '';
       if (!title) return;
       if (payload.requires_confirmation === false) {
-        await createTaskFromDeepLink(payload);
+        await mutations.createTaskFromDeepLink(payload);
       } else {
-        const listParent = resolveDeepLinkParent(payload.list);
+        const listParent = mutations.resolveDeepLinkParent(payload.list);
         let defaultDest: QuickEntryDefaultDest = 'inbox';
-        if (listParent && !isTargetContainerReadOnly(listParent)) {
+        if (listParent && !mutations.isTargetContainerReadOnly(listParent)) {
           if ('project' in listParent) {
             defaultDest = { projectId: listParent.project.project_id };
           } else if ('area' in listParent) {
@@ -3826,7 +1459,7 @@
     const taskId = focusedRow?.getAttribute('data-task-id');
     const task = taskId ? allTasks.find((t) => t.id === taskId) : undefined;
     return canTriggerNewBelowSelection(focusedRow, {
-      isReadOnly: activeRouteReadOnly || (taskId ? isTaskReadOnly(taskId) : false),
+      isReadOnly: mutations.activeRouteReadOnly || (taskId ? mutations.isTaskReadOnly(taskId) : false),
       isTrashed: activeRoute.kind === 'trash' || activeRoute.kind === 'logbook' || Boolean(task?.trashed_at),
     });
   }
@@ -3835,7 +1468,7 @@
     const focusedTaskId = document.activeElement?.getAttribute('data-task-id');
     const task = focusedTaskId ? allTasks.find((t) => t.id === focusedTaskId) : undefined;
     if (
-      activeRoute.kind === 'project' && !activeRouteReadOnly && task?.parent &&
+      activeRoute.kind === 'project' && !mutations.activeRouteReadOnly && task?.parent &&
       'project' in task.parent && task.parent.project.project_id === activeRoute.id
     ) {
       const headingId = task.parent.project.heading_id;
@@ -3856,7 +1489,7 @@
     if (!matched) return;
     const activeId = editingTaskId ?? primarySelectedTask?.id ?? null;
     if (activeId) {
-      void handleEditorToggleTag(activeId, matched.id);
+      void mutations.handleEditorToggleTag(activeId, matched.id);
     } else {
       modals.closeAll();
       viewRouter.openTag(cleanTagName(matched.name));
@@ -3888,36 +1521,31 @@
       toggleTheme: toggleThemeMode,
       toggleQuickFind,
       toggleSchedule,
-      logCompletedSweep: () => {
-        const unlogged = activeAllTasks
-          .filter((t) => !t.trashed_at && !t.logged_at && t.lifecycle.status !== 'open')
-          .map((t) => t.id);
-        if (unlogged.length > 0) void handleLogCompleted(unlogged);
-      },
+      logCompletedSweep: () => void mutations.logCompletedSweep(),
       openShortcutsHub,
       openPreferences: openPreferencesView,
       closeShortcutsHub: () => modals.closeModal('shortcuts-hub'),
       closeTagManager: () => modals.closeModal('tag-manager'),
-      undo: handleUndo,
+      undo: mutations.handleUndo,
       activateTagSlot: activateTagShortcut,
       selectBuiltIn,
       newTask: () => openQuickEntryModal(null),
       canCreateBelowSelection,
       newBelowSelection: openQuickEntryBelowSelection,
       newProject: () => void openSidebarCreator('project'),
-      newHeading: requestProjectAddHeading,
+      newHeading: mutations.requestProjectAddHeading,
       editTask: (id) => { editingTaskId = id; },
       openTagManager,
-      scheduleTask: handleEditorSelectWhen,
-      scheduleBatch: handleBatchWhen,
-      moveTaskToEvening: handleMoveToEvening,
-      moveBatchToEvening: handleBatchEvening,
-      completeTask: handleToggleComplete,
-      completeBatch: handleBatchDone,
-      cancelTask: handleEditorToggleCancel,
-      duplicateTask: handleEditorDuplicate,
-      duplicateBatch: handleBatchDuplicate,
-      reorder: handleReorderRow,
+      scheduleTask: mutations.handleEditorSelectWhen,
+      scheduleBatch: mutations.handleBatchWhen,
+      moveTaskToEvening: mutations.handleMoveToEvening,
+      moveBatchToEvening: mutations.handleBatchEvening,
+      completeTask: mutations.handleToggleComplete,
+      completeBatch: mutations.handleBatchDone,
+      cancelTask: mutations.handleEditorToggleCancel,
+      duplicateTask: mutations.handleEditorDuplicate,
+      duplicateBatch: mutations.handleBatchDuplicate,
+      reorder: mutations.handleReorderRow,
       showParentList: handleDesktopShowParentList,
       openQuickFindWithSeed,
     },
@@ -4209,27 +1837,27 @@
       editingNotice={syncRuntime.presence.formatEditingNotice('task', capturedTaskId, presenceUserId)}
       onBeginEditing={(id, field) => syncRuntime.presence.beginEditing('task', id, field)}
       onEndEditing={(id) => syncRuntime.presence.endEditing('task', id)}
-      onSelectAssignee={handleEditorSelectAssignee}
-      onSaveContent={handleSaveTaskContent}
-      onToggleComplete={handleToggleComplete}
-      onSelectWhen={handleEditorSelectWhen}
-      onClearWhen={handleEditorClearWhen}
-      onSelectDeadline={handleEditorSelectDeadline}
-      onMoveTask={handleEditorMoveTask}
-      onCreateProjectAndMove={handleEditorCreateProjectAndMove}
-      onToggleTag={handleEditorToggleTag}
-      onCreateAndAttachTag={handleEditorCreateAndAttachTag}
-      onCreateAndAttachTags={handleEditorCreateAndAttachTags}
-      onSetEffort={handleEditorSetEffort}
-      onSetReminder={handleEditorSetReminder}
-      onSaveRepeat={handleEditorSaveRepeat}
-      onPauseRepeat={handleEditorPauseRepeat}
-      onStopRepeat={handleEditorStopRepeat}
-      onDuplicate={handleEditorDuplicate}
-      onConvertToProject={handleEditorConvertToProject}
-      onToggleCancel={handleEditorToggleCancel}
-      onTrash={handleEditorTrash}
-      onUndo={handleUndo}
+      onSelectAssignee={mutations.handleEditorSelectAssignee}
+      onSaveContent={mutations.handleSaveTaskContent}
+      onToggleComplete={mutations.handleToggleComplete}
+      onSelectWhen={selectTaskWhen}
+      onClearWhen={mutations.handleEditorClearWhen}
+      onSelectDeadline={mutations.handleEditorSelectDeadline}
+      onMoveTask={moveTask}
+      onCreateProjectAndMove={mutations.handleEditorCreateProjectAndMove}
+      onToggleTag={mutations.handleEditorToggleTag}
+      onCreateAndAttachTag={mutations.handleEditorCreateAndAttachTag}
+      onCreateAndAttachTags={mutations.handleEditorCreateAndAttachTags}
+      onSetEffort={mutations.handleEditorSetEffort}
+      onSetReminder={mutations.handleEditorSetReminder}
+      onSaveRepeat={mutations.handleEditorSaveRepeat}
+      onPauseRepeat={mutations.handleEditorPauseRepeat}
+      onStopRepeat={mutations.handleEditorStopRepeat}
+      onDuplicate={mutations.handleEditorDuplicate}
+      onConvertToProject={mutations.handleEditorConvertToProject}
+      onToggleCancel={mutations.handleEditorToggleCancel}
+      onTrash={mutations.handleEditorTrash}
+      onUndo={mutations.handleUndo}
       onClose={() => {
         if (editingTaskId === ctx.task.id) {
           cancelEditingTask();
@@ -4266,11 +1894,11 @@
         selectionStore.selectOnly(id);
         editingTaskId = id;
       }}
-      onToggleComplete={(id) => void handleToggleComplete(id)}
-      onMoveToEvening={handleMoveToEvening}
-      onMoveToDaytime={handleMoveToDaytime}
-      onScheduleInboxTask={handleInboxSchedule}
-      onRestoreTask={handleRestoreTask}
+      onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
+      onMoveToEvening={mutations.handleMoveToEvening}
+      onMoveToDaytime={mutations.handleMoveToDaytime}
+      onScheduleInboxTask={mutations.handleInboxSchedule}
+      onRestoreTask={mutations.handleRestoreTask}
       onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
       onOpenProject={(id) => navigateTo({ kind: 'project', id })}
       onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4306,24 +1934,24 @@
       editingNotice={syncRuntime.presence.formatEditingNotice('task', capturedTaskId, presenceUserId)}
       onBeginEditing={(id, field) => syncRuntime.presence.beginEditing('task', id, field)}
       onEndEditing={(id) => syncRuntime.presence.endEditing('task', id)}
-      onSaveContent={handleSaveTaskContent}
-      onToggleComplete={handleToggleComplete}
-      onSelectWhen={handleEditorSelectWhen}
-      onClearWhen={handleEditorClearWhen}
-      onSelectDeadline={handleEditorSelectDeadline}
-      onMoveTask={handleEditorMoveTask}
-      onCreateProjectAndMove={handleEditorCreateProjectAndMove}
-      onToggleTag={handleEditorToggleTag}
-      onCreateAndAttachTag={handleEditorCreateAndAttachTag}
-      onSetEffort={handleEditorSetEffort}
-      onSetReminder={handleEditorSetReminder}
-      onSaveRepeat={handleEditorSaveRepeat}
-      onPauseRepeat={handleEditorPauseRepeat}
-      onStopRepeat={handleEditorStopRepeat}
-      onDuplicate={handleEditorDuplicate}
-      onConvertToProject={handleEditorConvertToProject}
-      onToggleCancel={handleEditorToggleCancel}
-      onTrash={handleEditorTrash}
+      onSaveContent={mutations.handleSaveTaskContent}
+      onToggleComplete={mutations.handleToggleComplete}
+      onSelectWhen={selectTaskWhen}
+      onClearWhen={mutations.handleEditorClearWhen}
+      onSelectDeadline={mutations.handleEditorSelectDeadline}
+      onMoveTask={moveTask}
+      onCreateProjectAndMove={mutations.handleEditorCreateProjectAndMove}
+      onToggleTag={mutations.handleEditorToggleTag}
+      onCreateAndAttachTag={mutations.handleEditorCreateAndAttachTag}
+      onSetEffort={mutations.handleEditorSetEffort}
+      onSetReminder={mutations.handleEditorSetReminder}
+      onSaveRepeat={mutations.handleEditorSaveRepeat}
+      onPauseRepeat={mutations.handleEditorPauseRepeat}
+      onStopRepeat={mutations.handleEditorStopRepeat}
+      onDuplicate={mutations.handleEditorDuplicate}
+      onConvertToProject={mutations.handleEditorConvertToProject}
+      onToggleCancel={mutations.handleEditorToggleCancel}
+      onTrash={mutations.handleEditorTrash}
       onClose={cancelEditingTask}
       notesSlot={notesSlot ?? defaultNotesSlot}
       checklistSlot={checklistSlot ?? defaultChecklistSlot}
@@ -4353,13 +1981,13 @@
         if (target) startEditingTask(target);
       }}
       onToggleSelect={toggleMobileSelect}
-      onToggleComplete={(id) => void handleToggleComplete(id)}
-      onCompleteAndLog={(id) => void handleMobileCompleteAndLog(id)}
-      onMoveToEvening={(id) => void handleMoveToEvening(id)}
-      onScheduleTask={handleMobileSwipeSchedule}
+      onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
+      onCompleteAndLog={(id) => void mutations.handleMobileCompleteAndLog(id)}
+      onMoveToEvening={(id) => void mutations.handleMoveToEvening(id)}
+      onScheduleTask={mutations.handleMobileSwipeSchedule}
       onToggleSwipeWhen={(id) => (mobileSwipeWhenTaskId = id)}
-      onTouchDrop={handleMobileTouchDrop}
-      onRestoreTask={handleRestoreTask}
+      onTouchDrop={mutations.handleMobileTouchDrop}
+      onRestoreTask={mutations.handleRestoreTask}
       onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
       onOpenProject={(id) => navigateTo({ kind: 'project', id })}
       onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4385,8 +2013,8 @@
       collapsedAreas={mobileShell.collapsedAreas}
       onSelectView={selectMobileView}
       onToggleArea={(areaId) => mobileShell.toggleArea(areaId)}
-      onCreateProject={handleCreateProject}
-      onCreateArea={handleCreateArea}
+      onCreateProject={mutations.handleCreateProject}
+      onCreateArea={mutations.handleCreateArea}
       onOpenSearch={() => toggleQuickFind()}
       onOpenManageTags={() => toggleTagsSurface()}
       onToggleTheme={toggleThemeMode}
@@ -4411,13 +2039,13 @@
       sharedKeys={sharedResourceKeys}
       onNavigate={navigateTo}
       onOpenQuickFind={toggleQuickFind}
-      onCreateProject={handleCreateProject}
-      onCreateArea={handleCreateArea}
+      onCreateProject={mutations.handleCreateProject}
+      onCreateArea={mutations.handleCreateArea}
       onToggleTheme={toggleThemeMode}
       onOpenManageTags={() => openTagManager()}
       onOpenShortcuts={() => openShortcutsHub()}
       onOpenPreferences={toggleOptions}
-      onDropTask={(target, ids) => void handleSidebarDrop(target, ids)}
+      onDropTask={(target, ids) => void mutations.handleSidebarDrop(target, ids)}
       authAccount={sidebarAuthAccount}
       onOpenAuth={handleSidebarAccountClick}
     >
@@ -4494,9 +2122,9 @@
         use:desktopDnd={{
           getSelectedIds: () => selectionStore.ids,
           getProjectHeadings: () => activeProjectHeadings,
-          canDropOnRow,
-          onReorderRow: handleReorderRow,
-          onDropHeading: handleDropHeading,
+          canDropOnRow: mutations.canDropOnRow,
+          onReorderRow: (payload) => void mutations.handleReorderRow(payload),
+          onDropHeading: mutations.handleDropHeading,
         }}
       >
         <StorageQuotaBanner
@@ -4529,7 +2157,7 @@
             completedCount={mobileHeaderStats.completed}
             totalCount={mobileHeaderStats.total}
             project={activeMobileProject}
-            projectReadOnly={activeRouteReadOnly}
+            projectReadOnly={mutations.activeRouteReadOnly}
             projectEditingNotice={mobileProjId
               ? syncRuntime.presence.formatEditingNotice('project', mobileProjId, presenceUserId)
               : null}
@@ -4547,7 +2175,7 @@
               mobileShell.selectTag(tag);
             }}
             onProjectNotesChange={(notes, projectId, originScope) =>
-              handleProjectNotesChange(notes, projectId, originScope)}
+              mutations.handleProjectNotesChange(notes, projectId, originScope)}
             onEditingChange={(editing) => mobileShell.setEditingTask(editing)}
           />
 
@@ -4648,9 +2276,9 @@
               tags={allTags}
               {tagUsageCounts}
               onBack={() => modals.closeModal('tag-manager')}
-              onCreateTag={handleTagManagerCreate}
-              onUpdateTag={handleTagManagerUpdate}
-              onDeleteTag={handleTagManagerDelete}
+              onCreateTag={mutations.handleTagManagerCreate}
+              onUpdateTag={mutations.handleTagManagerUpdate}
+              onDeleteTag={mutations.handleTagManagerDelete}
               onOpenTag={(tagName) => {
                 modals.closeAll();
                 viewRouter.openTag(tagName);
@@ -4667,8 +2295,8 @@
             {todayIso}
             userId={activeUserId || undefined}
             processedItems={processedInboxItems}
-            onToggleComplete={(id) => void handleToggleComplete(id)}
-            onScheduleTask={handleInboxSchedule}
+            onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
+            onScheduleTask={mutations.handleInboxSchedule}
             onDismissProcessed={() => (processedInboxItems = [])}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
@@ -4689,14 +2317,14 @@
             bind:logMode
             bind:calendarVisible
             calendarEvents={effectiveCalendarEvents}
-            onToggleComplete={(id) => void handleToggleComplete(id)}
-            onMoveToEvening={handleMoveToEvening}
-            onMoveToDaytime={handleMoveToDaytime}
-            onCreateEveningTask={handleCreateEveningTask}
-            onLogCompleted={handleLogCompleted}
-            onRescheduleCarriedOver={handleRescheduleCarriedOver}
-            onDropDaytime={(ids) => void handleDropDaytime(ids)}
-            onDropEvening={(ids) => void moveTasksToTodaySlot(ids, true)}
+            onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
+            onMoveToEvening={mutations.handleMoveToEvening}
+            onMoveToDaytime={mutations.handleMoveToDaytime}
+            onCreateEveningTask={mutations.handleCreateEveningTask}
+            onLogCompleted={mutations.handleLogCompleted}
+            onRescheduleCarriedOver={mutations.handleRescheduleCarriedOver}
+            onDropDaytime={(ids) => void mutations.handleDropDaytime(ids)}
+            onDropEvening={(ids) => void mutations.handleDropEvening(ids)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4715,9 +2343,9 @@
             {calendarVisible}
             {todayIso}
             userId={activeUserId || undefined}
-            onToggleComplete={(id) => void handleToggleComplete(id)}
-            onPlanOnDate={handlePlanOnDate}
-            onDropOnDate={(dateIso, ids) => void handleDropOnDate(dateIso, ids)}
+            onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
+            onPlanOnDate={mutations.handlePlanOnDate}
+            onDropOnDate={(dateIso, ids) => void mutations.handleDropOnDate(dateIso, ids)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4732,7 +2360,7 @@
             tags={allTags}
             {todayIso}
             userId={activeUserId || undefined}
-            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4750,7 +2378,7 @@
             tags={allTags}
             {todayIso}
             userId={activeUserId || undefined}
-            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4768,8 +2396,8 @@
             areas={allAreas}
             tags={allTags}
             userId={activeUserId || undefined}
-            onToggleComplete={(id) => void handleToggleComplete(id)}
-            onLogCompleted={handleLogCompleted}
+            onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
+            onLogCompleted={mutations.handleLogCompleted}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4789,13 +2417,13 @@
             headings={allHeadings}
             userId={activeUserId || undefined}
             isHeadingReadOnly={(heading) =>
-              isTargetContainerReadOnly({
+              mutations.isTargetContainerReadOnly({
                 project: { project_id: heading.project_id, heading_id: null },
               })}
-            isTaskReadOnly={(task) => isTaskReadOnly(task.id)}
-            onRestoreTask={handleRestoreTask}
-            onRestoreHeading={handleRestoreHeading}
-            onEmptyTrash={handleEmptyTrash}
+            isTaskReadOnly={(task) => mutations.isTaskReadOnly(task.id)}
+            onRestoreTask={mutations.handleRestoreTask}
+            onRestoreHeading={mutations.handleRestoreHeading}
+            onEmptyTrash={mutations.handleEmptyTrash}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
             taskRow={taskRow ?? (viewport.isMobile ? mobileTaskRow : defaultTaskRow)}
@@ -4832,12 +2460,12 @@
               projectAddHeadingSignal = 0;
             }}
             onMutated={refreshSnapshot}
-            onPushUndo={handlePushUndo}
-            onUndoEntry={handleUndoEntry}
-            {canEditProject}
-            onSaveProjectTitle={handleSaveProjectTitle}
-            onSaveProjectNotes={handleSaveProjectNotes}
-            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onPushUndo={mutations.handlePushUndo}
+            onUndoEntry={mutations.handleUndoEntry}
+            canEditProject={mutations.canEditProject}
+            onSaveProjectTitle={mutations.handleSaveProjectTitle}
+            onSaveProjectNotes={mutations.handleSaveProjectNotes}
+            onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4875,7 +2503,7 @@
             userId={activeUserId || undefined}
             {engineClient}
             onMutated={refreshSnapshot}
-            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4910,7 +2538,7 @@
               cancelEditingTask();
               viewRouter.back();
             }}
-            onToggleComplete={(id) => void handleToggleComplete(id)}
+            onToggleComplete={(id) => void mutations.handleToggleComplete(id)}
             onSelectTag={(tag) => navigateTo({ kind: 'global-tag', tag })}
             onOpenProject={(id) => navigateTo({ kind: 'project', id })}
             onOpenArea={(id) => navigateTo({ kind: 'area', id })}
@@ -4934,7 +2562,7 @@
     {#if !viewport.isMobile}
       <BatchDock
         selectedCount={selectionStore.count}
-        {canUndo}
+        canUndo={mutations.canUndo}
         {todayIso}
         areas={allAreas}
         projects={allProjects}
@@ -4944,15 +2572,15 @@
         currentEvening={primarySelectedPlan?.evening_intent ?? false}
         currentParent={primarySelectedTask?.parent ?? null}
         onNewTask={() => openQuickEntryModal(null)}
-        onBatchWhen={handleBatchWhen}
-        onBatchClearWhen={handleBatchClearWhen}
-        onBatchEvening={handleBatchEvening}
-        onBatchMove={handleBatchMove}
-        onCreateProjectAndMove={handleBatchCreateProjectAndMove}
-        onBatchDone={handleBatchDone}
-        onBatchDuplicate={handleBatchDuplicate}
-        onBatchTrash={handleBatchTrash}
-        onUndo={handleUndo}
+        onBatchWhen={mutations.handleBatchWhen}
+        onBatchClearWhen={mutations.handleBatchClearWhen}
+        onBatchEvening={mutations.handleBatchEvening}
+        onBatchMove={mutations.handleBatchMove}
+        onCreateProjectAndMove={mutations.handleBatchCreateProjectAndMove}
+        onBatchDone={mutations.handleBatchDone}
+        onBatchDuplicate={mutations.handleBatchDuplicate}
+        onBatchTrash={mutations.handleBatchTrash}
+        onUndo={mutations.handleUndo}
       />
     {/if}
 
@@ -4964,13 +2592,13 @@
           areas={allAreas}
           projects={allProjects}
           headings={allHeadings}
-          onBatchWhen={handleMobileBatchWhen}
-          onBatchClearWhen={() => handleMobileBatchWhen('active', false)}
-          onBatchEvening={handleMobileBatchEvening}
-          onBatchMove={handleMobileBatchMove}
-          onBatchCreateProjectAndMove={handleMobileBatchCreateProjectAndMove}
-          onBatchComplete={handleMobileBatchComplete}
-          onBatchTrash={handleMobileBatchTrash}
+          onBatchWhen={mutations.handleMobileBatchWhen}
+          onBatchClearWhen={() => mutations.handleMobileBatchWhen('active', false)}
+          onBatchEvening={mutations.handleMobileBatchEvening}
+          onBatchMove={mutations.handleMobileBatchMove}
+          onBatchCreateProjectAndMove={mutations.handleMobileBatchCreateProjectAndMove}
+          onBatchComplete={mutations.handleMobileBatchComplete}
+          onBatchTrash={mutations.handleMobileBatchTrash}
         />
       {/if}
 
@@ -5130,7 +2758,7 @@
       toast.show(calendarVisible ? 'Calendar shown' : 'Calendar hidden');
     }}
     onToggleOverdueStyle={toggleOverdueStyle}
-    onProjectAction={(action) => void handleMobileProjectAction(action)}
+    onProjectAction={(action) => void mutations.handleMobileProjectAction(action)}
     onOpenThemePicker={(anchor) => modals.toggleAnchoredModal('nested-theme', anchor)}
   >
     {#snippet syncStatus()}

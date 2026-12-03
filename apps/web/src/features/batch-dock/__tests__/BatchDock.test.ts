@@ -119,6 +119,21 @@ describe('batchOps single-step Undo semantics', () => {
     ],
   ]);
 
+  it('includes personal planning for viewer Inbox tasks without moving them forward or on undo', async () => {
+    const { client, dispatched } = createMockClient();
+    const undoStack = new TaskUndoStack();
+    const result = await executeBatchWhen(
+      { client, undoStack, tasks, planByTask, userId: 'u1', canProcessInboxTask: (id) => id !== 't1' },
+      ['t1', 't2'],
+      { scheduled: TODAY },
+      true,
+    );
+    expect(result.affectedCount).toBe(2);
+    await undoStack.undo(client);
+    expect(dispatched.map((action) => action.type)).toEqual(Array(4).fill('assign_personal_plan'));
+    expect(dispatched.at(-1)).toMatchObject({ task_id: 't1', planning: 'active', evening_intent: false });
+  });
+
   it('executes batch When and reverts all tasks in a single undo step', async () => {
     const { client, dispatched } = createMockClient();
     const undoStack = new TaskUndoStack();
