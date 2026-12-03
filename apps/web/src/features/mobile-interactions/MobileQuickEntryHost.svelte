@@ -133,7 +133,7 @@
   .mob-qe-host {
     position: fixed;
     inset: 0;
-    z-index: 40;
+    z-index: var(--z-modal);
   }
 
   /* v49 Mobile Quick Entry layout rules scoped strictly to .mob-qe-host */

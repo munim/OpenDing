@@ -120,8 +120,11 @@
     return rows;
   });
 
-  const scrimZIndex = $derived(48 + layerDepth * 2);
-  const surfaceZIndex = $derived(49 + layerDepth * 2);
+  // A stacked modal uses its surface slot so it can also cover an earlier popover.
+  const scrimZIndex = $derived(
+    layerDepth > 0 ? `calc(var(--z-surface) + ${layerDepth} * 2)` : 'var(--z-modal)',
+  );
+  const surfaceZIndex = $derived(`calc(${scrimZIndex} + 1)`);
 
   function closePalette(): void {
     if (!open) return;

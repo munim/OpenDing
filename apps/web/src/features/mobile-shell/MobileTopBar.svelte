@@ -132,7 +132,7 @@
     padding: 0 12px;
     position: sticky;
     top: 0;
-    z-index: 20;
+    z-index: var(--z-sticky);
     background: color-mix(in srgb, var(--paper) 92%, transparent);
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);

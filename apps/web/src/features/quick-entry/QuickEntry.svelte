@@ -151,7 +151,9 @@
       ? document.activeElement
       : null;
   let modalLayerDepth = $state<number | null>(null);
-  const modalZIndex = $derived(modalLayerDepth === null ? 40 : 44 + modalLayerDepth * 2);
+  const modalZIndex = $derived(
+    modalLayerDepth ? `calc(var(--z-surface) + ${modalLayerDepth} * 2)` : undefined,
+  );
 
   $effect(() => {
     onPickerOpenChange?.(openPicker !== null);
@@ -1436,7 +1438,7 @@
   .qe-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 40;
+    z-index: var(--z-modal);
     display: grid;
     place-items: center;
     padding: 20px 16px 10vh;
@@ -1449,7 +1451,7 @@
   .qe-sheet-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 40;
+    z-index: var(--z-modal);
     display: flex;
     align-items: flex-end;
     justify-content: center;
@@ -1692,7 +1694,7 @@
     font-size: 11.5px;
     font-weight: 620;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     white-space: nowrap;
   }
 
@@ -1989,7 +1991,7 @@
     font-size: 12.5px;
     font-weight: 620;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     white-space: nowrap;
     box-shadow: 0 1px 2px rgba(15, 23, 42, 0.14);
     display: inline-flex;
@@ -2004,11 +2006,6 @@
   .qe-save-btn:hover:not(:disabled) {
     background: var(--accent);
     filter: brightness(0.94);
-  }
-
-  :global([data-theme='graphite']) .qe-save-btn,
-  :global([data-theme='graphite']) .qe-burst-primary {
-    color: #0b1220;
   }
 
   .qe-btn-kbd {
