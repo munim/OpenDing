@@ -1,4 +1,17 @@
 const CHANNEL_NAME = 'opending-workspace-sync';
+const inProcessLocks = new Map<string, Promise<void>>();
+
+// Without Web Locks we can still coordinate callers in this JS realm, not other tabs.
+async function withInProcessLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+  const run = (inProcessLocks.get(name) ?? Promise.resolve()).then(fn);
+  const tail = run.then(() => undefined, () => undefined);
+  inProcessLocks.set(name, tail);
+  try {
+    return await run;
+  } finally {
+    if (inProcessLocks.get(name) === tail) inProcessLocks.delete(name);
+  }
+}
 
 type Invalidation =
   | { type: 'mutation_committed'; opId: string }
@@ -45,13 +58,15 @@ export class TabCoordinator {
 
   async withLock<T>(lockName: string, fn: () => Promise<T>): Promise<T> {
     const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-    return locks ? locks.request(this.scopedLock(lockName), fn) : fn();
+    const name = this.scopedLock(lockName);
+    return locks ? locks.request(name, fn) : withInProcessLock(name, fn);
   }
 
   async withSyncLock<T>(lockName: string, fn: () => Promise<T>): Promise<T | null> {
     const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-    if (!locks) return fn();
-    return locks.request(this.scopedLock(lockName), { ifAvailable: true }, (lock) =>
+    const name = this.scopedLock(lockName);
+    if (!locks) return inProcessLocks.has(name) ? null : withInProcessLock(name, fn);
+    return locks.request(name, { ifAvailable: true }, (lock) =>
       lock ? fn() : null,
     );
   }

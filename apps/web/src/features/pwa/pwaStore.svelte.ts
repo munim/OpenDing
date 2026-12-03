@@ -83,7 +83,7 @@ export const pwaStore = new PwaStore();
 
 /**
  * Wraps an EngineClient so any QuotaExceededError / StorageQuotaError raised by
- * `init`, `dispatch`, or `importJson` automatically triggers the non-destructive
+ * `init`, `dispatch`, or a snapshot write automatically triggers the non-destructive
  * StorageQuotaBanner recovery flow while rethrowing to the caller.
  */
 export function wrapEngineWithQuotaMonitor(
@@ -92,6 +92,7 @@ export function wrapEngineWithQuotaMonitor(
     pwaStore.reportStorageError(err);
   },
 ): EngineClient {
+  const transformSnapshotJson = client.transformSnapshotJson?.bind(client);
   return {
     async init(config) {
       try {
@@ -126,6 +127,16 @@ export function wrapEngineWithQuotaMonitor(
         throw err;
       }
     },
+    ...(transformSnapshotJson && {
+      async transformSnapshotJson(transform: (payload: string) => string) {
+        try {
+          return await transformSnapshotJson(transform);
+        } catch (err) {
+          onQuotaError(err);
+          throw err;
+        }
+      },
+    }),
     parseQuickEntry(input, todayIso) {
       return client.parseQuickEntry(input, todayIso);
     },

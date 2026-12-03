@@ -21,6 +21,8 @@ import {
   serverSnapshotToCoreSnapshot,
 } from '../reconcile';
 import { SyncRuntime } from '../runtime.svelte';
+import { TabCoordinator } from '../tabCoordinator';
+import { installTabApis } from './tabCoordinator.fixtures';
 import {
   PROTOCOL_VERSION,
   type PullResponse,
@@ -342,6 +344,19 @@ function emptyServerSnapshot(latestSeq = 0, tasks: Task[] = []): SyncSnapshotRes
   };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
+
+function emptyPull(seq: number): Response {
+  return jsonResponse({
+    protocol_version: PROTOCOL_VERSION, ops: [], revoked_scopes: [], next_seq: seq,
+    next_cursor: seq, latest_seq: seq, has_more: false, server_time_ms: 100,
+  } satisfies PullResponse);
+}
+
 function makeCreateTaskAction(id: string, title: string): DomainAction {
   return {
     type: 'create_task',
@@ -645,6 +660,179 @@ describe('SyncRuntime', () => {
     expect(runtime.getSyncStatus().transport).toBe('disconnected');
     expect(MockWs.instances).toHaveLength(0);
     runtime.dispose();
+  });
+
+  it('queues realtime behind a fallback sync pass and serializes non-CAS eviction with local writes', async () => {
+    const apis = installTabApis({ locks: false, broadcast: false });
+    const pulling = deferred<void>();
+    const finishPull = deferred<void>();
+    const exporting = deferred<void>();
+    const finishExport = deferred<void>();
+    const revoked = deferred<void>();
+    let stall = false;
+    const raw = new InMemoryEngineClient();
+    const runtime = new SyncRuntime({
+      outbox: new SyncOutbox({ dbName: 'rt_revoke_fallback', indexedDB: new IDBFactory() }),
+      WebSocket: MockWs,
+      pushDebounceMs: 60_000,
+      fetch: async (input) => {
+        if (String(input).endsWith('/snapshot')) {
+          return jsonResponse(emptyServerSnapshot(1, [makeTask('shared', 'Shared', { parent: { area: 'revoked' } })]));
+        }
+        if (stall) {
+          pulling.resolve();
+          await finishPull.promise;
+        }
+        return emptyPull(1);
+      },
+    });
+    const engine = runtime.wrapEngine(raw);
+    try {
+      await engine.init();
+      await runtime.configureRemote({ baseUrl: 'http://sync.local' });
+      const ws = MockWs.instances[0];
+      ws.open();
+      await runtime.triggerSync();
+      runtime.onScopeRevoked(() => { revoked.resolve(); });
+      const exportJson = raw.exportJson.bind(raw);
+      const exportSpy = vi.spyOn(raw, 'exportJson').mockImplementationOnce(async () => {
+        const snapshot = await exportJson();
+        exporting.resolve();
+        await finishExport.promise;
+        return snapshot;
+      });
+      stall = true;
+      const sync = runtime.triggerSync();
+      await pulling.promise;
+      ws.sendJson({ type: 'scope_revoked', resource_type: 'area', resource_id: 'revoked' });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(exportSpy).not.toHaveBeenCalled();
+      finishPull.resolve();
+      await sync;
+      await exporting.promise;
+      const write = engine.dispatch(makeCreateTaskAction('private', 'Private'));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(raw.getSnapshot().tasks.map((task) => task.id)).toEqual(['shared']);
+      finishExport.resolve();
+      await Promise.all([revoked.promise, write]);
+      expect(raw.getSnapshot().tasks.map((task) => task.id)).toEqual(['private']);
+    } finally {
+      finishPull.resolve();
+      finishExport.resolve();
+      await engine.close();
+      apis.restore();
+    }
+  });
+
+  it('drains an active local write without waiting on HTTP or applying queued stale updates', async () => {
+    const apis = installTabApis({ locks: false, broadcast: false });
+    const writing = deferred<void>();
+    const finishWrite = deferred<void>();
+    const finishSiblingWrite = deferred<void>();
+    const pulling = deferred<void>();
+    const finishPull = deferred<void>();
+    let stall = false;
+    const indexedDB = new IDBFactory();
+    const outbox = new SyncOutbox({ dbName: 'rt_close', indexedDB });
+    const raw = new InMemoryEngineClient();
+    const runtime = new SyncRuntime({
+      outbox,
+      WebSocket: MockWs,
+      fetch: async (input) => {
+        if (String(input).endsWith('/snapshot')) return jsonResponse(emptyServerSnapshot(1));
+        if (!stall) return emptyPull(1);
+        pulling.resolve();
+        await finishPull.promise;
+        return jsonResponse({ message: 'Old request failed' }, 503);
+      },
+    });
+    const engine = runtime.wrapEngine(raw);
+    const reopened = new SyncOutbox({ dbName: outbox.dbName, indexedDB });
+    const barrier = new TabCoordinator(outbox.dbName);
+    try {
+      await engine.init();
+      await runtime.configureRemote({ baseUrl: 'http://sync.local' });
+      const ws = MockWs.instances[0];
+      ws.open();
+      await runtime.triggerSync();
+      stall = true;
+      const sync = runtime.triggerSync();
+      await pulling.promise;
+      const revoked = vi.fn();
+      runtime.onScopeRevoked(revoked);
+      ws.sendJson({ type: 'scope_revoked', resource_type: 'project', resource_id: 'stale' });
+
+      const dispatch = raw.dispatch.bind(raw);
+      vi.spyOn(raw, 'dispatch').mockImplementationOnce(async (...args) => {
+        writing.resolve();
+        await finishWrite.promise;
+        return dispatch(...args);
+      });
+      const write = engine.dispatch(makeCreateTaskAction('before-close', 'Finish writing'));
+      await writing.promise;
+      const siblingWrite = barrier.withLock('snapshot-outbox', () => finishSiblingWrite.promise);
+      const queuedWrite = expect(engine.dispatch(makeCreateTaskAction('queued', 'Do not write'))).rejects.toThrow('closed');
+      const closed = engine.close();
+      await expect(engine.dispatch(makeCreateTaskAction('after-close', 'Do not write'))).rejects.toThrow('closed');
+      finishWrite.resolve();
+      const result = await write;
+      await closed;
+      await expect(outbox.getAll()).rejects.toThrow('closed');
+      expect((await reopened.getAll()).map((op) => op.op_id)).toEqual([result.op.meta.op_id]);
+
+      await engine.init();
+      finishSiblingWrite.resolve();
+      await Promise.all([siblingWrite, queuedWrite]);
+      expect(raw.getSnapshot().tasks.map((task) => task.id)).toEqual(['before-close']);
+
+      const status = runtime.getSyncStatus();
+      finishPull.resolve();
+      await sync;
+      await barrier.withLock('sync', async () => {});
+      expect(runtime.getSyncStatus()).toEqual(status);
+      expect(revoked).not.toHaveBeenCalled();
+    } finally {
+      finishWrite.resolve();
+      finishSiblingWrite.resolve();
+      finishPull.resolve();
+      await Promise.all([engine.close(), reopened.close()]);
+      apis.restore();
+    }
+  });
+
+  it('cancels a contended retry once a sibling completes sync with no local work left', async () => {
+    const apis = installTabApis({ locks: false });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const dbName = 'rt_sibling_retry';
+    const outbox = new SyncOutbox({ dbName, indexedDB: new IDBFactory() });
+    const sibling = new TabCoordinator(dbName, () => {});
+    let online = false;
+    const fetch = vi.fn(async () => emptyPull(2));
+    const runtime = new SyncRuntime({
+      outbox, fetch, isOnline: () => online, WebSocket: null, EventSource: null,
+      backoff: { baseMs: 1_000, jitterRatio: 0 },
+    });
+    try {
+      await outbox.setCursor(1);
+      await runtime.configureRemote({ baseUrl: 'http://sync.local' });
+      online = true;
+      await sibling.withLock('sync', async () => {
+        await runtime.triggerSync();
+        expect(vi.getTimerCount()).toBe(1);
+        await outbox.setLastSyncedAt(100);
+        sibling.broadcast({ type: 'sync_completed', cursor: 1 });
+      });
+      await sibling.withLock('sync', async () => {});
+      expect(runtime.getSyncStatus().state).toEqual({ kind: 'synced', lastSyncedAt: 100 });
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      await runtime.dispose();
+      sibling.dispose();
+      apis.restore();
+      vi.useRealTimers();
+    }
   });
 
   it('handles ScopeRevoked by evicting shared project/area + children and invoking callback', async () => {
@@ -1477,7 +1665,7 @@ describe('SyncRuntime', () => {
     ]);
   });
 
-  it('does not regress durable or in-memory cursor when an in-flight pull finishes behind a live WS delta', async () => {
+  it('advances the durable and in-memory cursor through a pull followed by a queued live WS delta', async () => {
     const outbox = new SyncOutbox({ dbName: 'rt_cursor_monotonic', indexedDB: new IDBFactory() });
     let pullCalls = 0;
     let resolveStalePull!: (resp: Response) => void;
@@ -1526,7 +1714,7 @@ describe('SyncRuntime', () => {
       expect(typeof resolveStalePull).toBe('function');
     });
 
-    // While pull #2 is in flight, a live WS delta advances cursor to 3
+    // While pull #2 is in flight, the live WS delta at cursor 3 must wait.
     const liveOp3: ServerOpRecord = {
       server_seq: 3,
       received_at_ms: Date.now(),
@@ -1545,27 +1733,13 @@ describe('SyncRuntime', () => {
       latest_seq: 3,
       ops: [liveOp3],
     });
-    await vi.waitFor(() => {
-      expect(runtime.getSyncStatus().cursor).toBe(3);
-    });
-    expect(outbox.getCursor()).toBe(3);
-
-    // Now the stale in-flight pull resolves at seq 2 -> cursor MUST NOT regress to 2
-    resolveStalePull(
-      jsonResponse({
-        protocol_version: PROTOCOL_VERSION,
-        ops: [],
-        revoked_scopes: [],
-        next_seq: 2,
-        next_cursor: 2,
-        has_more: false,
-        latest_seq: 2,
-        server_time_ms: Date.now(),
-      } satisfies PullResponse),
-    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const cursorWhilePulling = runtime.getSyncStatus().cursor;
+    resolveStalePull(emptyPull(2));
+    expect(cursorWhilePulling).toBe(1);
     await inFlightSync;
 
-    expect(runtime.getSyncStatus().cursor).toBe(3);
+    await vi.waitFor(() => expect(runtime.getSyncStatus().cursor).toBe(3));
     expect(outbox.getCursor()).toBe(3);
     runtime.dispose();
   });

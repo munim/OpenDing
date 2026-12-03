@@ -77,6 +77,30 @@ describe('SyncOutbox', () => {
     outbox2.close();
   });
 
+  it('drains an opening connection and queued writes on close without implicitly reopening', async () => {
+    const indexedDB = new IDBFactory();
+    const dbName = 'sync_test_close';
+    const outbox = new SyncOutbox({ dbName, indexedDB });
+    const initialized = outbox.init();
+    const saved = outbox.enqueue(makeCreateTaskInput(1));
+    const closed = outbox.close();
+    await expect(outbox.count()).rejects.toThrow('closed');
+    await initialized;
+    await expect(saved).resolves.toMatchObject({ client_seq: 1 });
+    await closed;
+
+    // The delete would block if a queued operation leaked an open connection.
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.deleteDatabase(dbName);
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => reject(new Error('Outbox connection was not closed'));
+    });
+    await outbox.init();
+    expect(await outbox.count()).toBe(0);
+    await outbox.close();
+  });
+
   it('allocates sequences atomically across connections and aborts a duplicate batch', async () => {
     const indexedDB = new IDBFactory();
     const a = new SyncOutbox({ indexedDB, generateId: () => 'device-a' });

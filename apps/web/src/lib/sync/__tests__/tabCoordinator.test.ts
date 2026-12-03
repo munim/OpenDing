@@ -31,8 +31,8 @@ it('filters self echoes and other databases and unregisters a queued delivery on
   expect(apis.channels.size).toBe(0);
 });
 
-it('excludes a second sync on the same database but permits another database', async () => {
-  const apis = installTabApis();
+it.each([true, false])('excludes a second sync but queues blocking work (Web Locks=%s)', async (locks) => {
+  const apis = installTabApis({ locks });
   const a = new TabCoordinator('db');
   const b = new TabCoordinator('db');
   const other = new TabCoordinator('other');
@@ -42,10 +42,12 @@ it('excludes a second sync on the same database but permits another database', a
     const running = a.withSyncLock('sync', async () => { await gate; return 'a'; });
     const contender = vi.fn(async () => 'b');
     await expect(b.withSyncLock('sync', contender)).resolves.toBeNull();
-    expect(contender).not.toHaveBeenCalled();
+    const queued = b.withLock('sync', contender);
     await expect(other.withSyncLock('sync', async () => 'other')).resolves.toBe('other');
+    expect(contender).not.toHaveBeenCalled();
     release();
     await expect(running).resolves.toBe('a');
+    await expect(queued).resolves.toBe('b');
     await expect(b.withSyncLock('sync', contender)).resolves.toBe('b');
   } finally {
     release();

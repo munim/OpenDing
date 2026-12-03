@@ -185,9 +185,13 @@ export class WasmEngineClient implements EngineClient {
     return engine.export_snapshot_json();
   }
 
-  async importJson(payload: string): Promise<ImportSummary> {
-    return this.commitWithRebase(async ({ engine, storage }, revision) => {
-      const summary = engine.import_snapshot_json(payload) as ImportSummary;
+  importJson(payload: string): Promise<ImportSummary> {
+    return this.transformSnapshotJson(() => payload);
+  }
+
+  transformSnapshotJson(transform: (payload: string) => string): Promise<ImportSummary> {
+    return this.commitWithRebase(async ({ engine, storage }, revision, previous) => {
+      const summary = engine.import_snapshot_json(transform(previous)) as ImportSummary;
       const normalizedSnapshot = JSON.parse(engine.export_snapshot_json()) as Snapshot;
       await storage.replaceSnapshot(normalizedSnapshot, revision);
       return summary;
@@ -198,7 +202,7 @@ export class WasmEngineClient implements EngineClient {
   }
 
   private commitWithRebase<T>(
-    commit: (ready: ReturnType<WasmEngineClient['requireReady']>, revision: number) => Promise<T>,
+    commit: (ready: ReturnType<WasmEngineClient['requireReady']>, revision: number, previous: string) => Promise<T>,
     notify: (result: T) => void,
   ): Promise<T> {
     const generation = this.initGeneration;
@@ -212,7 +216,7 @@ export class WasmEngineClient implements EngineClient {
         const previous = ready.engine.export_snapshot_json();
         let result: T;
         try {
-          result = await commit(ready, revision);
+          result = await commit(ready, revision, previous);
         } catch (err) {
           ready.engine.import_snapshot_json(previous);
           if (err instanceof StorageSnapshotConflictError && attempt < 4) continue;
