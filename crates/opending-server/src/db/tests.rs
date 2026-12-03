@@ -2167,17 +2167,24 @@ async fn sqlite_idempotent_migrations_on_existing_populated_db() {
         assert_eq!(appended[0].status, SyncOpStatus::Applied);
     }
 
+    let expected_migrations: Vec<_> = sqlx::migrate!("./migrations/sqlite")
+        .iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+        .map(|migration| (migration.version, true))
+        .collect();
+
     // Reopen the same file multiple times; migrations must be idempotent and preserve data + FTS
     for _ in 0..2 {
         let repo = SqliteRepository::connect(&url, 4)
             .await
             .expect("re-running migrations on populated DB must succeed");
 
-        let (migration_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
-            .fetch_one(repo.reader_pool())
-            .await
-            .unwrap();
-        assert_eq!(migration_count, 2);
+        let applied_migrations: Vec<(i64, bool)> =
+            sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(repo.reader_pool())
+                .await
+                .unwrap();
+        assert_eq!(applied_migrations, expected_migrations);
 
         let loaded_task = repo
             .get_task(task.id)
