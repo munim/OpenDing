@@ -807,6 +807,7 @@ impl SqliteStorage {
         meta: ActionMetadata,
         ctx: ActionContext,
     ) -> Result<DispatchResult, DomainError> {
+        ensure_durable_action(&action)?;
         let mut guard = self.inner.lock().await;
         guard.ensure_hydrated()?;
 
@@ -939,6 +940,10 @@ impl SqliteStorage {
         records: &[ServerOpRecord],
         new_cursor: Option<u64>,
     ) -> Result<RemoteApplySummary, DomainError> {
+        // Reject the batch without advancing its cursor past an unsupported operation.
+        for record in records {
+            ensure_durable_action(&record.envelope.action)?;
+        }
         let mut guard = self.inner.lock().await;
         guard.ensure_hydrated()?;
 
@@ -1057,6 +1062,9 @@ impl SqliteStorage {
     ) -> Result<usize, DomainError> {
         let mut guard = self.inner.lock().await;
         let pending = query_outbox_by_status(&guard.conn, OutboxStatus::Pending, None)?;
+        for entry in &pending {
+            ensure_durable_action(&entry.envelope.action)?;
+        }
         let preserved_count = pending.len();
 
         let mut workspace = WorkspaceState::from_snapshot(snapshot);
@@ -2947,6 +2955,16 @@ fn collect_deltas_and_clocks(
     Ok((deltas, affected_ids, sql_mutations, clocks, tombstones))
 }
 
+fn ensure_durable_action(action: &DomainAction) -> Result<(), DomainError> {
+    // SQLite does not yet persist the direct parent sources used by tag-deletion replay (#75b3).
+    if matches!(action, DomainAction::DeleteTag { .. }) {
+        return Err(DomainError::InvalidTransition(
+            "delete_tag is not yet supported by desktop storage".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn action_target_ids(action: &DomainAction) -> Vec<String> {
     match action {
         DomainAction::CreateTask { task_id, .. }
@@ -2993,7 +3011,9 @@ fn action_target_ids(action: &DomainAction) -> Vec<String> {
         DomainAction::UpsertChecklistItem { item_id, .. }
         | DomainAction::ToggleChecklistItem { item_id, .. }
         | DomainAction::DeleteChecklistItem { item_id } => vec![item_id.to_string()],
-        DomainAction::UpsertTag { tag_id, .. } => vec![tag_id.to_string()],
+        DomainAction::UpsertTag { tag_id, .. } | DomainAction::DeleteTag { tag_id } => {
+            vec![tag_id.to_string()]
+        }
         DomainAction::SetItemTags { target, .. } => match target {
             opending_core::TagTarget::Task(id) => vec![id.to_string()],
             opending_core::TagTarget::Project(id) => vec![id.to_string()],
@@ -3251,6 +3271,50 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_delete_tag_is_blocked_without_writes_or_cursor_advance() {
+        let storage = SqliteStorage::open_in_memory().unwrap();
+        let tag_id = TagId::new();
+        let actor_id = ActorId::new();
+        let meta = ActionMetadata {
+            op_id: OpId::new(),
+            actor_id,
+            actor_type: ActorType::Human,
+            timestamp_ms: Timestamp::from_millis(100),
+        };
+        let delete = DomainAction::DeleteTag { tag_id };
+        assert!(
+            storage
+                .dispatch_local_action(delete.clone(), meta, ActionContext::default())
+                .await
+                .is_err()
+        );
+        assert!(storage.list_pending_outbox(1).await.unwrap().is_empty());
+        let before = storage.get_sync_meta().await.unwrap();
+
+        let remote = [ServerOpRecord {
+            server_seq: before.cursor + 1,
+            received_at_ms: meta.timestamp_ms,
+            envelope: OpEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                op_id: meta.op_id,
+                actor_id,
+                actor_type: meta.actor_type,
+                timestamp_ms: meta.timestamp_ms,
+                client_seq: 1,
+                action: delete,
+            },
+        }];
+        assert!(
+            storage
+                .apply_remote_records(&remote, Some(before.cursor + 1))
+                .await
+                .is_err()
+        );
+        assert_eq!(storage.get_sync_meta().await.unwrap().cursor, before.cursor);
+        assert!(storage.load_field_clocks().await.unwrap().is_empty());
     }
 
     #[tokio::test]

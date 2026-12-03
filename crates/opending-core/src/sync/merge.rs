@@ -16,8 +16,8 @@ use crate::error::DomainError;
 use crate::model::{
     Area, AreaId, ChecklistItem, ChecklistItemId, ExternalRef, Heading, HeadingId, LifecycleState,
     OpId, OrderContext, OrderEntry, PlanningBucket, ProcessingState, Project, ProjectId, Reminder,
-    ReminderState, RepeatTemplate, RepeatTemplateId, ShareRole, ShareScope, Snapshot, Tag, Task,
-    TaskId, TaskParent, Timestamp, UserId, UserTaskPlan,
+    ReminderState, RepeatTemplate, RepeatTemplateId, ShareRole, ShareScope, Snapshot, Tag, TagId,
+    Task, TaskId, TaskParent, Timestamp, UserId, UserTaskPlan,
 };
 use crate::order::rebalance_keys;
 use crate::reducer::{LoggingPolicy, WorkspaceState};
@@ -170,7 +170,7 @@ pub enum FieldKey {
     SyncMode,
     /// External reference last synced timestamp.
     LastSyncedAt,
-    /// Deletion marker for hard-deletable sub-items (`ChecklistItem`).
+    /// Deletion marker for remove-wins entities (`ChecklistItem`, `Tag`).
     Deleted,
     /// Entity-level creation metadata (`created_at` / `created_by`) using earliest-stamp wins.
     CreatedMeta,
@@ -358,6 +358,10 @@ pub struct SyncState {
     /// Causal heading-trash/restore cascade journal ensuring commutative out-of-order replay.
     #[serde(default, skip_serializing_if = "HeadingTrashJournal::is_empty")]
     heading_trash_journal: HeadingTrashJournal,
+    /// Winning parent assignments for deleted tags and for live tags whose parent is projected.
+    /// The materialized parent cannot stand in for the direct value governed by `ParentId`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tag_parent_sources: BTreeMap<TagId, Option<TagId>>,
 }
 
 impl SyncState {
@@ -438,7 +442,8 @@ impl SyncState {
 
     /// Compacts permanent purge tombstones older than `retention_days` relative to `now_ms`.
     ///
-    /// Soft-trashed entities (`purged_at == None`) are never compacted. Returns the number
+    /// Soft-trashed entities and deleted tags are never compacted. Tag tombstones and
+    /// parent sources are still needed to project late references. Returns the number
     /// of expired permanent tombstones removed.
     pub fn compact_tombstones(&mut self, now_ms: Timestamp, retention_days: u32) -> usize {
         let retention_ms = i64::from(retention_days).saturating_mul(MS_PER_DAY);
@@ -446,6 +451,9 @@ impl SyncState {
             .tombstones
             .iter()
             .filter_map(|(&key, rec)| {
+                if key.0 == EntityKind::Tag {
+                    return None;
+                }
                 let purged_at = rec.purged_at?;
                 let age_ms = now_ms.as_millis().saturating_sub(purged_at.as_millis());
                 if age_ms >= retention_ms {
@@ -682,6 +690,102 @@ impl SyncState {
                     .insert((EntityKind::ExternalRef, id, field), stamp);
             }
         }
+    }
+
+    fn projected_tag_ids(&self, tag_ids: &[TagId]) -> Vec<TagId> {
+        let mut ids = dedup_preserve_order(tag_ids);
+        ids.retain(|id| !self.is_purged(EntityKind::Tag, id.as_uuid()));
+        ids
+    }
+
+    fn normalize_tag_parent(
+        tombstones: &BTreeMap<(EntityKind, Uuid), TombstoneRecord>,
+        sources: &mut BTreeMap<TagId, Option<TagId>>,
+        tag: &mut Tag,
+    ) {
+        let declared = sources.get(&tag.id).copied().unwrap_or(tag.parent_id);
+        let mut parent = declared;
+        let mut visited = HashSet::new();
+        // Stop at live or unseen parents. Only a tombstone proves a tag is deleted.
+        while let Some(id) = parent
+            && tombstones
+                .get(&(EntityKind::Tag, id.as_uuid()))
+                .is_some_and(TombstoneRecord::is_purged)
+        {
+            if !visited.insert(id) {
+                parent = None;
+                break;
+            }
+            parent = sources.get(&id).copied().flatten();
+        }
+        if parent == Some(tag.id) && parent != declared {
+            parent = None;
+        }
+        if parent == declared {
+            sources.remove(&tag.id);
+        } else {
+            sources.insert(tag.id, declared);
+        }
+        tag.parent_id = parent;
+    }
+
+    fn normalize_tag_parents(&mut self) {
+        for tag in self.workspace.tags.values_mut() {
+            Self::normalize_tag_parent(&self.tombstones, &mut self.tag_parent_sources, tag);
+        }
+    }
+
+    fn delete_tag(&mut self, tag_id: TagId, stamp: FieldStamp) {
+        let id = tag_id.as_uuid();
+        if !self.lww_wins(EntityKind::Tag, id, FieldKey::Deleted, stamp) {
+            return;
+        }
+        let was_deleted = self.is_purged(EntityKind::Tag, id);
+        self.tombstones.insert(
+            (EntityKind::Tag, id),
+            TombstoneRecord {
+                trashed_at: None,
+                purged_at: Some(stamp.timestamp_ms),
+                tombstone_hlc: stamp.hlc(),
+            },
+        );
+        if was_deleted {
+            return;
+        }
+        if let Some(tag) = self.workspace.tags.remove(&tag_id) {
+            // A previously projected parent must not overwrite its direct assignment.
+            self.tag_parent_sources
+                .entry(tag_id)
+                .or_insert(tag.parent_id);
+        }
+        self.workspace
+            .order_entries
+            .remove(&(OrderContext::Tags, id));
+        let order_id = order_entity_uuid(OrderContext::Tags, id);
+        for field in [FieldKey::Position, FieldKey::UpdatedMeta] {
+            self.field_clocks
+                .remove(&(EntityKind::OrderEntry, order_id, field));
+        }
+        for field in [
+            FieldKey::Name,
+            FieldKey::ShortcutSlot,
+            FieldKey::CreatedMeta,
+            FieldKey::UpdatedMeta,
+        ] {
+            self.field_clocks.remove(&(EntityKind::Tag, id, field));
+        }
+
+        // Projection does not write TagIds, ParentId, or audit clocks on surviving entities.
+        for task in self.workspace.tasks.values_mut() {
+            task.tag_ids.retain(|id| *id != tag_id);
+        }
+        for project in self.workspace.projects.values_mut() {
+            project.tag_ids.retain(|id| *id != tag_id);
+        }
+        for area in self.workspace.areas.values_mut() {
+            area.tag_ids.retain(|id| *id != tag_id);
+        }
+        self.normalize_tag_parents();
     }
 
     fn seed_task_clocks(&mut self, id: Uuid, stamp: FieldStamp) {
@@ -1828,7 +1932,7 @@ fn apply_action_field_merge(
                     existing.source_url = source_url.clone();
                 }
                 if state.lww_wins(EntityKind::Task, tid, FieldKey::TagIds, stamp) {
-                    existing.tag_ids = dedup_preserve_order(tag_ids);
+                    existing.tag_ids = state.projected_tag_ids(tag_ids);
                 }
                 let initial_create_stamp = state
                     .current_stamp(EntityKind::Task, tid, FieldKey::CreatedMeta)
@@ -1868,7 +1972,7 @@ fn apply_action_field_merge(
                 completed_by: None,
                 repeat_occurrence: None,
                 source_url: source_url.clone(),
-                tag_ids: dedup_preserve_order(tag_ids),
+                tag_ids: state.projected_tag_ids(tag_ids),
                 created_at: meta.timestamp_ms,
                 updated_at: meta.timestamp_ms,
             };
@@ -2875,7 +2979,7 @@ fn apply_action_field_merge(
                     existing.deadline = *deadline;
                 }
                 if state.lww_wins(EntityKind::Project, pid, FieldKey::TagIds, stamp) {
-                    existing.tag_ids = dedup_preserve_order(tag_ids);
+                    existing.tag_ids = state.projected_tag_ids(tag_ids);
                 }
                 let initial_create_stamp = state
                     .current_stamp(EntityKind::Project, pid, FieldKey::CreatedMeta)
@@ -2907,7 +3011,7 @@ fn apply_action_field_merge(
                 lifecycle: LifecycleState::Open,
                 logged_at: None,
                 trashed_at: None,
-                tag_ids: dedup_preserve_order(tag_ids),
+                tag_ids: state.projected_tag_ids(tag_ids),
                 created_by: actor,
                 updated_by: actor,
                 created_at: meta.timestamp_ms,
@@ -3074,7 +3178,7 @@ fn apply_action_field_merge(
                     existing.name = trimmed.to_string();
                 }
                 if state.lww_wins(EntityKind::Area, aid, FieldKey::TagIds, stamp) {
-                    existing.tag_ids = dedup_preserve_order(tag_ids);
+                    existing.tag_ids = state.projected_tag_ids(tag_ids);
                 }
                 if state.lww_min_wins(EntityKind::Area, aid, FieldKey::CreatedMeta, stamp) {
                     existing.created_at = meta.timestamp_ms;
@@ -3091,7 +3195,7 @@ fn apply_action_field_merge(
             let area = Area {
                 id: *area_id,
                 name: trimmed.to_string(),
-                tag_ids: dedup_preserve_order(tag_ids),
+                tag_ids: state.projected_tag_ids(tag_ids),
                 created_by: actor,
                 updated_by: actor,
                 created_at: meta.timestamp_ms,
@@ -3499,6 +3603,15 @@ fn apply_action_field_merge(
             shortcut_slot,
         } => {
             let id = Uuid::from(*tag_id);
+            if state.is_purged(EntityKind::Tag, id) {
+                // A late upsert cannot resurrect the tag, but its winning parent assignment
+                // still determines where children of the deleted tag should go.
+                if state.lww_wins(EntityKind::Tag, id, FieldKey::ParentId, stamp) {
+                    state.tag_parent_sources.insert(*tag_id, *parent_id);
+                    state.normalize_tag_parents();
+                }
+                return Ok(false);
+            }
             let mut tag = state
                 .workspace
                 .tags
@@ -3516,6 +3629,7 @@ fn apply_action_field_merge(
                 tag.name = name.trim().to_string();
             }
             if state.lww_wins(EntityKind::Tag, id, FieldKey::ParentId, stamp) {
+                state.tag_parent_sources.remove(tag_id);
                 tag.parent_id = *parent_id;
             }
             if state.lww_wins(EntityKind::Tag, id, FieldKey::ShortcutSlot, stamp) {
@@ -3527,12 +3641,22 @@ fn apply_action_field_merge(
             if state.lww_wins(EntityKind::Tag, id, FieldKey::UpdatedMeta, stamp) {
                 tag.updated_at = stamp.timestamp_ms;
             }
+            SyncState::normalize_tag_parent(
+                &state.tombstones,
+                &mut state.tag_parent_sources,
+                &mut tag,
+            );
             state.workspace.tags.insert(*tag_id, tag);
             Ok(false)
         }
 
+        DomainAction::DeleteTag { tag_id } => {
+            state.delete_tag(*tag_id, stamp);
+            Ok(false)
+        }
+
         DomainAction::SetItemTags { target, tag_ids } => {
-            let deduped = dedup_preserve_order(tag_ids);
+            let deduped = state.projected_tag_ids(tag_ids);
             match *target {
                 TagTarget::Task(task_id) => {
                     let tid = Uuid::from(task_id);
@@ -3597,6 +3721,9 @@ fn apply_action_field_merge(
             item_id,
             position,
         } => {
+            if *context == OrderContext::Tags && state.is_purged(EntityKind::Tag, *item_id) {
+                return Ok(false);
+            }
             state.check_order_context_access(*context, *item_id, actor)?;
             if let OrderContext::Checklist(task_id) = *context {
                 let cid = ChecklistItemId::from_uuid(*item_id);

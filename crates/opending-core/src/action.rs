@@ -366,6 +366,12 @@ pub enum DomainAction {
         shortcut_slot: Option<u8>,
     },
 
+    /// Delete a Tag, detach its direct associations, and promote its child tags.
+    DeleteTag {
+        /// Tag identifier.
+        tag_id: TagId,
+    },
+
     /// Replace the direct tag set attached to a Task, Project, or Area.
     SetItemTags {
         /// Target entity (`Task`, `Project`, or `Area`).
@@ -652,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn all_36_domain_action_variants_serde_roundtrip() {
+    fn all_domain_action_variants_serde_roundtrip() {
         let task_id = TaskId::new();
         let project_id = ProjectId::new();
         let area_id = AreaId::new();
@@ -794,6 +800,7 @@ mod tests {
                 parent_id: None,
                 shortcut_slot: Some(1),
             },
+            DomainAction::DeleteTag { tag_id },
             DomainAction::SetItemTags {
                 target: TagTarget::Task(task_id),
                 tag_ids: vec![tag_id],
@@ -845,7 +852,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(actions.len(), 38);
+        assert_eq!(actions.len(), 39);
 
         let mut seen_tags = std::collections::HashSet::new();
         for action in actions {
@@ -867,7 +874,11 @@ mod tests {
             let decoded: OpLogEntry = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, entry);
         }
-        assert_eq!(seen_tags.len(), 38);
+        assert_eq!(seen_tags.len(), 39);
+        assert_eq!(
+            serde_json::to_value(DomainAction::DeleteTag { tag_id }).unwrap(),
+            serde_json::json!({"type": "delete_tag", "tag_id": tag_id})
+        );
 
         // Cover PurgeTarget::Heading serde roundtrip.
         let purge_heading = DomainAction::PurgeTrashed {

@@ -150,83 +150,77 @@ pub(crate) fn reduce_set_item_tags(
 
 /// Deletes a [`Tag`] and strips all associations from Tasks, Projects, and Areas
 /// without deleting any Task, Project, or Area. Child tags are reparented to the
-/// deleted tag's parent (if any).
+/// deleted tag's parent (if any). Preserves audit metadata on surviving entities.
+/// Deleting a missing tag is a no-op.
 pub fn delete_tag(
     state: &mut WorkspaceState,
     tag_id: TagId,
     meta: ActionMetadata,
 ) -> Result<ActionEffect, DomainError> {
     run_atomic(state, meta.op_id, |state, patch| {
-        let deleted_tag =
-            state
-                .tags
-                .get(&tag_id)
-                .cloned()
-                .ok_or_else(|| DomainError::NotFound {
-                    entity: "tag",
-                    id: tag_id.to_string(),
-                })?;
-
-        let actor = actor_user_id(&meta);
-
-        let tagged_tasks: Vec<TaskId> = state
-            .tasks
-            .values()
-            .filter(|t| t.tag_ids.contains(&tag_id))
-            .map(|t| t.id)
-            .collect();
-        for tid in tagged_tasks {
-            let mut task = state.tasks[&tid].clone();
-            task.tag_ids.retain(|&id| id != tag_id);
-            task.updated_by = actor;
-            task.updated_at = meta.timestamp_ms;
-            patch.upsert_task(state, task);
-        }
-
-        let tagged_projects: Vec<ProjectId> = state
-            .projects
-            .values()
-            .filter(|p| p.tag_ids.contains(&tag_id))
-            .map(|p| p.id)
-            .collect();
-        for pid in tagged_projects {
-            let mut project = state.projects[&pid].clone();
-            project.tag_ids.retain(|&id| id != tag_id);
-            project.updated_by = actor;
-            project.updated_at = meta.timestamp_ms;
-            patch.upsert_project(state, project);
-        }
-
-        let tagged_areas: Vec<AreaId> = state
-            .areas
-            .values()
-            .filter(|a| a.tag_ids.contains(&tag_id))
-            .map(|a| a.id)
-            .collect();
-        for aid in tagged_areas {
-            let mut area = state.areas[&aid].clone();
-            area.tag_ids.retain(|&id| id != tag_id);
-            area.updated_by = actor;
-            area.updated_at = meta.timestamp_ms;
-            patch.upsert_area(state, area);
-        }
-
-        // Reparent any direct child tags to the deleted tag's parent.
-        let child_tags: Vec<TagId> = state
-            .tags
-            .values()
-            .filter(|t| t.parent_id == Some(tag_id))
-            .map(|t| t.id)
-            .collect();
-        for child_id in child_tags {
-            let mut child = state.tags[&child_id].clone();
-            child.parent_id = deleted_tag.parent_id;
-            child.updated_at = meta.timestamp_ms;
-            patch.upsert_tag(state, child);
-        }
-
-        patch.delete_order_entry(state, OrderContext::Tags, Uuid::from(tag_id));
-        patch.delete_tag(state, tag_id);
-        Ok(())
+        reduce_delete_tag(state, patch, tag_id)
     })
+}
+
+pub(crate) fn reduce_delete_tag(
+    state: &mut WorkspaceState,
+    patch: &mut PatchBuilder,
+    tag_id: TagId,
+) -> Result<(), DomainError> {
+    let Some(parent_id) = state.tags.get(&tag_id).map(|tag| tag.parent_id) else {
+        return Ok(());
+    };
+
+    let tagged_tasks: Vec<TaskId> = state
+        .tasks
+        .values()
+        .filter(|t| t.tag_ids.contains(&tag_id))
+        .map(|t| t.id)
+        .collect();
+    for tid in tagged_tasks {
+        let mut task = state.tasks[&tid].clone();
+        task.tag_ids.retain(|&id| id != tag_id);
+        patch.upsert_task(state, task);
+    }
+
+    let tagged_projects: Vec<ProjectId> = state
+        .projects
+        .values()
+        .filter(|p| p.tag_ids.contains(&tag_id))
+        .map(|p| p.id)
+        .collect();
+    for pid in tagged_projects {
+        let mut project = state.projects[&pid].clone();
+        project.tag_ids.retain(|&id| id != tag_id);
+        patch.upsert_project(state, project);
+    }
+
+    let tagged_areas: Vec<AreaId> = state
+        .areas
+        .values()
+        .filter(|a| a.tag_ids.contains(&tag_id))
+        .map(|a| a.id)
+        .collect();
+    for aid in tagged_areas {
+        let mut area = state.areas[&aid].clone();
+        area.tag_ids.retain(|&id| id != tag_id);
+        patch.upsert_area(state, area);
+    }
+
+    // Reparent any direct child tags to the deleted tag's parent.
+    let child_tags: Vec<TagId> = state
+        .tags
+        .values()
+        .filter(|t| t.parent_id == Some(tag_id))
+        .map(|t| t.id)
+        .collect();
+    for child_id in child_tags {
+        let mut child = state.tags[&child_id].clone();
+        child.parent_id = parent_id;
+        patch.upsert_tag(state, child);
+    }
+
+    patch.delete_order_entry(state, OrderContext::Tags, Uuid::from(tag_id));
+    patch.delete_tag(state, tag_id);
+    Ok(())
 }

@@ -537,6 +537,13 @@ async fn preflight_authorize_actions(
                             .to_string(),
                 });
             }
+            // Fail the whole import preflight before sending any chunk to sync.
+            DomainAction::DeleteTag { .. } => {
+                return Err(ImportExportError::Rejected {
+                    code: "unsupported_action",
+                    message: "delete_tag is not supported by server imports".to_string(),
+                });
+            }
             DomainAction::UpsertTag { tag_id, .. } => {
                 if repo.get_tag(*tag_id).await?.is_some() && !owned_tag_ids.contains(tag_id) {
                     return Err(ImportExportError::Forbidden {

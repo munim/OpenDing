@@ -1334,25 +1334,69 @@ fn delete_tag_strips_associations_without_deleting_entities_and_reparents_childr
             effort_minutes: None,
             assignee_id: None,
             source_url: None,
-            tag_ids: vec![mid_tag, leaf_tag],
+            tag_ids: vec![leaf_tag, mid_tag, root_tag],
         },
         meta(user, 150),
     )
     .unwrap();
+    for (tag, key) in [(root_tag, "A1"), (mid_tag, "B1")] {
+        apply_action(
+            &mut state,
+            DomainAction::ReorderItem {
+                context: OrderContext::Tags,
+                item_id: tag.as_uuid(),
+                position: OrderKey::new(key).unwrap(),
+            },
+            meta(user, 160),
+        )
+        .unwrap();
+    }
 
     // Deleting mid_tag strips it from Task, Project, Area without deleting any of them,
     // and reparents leaf_tag -> root_tag.
     let before = state.clone();
-    let eff = delete_tag(&mut state, mid_tag, meta(user, 200)).unwrap();
+    let delete = DomainAction::DeleteTag { tag_id: mid_tag };
+    let deletion = meta(user, 200);
+    let eff = apply_action(&mut state, delete.clone(), deletion).unwrap();
     assert!(!state.tags.contains_key(&mid_tag));
     assert!(state.areas.contains_key(&area_id));
     assert!(state.projects.contains_key(&pid));
     assert!(state.tasks.contains_key(&tid));
     assert_eq!(state.areas[&area_id].tag_ids, vec![root_tag]);
     assert!(state.projects[&pid].tag_ids.is_empty());
-    assert_eq!(state.tasks[&tid].tag_ids, vec![leaf_tag]);
+    assert_eq!(state.tasks[&tid].tag_ids, vec![leaf_tag, root_tag]);
     assert_eq!(state.tags[&leaf_tag].parent_id, Some(root_tag));
+    assert!(
+        !state
+            .order_entries
+            .contains_key(&(OrderContext::Tags, mid_tag.as_uuid()))
+    );
+    let root_order = (OrderContext::Tags, root_tag.as_uuid());
+    assert_eq!(
+        state.order_entries[&root_order],
+        before.order_entries[&root_order]
+    );
     assert_undo_and_replay(&before, &state, &eff);
+
+    let mut replica = crate::sync::SyncState::from_workspace(before);
+    let envelope = crate::wire::OpEnvelope {
+        protocol_version: crate::wire::PROTOCOL_VERSION,
+        op_id: deletion.op_id,
+        actor_id: deletion.actor_id,
+        actor_type: deletion.actor_type,
+        timestamp_ms: deletion.timestamp_ms,
+        client_seq: 1,
+        action: delete.clone(),
+    };
+    let result = crate::sync::apply_remote_op(&mut replica, &envelope, Default::default());
+    assert_eq!(result.status, crate::wire::PushOpStatus::Applied);
+    assert_eq!(replica.workspace, state);
+
+    let deleted = state.clone();
+    let retry = apply_action(&mut state, delete, meta(user, 300)).unwrap();
+    assert!(retry.op_patch.mutations.is_empty());
+    assert!(retry.undo_patch.mutations.is_empty());
+    assert_eq!(state, deleted);
 }
 
 #[test]

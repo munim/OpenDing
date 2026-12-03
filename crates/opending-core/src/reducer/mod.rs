@@ -1028,6 +1028,7 @@ pub fn apply_action_with_context(
             parent_id,
             shortcut_slot,
         } => tag::reduce_upsert_tag(state, patch, meta, tag_id, name, parent_id, shortcut_slot),
+        DomainAction::DeleteTag { tag_id } => tag::reduce_delete_tag(state, patch, tag_id),
         DomainAction::SetItemTags { target, tag_ids } => {
             tag::reduce_set_item_tags(state, patch, meta, target, tag_ids)
         }
