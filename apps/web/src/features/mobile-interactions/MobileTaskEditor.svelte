@@ -1532,9 +1532,13 @@
     padding: 6px 16px;
     border-radius: 9px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     font-size: 13.5px;
     font-weight: 650;
+  }
+
+  .mob-ed-done:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 88%, #000000);
   }
 
   .mob-actions-list {

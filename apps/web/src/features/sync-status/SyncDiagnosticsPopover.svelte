@@ -407,15 +407,11 @@
     border-radius: 8px;
     border: 1px solid transparent;
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
     transition: opacity 0.12s ease, filter 0.12s ease;
-  }
-
-  :global([data-theme='graphite']) .sync-auth-btn {
-    color: #0b1220;
   }
 
   .sync-auth-btn:hover:not(:disabled) {
@@ -425,6 +421,7 @@
 
   .sync-auth-btn.is-expired {
     background: var(--danger);
+    color: var(--danger-ink);
   }
 
   .sync-auth-btn.is-expired:hover:not(:disabled) {

@@ -1155,17 +1155,11 @@
     font-size: 12px;
     font-weight: 600;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
   }
 
   .reschedule-date-apply:hover:not(:disabled) {
     background: color-mix(in srgb, var(--accent) 88%, #000000);
-    color: #ffffff;
-  }
-
-  :global([data-theme='graphite']) .reschedule-date-apply,
-  :global([data-theme='graphite']) .reschedule-date-apply:hover:not(:disabled) {
-    color: #0b1220;
   }
 
   .reschedule-date-apply:disabled {
