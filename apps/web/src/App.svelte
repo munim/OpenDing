@@ -25,13 +25,7 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Snippet } from 'svelte';
   import { clearAllFieldDrafts, createScopedSaveQueue, setDraftScope } from './lib/drafts';
-  import {
-    ChecklistEditor,
-    extractChecklistItems,
-    InlineChecklistPeek,
-    sortChecklistItems,
-    type ChecklistItemEntity,
-  } from './features/checklists';
+  import { ChecklistEditor, InlineChecklistPeek } from './features/checklists';
   import type { DragDropTarget } from './features/mobile-interactions/gestures';
   import MobileBatchDock from './features/mobile-interactions/MobileBatchDock.svelte';
   import MobileQuickEntryHost from './features/mobile-interactions/MobileQuickEntryHost.svelte';
@@ -81,11 +75,8 @@
     buildRepeatCadence,
     cleanTagName,
     countTagUsage,
-    extractReminders,
     getLocalTimezone,
-    indexRemindersByTask,
     type ExtendedDomainAction,
-    type ReminderEntity,
     type RepeatCadencePreset,
     type RepeatModeOption,
   } from './features/task-editor/model';
@@ -97,16 +88,9 @@
   import TodayView from './features/views/TodayView.svelte';
   import UpcomingView from './features/views/UpcomingView.svelte';
   import {
-    buildArchivedHeadingIdSet,
-    buildPlanMap,
     computeProjectProgress,
     computeTaskOverdueState,
-    extractHeadings,
-    extractRepeatTemplates,
-    extractTags,
     getTaskHeadingId,
-    getTaskProjectId,
-    isTaskClosed,
     isTaskEvening,
     isTaskInArchivedHeading,
     isTaskInToday,
@@ -114,10 +98,8 @@
     isTaskOverdue,
     offsetIsoDate,
     type CalendarEvent,
-    type HeadingEntity,
     type LogMode,
     type RepeatTemplateEntity,
-    type TagEntity,
     type TaskRowContext,
   } from './features/views/model';
   import { routeLabel, viewRouter, type AppRoute, type BuiltInViewKind } from './features/views/router.svelte';
@@ -160,14 +142,11 @@
     localTodayIso,
     type Area,
     type DomainAction,
-    type EngineClient,
-    type OrderEntry,
     type PlanningBucket,
     type ProcessingState,
     type Project,
     type Task,
     type TaskParent,
-    type UserTaskPlan,
     type ViewCounts,
     type ViewSnapshot,
   } from './lib/engine';
@@ -191,6 +170,7 @@
   import { theme } from './lib/ui/theme.svelte';
   import { toast } from './lib/ui/toastStore.svelte';
   import { viewport } from './lib/ui/viewport.svelte';
+  import { createWorkspaceContext, setWorkspaceContext, type WorkspaceModalKind } from './lib/workspace';
 
   export interface MobileHeaderSlotProps {
     title: string;
@@ -241,21 +221,23 @@
     calendarEvents = [],
   }: Props = $props();
 
+  const { workspace, modals } = setWorkspaceContext(createWorkspaceContext());
+  const quickFindOpen = $derived(modals.isOpen('quick-find'));
+  const quickEntryOpen = $derived(modals.isOpen('quick-entry'));
+  const quickEntryContextOverride = $derived(modals.getModal('quick-entry')?.contextOverride);
+  const tagManagerOpen = $derived(modals.isOpen('tag-manager'));
+  const shortcutsHubOpen = $derived(modals.isOpen('shortcuts-hub'));
+  const preferences = $derived(modals.getModal('preferences'));
+  const preferencesOpen = $derived(preferences !== undefined);
+  const shareSheet = $derived(modals.getModal('share-sheet'));
+
+  // Bound overlays dismiss themselves; only their shell triggers open them with a payload.
+  function dismissModal(kind: WorkspaceModalKind, open: boolean): void {
+    if (!open) modals.closeModal(kind);
+  }
+
   let drawerOpen = $state(false);
   let scrolled = $state(false);
-  let quickFindInitialQuery = $state('');
-
-  let quickFindOpen = $state(false);
-  let quickEntryOpen = $state(false);
-  let quickEntryContextOverride = $state<QuickEntryInitialContext | null>(null);
-  let optionsOpen = $state(false);
-  let nestedThemeOpen = $state(false);
-  let scheduleOpen = $state(false);
-  let tagsSurfaceOpen = $state(false);
-  let tagManagerOpen = $state(false);
-  let shortcutsHubOpen = $state(false);
-  let preferencesOpen = $state(false);
-  let preferencesInitialCategory = $state<PreferenceCategory>('general');
   let fetchedCalendarEvents = $state<CalendarEvent[]>([]);
   let calendarRefreshTick = $state(0);
   const effectiveCalendarEvents = $derived<readonly CalendarEvent[]>(
@@ -267,19 +249,6 @@
   let inviteToken = $state<string | null>(
     typeof window !== 'undefined' ? parseInviteTokenFromPath(window.location.pathname) : null,
   );
-  let shareSheetOpen = $state(false);
-  let shareSheetAnchor = $state<HTMLElement | null>(null);
-  let shareSheetTarget = $state<{
-    resourceType: ResourceType;
-    resourceId: string;
-    resourceName: string;
-    parentAreaId: string | null;
-  } | null>(null);
-
-  let optionsAnchor = $state<HTMLElement | null>(null);
-  let nestedThemeAnchor = $state<HTMLElement | null>(null);
-  let scheduleAnchor = $state<HTMLElement | null>(null);
-  let tagsAnchor = $state<HTMLElement | null>(null);
   let scrollZoneEl = $state<HTMLDivElement | null>(null);
   let workspaceSheetEl = $state<HTMLDivElement | null>(null);
   let mobileHeaderEl = $state<HTMLElement | null>(null);
@@ -291,30 +260,25 @@
   let mobileSelectedIds = $state<string[]>([]);
   let projectAddHeadingSignal = $state(0);
 
-  let engineClient = $state<EngineClient | null>(null);
-  let engineReady = $state(false);
-  let initialHydrated = $state(false);
+  const engineClient = $derived(workspace.engineClient);
+  const engineReady = $derived(workspace.engineReady);
+  const initialHydrated = $derived(workspace.initialHydrated);
+  const engineError = $derived(workspace.engineError);
+  const engineCounts = $derived(workspace.engineCounts);
+  const activeUserId = $derived(workspace.activeUserId);
+  const planByTask = $derived(workspace.planByTask);
   let showBootSkeleton = $state(false);
-  let snapshotUserId = '';
-  let snapshotGeneration = 0;
-  let engineError = $state<string | null>(null);
-  let engineUserId = $state('');
   let hasBootstrapSyncOverride = $state(false);
   let wiredAuthSyncKey: string | null = null;
 
   let captureBusy = $state(false);
   let capturePreset = $state<'inbox' | 'today' | 'evening' | 'someday'>('inbox');
 
-  let allTasks = $state<Task[]>([]);
-  let allPlans = $state<UserTaskPlan[]>([]);
-  let allProjects = $state<Project[]>([]);
-  let allAreas = $state<Area[]>([]);
-  let allTags = $state<TagEntity[]>([]);
-  let allHeadings = $state<HeadingEntity[]>([]);
-  let allChecklistItems = $state<ChecklistItemEntity[]>([]);
-  let allOrderEntries = $state<OrderEntry[]>([]);
-  let allReminders = $state<ReminderEntity[]>([]);
-  let allRepeatTemplates = $state<RepeatTemplateEntity[]>([]);
+  const {
+    allTasks, allPlans, allProjects, allAreas, allTags, allHeadings, allChecklistItems,
+    allOrderEntries, allRepeatTemplates, archivedHeadingIds, activeAllTasks, projectById,
+    areaById, checklistByTask, reminderByTask, tasksByProject, openCountByProject, tagCountById,
+  } = $derived(workspace.snapshot);
   let taskRepeatTemplateMap = $state<Record<string, string>>({});
   let newTagName = $state('');
   const undoStack = new TaskUndoStack();
@@ -324,15 +288,6 @@
   function bumpUndo(): void {
     undoVersion += 1;
   }
-  let engineCounts = $state<ViewCounts>({
-    inbox: 0,
-    today: 0,
-    upcoming: 0,
-    anytime: 0,
-    someday: 0,
-    logbook: 0,
-    trash: 0,
-  });
 
   function setLogMode(next: LogMode): void {
     logMode = next;
@@ -355,27 +310,6 @@
       : initialHydrated && tagManagerOpen ? 'tags' : viewRouter.currentKey,
   );
 
-  const projectById = $derived(
-    Object.fromEntries(allProjects.map((p) => [p.id, p])) as Record<string, Project>,
-  );
-  const areaById = $derived(
-    Object.fromEntries(allAreas.map((a) => [a.id, a])) as Record<string, Area>,
-  );
-  let lastAuthenticatedUserId = $state<string | null>(null);
-
-  $effect(() => {
-    if (authStore.user) {
-      lastAuthenticatedUserId = authStore.user.id;
-    } else if (authStore.isLocalOnly) {
-      lastAuthenticatedUserId = null;
-    }
-  });
-
-  const activeUserId = $derived(
-    authStore.user?.id ||
-      (authStore.isAuthExpired ? lastAuthenticatedUserId : null) ||
-      engineUserId,
-  );
   const presenceUserId = $derived(authStore.user?.id || activeUserId || null);
   const effectiveSyncState = $derived<SyncState>(
     syncRuntime.status.kind === 'local_only' && authStore.isAuthExpired
@@ -412,7 +346,6 @@
       allProjects.length === 0 &&
       allAreas.length === 0,
   );
-  const planByTask = $derived(buildPlanMap(allPlans, activeUserId || undefined));
   const sharedResourceKeys = $derived(sharingStore.getSharedResourceKeys(allProjects));
 
   const activeRouteReadOnly = $derived.by(() => {
@@ -428,7 +361,7 @@
   });
 
   function getCurrentActorId(): string {
-    return authStore.user?.id || engineClient?.getUserId() || engineUserId;
+    return authStore.user?.id || engineClient?.getUserId() || workspace.engineUserId;
   }
 
   const VIEWER_LOCK_TOAST = 'Read-only (Viewer) — shared items cannot be modified';
@@ -475,29 +408,30 @@
     return editable;
   }
 
+  let lastAuthenticatedUserId: string | null = null;
+
   $effect(() => {
-    const u = authStore.user;
-    if (u) {
-      untrack(() => {
-        sharingStore.registerUser({
-          id: u.id,
-          displayName: u.display_name,
-          username: u.username,
-          email: u.email,
-        });
+    const user = authStore.user;
+    const expired = authStore.isAuthExpired;
+    lastAuthenticatedUserId = user?.id ?? (expired ? lastAuthenticatedUserId : null);
+    // Observe auth, not the workspace or sharing state that this bridge updates.
+    untrack(() => {
+      void workspace.onAuthUserChanged(lastAuthenticatedUserId).catch(() => {
+        // Refresh errors are exposed by the workspace.
       });
-    }
+      if (user) {
+        sharingStore.registerUser({
+          id: user.id,
+          displayName: user.display_name,
+          username: user.username,
+          email: user.email,
+        });
+      }
+    });
   });
 
   $effect(() => {
     setDraftScope(activeUserId || 'local');
-  });
-
-  $effect(() => {
-    const uid = activeUserId;
-    if (engineReady && uid !== snapshotUserId) {
-      untrack(() => void refreshSnapshot());
-    }
   });
 
   $effect(() => {
@@ -517,8 +451,6 @@
     });
   });
 
-  const archivedHeadingIds = $derived(buildArchivedHeadingIdSet(allHeadings));
-
   const visibleTrashedHeadingsCount = $derived(
     allHeadings.filter((h) => h.trashed_at != null && projectById[h.project_id] !== undefined)
       .length,
@@ -528,12 +460,6 @@
     ...engineCounts,
     trash: engineCounts.trash + visibleTrashedHeadingsCount,
   });
-
-  const activeAllTasks = $derived(
-    archivedHeadingIds.size === 0
-      ? allTasks
-      : allTasks.filter((task) => !isTaskInArchivedHeading(task, archivedHeadingIds)),
-  );
 
   const overdueTodayCount = $derived(
     allTasks.filter((task) => {
@@ -606,13 +532,6 @@
     allProjects
       .filter((project) => !project.trashed_at)
       .map((project) => {
-        const openCount = activeAllTasks.filter(
-          (t) =>
-            !t.trashed_at &&
-            !t.logged_at &&
-            !isTaskClosed(t) &&
-            getTaskProjectId(t) === project.id,
-        ).length;
         const when: 'today' | 'anytime' | 'someday' =
           project.planning === 'someday'
             ? 'someday'
@@ -625,13 +544,15 @@
         return {
           id: project.id,
           name: project.title,
-          progress: computeProjectProgress(project.id, allTasks, archivedHeadingIds).ratio,
+          progress: computeProjectProgress(
+            project.id, tasksByProject.get(project.id) ?? [], archivedHeadingIds,
+          ).ratio,
           areaId: project.area_id,
           when,
           deadline: project.deadline,
           notes: project.notes,
           completed: project.lifecycle.status === 'completed' || project.logged_at !== null,
-          openCount,
+          openCount: openCountByProject.get(project.id) ?? 0,
         };
       }),
   );
@@ -646,7 +567,7 @@
     allTags.map((tag) => ({
       id: tag.id,
       label: tag.name,
-      count: allTasks.filter((t) => !t.trashed_at && t.tag_ids.includes(tag.id)).length,
+      count: tagCountById.get(tag.id) ?? 0,
     })),
   );
 
@@ -891,21 +812,6 @@
     calendarVisible,
   });
 
-  const checklistByTask = $derived.by(() => {
-    const grouped: Record<string, ChecklistItemEntity[]> = {};
-    const seenIds: Record<string, true> = {};
-    for (const item of allChecklistItems) {
-      if (seenIds[item.task_id]) continue;
-      seenIds[item.task_id] = true;
-      grouped[item.task_id] = sortChecklistItems(
-        item.task_id,
-        allChecklistItems,
-        allOrderEntries,
-      );
-    }
-    return grouped;
-  });
-  const reminderByTask = $derived(indexRemindersByTask(allReminders));
   const repeatTemplateById = $derived(new Map(allRepeatTemplates.map((t) => [t.id, t])));
   const tagUsageCounts = $derived(countTagUsage(allTasks, allProjects, allAreas));
 
@@ -1312,11 +1218,7 @@
   }
 
   function navigateTo(route: AppRoute): void {
-    tagManagerOpen = false;
-    shortcutsHubOpen = false;
-    preferencesOpen = false;
-    quickEntryOpen = false;
-    quickEntryContextOverride = null;
+    modals.closeAll();
     mobileSwipeWhenTaskId = null;
     mobileFocusedTaskId = null;
     projectAddHeadingSignal = 0;
@@ -1339,60 +1241,34 @@
     navigateTo({ kind: view as BuiltInViewKind });
   }
 
-  function applySnapshot(full: Snapshot): void {
-    allTasks = [...full.tasks].sort(
-      (a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-    );
-    allPlans = full.user_task_plans;
-    allProjects = full.projects;
-    allAreas = full.areas;
-    allTags = extractTags(full.tags);
-    allHeadings = extractHeadings(full.headings);
-    allChecklistItems = extractChecklistItems(full.checklist_items);
-    allOrderEntries = full.order_entries ?? [];
-    allReminders = extractReminders(full.reminders);
-    allRepeatTemplates = extractRepeatTemplates(full.repeat_templates);
-  }
-
-  async function updateSnapshot(client: EngineClient, countsOnly = false): Promise<void> {
-    const generation = ++snapshotGeneration;
-    const uid = activeUserId;
-    const [viewSnap, exportedJson] = await Promise.all([
-      client.queryView({ view: 'all', today: todayIso, user_id: uid || undefined }),
-      countsOnly ? null : client.exportJson(),
-    ]);
-    // A newer refresh (or teardown) supersedes both halves of this read.
-    if (generation !== snapshotGeneration) return;
-    if (exportedJson !== null) applySnapshot(JSON.parse(exportedJson) as Snapshot);
-    engineCounts = viewSnap.counts;
-    snapshotUserId = uid;
-    bumpUndo();
-  }
-
-  async function refreshSnapshot(): Promise<void> {
-    if (engineClient && engineReady) await updateSnapshot(engineClient);
+  function refreshSnapshot(): Promise<void> {
+    return workspace.refreshSnapshot();
   }
 
   function openShareForProject(project: Project, anchor: HTMLElement | null): void {
-    shareSheetTarget = {
-      resourceType: 'project',
-      resourceId: project.id,
-      resourceName: project.title,
-      parentAreaId: project.area_id,
-    };
-    shareSheetAnchor = anchor;
-    shareSheetOpen = true;
+    modals.openModal({
+      kind: 'share-sheet',
+      anchor,
+      target: {
+        resourceType: 'project',
+        resourceId: project.id,
+        resourceName: project.title,
+        parentAreaId: project.area_id,
+      },
+    });
   }
 
   function openShareForArea(area: Area, anchor: HTMLElement | null): void {
-    shareSheetTarget = {
-      resourceType: 'area',
-      resourceId: area.id,
-      resourceName: area.name,
-      parentAreaId: null,
-    };
-    shareSheetAnchor = anchor;
-    shareSheetOpen = true;
+    modals.openModal({
+      kind: 'share-sheet',
+      anchor,
+      target: {
+        resourceType: 'area',
+        resourceId: area.id,
+        resourceName: area.name,
+        parentAreaId: null,
+      },
+    });
   }
 
   function dismissInviteView(): void {
@@ -1407,11 +1283,7 @@
     resourceId: string;
   }): Promise<void> {
     dismissInviteView();
-    preferencesOpen = false;
-    quickEntryOpen = false;
-    quickEntryContextOverride = null;
-    shortcutsHubOpen = false;
-    tagManagerOpen = false;
+    modals.closeAll();
     if (syncRuntime.remoteConfigured) {
       await syncRuntime.resyncFromSnapshot();
     }
@@ -1458,22 +1330,11 @@
 
   function openQuickEntryModal(contextOverride: QuickEntryInitialContext | null = null): void {
     cancelEditingTask();
-    quickFindOpen = false;
-    optionsOpen = false;
-    nestedThemeOpen = false;
-    scheduleOpen = false;
-    tagsSurfaceOpen = false;
-    quickEntryContextOverride = contextOverride;
-    if (viewport.isMobile) {
-      mobileShell.quickEntryOpen = true;
-      return;
-    }
-    quickEntryOpen = true;
+    modals.openModal({ kind: 'quick-entry', contextOverride });
   }
 
   function closeQuickEntryModal(): void {
-    quickEntryOpen = false;
-    quickEntryContextOverride = null;
+    modals.closeModal('quick-entry');
   }
 
   async function focusQuickCapture(): Promise<void> {
@@ -3382,84 +3243,48 @@
   }
 
   function closeOptions(): void {
-    optionsOpen = false;
-    nestedThemeOpen = false;
+    modals.closeModal('options');
   }
 
   function toggleQuickFind(_trigger: HTMLElement | null = null): void {
-    if (quickFindOpen) {
-      quickFindOpen = false;
-      return;
-    }
-    quickEntryOpen = false;
-    quickEntryContextOverride = null;
-    quickFindInitialQuery = '';
-    quickFindOpen = true;
+    if (quickFindOpen) modals.closeModal('quick-find');
+    else openQuickFindWithSeed('');
   }
 
   function openQuickFindWithSeed(seed: string): void {
-    quickEntryOpen = false;
-    quickEntryContextOverride = null;
-    quickFindInitialQuery = seed;
-    quickFindOpen = true;
+    modals.openModal({ kind: 'quick-find', initialQuery: seed });
   }
 
   function toggleOptions(trigger: HTMLElement | null = null): void {
-    if (optionsOpen && (trigger === null || optionsAnchor === trigger)) {
-      closeOptions();
-      return;
-    }
-    optionsAnchor = trigger;
-    optionsOpen = true;
+    modals.toggleAnchoredModal('options', trigger);
   }
 
   function toggleSchedule(trigger: HTMLElement | null = null): void {
-    if (scheduleOpen && (trigger === null || scheduleAnchor === trigger)) {
-      scheduleOpen = false;
-      return;
-    }
-    scheduleAnchor = trigger;
-    scheduleOpen = true;
+    modals.toggleAnchoredModal('schedule', trigger);
   }
 
   function openTagManager(): void {
     cancelEditingTask();
-    shortcutsHubOpen = false;
-    preferencesOpen = false;
-    quickEntryOpen = false;
-    quickEntryContextOverride = null;
     drawerOpen = false;
-    tagManagerOpen = true;
+    modals.openModal({ kind: 'tag-manager' });
   }
 
   function openShortcutsHub(): void {
     cancelEditingTask();
-    tagManagerOpen = false;
-    preferencesOpen = false;
-    quickEntryOpen = false;
-    quickEntryContextOverride = null;
     drawerOpen = false;
     mobileShell.closeDrawer();
-    shortcutsHubOpen = true;
+    modals.openModal({ kind: 'shortcuts-hub' });
   }
 
   function openPreferencesView(category: PreferenceCategory = 'general'): void {
     cancelEditingTask();
-    quickFindOpen = false;
-    quickEntryOpen = false;
-    quickEntryContextOverride = null;
-    tagManagerOpen = false;
-    shortcutsHubOpen = false;
-    optionsOpen = false;
-    nestedThemeOpen = false;
     drawerOpen = false;
     mobileShell.closeDrawer();
-    preferencesInitialCategory = category;
-    preferencesOpen = true;
+    modals.openModal({ kind: 'preferences', initialCategory: category });
   }
 
   function closePreferencesView(): void {
-    preferencesOpen = false;
+    modals.closeModal('preferences');
   }
 
   function dismissTaskEditorOnEscape(_node: HTMLLIElement) {
@@ -3491,14 +3316,10 @@
 
   function dismissFailedOverlays(reset: () => void): void {
     if (showFirstRunWelcome) authStore.dismissFirstRun();
-    quickFindOpen = false;
-    closeQuickEntryModal();
-    mobileShell.quickEntryOpen = false;
-    closeOptions();
-    scheduleOpen = false;
-    tagsSurfaceOpen = false;
-    shareSheetOpen = false;
-    closePreferencesView();
+    // Leave Tags and Shortcuts alone: they render in the separate workspace boundary.
+    for (const kind of ['quick-find', 'quick-entry', 'options', 'schedule', 'tags-surface', 'share-sheet', 'preferences'] as const) {
+      modals.closeModal(kind);
+    }
     if (authStore.authSheetOpen) authStore.closeAuthSheet();
     reset();
   }
@@ -3594,12 +3415,7 @@
   }
 
   function toggleTagsSurface(trigger: HTMLElement | null = null): void {
-    if (tagsSurfaceOpen && (trigger === null || tagsAnchor === trigger)) {
-      tagsSurfaceOpen = false;
-      return;
-    }
-    tagsAnchor = trigger;
-    tagsSurfaceOpen = true;
+    modals.toggleAnchoredModal('tags-surface', trigger);
   }
 
   async function handleCreateTag(event: SubmitEvent): Promise<void> {
@@ -3622,15 +3438,8 @@
     }
   }
 
-  $effect(() => {
-    if (!optionsOpen && nestedThemeOpen) {
-      nestedThemeOpen = false;
-    }
-  });
-
   function openAuthFromEntry(tab: 'signin' | 'signup' = 'signin'): void {
-    optionsOpen = false;
-    nestedThemeOpen = false;
+    closeOptions();
     drawerOpen = false;
     mobileShell.closeDrawer();
     const reason =
@@ -3935,7 +3744,7 @@
       toast.show(`Captured "${title}"`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      engineError = msg;
+      workspace.setEngineError(msg);
       toast.show(`Save failed: ${msg}`);
     } finally {
       captureBusy = false;
@@ -4049,7 +3858,6 @@
       !quickFindOpen &&
       !preferencesOpen &&
       !quickEntryOpen &&
-      !mobileShell.quickEntryOpen &&
       getSurfaceStackSize() === 0;
 
     keyboard.register({
@@ -4147,9 +3955,9 @@
         if (selectionStore.hasSelection) {
           selectionStore.clear();
         } else if (shortcutsHubOpen) {
-          shortcutsHubOpen = false;
+          modals.closeModal('shortcuts-hub');
         } else if (tagManagerOpen) {
-          tagManagerOpen = false;
+          modals.closeModal('tag-manager');
         }
       },
     });
@@ -4171,11 +3979,7 @@
           if (activeId) {
             void handleEditorToggleTag(activeId, matched.id);
           } else {
-            tagManagerOpen = false;
-            shortcutsHubOpen = false;
-            preferencesOpen = false;
-            quickEntryOpen = false;
-            quickEntryContextOverride = null;
+            modals.closeAll();
             viewRouter.openTag(cleanTagName(matched.name));
           }
         },
@@ -4596,7 +4400,6 @@
     }
 
     let disposed = false;
-    let unsubscribeEngine: (() => void) | null = null;
     const unsubscribeScopeRevoked = syncRuntime.onScopeRevoked(
       ({ resourceType, resourceId, evictedProjectIds }) => {
         const current = viewRouter.current;
@@ -4617,15 +4420,12 @@
 
     void (async () => {
       try {
-        const [, previewApplied] = await Promise.all([
+        await Promise.all([
           ready,
           preview.then((value) => {
-            if (disposed || !value) return false;
-            engineUserId = value.userId;
-            applySnapshot(value.snapshot);
-            initialHydrated = true;
+            if (disposed || !value) return;
+            workspace.hydratePreview(value.snapshot, value.userId);
             window.clearTimeout(skeletonTimer);
-            return true;
           }),
         ]);
         if (disposed) {
@@ -4633,25 +4433,8 @@
           await client.close();
           return;
         }
-        engineUserId = client.getUserId();
-        let changedDuringBoot = false;
-        unsubscribeEngine = client.subscribe(() => {
-          if (engineReady) void refreshSnapshot();
-          else changedDuringBoot = true;
-        });
-        // Use the IDB snapshot unless an engine event invalidates it during boot.
-        let countsOnly = previewApplied;
-        do {
-          if (changedDuringBoot) countsOnly = false;
-          changedDuringBoot = false;
-          await updateSnapshot(client, countsOnly);
-          if (disposed) return;
-        } while (changedDuringBoot || snapshotUserId !== activeUserId);
-
-        initialHydrated = true;
-        engineError = null;
-        engineClient = client;
-        engineReady = true;
+        await workspace.onEngineReady(client);
+        if (disposed) return;
         if (desktopRuntime && !disposed) {
           await tauriDeepLinkListenReady;
           while (!disposed) {
@@ -4672,9 +4455,7 @@
           void syncRuntime.configureRemote(bootstrapSync);
         }
       } catch (err) {
-        if (!disposed) {
-          engineError = err instanceof Error ? err.message : String(err);
-        }
+        if (!disposed) workspace.setEngineError(err);
       } finally {
         window.clearTimeout(skeletonTimer);
       }
@@ -4682,7 +4463,6 @@
 
     return () => {
       disposed = true;
-      snapshotGeneration += 1;
       window.clearTimeout(skeletonTimer);
       window.removeEventListener('opending:deeplink', handleDeepLinkDomEvent);
       unlistenTauriDeepLink?.();
@@ -4692,9 +4472,9 @@
       window.removeEventListener('keydown', handleTypeToSearch);
       detach();
       unsubscribeScopeRevoked();
-      unsubscribeEngine?.();
+      workspace.detachEngine();
+      modals.closeAll();
       void client.close();
-      engineClient = null;
     };
   });
 </script>
@@ -5232,7 +5012,7 @@
           {:then { default: ShortcutsHub }}
             <ShortcutsHub
               backLabel={`Back to ${activeTitle}`}
-              onBack={() => (shortcutsHubOpen = false)}
+              onBack={() => modals.closeModal('shortcuts-hub')}
             />
           {/await}
         {:else if !initialHydrated}
@@ -5248,12 +5028,12 @@
             <TagManagerView
               tags={allTags}
               {tagUsageCounts}
-              onBack={() => (tagManagerOpen = false)}
+              onBack={() => modals.closeModal('tag-manager')}
               onCreateTag={handleTagManagerCreate}
               onUpdateTag={handleTagManagerUpdate}
               onDeleteTag={handleTagManagerDelete}
               onOpenTag={(tagName) => {
-                tagManagerOpen = false;
+                modals.closeAll();
                 viewRouter.openTag(tagName);
               }}
             />
@@ -5523,8 +5303,8 @@
           <div use:resetFailedWorkspaceOnNavigation={{ key: workspaceViewKey, reset }}>
             {@render renderFailure(
               error, reset,
-              inviteToken ? dismissInviteView : shortcutsHubOpen ? () => (shortcutsHubOpen = false)
-                : tagManagerOpen ? () => (tagManagerOpen = false) : undefined,
+              inviteToken ? dismissInviteView : shortcutsHubOpen ? () => modals.closeModal('shortcuts-hub')
+                : tagManagerOpen ? () => modals.closeModal('tag-manager') : undefined,
             )}
           </div>
         {/snippet}
@@ -5603,7 +5383,7 @@
 <svelte:boundary onerror={reportRenderError}>
 {#if viewport.isMobile}
   <MobileSearchSheet
-    bind:open={quickFindOpen}
+    bind:open={() => quickFindOpen, (open) => dismissModal('quick-find', open)}
     tasks={allTasks}
     projects={allProjects}
     areas={allAreas}
@@ -5612,12 +5392,11 @@
     commands={mobileSearchCommands}
     onNavigate={navigateTo}
     onSelectTask={(task) => void handleMobileSearchSelectTask(task)}
-    onClose={() => (quickFindInitialQuery = '')}
   />
 {:else}
   <CommandPalette
-    bind:open={quickFindOpen}
-    initialQuery={quickFindInitialQuery}
+    bind:open={() => quickFindOpen, (open) => dismissModal('quick-find', open)}
+    initialQuery={modals.getModal('quick-find')?.initialQuery ?? ''}
     tasks={allTasks}
     plans={allPlans}
     projects={allProjects}
@@ -5634,13 +5413,12 @@
     onNavigate={navigateTo}
     onSelectTask={handlePaletteSelectTask}
     onRunCommand={handlePaletteCommand}
-    onClose={() => (quickFindInitialQuery = '')}
   />
 {/if}
 
 <FloatingSurface
-  bind:open={scheduleOpen}
-  anchor={scheduleAnchor}
+  bind:open={() => modals.isOpen('schedule'), (open) => dismissModal('schedule', open)}
+  anchor={modals.getModal('schedule')?.anchor ?? null}
   label="Schedule capture"
   mobileTitle="When"
   testId="schedule-surface"
@@ -5651,7 +5429,7 @@
       class="surface-action-row"
       onclick={() => {
         capturePreset = 'inbox';
-        scheduleOpen = false;
+        modals.closeModal('schedule');
       }}
     >
       <span class="surface-action-lead">
@@ -5664,7 +5442,7 @@
       class="surface-action-row"
       onclick={() => {
         capturePreset = 'today';
-        scheduleOpen = false;
+        modals.closeModal('schedule');
         toast.show('Next capture planned for Today');
       }}
     >
@@ -5678,7 +5456,7 @@
       class="surface-action-row"
       onclick={() => {
         capturePreset = 'evening';
-        scheduleOpen = false;
+        modals.closeModal('schedule');
         toast.show('Next capture planned for This Evening');
       }}
     >
@@ -5692,7 +5470,7 @@
       class="surface-action-row"
       onclick={() => {
         capturePreset = 'someday';
-        scheduleOpen = false;
+        modals.closeModal('schedule');
         toast.show('Next capture deferred to Someday');
       }}
     >
@@ -5706,13 +5484,12 @@
 
 {#if viewport.isMobile}
   <MobileViewOptionsSheet
-    bind:open={optionsOpen}
-    anchor={optionsAnchor}
+    bind:open={() => modals.isOpen('options'), (open) => dismissModal('options', open)}
+    anchor={modals.getModal('options')?.anchor ?? null}
     activeView={mobileViewId}
     project={activeMobileProject}
     options={mobileOptionsState}
     testId="options-surface"
-    onClose={closeOptions}
     onToggleGroupByProject={() => {
       groupTodayByProject = !groupTodayByProject;
       toast.show(groupTodayByProject ? 'Grouped Today by project' : 'Flat Today order');
@@ -5735,10 +5512,7 @@
     }}
     onToggleOverdueStyle={toggleOverdueStyle}
     onProjectAction={(action) => void handleMobileProjectAction(action)}
-    onOpenThemePicker={(anchorEl) => {
-      nestedThemeAnchor = anchorEl;
-      nestedThemeOpen = !nestedThemeOpen;
-    }}
+    onOpenThemePicker={(anchor) => modals.toggleAnchoredModal('nested-theme', anchor)}
   >
     {#snippet syncStatus()}
       <SyncStatusPill
@@ -5757,17 +5531,14 @@
   </MobileViewOptionsSheet>
 
   <MobileQuickEntryHost
-    bind:open={mobileShell.quickEntryOpen}
+    bind:open={() => quickEntryOpen, (open) => dismissModal('quick-entry', open)}
     engine={engineClient}
     snapshot={quickEntrySnapshot}
     {todayIso}
     headings={quickEntryHeadings}
     tags={quickEntryTags}
     initialContext={mobileQuickEntryInitialContext}
-    onClose={() => {
-      mobileShell.quickEntryOpen = false;
-      quickEntryContextOverride = null;
-    }}
+    onClose={closeQuickEntryModal}
     onCommitted={(count) => {
       capturePreset = 'inbox';
       void refreshSnapshot();
@@ -5776,21 +5547,19 @@
   />
 {:else}
   <FloatingSurface
-    bind:open={optionsOpen}
-    anchor={optionsAnchor}
+    bind:open={() => modals.isOpen('options'), (open) => dismissModal('options', open)}
+    anchor={modals.getModal('options')?.anchor ?? null}
     align="end"
     label="Preferences"
     mobileTitle="Preferences"
     testId="options-surface"
-    onClose={closeOptions}
   >
     <div class="surface-stack">
       <button
-        bind:this={nestedThemeAnchor}
         type="button"
         class="surface-action-row"
         data-testid="nested-theme-trigger"
-        onclick={() => (nestedThemeOpen = !nestedThemeOpen)}
+        onclick={(event) => modals.toggleAnchoredModal('nested-theme', event.currentTarget)}
       >
         <span class="surface-action-lead">
           <Icon name={theme.resolved === 'graphite' ? 'moon-theme' : 'sun'} size={16} />
@@ -5853,8 +5622,8 @@
 {/if}
 
 <FloatingSurface
-  bind:open={nestedThemeOpen}
-  anchor={nestedThemeAnchor}
+  bind:open={() => modals.isOpen('nested-theme'), (open) => dismissModal('nested-theme', open)}
+  anchor={modals.getModal('nested-theme')?.anchor ?? null}
   label="Select theme"
   mobileTitle="Theme"
   testId="nested-theme-surface"
@@ -5866,7 +5635,7 @@
       data-testid="theme-option-paper"
       onclick={() => {
         theme.setMode('paper');
-        nestedThemeOpen = false;
+        modals.closeModal('nested-theme');
         toast.show('Calm Paper selected');
       }}
     >
@@ -5881,7 +5650,7 @@
       data-testid="theme-option-graphite"
       onclick={() => {
         theme.setMode('graphite');
-        nestedThemeOpen = false;
+        modals.closeModal('nested-theme');
         toast.show('Graphite Dark selected');
       }}
     >
@@ -5896,7 +5665,7 @@
       data-testid="theme-option-system"
       onclick={() => {
         theme.setMode('system');
-        nestedThemeOpen = false;
+        modals.closeModal('nested-theme');
         toast.show('Following system appearance');
       }}
     >
@@ -5909,8 +5678,8 @@
 </FloatingSurface>
 
 <FloatingSurface
-  bind:open={tagsSurfaceOpen}
-  anchor={tagsAnchor}
+  bind:open={() => modals.isOpen('tags-surface'), (open) => dismissModal('tags-surface', open)}
+  anchor={modals.getModal('tags-surface')?.anchor ?? null}
   label="Manage Tags"
   mobileTitle="Manage Tags"
   testId="manage-tags-surface"
@@ -5940,10 +5709,7 @@
         <button
           type="button"
           class="surface-action-row"
-          onclick={() => {
-            navigateTo({ kind: 'global-tag', tag: tag.name });
-            tagsSurfaceOpen = false;
-          }}
+          onclick={() => navigateTo({ kind: 'global-tag', tag: tag.name })}
         >
           <span class="surface-action-lead">
             <Icon name="tag" size={14} />
@@ -5956,22 +5722,20 @@
   </div>
 </FloatingSurface>
 
-{#if shareSheetOpen && shareSheetTarget}
+{#if shareSheet}
+  {@const { anchor, target } = shareSheet}
   {#await import('./features/sharing/ShareSheet.svelte')}
-    {@render loadingSurface(`Share ${shareSheetTarget.resourceName}`, () => (shareSheetOpen = false), shareSheetAnchor)}
+    {@render loadingSurface(`Share ${target.resourceName}`, () => modals.closeModal('share-sheet'), anchor)}
   {:then { default: ShareSheet }}
     <ShareSheet
-      bind:open={shareSheetOpen}
-      anchor={shareSheetAnchor}
-      resourceType={shareSheetTarget.resourceType}
-      resourceId={shareSheetTarget.resourceId}
-      resourceName={shareSheetTarget.resourceName}
-      parentAreaId={shareSheetTarget.parentAreaId}
+      bind:open={() => modals.isOpen('share-sheet'), (open) => dismissModal('share-sheet', open)}
+      {anchor}
+      resourceType={target.resourceType}
+      resourceId={target.resourceId}
+      resourceName={target.resourceName}
+      parentAreaId={target.parentAreaId}
       onRequireAuth={() => authStore.openAuthSheet()}
-      onLeftResource={() => {
-        shareSheetOpen = false;
-        selectBuiltIn('today');
-      }}
+      onLeftResource={() => selectBuiltIn('today')}
     />
   {/await}
 {/if}
@@ -5993,13 +5757,13 @@
   />
 {/if}
 
-{#if preferencesOpen}
+{#if preferences}
   {#await import('./features/preferences/PreferencesView.svelte')}
     {@render loadingSurface('Preferences', closePreferencesView)}
   {:then { default: PreferencesView }}
     <PreferencesView
       presentation="modal"
-      initialCategory={preferencesInitialCategory}
+      initialCategory={preferences.initialCategory}
       backLabel={`Back to ${activeTitle}`}
       {engineClient}
       {todayIso}

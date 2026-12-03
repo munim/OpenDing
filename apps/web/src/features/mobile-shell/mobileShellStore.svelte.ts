@@ -27,7 +27,6 @@ export class MobileShellStore {
   tagsStripOpen = $state(false);
   activeTag = $state<string | null>(null);
   viewOptionsOpen = $state(false);
-  quickEntryOpen = $state(false);
   isEditingTask = $state(false);
   headerScrolled = $state(false);
   titleRevealed = $state(false);
@@ -108,7 +107,6 @@ export class MobileShellStore {
     this.tagsStripOpen = false;
     this.activeTag = null;
     this.viewOptionsOpen = false;
-    this.quickEntryOpen = false;
     this.setEditingTask(false);
     this.headerScrolled = false;
     this.titleRevealed = false;

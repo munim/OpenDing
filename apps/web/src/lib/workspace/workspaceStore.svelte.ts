@@ -180,6 +180,10 @@ export class WorkspaceStore {
     return this.#initialHydrated;
   }
 
+  get engineUserId(): string {
+    return this.#engineUserId;
+  }
+
   get activeUserId(): string {
     return this.#authUserId || this.#engineUserId;
   }
