@@ -23,8 +23,8 @@
     <span
       class="spine-title"
       class:mob-title={isMobile}
-      class:is-closed={model.isCompleted || (model.isCanceled && model.variant !== 'views')}
-      class:is-canceled={model.isCanceled && model.variant === 'editor'}
+      class:is-closed={model.isClosed}
+      class:is-canceled={model.isCanceled && !isMobile}
     >{model.title}</span>
     {#if model.notes}
       {INLINE_SPACE}<span

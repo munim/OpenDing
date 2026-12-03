@@ -118,6 +118,25 @@ describe('TaskTitleInline', () => {
     expect(checklist).toHaveAttribute('aria-expanded', 'true');
   });
 
+  it.each([
+    ['views', true],
+    ['editor', true],
+    ['mobile', false],
+  ] as const)('preserves completed and canceled title styling for %s rows', async (variant, dimsCanceledTitle) => {
+    const input = richInput(variant);
+    input.context.task.lifecycle = { status: 'completed', at: 1 };
+    const model = deriveTaskRowViewModel(input);
+    const { rerender } = render(TaskTitleInline, { model });
+    const title = screen.getByText(model.title);
+    expect(title).toHaveClass('is-closed');
+    expect(title).not.toHaveClass('is-canceled');
+
+    input.context.task.lifecycle = { status: 'canceled', at: 1 };
+    await rerender({ model: deriveTaskRowViewModel(input) });
+    expect(title).toHaveClass('is-closed');
+    expect(title.classList.contains('is-canceled')).toBe(dimsCanceledTitle);
+  });
+
   it('lets the views wrapper supply a checklist indicator inline without a duplicate trigger', () => {
     const model = deriveTaskRowViewModel({ ...richInput('views'), checklistItems: [] });
     const children = createRawSnippet(() => ({
@@ -161,6 +180,20 @@ describe('TaskMetaLine', () => {
     expect(within(line).getByRole('button', { name: '#next' })).toBe(tag);
     await fireEvent.click(within(line).getByRole('button', { name: 'Work' }));
     expect(onOpenArea).toHaveBeenCalledExactlyOnceWith('a1');
+  });
+
+  it('renders breadcrumb text until the matching navigation callback is provided', async () => {
+    const model = deriveTaskRowViewModel(richInput('editor'));
+    const { rerender } = render(TaskMetaLine, { model, onOpenArea: vi.fn() });
+    const breadcrumb = screen.getByTestId('row-breadcrumb-t1');
+    expect(breadcrumb).toBeInstanceOf(HTMLSpanElement);
+    expect(breadcrumb).toHaveTextContent('Launch › Review');
+    expect(screen.queryByRole('button', { name: 'Launch › Review' })).not.toBeInTheDocument();
+
+    const onOpenProject = vi.fn();
+    await rerender({ onOpenProject });
+    await fireEvent.click(screen.getByRole('button', { name: 'Launch › Review' }));
+    expect(onOpenProject).toHaveBeenCalledExactlyOnceWith('p1');
   });
 
   it('renders trailing age before the compact deadline, with the ISO date in the accessible name', () => {

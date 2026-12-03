@@ -18,9 +18,12 @@
 
 {#snippet chips()}
   {#each model.meta[placement] as item (item.key ?? item.kind)}
+    {@const action = item.action}
+    {@const callback = action?.kind === 'tag' ? onSelectTag
+      : action?.kind === 'project' ? onOpenProject
+      : action?.kind === 'area' ? onOpenArea : undefined}
     {#if placement === 'title'}{INLINE_SPACE}{/if}
-    {#if item.action || item.kind === 'breadcrumb'}
-      {@const action = item.action}
+    {#if action && callback}
       <button
         type="button"
         class="row-meta-chip"
@@ -35,11 +38,9 @@
         onkeydown={stopRowActivation}
         onclick={(event) => {
           event.stopPropagation();
-          if (action?.kind === 'tag') onSelectTag?.(action.name);
-          else if (action?.kind === 'project') onOpenProject?.(action.id);
-          else if (action?.kind === 'area') onOpenArea?.(action.id);
+          callback(action.kind === 'tag' ? action.name : action.id);
         }}
-      >{item.label}</button>
+      ><span>{item.label}</span></button>
     {:else if item.kind === 'separator'}
       <span class="row-meta-separator" aria-hidden="true">{item.label}</span>
     {:else}
@@ -48,6 +49,9 @@
         class:spine-title-chip={placement === 'title'}
         class:spine-meta-item={placement !== 'title'}
         class:mobile-chip={isMobile}
+        class:mob-tag-chip={isMobile && item.kind === 'tag'}
+        class:mob-proj-chip={isMobile && item.kind === 'breadcrumb'}
+        class:inherited={item.inherited && model.variant !== 'views'}
         data-kind={item.kind}
         data-tone={item.tone}
         data-testid={item.testId}
@@ -78,6 +82,8 @@
   }
 
   .row-meta-chip {
+    display: inline-flex;
+    align-items: center;
     max-inline-size: 100%;
     font-size: 11.5px;
     color: var(--muted);
@@ -109,7 +115,7 @@
     font-size: 11.5px;
   }
 
-  .row-meta-chip[data-kind='breadcrumb']:hover:not(:disabled) {
+  button.row-meta-chip[data-kind='breadcrumb']:hover:not(:disabled) {
     color: var(--accent);
     background: transparent;
   }
@@ -121,7 +127,7 @@
   .mobile-meta .row-meta-chip[data-kind='start'],
   .mobile-meta .row-meta-chip[data-kind='effort'] {
     gap: 3px;
-    padding-inline: 7px;
+    padding: 1px 7px;
     border-radius: 999px;
     background: var(--line-soft);
     font-weight: 540;
@@ -130,6 +136,10 @@
 
   .row-meta-chip.spine-title-chip {
     font-size: 11px;
+  }
+
+  .row-meta-chip.spine-title-chip:is([data-kind='tag'], [data-kind='effort'], [data-kind='assignee'], [data-kind='reminder']) {
+    padding: 0 7px;
   }
 
   .row-meta-chip.spine-title-chip[data-kind='tag'] {
