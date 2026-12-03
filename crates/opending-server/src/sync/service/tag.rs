@@ -1,15 +1,15 @@
 //! Atomic server tag writes shared by REST and sync push.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use opending_core::TagId;
 
 use super::{
     ActorId, ApiError, AuthContext, DomainAction, EntityKind, EntityRef, FieldClock, FieldKey,
-    NewSyncOp, OpEnvelope, OpId, PROTOCOL_VERSION, Scope, SyncApplyContext, SyncError,
-    SyncOpStatus, SyncService, SyncState, Timestamp, UserId, WorkspaceState, apply_remote_op,
-    area_scope_key, field_key_to_str, now_timestamp, parent_scope_key, project_scope_key,
-    user_scope_key,
+    FieldStamp, NewSyncOp, OpEnvelope, OpId, PROTOCOL_VERSION, Scope, SyncApplyContext, SyncError,
+    SyncOpStatus, SyncService, SyncState, TagSyncMetadata, Timestamp, UserId, WorkspaceState,
+    apply_remote_op, area_scope_key, field_key_to_str, now_timestamp, parent_scope_key,
+    parse_field_key, project_scope_key, user_scope_key,
 };
 use crate::db::models::{
     AppendSyncOpResult, TagParentSourceChange, TagReverseReferences, TagSyncPatch,
@@ -168,6 +168,43 @@ impl SyncService {
             .commit_tag_projection(owner, tag_id, envelope, None, patch, scopes)
             .await?;
         Ok(Ok((committed, (!needs_resync).then_some(received_at))))
+    }
+
+    /// Loads the owner's persisted tag merge state while the caller holds the snapshot guard.
+    pub(super) async fn snapshot_tag_sync(
+        &self,
+        owner_id: UserId,
+        live_tag_ids: impl Iterator<Item = TagId> + Send,
+    ) -> Result<TagSyncMetadata, SyncError> {
+        let parent_sources = self.repo.list_tag_parent_sources(owner_id).await?;
+        // The source rows retain ownership after the materialized tag row is deleted.
+        let targets: BTreeSet<_> = live_tag_ids.chain(parent_sources.keys().copied()).collect();
+        let mut deletion_clocks = BTreeMap::new();
+        let mut parent_clocks = BTreeMap::new();
+        for id in targets {
+            for clock in self
+                .repo
+                .get_field_clocks(EntityKind::Tag.as_str(), &id.to_string())
+                .await?
+            {
+                let stamp = FieldStamp::new(clock.hlc_timestamp, 0, clock.actor_id, clock.op_id);
+                match parse_field_key(&clock.field_name) {
+                    Some(FieldKey::Deleted) => {
+                        deletion_clocks.insert(id, stamp);
+                    }
+                    Some(FieldKey::ParentId) => {
+                        parent_clocks.insert(id, stamp);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(TagSyncMetadata {
+            owner_id,
+            deletion_clocks,
+            parent_clocks,
+            parent_sources,
+        })
     }
 
     async fn hydrate_owned_tags(

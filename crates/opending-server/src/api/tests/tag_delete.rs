@@ -1,3 +1,4 @@
+use opending_core::sync::FieldStamp;
 use opending_core::wire::{OpEnvelope, PROTOCOL_VERSION, PushOpStatus};
 use opending_core::{
     ActionMetadata, ActorId, ActorType, OpId, OrderContext, OrderEntry, OrderKey, TagId, TagTarget,
@@ -8,7 +9,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::*;
 use crate::sharing::{ResourceType, area_scope_key, project_scope_key, user_scope_key};
-use crate::sync::{GLOBAL_WATERMARK_SCOPE, PushResponse, SyncSnapshotResponse};
+use crate::sync::{GLOBAL_WATERMARK_SCOPE, PushResponse, SnapshotEntities, SyncSnapshotResponse};
 
 const DEVICE_ID: &str = "desktop-tag-client";
 
@@ -100,6 +101,38 @@ async fn tag_delete_sync_push_postgres() {
     postgres_tag_delete_contract(true).await;
 }
 
+#[tokio::test]
+async fn tag_delete_snapshot_handshake_is_additive_for_v1() {
+    #[derive(serde::Deserialize)]
+    struct LegacySnapshot {
+        protocol_version: u32,
+        entities: SnapshotEntities,
+        latest_seq: u64,
+    }
+
+    let h = TestHarness::new().await;
+    let owner = h.create_user("empty-tag-owner").await;
+    let (_, pat) = h.create_pat(owner, "read-only", &["read"]).await;
+    let mut body = Api(&h, &pat)
+        .get("/api/v1/sync/snapshot", StatusCode::OK)
+        .await;
+    assert_eq!(
+        body["tag_sync"],
+        json!({
+            "owner_id": owner, "deletion_clocks": {}, "parent_clocks": {}, "parent_sources": {},
+        })
+    );
+    let old_reader: LegacySnapshot = serde_json::from_value(body.clone()).unwrap();
+    let new_reader: SyncSnapshotResponse = serde_json::from_value(body.clone()).unwrap();
+    assert_eq!(old_reader.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(old_reader.entities, new_reader.entities);
+    assert_eq!(old_reader.latest_seq, new_reader.latest_seq);
+    body.as_object_mut().unwrap().remove("tag_sync");
+    let from_legacy: SyncSnapshotResponse = serde_json::from_value(body.clone()).unwrap();
+    assert_eq!(from_legacy.tag_sync, None);
+    assert_eq!(serde_json::to_value(from_legacy).unwrap(), body);
+}
+
 #[cfg(feature = "postgres")]
 async fn postgres_tag_delete_contract(via_sync: bool) {
     use crate::db::PostgresRepository;
@@ -169,7 +202,7 @@ async fn tag_delete_contract(h: TestHarness, via_sync: bool) {
     let project: Project = shared
         .post(
             "/api/v1/projects",
-            json!({"title":"project","area_id":area.id,"tag_ids":[victim.id]}),
+            json!({"title":"project","area_id":area.id,"tag_ids":[victim.id,child.id]}),
         )
         .await;
     let task: Task = shared
@@ -394,13 +427,9 @@ async fn tag_delete_contract(h: TestHarness, via_sync: bool) {
             .tag_ids
             .is_empty()
     );
-    assert!(
-        repo.get_project(project.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .tag_ids
-            .is_empty()
+    assert_eq!(
+        repo.get_project(project.id).await.unwrap().unwrap().tag_ids,
+        vec![child.id]
     );
     assert!(
         repo.get_area(area.id)
@@ -453,6 +482,59 @@ async fn tag_delete_contract(h: TestHarness, via_sync: bool) {
     let snap: SyncSnapshotResponse =
         serde_json::from_value(api.get("/api/v1/sync/snapshot", StatusCode::OK).await).unwrap();
     assert_eq!(snap.latest_seq, u64::try_from(seq).unwrap());
+    let tag_sync = snap.tag_sync.as_ref().unwrap();
+    assert_eq!(tag_sync.owner_id, owner);
+    let deletion_stamp = FieldStamp::from_envelope(&internal);
+    assert_eq!(
+        tag_sync.deletion_clocks,
+        BTreeMap::from([(victim.id, deletion_stamp)])
+    );
+    assert_eq!(
+        tag_sync.parent_sources,
+        BTreeMap::from([(victim.id, Some(root.id)), (child.id, Some(victim.id))])
+    );
+    let child_parent = child_clocks
+        .iter()
+        .find(|clock| clock.field_name == "parent_id")
+        .unwrap();
+    assert_eq!(
+        tag_sync.parent_clocks[&child.id],
+        FieldStamp::new(
+            child_parent.hlc_timestamp,
+            0,
+            child_parent.actor_id,
+            child_parent.op_id
+        )
+    );
+    assert!(tag_sync.parent_clocks.contains_key(&victim.id));
+    assert!(!tag_sync.parent_clocks.contains_key(&foreign_child.id));
+
+    let shared = Api(&h, &area_pat);
+    let collab: SyncSnapshotResponse =
+        serde_json::from_value(shared.get("/api/v1/sync/snapshot", StatusCode::OK).await).unwrap();
+    assert_eq!(collab.latest_seq, snap.latest_seq);
+    assert!(
+        collab
+            .entities
+            .tags
+            .iter()
+            .any(|tag| tag.id == child.id && tag.parent_id == Some(root.id))
+    );
+    let collab_metadata = collab.tag_sync.unwrap();
+    assert_eq!(collab_metadata.owner_id, area_owner);
+    assert!(collab_metadata.deletion_clocks.is_empty());
+    assert!(collab_metadata.parent_sources.is_empty());
+    assert_eq!(
+        collab_metadata
+            .parent_clocks
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![foreign_child.id]
+    );
+    let export = api.get("/api/v1/export/json", StatusCode::OK).await;
+    assert!(!export.as_object().unwrap().contains_key("tag_sync"));
+
     if let Some(local) = local {
         let synced = WorkspaceState::from_snapshot(snap.to_core_snapshot());
         assert_eq!(synced.tags, local.tags);
@@ -499,6 +581,16 @@ async fn tag_delete_contract(h: TestHarness, via_sync: bool) {
         Some(keep.id)
     );
     api.get(&at_snapshot, StatusCode::GONE).await;
+    let late_snap: SyncSnapshotResponse =
+        serde_json::from_value(api.get("/api/v1/sync/snapshot", StatusCode::OK).await).unwrap();
+    assert_eq!(late_snap.latest_seq, late.latest_seq);
+    let late_metadata = late_snap.tag_sync.unwrap();
+    assert_eq!(late_metadata.deletion_clocks[&victim.id], deletion_stamp);
+    assert_eq!(
+        late_metadata.parent_clocks[&victim.id],
+        FieldStamp::from_envelope(&op)
+    );
+    assert_eq!(late_metadata.parent_sources[&victim.id], Some(keep.id));
 
     op.op_id = OpId::new();
     op.client_seq += 1;
@@ -537,6 +629,7 @@ async fn tag_delete_contract(h: TestHarness, via_sync: bool) {
     );
 
     api.delete(&child_path, StatusCode::NO_CONTENT).await;
+    let child_delete_seq = repo.latest_server_seq().await.unwrap();
     assert_eq!(
         repo.get_tag(leaf.id).await.unwrap().unwrap().parent_id,
         Some(keep.id)
@@ -553,10 +646,10 @@ async fn tag_delete_contract(h: TestHarness, via_sync: bool) {
         LiveDeltaEvent::OpsAvailable { .. }
     ));
 
-    // Rejoining makes the deletion barrier effective, even on a connection opened while away.
+    // Rejoining makes the latest project barrier (the shared child's deletion) effective.
     let _: Value = shared.post(&project_invites, invite).await;
     let gone = returning.get(&old_pull, StatusCode::GONE).await;
-    assert_eq!(gone["details"]["compaction_watermark"], seq);
+    assert_eq!(gone["details"]["compaction_watermark"], child_delete_seq);
     let _: Task = returning
         .post("/api/v1/tasks", json!({"title":"after rejoin"}))
         .await;

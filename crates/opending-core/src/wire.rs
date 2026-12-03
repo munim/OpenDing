@@ -3,6 +3,8 @@
 //! All types in this module are pure Rust and WASM-compatible so that desktop,
 //! web/WASM, CLI, and server crates share identical JSON wire contracts.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::action::DomainAction;
@@ -11,9 +13,28 @@ use crate::model::{
     ActorId, ActorType, OpId, OrderEntry, ProjectId, RepeatTemplate, ShareRole, Snapshot, TagId,
     TaskId, Timestamp, UserId, UserTaskPlan,
 };
+use crate::sync::FieldStamp;
 
 /// Current OpenDing sync & wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Owner-scoped tag merge state from a sync snapshot, at its `latest_seq`.
+///
+/// Presence as `tag_sync` advertises support for submitting `DeleteTag`;
+/// absent metadata does not. This does not change v1 pull or live events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSyncMetadata {
+    /// Authenticated owner of every tag key in these maps.
+    pub owner_id: UserId,
+    /// Persisted `Deleted` stamps. Each yields a permanent tag tombstone with
+    /// `purged_at = stamp.timestamp_ms` and `tombstone_hlc = stamp.hlc()`.
+    pub deletion_clocks: BTreeMap<TagId, FieldStamp>,
+    /// Persisted `ParentId` stamps for owned live and deleted tags.
+    pub parent_clocks: BTreeMap<TagId, FieldStamp>,
+    /// Sparse declared parents for deleted and projected live tags. A key
+    /// with a null value declares a root; a missing key has no override.
+    pub parent_sources: BTreeMap<TagId, Option<TagId>>,
+}
 
 /// Structured API and sync rejection error payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,6 +545,33 @@ mod tests {
                 today_order: FieldPatch::Unchanged,
             },
         }
+    }
+
+    #[test]
+    fn tag_sync_metadata_preserves_field_stamps_and_explicit_root() {
+        let owner_id = UserId::new();
+        let tag_id = TagId::new();
+        let stamp = FieldStamp::new(Timestamp::from_millis(123), 7, ActorId::new(), OpId::new());
+        let metadata = TagSyncMetadata {
+            owner_id,
+            deletion_clocks: BTreeMap::from([(tag_id, stamp)]),
+            parent_clocks: BTreeMap::new(),
+            parent_sources: BTreeMap::from([(tag_id, None)]),
+        };
+        let expected = json!({
+            "owner_id": owner_id,
+            "deletion_clocks": { (tag_id.to_string()): {
+                "timestamp_ms": 123, "logical": 7, "node_id": 0,
+                "actor_id": stamp.actor_id, "op_id": stamp.op_id,
+            } },
+            "parent_clocks": {},
+            "parent_sources": { (tag_id.to_string()): null },
+        });
+        assert_eq!(serde_json::to_value(&metadata).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<TagSyncMetadata>(expected).unwrap(),
+            metadata
+        );
     }
 
     #[test]

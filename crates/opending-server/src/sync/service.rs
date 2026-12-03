@@ -14,6 +14,7 @@ use opending_core::sync::{
 };
 use opending_core::wire::{
     ApiError, OpEnvelope, PROTOCOL_VERSION, PushOpStatus, ServerOpRecord, SyncPushAck,
+    TagSyncMetadata,
 };
 use opending_core::{
     ActorCapabilities, ActorId, ActorType, Area, AreaId, ChecklistItem, DomainAction, ExternalRef,
@@ -112,6 +113,9 @@ pub struct SyncSnapshotResponse {
     /// Cascade-trashed task IDs linked to authorized trashed headings (for restore-with-tasks).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub heading_trash_links: BTreeMap<HeadingId, Vec<TaskId>>,
+    /// Owner-scoped tag merge state and positive `DeleteTag` capability, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_sync: Option<TagSyncMetadata>,
     /// Highest server sequence number at snapshot time.
     pub latest_seq: u64,
     /// Current compaction watermark sequence (`0` when uncompacted).
@@ -404,7 +408,23 @@ impl SyncService {
     /// Builds a full authorized workspace snapshot for `auth.user_id`.
     ///
     /// Strictly includes `user_task_plans` and `PersonalToday` ordering ONLY for `auth.user_id`.
+    /// Internal consumers (REST views, exports, etc.) do not need sync merge metadata.
     pub async fn snapshot(&self, auth: &AuthContext) -> Result<SyncSnapshotResponse, SyncError> {
+        self.snapshot_inner(auth, false).await
+    }
+
+    pub(super) async fn wire_snapshot(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<SyncSnapshotResponse, SyncError> {
+        self.snapshot_inner(auth, true).await
+    }
+
+    async fn snapshot_inner(
+        &self,
+        auth: &AuthContext,
+        include_tag_sync: bool,
+    ) -> Result<SyncSnapshotResponse, SyncError> {
         auth.require_any_scope(&[Scope::Sync, Scope::Read])?;
         // Do not return a cursor from after a snapshot barrier with rows read before it.
         let _guard = self.write_guard().await;
@@ -457,6 +477,15 @@ impl SyncService {
         for tag in self.repo.list_tags_by_owner(user_id).await? {
             tags_map.insert(tag.id, tag);
         }
+        // Metadata must use only owned tags, and be read under the same guard as the cursor.
+        let tag_sync = if include_tag_sync {
+            Some(
+                self.snapshot_tag_sync(user_id, tags_map.keys().copied())
+                    .await?,
+            )
+        } else {
+            None
+        };
         let mut referenced_tag_ids = BTreeSet::new();
         for area in &areas {
             referenced_tag_ids.extend(area.tag_ids.iter().copied());
@@ -590,6 +619,7 @@ impl SyncService {
             order_entries,
             shares,
             heading_trash_links,
+            tag_sync,
             latest_seq,
             compaction_watermark,
             server_time_ms: now_timestamp(),

@@ -51,7 +51,7 @@ where
     Arc<SyncService>: FromRef<S>,
 {
     let sync = Arc::<SyncService>::from_ref(&state);
-    let snapshot = sync.snapshot(&auth).await?;
+    let snapshot = sync.wire_snapshot(&auth).await?;
     Ok(Json(snapshot))
 }
 

@@ -329,13 +329,28 @@ fn insert_core_paths(paths: &mut serde_json::Map<String, Value>) {
         }),
     );
     paths.insert(
+        "/api/v1/sync/snapshot".into(),
+        json!({
+            "get": {
+                "tags": ["Sync"],
+                "operationId": "syncSnapshot",
+                "summary": "Get the authorized workspace at a sync cursor",
+                "responses": {
+                    "200": { "description": "Workspace and optional tag merge state at latest_seq.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SyncSnapshotResponse" } } } },
+                    "401": { "$ref": "#/components/responses/Unauthorized" },
+                    "403": { "$ref": "#/components/responses/Forbidden" }
+                }
+            }
+        }),
+    );
+    paths.insert(
         "/api/v1/sync/push".into(),
         json!({
             "post": {
                 "tags": ["Sync"],
                 "operationId": "syncPushOps",
                 "summary": "Push local operation envelopes",
-                "description": "Applies idempotent operations keyed by op_id. The delete_tag action permanently deletes an owned tag by tag_id. It requires write_tasks and authorization for every affected reference. Affected replicas receive the change via a snapshot refresh, not a pull or live delta. Only submit delete_tag to servers known to support it.",
+                "description": "Applies idempotent operations keyed by op_id. The delete_tag action permanently deletes an owned tag by tag_id. It requires write_tasks and authorization for every affected reference. Affected replicas receive the change via a snapshot refresh, not a pull or live delta. Only submit delete_tag after an authenticated snapshot contains the tag_sync object.",
                 "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SyncPushRequest" } } } },
                 "responses": {
                     "200": { "description": "Batch processed with per-op acks.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SyncPushResponse" } } } },
@@ -1254,6 +1269,71 @@ fn insert_core_schemas(schemas: &mut serde_json::Map<String, Value>) {
                 "next_cursor": { "type": "integer", "minimum": 0 },
                 "has_more": { "type": "boolean" },
                 "server_time_ms": { "$ref": "#/components/schemas/TimestampMs" }
+            }
+        }),
+    );
+    schemas.insert(
+        "SyncSnapshotResponse".into(),
+        json!({
+            "type": "object",
+            "required": ["protocol_version", "entities", "user_task_plans", "order_entries", "shares", "latest_seq", "compaction_watermark", "server_time_ms"],
+            "properties": {
+                "protocol_version": { "$ref": "#/components/schemas/ProtocolVersion" },
+                "entities": { "$ref": "#/components/schemas/SnapshotEntities" },
+                "user_task_plans": { "type": "array", "items": { "type": "object" } },
+                "order_entries": { "type": "array", "items": { "type": "object" } },
+                "shares": { "type": "array", "items": { "$ref": "#/components/schemas/ShareGrant" } },
+                "heading_trash_links": { "type": "object", "propertyNames": { "$ref": "#/components/schemas/Uuid" }, "additionalProperties": { "type": "array", "items": { "$ref": "#/components/schemas/Uuid" } } },
+                "tag_sync": { "$ref": "#/components/schemas/TagSyncMetadata" },
+                "latest_seq": { "type": "integer", "minimum": 0 },
+                "compaction_watermark": { "type": "integer", "minimum": 0 },
+                "server_time_ms": { "$ref": "#/components/schemas/TimestampMs" }
+            }
+        }),
+    );
+    schemas.insert(
+        "SnapshotEntities".into(),
+        json!({
+            "type": "object",
+            "required": ["tasks", "projects", "areas", "headings", "checklist_items", "tags", "reminders", "repeat_templates", "external_refs"],
+            "properties": {
+                "tasks": { "type": "array", "items": { "$ref": "#/components/schemas/Task" } },
+                "projects": { "type": "array", "items": { "$ref": "#/components/schemas/Project" } },
+                "areas": { "type": "array", "items": { "$ref": "#/components/schemas/Area" } },
+                "headings": { "type": "array", "items": { "$ref": "#/components/schemas/Heading" } },
+                "checklist_items": { "type": "array", "items": { "type": "object" } },
+                "tags": { "type": "array", "items": { "$ref": "#/components/schemas/Tag" } },
+                "reminders": { "type": "array", "items": { "type": "object" } },
+                "repeat_templates": { "type": "array", "items": { "type": "object" } },
+                "external_refs": { "type": "array", "items": { "$ref": "#/components/schemas/ExternalRef" } }
+            }
+        }),
+    );
+    schemas.insert(
+        "TagSyncMetadata".into(),
+        json!({
+            "type": "object",
+            "description": "Presence, even with empty maps, advertises delete_tag push support; absence means no positive capability. Keys are tags owned by the authenticated user, never foreign tags visible via shared items. This state matches latest_seq and is not part of portable exports.",
+            "required": ["owner_id", "deletion_clocks", "parent_clocks", "parent_sources"],
+            "properties": {
+                "owner_id": { "$ref": "#/components/schemas/Uuid" },
+                "deletion_clocks": { "type": "object", "description": "Persisted Deleted stamps by tag ID. Each yields a permanent tombstone with purged_at = timestamp_ms and the stamp's HLC.", "propertyNames": { "$ref": "#/components/schemas/Uuid" }, "additionalProperties": { "$ref": "#/components/schemas/TagFieldStamp" } },
+                "parent_clocks": { "type": "object", "description": "Persisted ParentId stamps by tag ID, for live and deleted tags.", "propertyNames": { "$ref": "#/components/schemas/Uuid" }, "additionalProperties": { "$ref": "#/components/schemas/TagFieldStamp" } },
+                "parent_sources": { "type": "object", "description": "Sparse declared parents for deleted and projected live tags. A null value declares a root; a missing key has no override.", "propertyNames": { "$ref": "#/components/schemas/Uuid" }, "additionalProperties": { "oneOf": [{ "$ref": "#/components/schemas/Uuid" }, { "type": "null" }] } }
+            }
+        }),
+    );
+    schemas.insert(
+        "TagFieldStamp".into(),
+        json!({
+            "type": "object",
+            "required": ["timestamp_ms", "logical", "node_id", "actor_id", "op_id"],
+            "properties": {
+                "timestamp_ms": { "$ref": "#/components/schemas/TimestampMs" },
+                "logical": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "node_id": { "type": "integer", "minimum": 0, "maximum": 4294967295u64 },
+                "actor_id": { "$ref": "#/components/schemas/Uuid" },
+                "op_id": { "$ref": "#/components/schemas/Uuid" }
             }
         }),
     );
