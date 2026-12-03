@@ -4,6 +4,7 @@ import type {
   OrderContext,
   PlanningBucket,
   Project,
+  Snapshot,
   Task,
 } from '../../lib/engine/client';
 import type { ItemReorderComputation } from '../dnd/orderKey';
@@ -212,62 +213,79 @@ export async function dispatchUpdateProject(
   return true;
 }
 
-type ProjectCompletionResult =
-  | { dispatched: false }
-  | { dispatched: true; loggedTaskIds: string[]; logError?: string };
-
 export async function dispatchCompleteProject(
   engineClient: EngineClient | null | undefined,
-  project: Project,
-  projectTasks: readonly Task[],
+  projectId: string,
   logMode: LogMode = 'immediate',
-): Promise<ProjectCompletionResult> {
-  if (!engineClient || project.trashed_at !== null || project.lifecycle.status !== 'open') {
-    return { dispatched: false };
+): Promise<{
+  dispatched: boolean;
+  previousSnapshotJson: string | null;
+  cascadedTaskIds: string[];
+}> {
+  if (!engineClient) {
+    return { dispatched: false, previousSnapshotJson: null, cascadedTaskIds: [] };
   }
-
-  // Both runtimes cascade completion in the core reducer. Reopening its child tasks alone
-  // would leave them inside a closed project: the wire has no project reopen or unlog action.
-  const { entity_deltas } = await engineClient.dispatch({
+  const previousSnapshotJson = await engineClient.exportJson();
+  await engineClient.dispatch({
     type: 'complete_project',
-    project_id: project.id,
+    project_id: projectId,
   });
-  const isClosedChild = (task: Task) => task.trashed_at === null &&
-    task.lifecycle.status !== 'open' && getTaskProjectId(task) === project.id;
-  const taskIdsToLog = new Set<string>();
-  if (logMode === 'immediate') {
-    for (const task of projectTasks) {
-      if (task.logged_at === null && isClosedChild(task)) taskIdsToLog.add(task.id);
-    }
+
+  // Ensure open, non-trashed child tasks are cascaded even on WASM builds where
+  // `complete_project` only updates the project entity itself.
+  const cascadedTaskIds: string[] = [];
+  const afterJson = await engineClient.exportJson();
+  const afterSnap = JSON.parse(afterJson) as Partial<Snapshot>;
+  const remainingOpenTasks = Array.isArray(afterSnap.tasks)
+    ? afterSnap.tasks.filter(
+        (task) =>
+          !task.trashed_at &&
+          task.lifecycle.status === 'open' &&
+          getTaskProjectId(task) === projectId,
+      )
+    : [];
+
+  const completedBy = engineClient.getUserId();
+  for (const task of remainingOpenTasks) {
+    await engineClient.dispatch({
+      type: 'complete_task',
+      task_id: task.id,
+      completed_by: completedBy,
+    });
+    cascadedTaskIds.push(task.id);
   }
-  let projectNeedsLogging = project.logged_at === null;
-  const loggedTaskIds: string[] = [];
-  for (const entity of entity_deltas.upserted_entities) {
-    if (entity.kind === 'project' && entity.id === project.id) {
-      projectNeedsLogging = entity.data.logged_at === null;
-    } else if (entity.kind === 'task') {
-      taskIdsToLog.delete(entity.id);
-      const task = entity.data as unknown as Task;
-      if (!isClosedChild(task)) continue;
-      if (task.logged_at !== null) loggedTaskIds.push(task.id);
-      else if (logMode === 'immediate') taskIdsToLog.add(task.id);
+
+  if (logMode === 'immediate') {
+    const taskIdsToLog = new Set<string>(cascadedTaskIds);
+    if (Array.isArray(afterSnap.tasks)) {
+      for (const task of afterSnap.tasks) {
+        if (
+          !task.trashed_at &&
+          task.logged_at === null &&
+          task.lifecycle.status !== 'open' &&
+          getTaskProjectId(task) === projectId
+        ) {
+          taskIdsToLog.add(task.id);
+        }
+      }
+    }
+    const afterProject = Array.isArray(afterSnap.projects)
+      ? afterSnap.projects.find((p) => p.id === projectId)
+      : undefined;
+    const projectIdsToLog =
+      !afterProject || (afterProject.trashed_at === null && afterProject.logged_at === null)
+        ? [projectId]
+        : [];
+    if (taskIdsToLog.size > 0 || projectIdsToLog.length > 0) {
+      await engineClient.dispatch({
+        type: 'log_completed',
+        task_ids: Array.from(taskIdsToLog),
+        project_ids: projectIdsToLog,
+      });
     }
   }
 
-  if (logMode !== 'immediate' || (!projectNeedsLogging && taskIdsToLog.size === 0)) {
-    return { dispatched: true, loggedTaskIds };
-  }
-  try {
-    await engineClient.dispatch({
-      type: 'log_completed',
-      task_ids: [...taskIdsToLog],
-      project_ids: projectNeedsLogging ? [project.id] : [],
-    });
-    return { dispatched: true, loggedTaskIds: [...loggedTaskIds, ...taskIdsToLog] };
-  } catch (error) {
-    // Logging is a separate atomic action. Completion has already committed.
-    return { dispatched: true, loggedTaskIds, logError: error instanceof Error ? error.message : String(error) };
-  }
+  return { dispatched: true, previousSnapshotJson, cascadedTaskIds };
 }
 
 export async function dispatchDuplicateProject(
@@ -342,9 +360,36 @@ export async function dispatchDuplicateProject(
   return newProjectId;
 }
 
-// The core's project trash/restore helpers are not DomainActions. Trashing only
-// the children would not move the project and would bypass recovery links.
-export const PROJECT_TRASH_UNAVAILABLE = 'Project Trash is not supported by this engine';
+export async function dispatchTrashProject(
+  engineClient: EngineClient | null | undefined,
+  projectId: string,
+): Promise<{ dispatched: boolean; previousSnapshotJson: string | null }> {
+  if (!engineClient) {
+    return { dispatched: false, previousSnapshotJson: null };
+  }
+  const previousSnapshotJson = await engineClient.exportJson();
+  const snap = JSON.parse(previousSnapshotJson) as Snapshot;
+  const now = Date.now();
+  const actor = engineClient.getUserId();
+
+  for (const proj of snap.projects) {
+    if (proj.id === projectId && !proj.trashed_at) {
+      proj.trashed_at = now;
+      proj.updated_at = now;
+      proj.updated_by = actor;
+    }
+  }
+  for (const task of snap.tasks) {
+    if (!task.trashed_at && getTaskProjectId(task) === projectId) {
+      task.trashed_at = now;
+      task.updated_at = now;
+      task.updated_by = actor;
+    }
+  }
+
+  await engineClient.importJson(JSON.stringify(snap));
+  return { dispatched: true, previousSnapshotJson };
+}
 
 export async function dispatchSetItemTags(
   engineClient: EngineClient | null | undefined,

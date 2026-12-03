@@ -12,6 +12,7 @@ export {
   dispatchDuplicateProject,
   dispatchRenameHeading,
   dispatchSetItemTags,
+  dispatchTrashProject,
   dispatchUpdateArea,
   dispatchUpdateProject,
   formatProjectPlanLabel,

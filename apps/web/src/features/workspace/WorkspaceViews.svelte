@@ -93,7 +93,7 @@
   // App supplies these commands once per shell, separately from live view inputs.
   const { navigateTo, selectBuiltIn, openShareForProject, openShareForArea } = untrack(() => navigation);
   const { workspace, modals, mutations } = getWorkspaceContext();
-  const { allPlans, allProjects, allAreas, allTags, allHeadings, allChecklistItems, allOrderEntries, allRepeatTemplates, archivedHeadingIds, projectById, areaById, allTasks, tasksByProject } = $derived(workspace.snapshot);
+  const { allPlans, allProjects, allAreas, allTags, allHeadings, allChecklistItems, allOrderEntries, allRepeatTemplates, archivedHeadingIds, projectById, areaById, allTasks } = $derived(workspace.snapshot);
   const engineClient = $derived(workspace.engineClient);
   const initialHydrated = $derived(workspace.initialHydrated);
   const engineError = $derived(workspace.engineError);
@@ -360,7 +360,6 @@
   <ProjectView
     project={activeProj}
     tasks={viewTasks}
-    projectTasksForMutation={tasksByProject.get(activeRoute.id) ?? []}
     {...taskCollections}
     headings={allHeadings}
     checklistItems={allChecklistItems}

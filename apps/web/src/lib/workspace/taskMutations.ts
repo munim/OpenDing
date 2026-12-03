@@ -2,7 +2,7 @@ import { createSubscriber } from 'svelte/reactivity';
 import type { BatchContext } from '../../features/batch-dock/batchOps';
 import type { SelectionStore } from '../../features/batch-dock/selectionStore.svelte';
 import type { MobileProjectAction } from '../../features/mobile-shell';
-import { dispatchCompleteProject, PROJECT_TRASH_UNAVAILABLE } from '../../features/projects/actions';
+import { dispatchCompleteProject, dispatchTrashProject } from '../../features/projects/actions';
 import type { sharingStore } from '../../features/sharing/sharingStore.svelte';
 import {
   buildRepeatCadence, cleanTagName, getLocalTimezone,
@@ -416,25 +416,56 @@ export function createTaskMutations(workspace: MutationWorkspace, options: Works
         await refreshSnapshot();
         notify(`Duplicated "${project.title}"`);
       } else if (action === 'complete-project') {
-        if (project.trashed_at !== null) return;
-        if (project.lifecycle.status !== 'open') {
-          notify('Reopening projects is not supported by this engine');
-          return;
-        }
-        const result = await dispatchCompleteProject(
+        const { dispatched, previousSnapshotJson } = await dispatchCompleteProject(
           engineClient,
-          project,
-          workspace.snapshot.tasksByProject.get(project.id) ?? [],
+          project.id,
           state.logMode,
         );
-        if (!result.dispatched || workspace.engineClient !== engineClient) return;
-        for (const id of result.loggedTaskIds) clearLoggedTask(id);
-        await refreshSnapshot();
-        notify(result.logError === undefined
-          ? `Completed "${project.title}"`
-          : `Completed "${project.title}", but logging failed: ${result.logError}`);
+        if (dispatched) {
+          await refreshSnapshot();
+          // Keep the existing project undo until #85 supplies inverse actions.
+          notify(
+            `Completed "${project.title}"`,
+            previousSnapshotJson
+              ? {
+                  duration: 6000,
+                  action: {
+                    label: 'Undo',
+                    onClick: () => {
+                      const currentClient = workspace.engineClient;
+                      if (!currentClient) return;
+                      void currentClient
+                        .importJson(previousSnapshotJson)
+                        .then(() => refreshSnapshot());
+                    },
+                  },
+                }
+              : undefined,
+          );
+        }
       } else if (action === 'trash-project') {
-        if (project.trashed_at === null) notify(PROJECT_TRASH_UNAVAILABLE);
+        if (project.trashed_at !== null) return;
+        const { dispatched, previousSnapshotJson } = await dispatchTrashProject(engineClient, project.id);
+        if (!dispatched) return;
+        await refreshSnapshot();
+        options.navigateTo({ kind: 'today' });
+        notify(
+          `Moved "${project.title}" to Trash`,
+          previousSnapshotJson
+            ? {
+                duration: 6000,
+                action: {
+                  label: 'Undo',
+                  onClick: () => {
+                    if (workspace.engineClient !== engineClient) return;
+                    void engineClient.importJson(previousSnapshotJson)
+                      .then(() => refreshSnapshot())
+                      .catch((err) => reportFailure('Undo', err));
+                  },
+                },
+              }
+            : undefined,
+        );
       }
     } catch (err) {
       notify(`Action failed: ${formatError(err)}`);
