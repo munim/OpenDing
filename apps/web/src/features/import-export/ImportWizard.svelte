@@ -736,13 +736,9 @@
     padding: 8px 13px;
     border-radius: 9px;
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     font-size: 13px;
     font-weight: 620;
-  }
-
-  :global([data-theme='graphite']) .wizard-primary-btn {
-    color: #0b1220;
   }
 
   .wizard-secondary-btn {

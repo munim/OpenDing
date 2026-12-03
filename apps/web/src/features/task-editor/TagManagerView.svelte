@@ -475,7 +475,7 @@
 
   .tm-action-btn.primary {
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
   }
 
   .tm-action-btn.danger:hover {

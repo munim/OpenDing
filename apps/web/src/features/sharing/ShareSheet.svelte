@@ -528,7 +528,7 @@
 
   .share-primary-btn {
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
   }
 
   .share-primary-btn:disabled {

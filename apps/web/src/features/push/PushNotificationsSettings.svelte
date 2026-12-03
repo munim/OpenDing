@@ -491,7 +491,7 @@
 
   .push-primary-btn {
     background: var(--accent, #2563eb);
-    color: #fff;
+    color: var(--accent-ink);
   }
 
   .push-secondary-btn {

@@ -237,7 +237,7 @@
 
   .invite-primary-btn {
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
   }
 
   .invite-primary-btn:disabled {

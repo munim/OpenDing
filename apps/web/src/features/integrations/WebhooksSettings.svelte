@@ -1385,7 +1385,7 @@
 
   .wh-primary-btn {
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-ink);
     border: 1px solid transparent;
   }
 
