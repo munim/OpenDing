@@ -30,8 +30,12 @@ class IndexedCollection<T, P> {
     if (this.#rows.delete(key)) this.#projection = undefined;
   }
 
+  values(): Iterable<T> {
+    return this.#rows.values();
+  }
+
   project(): P {
-    return (this.#projection ??= this.projectRows(this.#rows.values()));
+    return (this.#projection ??= this.projectRows(this.values()));
   }
 }
 
@@ -189,6 +193,7 @@ function putEntity(state: IndexedSnapshot, field: EntityField, id: string, data:
 export function applyEntityDeltas(
   state: IndexedSnapshot,
   deltas?: EntityDeltas & { version?: number },
+  beforeWrite?: (deltas: EntityDeltas) => void,
 ): boolean {
   // The current wire format is unversioned. Treat it as v1; future versions need a full refresh.
   if (!isRecord(deltas) || (deltas.version !== undefined && deltas.version !== 1)) return false;
@@ -208,6 +213,8 @@ export function applyEntityDeltas(
       !isListOf(deltas.deleted_heading_trash_link_ids, isString))
   ) return false;
 
+  // Other indexes can capture the old rows after validation, without a full projection.
+  beforeWrite?.(deltas);
   for (const { kind, id, data } of deltas.upserted_entities) {
     if (kind === 'heading_trash_link') {
       const headingId = typeof data.heading_id === 'string' && data.heading_id ? data.heading_id : id;

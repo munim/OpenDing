@@ -3,7 +3,7 @@ import { render } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import { computeProjectProgress } from '../../../features/views/model';
 import { createFakeEngineClient } from '../../../test-utils/fakeEngine';
-import type { Project, Task, UserTaskPlan } from '../../engine/client';
+import { createEmptySnapshot, type EngineEvent, type EntityDeltas, type Project, type Task, type UserTaskPlan } from '../../engine/client';
 import { createWorkspaceContext, WorkspaceStore } from '..';
 import { mutationFixture } from './mutationFixture';
 import WorkspaceProbe from './WorkspaceProbe.svelte';
@@ -212,6 +212,94 @@ describe('WorkspaceStore', () => {
     expect(exportJson).toHaveBeenCalledTimes(1);
     expect(store.snapshot.allTasks.map(({ id }) => id)).toEqual(['new']);
     expect(store.engineCounts.inbox).toBe(0);
+  });
+
+  it('discards late counts without undoing synchronous delta patches or re-exporting', async () => {
+    const fake = createFakeEngineClient();
+    const result = await fake.dispatch({ type: 'complete_task', task_id: 'open', completed_by: 'fake-user' });
+    const stale = await fake.queryView({ view: 'all' });
+    const queryView = vi.fn(fake.queryView);
+    const exportJson = vi.fn(fake.exportJson);
+    let notify!: (event: EngineEvent) => void;
+    const client = { ...fake, queryView, exportJson, subscribe(listener: typeof notify) {
+      notify = listener;
+      return () => {};
+    } };
+    const context = createWorkspaceContext(mutationFixture());
+    const { workspace: store } = context;
+    const { getByTestId } = render(WorkspaceProbe, { stores: context });
+    const ready = deferred<typeof stale>();
+    queryView.mockReturnValueOnce(ready.promise);
+    store.hydratePreview(createEmptySnapshot(), 'fake-user');
+    const initial = store.onEngineReady(client);
+    await vi.waitFor(() => expect(queryView).toHaveBeenCalledOnce());
+
+    const upsert = (row: Task, revision: number) => notify({
+      type: 'mutation_committed', result, revision, deltas: {
+        ...result.entity_deltas, upserted_entities: [{ kind: 'task', id: row.id, data: { ...row } }],
+      },
+    });
+    upsert(task('open', { processing: 'inbox' }), 10);
+    expect(store.snapshot.allTasks[0]?.processing).toBe('inbox');
+    flushSync();
+    expect(getByTestId('workspace-probe')).toHaveTextContent('1:closed:false');
+    upsert(task('open', { title: 'Newest', lifecycle: { status: 'completed', at: 1 } }), 11);
+    expect(store.snapshot.allTasks[0]?.title).toBe('Newest');
+    flushSync();
+    expect(getByTestId('workspace-probe')).toHaveTextContent('0:closed:false');
+
+    queryView.mockResolvedValueOnce({ ...stale, counts: { ...stale.counts, today: 1 } });
+    const explicit = store.refreshSnapshot();
+    ready.resolve({ ...stale, counts: { ...stale.counts, inbox: 5 } });
+    await Promise.all([initial, explicit]);
+    expect(queryView).toHaveBeenCalledTimes(2);
+    expect(store.engineCounts).toMatchObject({ inbox: 0, today: 1 });
+    expect(store.snapshot.allTasks[0]?.title).toBe('Newest');
+    expect(store.engineReady).toBe(true);
+    expect(exportJson).not.toHaveBeenCalled();
+  });
+
+  it('keeps waiting for a full baseline across unsupported deltas, revision gaps, and real replacements', async () => {
+    const fake = createFakeEngineClient({ tasks: [task('original')] });
+    const result = await fake.dispatch({ type: 'complete_task', task_id: 'open', completed_by: 'fake-user' });
+    const empty = await createFakeEngineClient().exportJson();
+    const summary = await createFakeEngineClient().importJson(empty);
+    let notify!: (event: EngineEvent) => void;
+    const exportJson = vi.fn(fake.exportJson);
+    const client = { ...fake, exportJson, subscribe(listener: typeof notify) {
+      notify = listener;
+      return () => {};
+    } };
+    const store = new WorkspaceStore();
+    await store.onEngineReady(client);
+    const unsupported: EntityDeltas & { version: number } = { ...result.entity_deltas, version: 2 };
+    const stale = deferred<string>();
+    exportJson.mockReturnValueOnce(stale.promise).mockResolvedValueOnce(empty);
+    notify({ type: 'mutation_committed', result, revision: 1, deltas: unsupported });
+    await vi.waitFor(() => expect(exportJson).toHaveBeenCalledTimes(2));
+    notify({ type: 'mutation_committed', result, revision: 2, deltas: result.entity_deltas });
+    notify({ type: 'snapshot_imported', summary });
+    stale.resolve(JSON.stringify({ ...createEmptySnapshot(), tasks: [task('stale')] }));
+    await store.refreshSnapshot();
+    expect(exportJson).toHaveBeenCalledTimes(3);
+    expect(store.snapshot.allTasks).toEqual([]);
+
+    notify({ type: 'mutation_committed', result, revision: 3, deltas: result.entity_deltas });
+    await store.refreshSnapshot();
+    expect(exportJson).toHaveBeenCalledTimes(3);
+    notify({ type: 'mutation_committed', result, revision: 5, deltas: result.entity_deltas });
+    await store.refreshSnapshot();
+    expect(exportJson).toHaveBeenCalledTimes(4);
+    expect(store.snapshot.allTasks[0]?.id).toBe('original');
+
+    // Two actual replacements may have identical summaries. The second still refreshes.
+    exportJson.mockResolvedValueOnce(empty);
+    notify({ type: 'snapshot_imported', summary });
+    await store.refreshSnapshot();
+    notify({ type: 'snapshot_imported', summary });
+    await store.refreshSnapshot();
+    expect(exportJson).toHaveBeenCalledTimes(6);
+    expect(store.snapshot.allTasks[0]?.id).toBe('original');
   });
 
   it('exposes a failed boot, then ignores pending reads and events after teardown', async () => {

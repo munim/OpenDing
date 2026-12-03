@@ -4,6 +4,7 @@ import {
   createEmptySnapshot,
   createEngineClient,
   isTauriRuntime,
+  localTodayIso,
   TauriEngineClient,
   WasmEngineClient,
   type DispatchResult,
@@ -25,6 +26,7 @@ import { installTabApis } from '../sync/__tests__/tabCoordinator.fixtures';
 import { PROTOCOL_VERSION, type PullResponse, type PushRequest, type PushResponse, type SyncSnapshotResponse } from '../sync/types';
 import { dispatchCreateHeading, dispatchRenameHeading, dispatchArchiveHeading } from '../../features/projects/actions';
 import { wrapEngineWithQuotaMonitor } from '../../features/pwa/pwaStore.svelte';
+import { WorkspaceStore } from '../workspace/workspaceStore.svelte';
 
 let realWasmRuntime: WasmRuntimeAdapter;
 
@@ -98,6 +100,97 @@ async function exportSnapshot(client: WasmEngineClient): Promise<Snapshot> {
   return JSON.parse(await client.exportJson()) as Snapshot;
 }
 
+describe('workspace delta stream', () => {
+  it('patches real WASM edits before dispatch returns and preserves visibility and badge counts without exporting', async () => {
+    const { client } = browserTab(new IDBFactory(), 'workspace-deltas');
+    const workspace = new WorkspaceStore();
+    const projectId = '01936c8a-0000-7000-8000-000000008130';
+    const headingId = '01936c8a-0000-7000-8000-000000008131';
+    const itemId = '01936c8a-0000-7000-8000-000000008132';
+    const secondItemId = '01936c8a-0000-7000-8000-000000008133';
+    const reminderId = '01936c8a-0000-7000-8000-000000008134';
+    const today = localTodayIso();
+    let timestampMs = 0;
+    const dispatch = (action: DomainAction) => client.dispatch(action, { today, timestampMs: ++timestampMs });
+    try {
+      await client.init({ userId: OWNER });
+      await workspace.onEngineReady(client);
+      const exportJson = vi.spyOn(client, 'exportJson');
+      await dispatch({ type: 'create_project', project_id: projectId, title: 'Project', notes: '',
+        area_id: null, planning: 'active', deadline: null, tag_ids: [] });
+      await dispatch({ type: 'create_heading', project_id: projectId, heading_id: headingId, title: 'Phase' });
+      await dispatch(createTabTask('Original'));
+      await workspace.refreshSnapshot();
+      expect(workspace.engineCounts).toEqual({ inbox: 1, today: 0, upcoming: 0, anytime: 0, someday: 0, logbook: 0, trash: 0 });
+
+      await dispatch({ type: 'move_task', task_id: SHARED_TASK, processing: 'processed',
+        parent: { project: { project_id: projectId, heading_id: headingId } } });
+      expect(workspace.snapshot.openCountByProject.get(projectId)).toBe(1);
+      await dispatch(editTabTask('Edited', null));
+      expect(workspace.snapshot.tasksByProject.get(projectId)?.[0].title).toBe('Edited');
+      await dispatch(upsertTag(ROOT_TAG, null));
+      await dispatch({ type: 'set_item_tags', target: { task: SHARED_TASK }, tag_ids: [ROOT_TAG] });
+      expect(workspace.snapshot.allTags[0].id).toBe(ROOT_TAG);
+      expect(workspace.snapshot.tagCountById.get(ROOT_TAG)).toBe(1);
+
+      const tasks = workspace.snapshot.allTasks;
+      for (const id of [itemId, secondItemId]) {
+        await dispatch({ type: 'upsert_checklist_item', item_id: id, task_id: SHARED_TASK, text: id, completed: false });
+      }
+      await dispatch({ type: 'toggle_checklist_item', item_id: secondItemId, completed: true });
+      await dispatch({ type: 'reorder_item', context: { checklist: SHARED_TASK }, item_id: secondItemId, position: 'A' });
+      expect(workspace.snapshot.checklistByTask[SHARED_TASK].map(({ id, completed }) => [id, completed]))
+        .toEqual([[secondItemId, true], [itemId, false]]);
+      await dispatch({ type: 'delete_checklist_item', item_id: itemId });
+      expect(workspace.snapshot.checklistByTask[SHARED_TASK].map(({ id }) => id)).toEqual([secondItemId]);
+      expect(workspace.snapshot.allTasks).toBe(tasks);
+      await dispatch({ type: 'upsert_reminder', reminder_id: reminderId, task_id: SHARED_TASK,
+        time: '09:00', timezone: 'UTC' });
+      expect(workspace.snapshot.reminderByTask.get(SHARED_TASK)?.id).toBe(reminderId);
+      await dispatch({ type: 'dismiss_reminder', reminder_id: reminderId });
+      expect(workspace.snapshot.reminderByTask.has(SHARED_TASK)).toBe(false);
+
+      const assign = (planning: Extract<DomainAction, { type: 'assign_personal_plan' }>['planning'], evening_intent = false) =>
+        dispatch({ type: 'assign_personal_plan', task_id: SHARED_TASK, user_id: OWNER,
+          planning, evening_intent, today_order: 'unchanged' });
+      await assign({ scheduled: '9999-12-31' });
+      await workspace.refreshSnapshot();
+      expect(workspace.engineCounts).toMatchObject({ inbox: 0, upcoming: 1, today: 0, anytime: 0 });
+      await assign('someday');
+      await workspace.refreshSnapshot();
+      expect(workspace.engineCounts).toMatchObject({ upcoming: 0, someday: 1, anytime: 0 });
+      await assign({ scheduled: today }, true);
+      expect(workspace.planByTask.get(SHARED_TASK)).toMatchObject({ evening_intent: true, planning: { scheduled: today } });
+      await workspace.refreshSnapshot();
+      expect(workspace.engineCounts).toMatchObject({ someday: 0, today: 1, anytime: 1 });
+
+      await dispatch({ type: 'archive_heading', heading_id: headingId });
+      expect(workspace.snapshot.activeAllTasks).toEqual([]);
+      expect(workspace.snapshot.openCountByProject.has(projectId)).toBe(false);
+      expect(workspace.snapshot.tasksByProject.get(projectId)).toHaveLength(1);
+      expect(workspace.snapshot.tagCountById.get(ROOT_TAG)).toBe(1);
+      await dispatch({ type: 'unarchive_heading', heading_id: headingId });
+      expect(workspace.snapshot.activeAllTasks).toHaveLength(1);
+      expect(workspace.snapshot.openCountByProject.get(projectId)).toBe(1);
+      await dispatch({ type: 'complete_task', task_id: SHARED_TASK, completed_by: OWNER });
+      expect(workspace.snapshot.openCountByProject.has(projectId)).toBe(false);
+      await dispatch({ type: 'log_completed', task_ids: [SHARED_TASK], project_ids: [] });
+      await workspace.refreshSnapshot();
+      expect(workspace.engineCounts).toMatchObject({ today: 0, anytime: 0, logbook: 1, trash: 0 });
+      expect(workspace.snapshot.tagCountById.get(ROOT_TAG)).toBe(1);
+      await dispatch({ type: 'trash_task', task_id: SHARED_TASK });
+      await workspace.refreshSnapshot();
+      expect(workspace.engineCounts).toMatchObject({ logbook: 0, trash: 1 });
+      expect(workspace.snapshot.tagCountById.has(ROOT_TAG)).toBe(false);
+      expect(workspace.engineReady).toBe(true);
+      expect(exportJson).not.toHaveBeenCalled();
+    } finally {
+      workspace.detachEngine();
+      await client.close();
+    }
+  });
+});
+
 describe('browser tabs with shared IndexedDB', () => {
   it('converges offline across concurrent edits and an overlapping import without touching another database', async () => {
     const apis = installTabApis();
@@ -105,9 +198,11 @@ describe('browser tabs with shared IndexedDB', () => {
     const { client: a, storage } = browserTab(indexedDB, 'local');
     const { client: b } = browserTab(indexedDB, 'local');
     const { client: other } = browserTab(indexedDB, 'other');
+    const workspace = new WorkspaceStore();
     const releaseImport = deferred<void>();
     try {
       await Promise.all([a.init(), b.init(), other.init()]);
+      await workspace.onEngineReady(b);
       expect(a.getUserId()).toBe(b.getUserId());
       const aEvents = vi.fn();
       const bEvents = vi.fn();
@@ -118,6 +213,10 @@ describe('browser tabs with shared IndexedDB', () => {
       await a.dispatch(createTabTask('Original'));
       await expect.poll(async () => (await exportSnapshot(b)).tasks[0]?.title).toBe('Original');
       expect(aEvents.mock.calls.map(([event]) => event.type)).toEqual(['mutation_committed']);
+      expect(aEvents).toHaveBeenCalledWith(expect.objectContaining({
+        revision: 1,
+        deltas: expect.objectContaining({ upserted_entities: [expect.objectContaining({ id: SHARED_TASK })] }),
+      }));
       expect(bEvents).toHaveBeenCalledOnce();
 
       await Promise.all([
@@ -143,10 +242,12 @@ describe('browser tabs with shared IndexedDB', () => {
       releaseImport.resolve();
       await Promise.all([importing, overlappingEdit]);
       await expect.poll(async () => (await exportSnapshot(a)).tasks).toMatchObject([{ id: importedTask, notes: 'After import' }]);
+      await expect.poll(() => workspace.snapshot.allTasks).toMatchObject([{ id: importedTask, notes: 'After import' }]);
       expect((await exportSnapshot(b)).tasks).toMatchObject([{ id: importedTask, notes: 'After import' }]);
       expect((await exportSnapshot(other)).tasks).toEqual([]);
       expect(otherEvents).not.toHaveBeenCalled();
     } finally {
+      workspace.detachEngine();
       releaseImport.resolve();
       await Promise.all([a.close(), b.close(), other.close()]);
       apis.restore();
@@ -180,7 +281,11 @@ describe('browser tabs with shared IndexedDB', () => {
         }
         return commit(...args);
       });
+      const events: EngineEvent[] = [];
+      a.subscribe((event) => events.push(event));
       await a.dispatch(editTabTask('Title A', null));
+      expect(events.map(({ type }) => type)).toEqual(['snapshot_imported', 'mutation_committed']);
+      expect(events[1]).toMatchObject({ revision: 3 });
       expect(writes).toHaveBeenCalledTimes(2);
       expect((await storageA.loadSnapshot()).tasks).toMatchObject([{ title: 'Title A', notes: 'Notes B' }]);
       expect(await storageB.listOutbox()).toHaveLength(3);
@@ -718,12 +823,15 @@ describe('WasmEngineClient + IndexedDB integration', () => {
     const listener = vi.fn();
     client.subscribe(listener);
 
-    // Inject QuotaExceededError on commitMutation
-    vi.spyOn(storage, 'commitMutation').mockRejectedValueOnce(
-      new StorageQuotaError('Simulated quota exceeded'),
-    );
+    const committing = deferred<void>();
+    const abort = deferred<void>();
+    vi.spyOn(storage, 'commitMutation').mockImplementationOnce(async () => {
+      committing.resolve();
+      await abort.promise;
+      throw new StorageQuotaError('Simulated quota exceeded');
+    });
 
-    await expect(
+    const failed = expect(
       client.dispatch({
         type: 'create_task',
         task_id: '01936c8a-0000-7000-8000-000000009999',
@@ -738,6 +846,11 @@ describe('WasmEngineClient + IndexedDB integration', () => {
         tag_ids: [],
       }),
     ).rejects.toBeInstanceOf(StorageQuotaError);
+    await committing.promise;
+    const concurrentExport = exportSnapshot(client);
+    abort.resolve();
+    await failed;
+    await expect(concurrentExport).resolves.toMatchObject({ tasks: [] });
 
     // No subscriber event emitted
     expect(listener).not.toHaveBeenCalled();

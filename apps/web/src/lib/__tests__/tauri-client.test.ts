@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  createEmptySnapshot,
   createEngineClient,
   isTauriRuntime,
   TAURI_EVENT_STATE_CHANGED,
@@ -14,6 +15,8 @@ import {
   type QuickEntryParsed,
   type ViewSnapshot,
 } from '../engine';
+import { createFakeEngineClient } from '../../test-utils/fakeEngine';
+import { WorkspaceStore } from '../workspace/workspaceStore.svelte';
 
 interface MockTauriHost {
   invoke: ReturnType<typeof vi.fn>;
@@ -114,6 +117,38 @@ describe('TauriEngineClient & createEngineClient() auto-detection', () => {
     installMockTauriInternals(() => '{}');
     expect(isTauriRuntime()).toBe(true);
     expect(createEngineClient()).toBeInstanceOf(TauriEngineClient);
+  });
+
+  it('reloads the workspace when native dispatch returns only advisory deltas', async () => {
+    const userId = '01936c8a-0000-7000-8000-000000009001';
+    const fake = createFakeEngineClient();
+    let tags: Array<{ id: string; name: string }> = [];
+    const host = installMockTauriInternals(async (cmd) => {
+      switch (cmd) {
+        case 'engine_init': return { user_id: userId };
+        case 'engine_query_view': return fake.queryView({ view: 'all' });
+        case 'engine_export_json': return JSON.stringify({ ...createEmptySnapshot(), tags });
+        case 'engine_dispatch': {
+          tags = [{ id: 'tag', name: 'Updated' }];
+          // Some native cascades don't report every affected entity, even when the shape is complete.
+          return { ...await fake.dispatch({ type: 'delete_tag', tag_id: 'old' }), affected_ids: ['old'] };
+        }
+        default: return undefined;
+      }
+    });
+    const client = new TauriEngineClient();
+    const store = new WorkspaceStore();
+    try {
+      await client.init();
+      await store.onEngineReady(client);
+      await client.dispatch({ type: 'delete_tag', tag_id: 'old' });
+      await store.refreshSnapshot();
+      expect(store.snapshot.allTags).toMatchObject([{ id: 'tag', name: 'Updated' }]);
+      expect(host.invoke.mock.calls.filter(([cmd]) => cmd === 'engine_export_json')).toHaveLength(2);
+    } finally {
+      store.detachEngine();
+      await client.close();
+    }
   });
 
   it('implements full EngineClient contract over __TAURI_INTERNALS__.invoke and event bridge', async () => {

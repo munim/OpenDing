@@ -168,25 +168,31 @@ export class WasmEngineClient implements EngineClient {
       return result;
     }, (result) => {
       this.tabCoordinator?.broadcast({ type: 'mutation_committed', opId: result.op.meta.op_id });
-      if (this.initialized) this.emit({ type: 'mutation_committed', result });
+      if (this.initialized) {
+        this.emit({
+          type: 'mutation_committed', result, deltas: result.entity_deltas, revision: this.snapshotRevision,
+        });
+      }
     });
   }
 
-  async queryView(view: ViewQuery): Promise<ViewSnapshot> {
-    const { engine } = this.requireReady();
-    const query = {
-      view: view.view,
-      today: view.today ?? localTodayIso(),
-      user_id: view.user_id ?? this.userId,
-    };
-    return engine.query_view(JSON.stringify(query)) as ViewSnapshot;
+  queryView(view: ViewQuery): Promise<ViewSnapshot> {
+    return this.readCommitted((engine) => {
+      const query = {
+        view: view.view,
+        today: view.today ?? localTodayIso(),
+        user_id: view.user_id ?? this.userId,
+      };
+      return engine.query_view(JSON.stringify(query)) as ViewSnapshot;
+    });
   }
 
-  async exportJson(): Promise<string> {
-    const { engine } = this.requireReady();
-    const payload = engine.export_snapshot_json();
-    const snapshot = JSON.parse(payload) as StoredSnapshot;
-    return snapshot.tag_state_v1 ? JSON.stringify(publicSnapshot(snapshot)) : payload;
+  exportJson(): Promise<string> {
+    return this.readCommitted((engine) => {
+      const payload = engine.export_snapshot_json();
+      const snapshot = JSON.parse(payload) as StoredSnapshot;
+      return snapshot.tag_state_v1 ? JSON.stringify(publicSnapshot(snapshot)) : payload;
+    });
   }
 
   importJson(payload: string): Promise<ImportSummary> {
@@ -258,24 +264,20 @@ export class WasmEngineClient implements EngineClient {
   private async reloadSnapshot(
     { engine, storage }: ReturnType<WasmEngineClient['requireReady']>,
     generation: number,
-  ): Promise<ImportSummary | null> {
+  ): Promise<void> {
     this.requireGeneration(generation);
     const { revision, snapshot } = await storage.loadSnapshotState(this.snapshotRevision);
     this.requireGeneration(generation);
-    if (!snapshot) return null;
+    if (!snapshot) return;
     const summary = engine.import_snapshot_json(JSON.stringify(snapshot)) as ImportSummary;
     this.snapshotRevision = revision;
-    return summary;
+    // Even a CAS rebase (with no tab broadcast) changes the base of subsequent deltas.
+    this.emit({ type: 'snapshot_imported', summary });
   }
 
   private scheduleSnapshotReload(generation: number): void {
     if (this.initGeneration !== generation) return;
-    void this.enqueueMutation(async (ready) => {
-      const summary = await this.reloadSnapshot(ready, generation);
-      if (summary && this.initGeneration === generation) {
-        this.emit({ type: 'snapshot_imported', summary });
-      }
-    }).catch((err: unknown) => {
+    void this.enqueueMutation((ready) => this.reloadSnapshot(ready, generation)).catch((err: unknown) => {
       if (this.initGeneration === generation) console.error('Could not reload the local snapshot', err);
     });
   }
@@ -329,6 +331,15 @@ export class WasmEngineClient implements EngineClient {
       this.closePromise = null;
     });
     return this.closePromise;
+  }
+
+  private async readCommitted<T>(read: (engine: WasmEngineInstance) => T): Promise<T> {
+    const { engine } = this.requireReady();
+    const generation = this.initGeneration;
+    // A snapshot read must not adopt a speculative mutation that can still roll back.
+    await this.mutationQueue;
+    this.requireGeneration(generation);
+    return read(engine);
   }
 
   private requireReady(): { engine: WasmEngineInstance; storage: IndexedDbStorage; coordinator: TabCoordinator } {
